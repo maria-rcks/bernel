@@ -17,6 +17,7 @@ fn region_add(from: u64, to: u64) needs { Hw } {
     let at = Hw.at_k_vars() + V_REGION_TABLE + n * 16
     Hw.w64(at, start)
     Hw.w64(at + 8, end)
+    Hw.w64(Hw.at_k_vars() + V_REGION_FIRST + n * 8, start)
     set_global(V_REGIONS, n + 1)
     set_global(V_FRAMES_FREE, global(V_FRAMES_FREE) + (end - start) / PAGE)
     set_global(V_FRAMES_ALL, global(V_FRAMES_ALL) + (end - start) / PAGE)
@@ -73,6 +74,9 @@ fn frontier_take(len: u64, align: u64) -> u64 needs { Hw } {
         let end = Hw.r64(at + 8)
         if next < end && end - next >= len {
             Hw.w64(at, next + len)
+            // Whoever gets a frame for the first time is its only owner. Clearing this for all memory at boot would touch
+            // a part of it that nobody may ever need.
+            if global(V_SHARES) != 0 { Hw.zero(share_at(next), len / PAGE * 4) }
             return next
         }
         if len == PAGE { set_global(V_REGION, i + 1) }
@@ -136,9 +140,14 @@ pub fn shares_start() needs { Hw } {
     let bytes = round_up(frames * 4, PAGE)
     let at = frames_run(bytes / PAGE)
     if at == 0 { panic("no room to count frame owners") }
-    Hw.zero(DIRECT + at, bytes)
     set_global(V_SHARES, DIRECT + at)
     set_global(V_SHARES_LEN, frames)
+    // The frames handed out before this table was there, itself included.
+    for i in 0..global(V_REGIONS) {
+        let r = Hw.at_k_vars() + V_REGION_TABLE + i * 16
+        let first = Hw.r64(Hw.at_k_vars() + V_REGION_FIRST + i * 8)
+        if Hw.r64(r) > first { Hw.zero(share_at(first), (Hw.r64(r) - first) / PAGE * 4) }
+    }
 }
 
 @inline
