@@ -69,3 +69,14 @@ The other side changes the condition first and then calls `wake(queue, events, m
 - `C_GAVE_WAY` is set only in `schedule` and by ticks from user mode or an idle processor.
 
 `test/programs.sh` must pass, and `threads=SECONDS` on the command line stresses all of this.
+
+## Real machines
+
+`metal/` is for PCs: the boot program, the screen, keyboards, ACPI, interrupts, and drivers for real disks and network cards. It belongs to a third owner. What it asks of the rest:
+
+- **An address in the image isn't at a fixed place in memory.** The boot program loads the kernel where the firmware has room. `image_pa(va)` gives the physical address; don't subtract `KBASE`.
+- `metal_first`, `metal_mapped` and `metal_cpu_start` are called where they stand in `main` and `cpu_start`. Under PVH the first has nothing to do, so a virtual machine pays for a few comparisons.
+- `put_byte` also writes to the screen, if there is one. The screen understands the escape sequences of a plain terminal (`TERM=linux`). `metal(M_SCREEN_AT)` is 0 without one.
+- *(to be settled with terminals)* Keys arrive as bytes, the way a serial terminal would send them, in an interrupt on the first processor. The terminal gives a function that may be called there and only keeps the byte, as it does for the serial port. `metal/` calls it and knows nothing of line editing or signals.
+- *(to be settled with files)* A disk of `metal/` offers what `request_send` and `disk_flush` need. No disk is written unless the kernel's options name it.
+- Names of `metal/` globals start with `M_`; they are in a page of their own, `k_metal`.
