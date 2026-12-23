@@ -194,16 +194,23 @@ fn die_start() needs { Hw } {
         while true { Hw.hlt() }
     }
     apic_stop_others()
+    kept_panic()
     put("\npanic on processor ")
     put_dec(this_cpu(C_INDEX))
     put(": ")
 }
 
-fn die_end() needs { Hw } { power_off(0x11) }
+fn die_end() needs { Hw } {
+    errors_put()
+    power_off(0x11)
+}
 
-/// Leave QEMU through its debug exit device, with status `code * 2 + 1`. Elsewhere, halt.
+/// Leave QEMU through its debug exit device, with status `code * 2 + 1`. Elsewhere, switch the machine off, unless there
+/// is a panic to read on its screen.
 pub fn power_off(code: u32) needs { Hw } {
-    Hw.out32(0xf4, code)
+    kept_save()
+    if is_virtual() { Hw.out32(0xf4, code) }
+    if code == 0x10 { machine_off() }
     while true { Hw.cli(); Hw.hlt() }
 }
 

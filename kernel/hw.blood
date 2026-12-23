@@ -33,6 +33,8 @@ pub extern service Hw {
     fn copy(to: u64, from: u64, len: u64) = "bn_copy";
     fn out8(port: u16, v: u8) = "bn_out8";
     fn out32(port: u16, v: u32) = "bn_out32";
+    fn out16(port: u16, v: u16) = "bn_out16";
+    fn in16(port: u16) -> u16 = "bn_in16";
     fn in8(port: u16) -> u8 = "bn_in8";
     fn in32(port: u16) -> u32 = "bn_in32";
     fn user_copy(to: u64, from: u64, len: u64) -> u64 = "bn_user_copy";
@@ -61,6 +63,7 @@ pub extern service Hw {
     fn sti() = "bn_sti";
     fn hlt() = "bn_hlt";
     fn lfence() = "bn_lfence";
+    fn wbinvd() = "bn_wbinvd";
     fn sti_hlt() = "bn_sti_hlt";
     fn irq_save() -> u64 = "bn_irq_save";
     fn irq_restore(flags: u64) = "bn_irq_restore";

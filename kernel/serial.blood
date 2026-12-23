@@ -23,6 +23,7 @@ pub fn serial_get() -> u64 needs { Hw } { if Hw.in8(COM1 + 5) & 1 == 0 { 256 } e
 /// virtual machine, and an empty buffer takes 16.
 pub fn put_byte(b: u8) needs { Hw } {
     screen_byte(b)
+    kept_byte(b)
     let left = global(V_SERIAL_ROOM)
     if left == 0 {
         while Hw.in8(COM1 + 5) & 0x20 == 0 { Hw.pause() }

@@ -2,6 +2,7 @@
 # Boots out/stick.img as a PC would: UEFI firmware (OVMF), the stick on a USB port, a screen and a USB keyboard.
 # CPUS, MEM, ACCEL and CPU_FLAGS as in run.sh. STICK=nvme, ahci or virtio puts the image elsewhere, KEYBOARD=hub puts the
 # keyboard behind a hub and KEYBOARD=ps2 makes it an old one, QEMU_MORE adds devices,
+# EXIT= leaves out the device that ends QEMU with the kernel's status, as on a real machine,
 # DISPLAY_AS='-display gtk' shows the screen (default: none). The stick itself isn't written.
 cd "$(dirname "$0")/.."
 accel=${ACCEL:-kvm}
@@ -25,4 +26,4 @@ qemu-system-x86_64 -nodefaults -no-user-config -no-reboot ${DISPLAY_AS:--display
   -drive "if=pflash,format=raw,readonly=on,file=$code" -drive "if=pflash,format=raw,file=$vars" \
   -device "${VIDEO:-VGA}" -device qemu-xhci,id=usb $keyboard \
   -drive "if=none,id=stick,format=raw,file=${IMAGE:-out/stick.img},snapshot=on" $stick \
-  -device isa-debug-exit,iobase=0xf4,iosize=0x04 ${QEMU_MORE:-} "$@"
+  ${EXIT--device isa-debug-exit,iobase=0xf4,iosize=0x04} ${QEMU_MORE:-} "$@"

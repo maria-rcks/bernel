@@ -3,6 +3,7 @@
 # partition with the boot program, the kernel, its options and its first files. Run tools/build.sh first.
 #   ARCHIVE=file.cpio   the first files (default: none)
 #   OPTIONS='...'       the kernel's options
+#   IMAGE=file          where to write the image (default: out/stick.img)
 #
 # The boot program comes from the same LLVM bitcode as the kernel, compiled for UEFI's target instead.
 # Needs the tools of build.sh, lld-link, sgdisk and mtools.
@@ -27,7 +28,9 @@ if [ ! -e out/BOOTX64.EFI ] || [ out/linked.ll -nt out/BOOTX64.EFI ] || [ metal/
 fi
 
 mib=${STICK_MIB:-64}
-img=out/stick.img.new
+to=${IMAGE:-out/stick.img}
+img=$to.new
+trap 'rm -f "$img" "$img.options"' EXIT
 rm -f $img
 truncate -s ${mib}M $img
 # One partition of the type the firmware looks for, from 1 MiB to the end.
@@ -36,10 +39,10 @@ sgdisk -o -n 1:2048:0 -t 1:ef00 -c 1:bernel $img > /dev/null
 part="$img@@1M"
 mformat -i "$part" -F -v BERNEL -T $((mib * 2048 - 2048 - 34)) -h 64 -s 32 ::
 mmd -i "$part" ::/EFI ::/EFI/BOOT ::/bernel
-printf '%s\n' '# Options for bernel, on one line.' "${OPTIONS:-}" > out/options
+printf '%s\n' '# Options for bernel, on one line.' "${OPTIONS:-}" > $img.options
 mcopy -i "$part" out/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$part" out/bernel ::/bernel/kernel
-mcopy -i "$part" out/options ::/bernel/options
+mcopy -i "$part" $img.options ::/bernel/options
 [ -z "${ARCHIVE:-}" ] || mcopy -i "$part" "$ARCHIVE" ::/bernel/files
-mv $img out/stick.img
-ls -l out/BOOTX64.EFI out/stick.img
+mv $img "$to"
+ls -l out/BOOTX64.EFI "$to"

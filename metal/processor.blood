@@ -1,0 +1,80 @@
+/// Each processor of a real machine: an exact clock, the same time on all of them, and errors of the hardware itself
+/// (Intel's manual, volume 3, chapters 16 and 18).
+namespace bernel
+
+/// What the first processor's time is shifted by, plus 1, so the others can follow.
+const M_SHIFTED: u64 = 784
+/// Errors of the hardware the firmware left behind.
+const M_OLD_ERRORS: u64 = 792
+
+const MSR_TSC_ADJUST: u32 = 0x3b
+const MSR_BANKS: u32 = 0x179
+const MSR_BANKS_ON: u32 = 0x17b
+const MSR_BANK: u32 = 0x400
+
+/// Whether this is a virtual machine.
+pub fn is_virtual() -> bool needs { Hw } { (Hw.cpuid_cd(1, 0) >> 31) & 1 == 1 }
+
+/// How a processor treats memory that is written to a screen: collect writes and send them in one piece. That is entry 1
+/// of its table (12.12), which [[PTE_COMBINE]] picks. Every processor must have the same table.
+pub fn metal_cpu_start() needs { Hw } {
+    Hw.wrmsr(0x277, 0x0007_0406_0007_0106)
+    if metal(M_MAGIC) == 0 { return }
+    // Some firmware starts the processors' clocks at different times, which this register undoes.
+    if (Hw.cpuid_ab(7, 0) >> 33) & 1 == 1 {
+        let shifted = Hw.rdmsr(MSR_TSC_ADJUST)
+        if metal(M_SHIFTED) == 0 { set_metal(M_SHIFTED, 1); set_metal(M_SHIFTED + 16, shifted) } else {
+            if shifted != metal(M_SHIFTED + 16) { Hw.wrmsr(MSR_TSC_ADJUST, metal(M_SHIFTED + 16)) }
+        }
+    }
+    errors_on()
+}
+
+/// Report errors of the hardware as a trap. Without this, one switches the machine off without a word.
+fn errors_on() needs { Hw } {
+    let has = Hw.cpuid_cd(1, 0) >> 32
+    if (has >> 7) & 1 == 0 || (has >> 14) & 1 == 0 { return }
+    let banks = Hw.rdmsr(MSR_BANKS)
+    if (banks >> 8) & 1 == 1 { Hw.wrmsr(MSR_BANKS_ON, NONE) }
+    for i in 0..banks & 0xff {
+        let bank = MSR_BANK + (i * 4).to_u32()
+        if Hw.rdmsr(bank + 1) >> 63 == 1 { let _ = Hw.add64(Hw.at_k_metal() + M_OLD_ERRORS, 1) }
+        Hw.wrmsr(bank, NONE)
+        Hw.wrmsr(bank + 1, 0)
+    }
+    Hw.set_cr4(Hw.cr4() | 0x40)
+}
+
+/// In a panic: what the hardware says went wrong.
+pub fn errors_put() needs { Hw } {
+    if metal(M_MAGIC) == 0 || Hw.cr4() & 0x40 == 0 { return }
+    for i in 0..Hw.rdmsr(MSR_BANKS) & 0xff {
+        let bank = MSR_BANK + (i * 4).to_u32()
+        let status = Hw.rdmsr(bank + 1)
+        if status >> 63 == 0 { continue }
+        put("  hardware error in bank ")
+        put_dec(i)
+        put(": ")
+        put_hex(status)
+        if (status >> 58) & 1 == 1 { put(" address "); put_hex(Hw.rdmsr(bank + 2)) }
+        put("\n")
+    }
+}
+
+/// The rate of the TSC in kHz as the processor itself states it, or 0. Only Intel's newer ones know it in full.
+fn clock_stated() -> u64 needs { Hw } {
+    if Hw.cpuid_ab(0, 0) & 0xffff_ffff < 0x15 { return 0 }
+    let ratio = Hw.cpuid_ab(0x15, 0)
+    let crystal = Hw.cpuid_cd(0x15, 0) & 0xffff_ffff
+    let below = ratio & 0xffff_ffff
+    if below == 0 || ratio >> 32 == 0 || crystal == 0 { return 0 }
+    crystal * (ratio >> 32) / below / 1000
+}
+
+/// The better of a measured rate and a stated one: the stated one when both mean the same, or when nothing could be
+/// measured.
+pub fn clock_better(measured: u64) -> u64 needs { Hw } {
+    let stated = clock_stated()
+    if stated == 0 { return measured }
+    if measured == 0 || (stated > measured - measured / 50 && stated < measured + measured / 50) { stated } else { measured }
+}

@@ -188,6 +188,7 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             mark(MARK_ENDED)
             if has_word("marks") { marks_show() }
             log("the program asked to stop the machine")
+            if c == 0x123_4567 && metal(M_MAGIC) != 0 { machine_restart() }
             power_off(0x10)
             0
         }

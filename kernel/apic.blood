@@ -99,16 +99,21 @@ pub fn apic_stop_others() needs { Hw } {
     }
 }
 
-/// Wait 10 ms on the old timer chip, the one clock whose rate is always known.
+pub fn apic_timer_now() -> u64 needs { Hw } { apic_read(R_CURRENT) }
+
+/// Wait 10 ms on a clock whose rate is always known: ACPI's timer, or without one the old timer chip.
 /// Returns how far the TSC and the APIC timer moved.
 fn measure() -> (u64, u64) needs { Hw } {
+    let (t, a) = acpi_measure()
+    if t != 0 { return (t, a) }
     Hw.out8(0x61, (Hw.in8(0x61) & 0xfd) | 1)
     Hw.out8(0x43, 0xb0)
     Hw.out8(0x42, 0x9c)
     let t = Hw.rdtsc()
     Hw.out8(0x42, 0x2e)
     let a = apic_read(R_CURRENT)
-    while Hw.in8(0x61) & 0x20 == 0 {}
+    // A machine without the chip never answers.
+    while Hw.in8(0x61) & 0x20 == 0 { if Hw.rdtsc() - t > 1_000_000_000 { return (0, 0) } }
     let b = apic_read(R_CURRENT)
     (Hw.rdtsc() - t, a - b)
 }
@@ -150,7 +155,8 @@ pub fn clock_measure() needs { Hw } {
         if t < tsc { tsc = t; apic = a }
     }
     apic_write(R_INITIAL, 0)
-    set_global(V_TSC_KHZ, if told != 0 { told } else { tsc / 10 })
+    set_global(V_TSC_KHZ, if told != 0 { told } else { clock_better(tsc / 10) })
+    if global(V_TSC_KHZ) == 0 { panic("no clock to measure the processor's by") }
     set_global(V_APIC_PER_TICK, apic * 100 / HZ)
 }
 

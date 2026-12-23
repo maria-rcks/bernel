@@ -1,0 +1,112 @@
+/// What was printed, kept in memory for the next start. A restart without cutting the power leaves memory as it is on most
+/// machines, so when the kernel dies the next one can say what the last one saw.
+///
+/// The boot program asks for the same place each time and hands over a copy of what it found there.
+namespace bernel
+
+/// Where it is mapped: past the caches, because a sudden restart loses what is only in them.
+const M_KEPT_AT: u64 = 768
+const M_KEPT_SUM: u64 = 776
+
+/// The place, as offsets: a word to know it by, how many bytes, their sum, and how it ended.
+pub const KEPT_MAGIC: u64 = 0x676f_6c20_7470_656b
+pub const KEPT_LEN: u64 = 8
+pub const KEPT_SUM: u64 = 16
+pub const KEPT_END: u64 = 24
+pub const KEPT_TEXT: u64 = 64
+pub const KEPT_SIZE: u64 = 0x1_0000
+
+/// How a run ended: still running when it stopped, which is a restart or a power cut; as it should; in a panic.
+pub const END_NONE: u64 = 0
+pub const END_WELL: u64 = 1
+pub const END_PANIC: u64 = 2
+
+const KEPT_WINDOW: u64 = METAL_DEVICES - 0x1000_0000
+
+/// One more byte of a sum that notices a missing or changed one.
+@inline
+@overflow(wrap)
+pub fn kept_add(sum: u64, b: u8) -> u64 { (sum ^ b.to_u64()) * 0x100_0000_01b3 }
+
+/// Before the kernel's own tables: through the boot program's.
+fn kept_first() needs { Hw } {
+    if metal(M_KEPT) == 0 { return }
+    let at = DIRECT + metal(M_KEPT)
+    set_metal(M_KEPT_AT, at)
+    Hw.w64(at, KEPT_MAGIC)
+    Hw.w64(at + KEPT_LEN, 0)
+    Hw.w64(at + KEPT_SUM, 0)
+    Hw.w64(at + KEPT_END, END_NONE)
+}
+
+fn kept_mapped() needs { Hw } {
+    if metal(M_KEPT) == 0 { return }
+    map(global(V_PML4), KEPT_WINDOW, metal(M_KEPT), KEPT_SIZE, PTE_W | PTE_NX | PTE_NOCACHE)
+    Hw.wbinvd()
+    set_metal(M_KEPT_AT, KEPT_WINDOW)
+}
+
+/// Keep a byte that is printed. When the place is full the rest is lost, but never the reason of a panic: see
+/// [[kept_panic]].
+pub fn kept_byte(b: u8) needs { Hw } {
+    let at = metal(M_KEPT_AT)
+    if at == 0 { return }
+    let n = Hw.vr64(at + KEPT_LEN)
+    if n >= KEPT_SIZE - KEPT_TEXT { return }
+    let sum = kept_add(metal(M_KEPT_SUM), b)
+    set_metal(M_KEPT_SUM, sum)
+    Hw.vw8(at + KEPT_TEXT + n, b)
+    Hw.vw64(at + KEPT_SUM, sum)
+    Hw.vw64(at + KEPT_LEN, n + 1)
+}
+
+/// The kernel dies: make sure there is room for why, at the cost of the end of what came before.
+pub fn kept_panic() needs { Hw } {
+    let at = metal(M_KEPT_AT)
+    if at == 0 { return }
+    Hw.vw64(at + KEPT_END, END_PANIC)
+    let most = KEPT_SIZE - KEPT_TEXT - 0x2000
+    let n = Hw.vr64(at + KEPT_LEN)
+    if n <= most { return }
+    let sum: u64 = 0
+    for i in 0..most { sum = kept_add(sum, Hw.vr8(at + KEPT_TEXT + i)) }
+    set_metal(M_KEPT_SUM, sum)
+    Hw.vw64(at + KEPT_LEN, most)
+    Hw.vw64(at + KEPT_SUM, sum)
+}
+
+/// The run ends as it should.
+pub fn kept_save() needs { Hw } {
+    let at = metal(M_KEPT_AT)
+    if at != 0 && Hw.vr64(at + KEPT_END) == END_NONE { Hw.vw64(at + KEPT_END, END_WELL) }
+    Hw.wbinvd()
+}
+
+/// Say how the last run ended, if this is a restart. After a panic, also what it said.
+pub fn kept_tell() needs { Hw } {
+    if metal(M_LAST_LEN) == 0 { return }
+    let text = DIRECT + metal(M_LAST)
+    let n = metal(M_LAST_LEN)
+    if metal(M_LAST_END) != END_PANIC {
+        note(if metal(M_LAST_END) == END_WELL { "the last run ended well" } else { "the last run stopped without a word" })
+        return
+    }
+    log("the last run ended in a panic:")
+    // From the last line that says so. The rest is before it.
+    let from = n
+    while from > 0 && !text_is(text + from, n - from, "panic on") { from -= 1 }
+    let flags = lock(Hw.at_k_vars() + V_LOG_LOCK)
+    put("    ")
+    for i in from..n {
+        let b = Hw.r8(text + i)
+        put_byte(b)
+        if b == 10 && i + 1 < n { put("    ") }
+    }
+    unlock(Hw.at_k_vars() + V_LOG_LOCK, flags)
+}
+
+fn text_is(at: u64, len: u64, s: str) -> bool needs { Hw } {
+    if s.len() > len { return false }
+    for i in 0..s.len() { if Hw.r8(at + i) != s.byte(i) { return false } }
+    true
+}

@@ -29,6 +29,8 @@ echo 'zero|at: u64, len: u64||i64 %a, i64 %n|void|%p = inttoptr i64 %a to ptr;;c
 echo 'copy|to: u64, from: u64, len: u64||i64 %t, i64 %f, i64 %n|void|%p = inttoptr i64 %t to ptr;;%q = inttoptr i64 %f to ptr;;call void @llvm.memmove.p0.p0.i64(ptr %p, ptr %q, i64 %n, i1 false);;ret void'
 echo 'out8|port: u16, v: u8||i16 %p, i8 %v|void|call void asm sideeffect "outb $1, $0", "{dx},{ax}"(i16 %p, i8 %v);;ret void'
 echo 'out32|port: u16, v: u32||i16 %p, i32 %v|void|call void asm sideeffect "outl $1, $0", "{dx},{ax}"(i16 %p, i32 %v);;ret void'
+echo 'out16|port: u16, v: u16||i16 %p, i16 %v|void|call void asm sideeffect "outw $1, $0", "{dx},{ax}"(i16 %p, i16 %v);;ret void'
+echo 'in16|port: u16|u16|i16 %p|i16|%v = call i16 asm sideeffect "inw $1, $0", "={ax},{dx}"(i16 %p);;ret i16 %v'
 echo 'in8|port: u16|u8|i16 %p|i8|%v = call i8 asm sideeffect "inb $1, $0", "={ax},{dx}"(i16 %p);;ret i8 %v'
 echo 'in32|port: u16|u32|i16 %p|i32|%v = call i32 asm sideeffect "inl $1, $0", "={ax},{dx}"(i16 %p);;ret i32 %v'
 # Written in arch/boot.S: no body here.
@@ -55,7 +57,7 @@ echo 'user_gs||u64||i64|%v = call i64 asm sideeffect "swapgs; rdgsbase $0; swapg
 echo 'set_user_gs|v: u64||i64 %v|void|call void asm sideeffect "swapgs; wrgsbase $0; swapgs", "r"(i64 %v);;ret void'
 echo 'xrstor|at: u64||i64 %a|void|call void asm sideeffect "xrstor64 ($0)", "r,{ax},{dx},~{memory}"(i64 %a, i32 -1, i32 -1);;ret void'
 echo 'run_at|at: u64||i64 %a|void|call void asm sideeffect "callq *$0", "r,~{memory},~{flags},~{rax},~{rcx},~{rdx},~{rsi},~{rdi},~{r8},~{r9},~{r10},~{r11}"(i64 %a);;ret void'
-for op in pause cli sti hlt lfence; do echo "$op||||void|call void asm sideeffect \"$op\", \"~{memory}\"();;ret void"; done
+for op in pause cli sti hlt lfence wbinvd; do echo "$op||||void|call void asm sideeffect \"$op\", \"~{memory}\"();;ret void"; done
 echo 'sti_hlt||||void|call void asm sideeffect "sti; hlt", "~{memory}"();;ret void'
 echo 'irq_save||u64||i64|%f = call i64 asm sideeffect "pushfq; popq $0; cli", "=r,~{memory}"();;ret i64 %f'
 echo 'irq_restore|flags: u64||i64 %f|void|call void asm sideeffect "pushq $0; popfq", "r,~{memory},~{flags}"(i64 %f);;ret void'

@@ -50,6 +50,7 @@ pub fn main(start_info: u64, metal: u64) -> u64 needs { Hw } {
     paging_start(map_at, entries)
     metal_mapped()
     shares_start()
+    kept_tell()
     if global(V_QUIET) == 0 { put_map(map_at, entries) }
     let stack = stack_new(0)
     mark(MARK_TABLES)

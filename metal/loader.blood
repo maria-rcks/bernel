@@ -186,6 +186,7 @@ fn load(image: u64, system: u64) needs { Hw } fails { Stop } {
     Hw.w64(metal + M_STRIDE, screen.stride)
     Hw.w64(metal + M_RED_FIRST, screen.red_first)
 
+    kept_find(block)
     let pml4 = tables_make(block + BLOCK_CELLS + cells, map_top, kernel, screen)
     firmware_leave(image, block)?
     // From here on there is no firmware to ask, to print with or to go back to.
@@ -199,6 +200,29 @@ fn allocate(how: u64, at: u64, len: u64) -> u64 needs { Hw } fails { Stop } {
     Hw.w64(page(LP_ANSWER), at)
     if firmware(BOOT_ALLOCATE, how, LOADER_DATA, round_up(len, PAGE) / PAGE, page(LP_ANSWER), 0) != 0 { fail AT_MEMORY }
     Hw.r64(page(LP_ANSWER))
+}
+
+/// The place where runs keep what they print: always the same, so a restart finds it. When it isn't free there is none.
+/// What the last run left there, if it is whole, goes into the block.
+fn kept_find(block: u64) needs { Hw } {
+    let metal = block + BLOCK_METAL
+    for i in 1..4 {
+        let at = i * 0x600_0000
+        Hw.w64(page(LP_ANSWER), at)
+        // Kind 0 is memory the firmware's map calls reserved, so the kernel hands it to nobody.
+        if firmware(BOOT_ALLOCATE, EXACTLY, 0, KEPT_SIZE / PAGE, page(LP_ANSWER), 0) != 0 { continue }
+        Hw.w64(metal + M_KEPT, at)
+        let len = Hw.r64(at + KEPT_LEN)
+        if Hw.r64(at) != KEPT_MAGIC || len == 0 || len > KEPT_SIZE - KEPT_TEXT { return }
+        let sum: u64 = 0
+        for j in 0..len { sum = kept_add(sum, Hw.r8(at + KEPT_TEXT + j)) }
+        if sum != Hw.r64(at + KEPT_SUM) { return }
+        Hw.copy(block + BLOCK_LAST, at + KEPT_TEXT, len)
+        Hw.w64(metal + M_LAST, block + BLOCK_LAST)
+        Hw.w64(metal + M_LAST_LEN, len)
+        Hw.w64(metal + M_LAST_END, Hw.r64(at + KEPT_END))
+        return
+    }
 }
 
 fn guid(low: u64, high: u64) -> u64 needs { Hw } {

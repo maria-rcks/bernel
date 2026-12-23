@@ -1,0 +1,153 @@
+/// What the firmware's tables say about the machine as a whole: its steady timer, and how to restart it and switch it off
+/// (ACPI 6.5, 4.8 and 5.2.9).
+namespace bernel
+
+const FADT: u32 = 0x5043_4146
+
+/// Offsets in that table.
+const FA_DSDT: u64 = 40
+const FA_SMI: u64 = 48
+const FA_ENABLE: u64 = 52
+const FA_CONTROL_A: u64 = 64
+const FA_CONTROL_B: u64 = 68
+const FA_TIMER: u64 = 76
+const FA_FLAGS: u64 = 112
+const FA_RESET: u64 = 116
+const FA_RESET_VALUE: u64 = 128
+const FA_DSDT_LONG: u64 = 140
+const FA_CONTROL_A_LONG: u64 = 172
+const FA_CONTROL_B_LONG: u64 = 184
+const FA_TIMER_LONG: u64 = 208
+
+/// The table, readable, and its length. Fields past the end read as 0, because old firmware has shorter ones.
+fn fadt() -> Bytes needs { Hw } {
+    let pa = acpi_find(FADT)
+    if pa == 0 { return Bytes { at: 0, len: 0 } }
+    let len = Hw.r32(reach(pa, 8) + 4).to_u64()
+    if len < 116 || len > 4096 { return Bytes { at: 0, len: 0 } }
+    Bytes { at: reach(pa, len), len }
+}
+
+fn field32(t: Bytes, at: u64) -> u64 needs { Hw } { if at + 4 > t.len { 0 } else { Hw.r32(t.at + at).to_u64() } }
+
+/// A port, from its new place, which also says that it is a port, or its old one. 0 when there is none.
+fn port_of(t: Bytes, long: u64, short: u64) -> u16 needs { Hw } {
+    if long + 12 <= t.len && Hw.r8(t.at + long) == 1 {
+        let at = Hw.r64(t.at + long + 4)
+        if at != 0 && at < 0x1_0000 { return at.to_u16() }
+    }
+    let at = field32(t, short)
+    if at < 0x1_0000 { at.to_u16() } else { 0 }
+}
+
+/// Let 10 ms pass on the timer every PC with ACPI has, at 3.579545 MHz. Returns how far the TSC and this processor's own
+/// timer moved, or zeros when it doesn't run.
+pub fn acpi_measure() -> (u64, u64) needs { Hw } {
+    let t = fadt()
+    let port = port_of(t, FA_TIMER_LONG, FA_TIMER)
+    if port == 0 { return (0, 0) }
+    let first = Hw.in32(port) & 0xff_ffff
+    let begun = Hw.rdtsc()
+    // Start at the moment it changes. One that doesn't within a million cycles stands still.
+    let from = first
+    while from == first {
+        if Hw.rdtsc() - begun > 1_000_000 { return (0, 0) }
+        from = Hw.in32(port) & 0xff_ffff
+    }
+    let t0 = Hw.rdtsc()
+    let a0 = apic_timer_now()
+    // 24 bits of it are there everywhere, and it may wrap around once.
+    while ((Hw.in32(port) & 0xff_ffff) + 0x100_0000 - from) & 0xff_ffff < 35795 {
+        if Hw.rdtsc() - t0 > 1_000_000_000 { return (0, 0) }
+    }
+    (Hw.rdtsc() - t0, a0 - apic_timer_now())
+}
+
+/// Start the machine again, by every way there is, the best first. Doesn't return.
+pub fn machine_restart() needs { Hw } {
+    kept_save()
+    let t = fadt()
+    if field32(t, FA_FLAGS) & 0x400 != 0 && t.len > FA_RESET_VALUE {
+        let v = Hw.r8(t.at + FA_RESET_VALUE)
+        let at = Hw.r64(t.at + FA_RESET + 4)
+        match Hw.r8(t.at + FA_RESET) {
+            0 => Hw.vw8(reach_device(at), v),
+            1 => if at < 0x1_0000 { Hw.out8(at.to_u16(), v) },
+            2 => pci_w8(((at >> 32) << 3) | ((at >> 16) & 7), at & 0xfff, v),
+            _ => {},
+        }
+        wait_micros(100_000)
+    }
+    // Chipsets have a register for this at a fixed place, and before them the keyboard's controller did it.
+    Hw.out8(0xcf9, 2)
+    wait_micros(50)
+    Hw.out8(0xcf9, 6)
+    wait_micros(100_000)
+    Hw.out8(0x64, 0xfe)
+    wait_micros(100_000)
+    // An exception without a table to look it up in.
+    Hw.lidt(DIRECT + frame())
+    Hw.breakpoint()
+    while true { Hw.hlt() }
+}
+
+fn pci_w8(dev: u64, at: u64, v: u8) needs { Hw } {
+    let shift = (at & 3) * 8
+    pci_w32(dev, at, (pci_r32(dev, at) & ((0xff << shift) ^ 0xffff_ffff)) | (v.to_u64() << shift))
+}
+
+/// Switch the machine off. Returns when it can't.
+pub fn machine_off() needs { Hw } {
+    let t = fadt()
+    let a = port_of(t, FA_CONTROL_A_LONG, FA_CONTROL_A)
+    let b = port_of(t, FA_CONTROL_B_LONG, FA_CONTROL_B)
+    let kinds = sleep_kinds(t)
+    if a == 0 || kinds == NONE { return }
+    kept_save()
+    // The firmware may still have these registers to itself.
+    let smi = field32(t, FA_SMI)
+    if Hw.in16(a) & 1 == 0 && smi != 0 && smi < 0x1_0000 && Hw.r8(t.at + FA_ENABLE) != 0 {
+        Hw.out8(smi.to_u16(), Hw.r8(t.at + FA_ENABLE))
+        let end = micros() + 1_000_000
+        while Hw.in16(a) & 1 == 0 && micros() < end { Hw.pause() }
+    }
+    // The kind of sleep in bits 10 to 12, and 13 to begin it.
+    let keep: u16 = 0xc3ff
+    Hw.out16(a, (Hw.in16(a) & keep) | ((kinds & 7) << 10).to_u16() | 0x2000)
+    if b != 0 { Hw.out16(b, (Hw.in16(b) & keep) | (((kinds >> 8) & 7) << 10).to_u16() | 0x2000) }
+    wait_micros(1_000_000)
+}
+
+/// The two numbers that mean "off" on this machine, or [[NONE]]. They are in the firmware's own program, as a package
+/// called `\_S5` with constants in it. That has the same bytes everywhere, so this looks for them instead of running it.
+fn sleep_kinds(t: Bytes) -> u64 needs { Hw } {
+    let pa: u64 = if FA_DSDT_LONG + 8 <= t.len { Hw.r64(t.at + FA_DSDT_LONG) } else { 0 }
+    if pa == 0 { pa = field32(t, FA_DSDT) }
+    if pa == 0 { return NONE }
+    let len = Hw.r32(reach(pa, 8) + 4).to_u64()
+    if len < 60 || len > 0x40_0000 { return NONE }
+    let d = reach(pa, len)
+    for i in 37..len - 20 {
+        if Hw.r32(d + i) != 0x5f35_535f { continue }
+        // "Name", perhaps a backslash, `_S5_`, "package", a length of one to four bytes, and how many are in it.
+        if Hw.r8(d + i - 1) != 8 && !(Hw.r8(d + i - 1) == 0x5c && Hw.r8(d + i - 2) == 8) { continue }
+        if Hw.r8(d + i + 4) != 0x12 { continue }
+        let at = i + 6 + (Hw.r8(d + i + 5) >> 6).to_u64() + 1
+        let first = constant(d, mut at)
+        let second = constant(d, mut at)
+        return first | (second << 8)
+    }
+    NONE
+}
+
+/// A small number in the firmware's program: 0 and 1 have a byte of their own, others one in front.
+fn constant(d: u64, mut at: u64) -> u64 needs { Hw } {
+    let b = Hw.r8(d + at).to_u64()
+    at += 1
+    if b != 10 { return b & 1 }
+    at += 1
+    Hw.r8(d + at - 1).to_u64()
+}
+
+/// A register in memory that no driver has mapped.
+fn reach_device(pa: u64) -> u64 needs { Hw } { device_map(pa, 8) }

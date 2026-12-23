@@ -12,8 +12,10 @@ pub const BLOCK_MAP_MAX: u64 = 680
 /// The firmware's own memory map.
 pub const BLOCK_RAW: u64 = 0x5000
 pub const BLOCK_RAW_LEN: u64 = 0x1_0000
+/// What the last run printed.
+pub const BLOCK_LAST: u64 = 0x1_5000
 /// What is on the screen, then the first page tables.
-pub const BLOCK_CELLS: u64 = 0x1_5000
+pub const BLOCK_CELLS: u64 = 0x2_5000
 
 // ---- a page of globals, reserved in arch/boot.S. Its first 256 bytes are a copy of what the boot program says at
 // BLOCK_METAL; all of it is 0 when another loader started the kernel
@@ -35,11 +37,17 @@ pub const M_WIDTH: u64 = 80
 pub const M_HEIGHT: u64 = 88
 pub const M_STRIDE: u64 = 96
 pub const M_RED_FIRST: u64 = 104
+/// Where to keep what is printed for the next start, and what was found there: address, length and how it ended.
+pub const M_KEPT: u64 = 112
+pub const M_LAST: u64 = 120
+pub const M_LAST_LEN: u64 = 128
+pub const M_LAST_END: u64 = 136
 const M_COPY_LEN: u64 = 256
 
 /// Where the picture memory is mapped, or 0 without a screen. Text goes there only while this is set.
 pub const M_SCREEN_AT: u64 = 256
-/// 256 to 511 belong to the screen, 512 to 767 to USB and keyboards, 2048 to 2815 to the letters, 2816 to 3071 to what
+/// 256 to 511 belong to the screen, 512 to 767 to USB and keyboards, 768 to 831 to the kept log and the
+/// processors, 2048 to 2815 to the letters, 2816 to 3071 to what
 /// was typed.
 pub const M_LETTERS: u64 = 2048
 
@@ -62,6 +70,7 @@ pub fn metal_first(from: u64) needs { Hw } {
     if from == 0 || Hw.r64(DIRECT + from) != METAL_MAGIC { return }
     Hw.copy(Hw.at_k_metal(), DIRECT + from, M_COPY_LEN)
     frames_keep(metal(M_BLOCK), metal(M_BLOCK) + metal(M_BLOCK_LEN))
+    kept_first()
     if metal(M_SCREEN) != 0 {
         set_metal(M_SCREEN_AT, DIRECT + metal(M_SCREEN))
         screen_start()
@@ -70,6 +79,7 @@ pub fn metal_first(from: u64) needs { Hw } {
 
 /// The kernel's own page tables are in use from here on, and they don't have the picture memory yet.
 pub fn metal_mapped() needs { Hw } {
+    kept_mapped()
     let screen = metal(M_SCREEN)
     if screen == 0 { return }
     let from = round_down(screen, PAGE_2M)
@@ -77,9 +87,5 @@ pub fn metal_mapped() needs { Hw } {
     set_metal(M_SCREEN_AT, METAL_DEVICES + screen - from)
 }
 
-/// How a processor treats memory that is written to a screen: collect writes and send them in one piece. That is entry 1
-/// of its table (Intel's manual, volume 3, 12.12), which `PTE_COMBINE` picks. Every processor must have the same table.
-pub fn metal_cpu_start() needs { Hw } { Hw.wrmsr(0x277, 0x0007_0406_0007_0106) }
-
-/// Bit 3 of a page table entry: entry 1 of the table above.
+/// Bit 3 of a page table entry: entry 1 of the table in [[metal_cpu_start]].
 pub const PTE_COMBINE: u64 = 8
