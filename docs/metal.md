@@ -21,6 +21,10 @@ It writes nothing to any disk. When something is missing it says what, waits hal
 
 `tools/pc.sh` starts the image in QEMU with OVMF, from a USB, NVMe, AHCI or virtio disk (`STICK=`).
 
+## Keyboards
+
+One thread, `usb_run`, starts every xHCI controller, finds devices as they come and go, also behind hubs, and listens to keyboards through the simple report that all of them know. It also looks at the old PS/2 controller. For now it asks a few hundred times a second instead of using interrupts. Keys become the bytes a terminal of type `linux` sends, and an interrupt on the first processor hands them to the console. The layout is American.
+
 ## What isn't Blood, and why
 
 | What | Why |
@@ -31,4 +35,12 @@ It writes nothing to any disk. When something is missing it says what, waits hal
 
 ## Sources
 
-No source of Linux or other copyleft code was opened. Written from general knowledge of the published documents, without them at hand, and checked against OVMF: UEFI (system table, boot services, file, graphics output and memory map), the PE and ELF formats, the memory type table of Intel's manual, and the VT100 and ECMA-48 escape sequences. The letters were drawn for bernel.
+No source of Linux or other copyleft code was opened.
+
+Opened while writing:
+
+| For | What |
+|---|---|
+| USB controllers | Intel's *eXtensible Host Controller Interface for USB*, revision 1.2; FreeBSD's `sys/dev/usb/controller/xhcireg.h` and the defines of `xhci.h` (BSD-2-Clause, Hans Petter Selasky), for the numbers of bits. No code was taken |
+
+Written from general knowledge of the published documents, without them at hand, and checked against OVMF and QEMU: USB 2.0 and HID 1.11 (descriptors, hubs, the keyboard report), the key numbers of the HID usage tables, the PS/2 controller and its key numbers, UEFI (system table, boot services, file, graphics output and memory map), the PE and ELF formats, the memory type table of Intel's manual, and the VT100 and ECMA-48 escape sequences. The letters were drawn for bernel.

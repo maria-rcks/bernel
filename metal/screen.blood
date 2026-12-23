@@ -119,6 +119,9 @@ fn line_next() needs { Hw } {
     if row == metal(SC_BOTTOM) { lines_move(metal(SC_TOP), row, 1, true) } else { if row + 1 < metal(SC_ROWS) { set_metal(SC_ROW, row + 1) } }
 }
 
+/// How many lines and columns the console has, as terminals keep it: 16 bits each. 0 without a screen.
+pub fn screen_size() -> u64 needs { Hw } { if metal(M_SCREEN_AT) == 0 { 0 } else { metal(SC_ROWS) | (metal(SC_COLUMNS) << 16) } }
+
 /// One byte of text for the screen.
 pub fn screen_byte(b: u8) needs { Hw } {
     if metal(M_SCREEN_AT) == 0 { return }

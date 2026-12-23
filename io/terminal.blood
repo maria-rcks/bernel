@@ -187,6 +187,7 @@ pub fn terminals_start() needs { Hw } {
     set_global(V_SERIAL_RING, DIRECT + frame())
     let console = tty_new(0) ?? 0
     if console == 0 { panic("no memory for the console") }
+    Hw.w64(console + TY_SIZE, screen_size())
     Hw.w64(global(V_TERMINALS), console)
     let ok = try {
         thread_start(thread_new(RUN_TERMINAL, 0)?)

@@ -1,0 +1,130 @@
+/// From keys to the bytes a terminal sends. Keys have the numbers USB gives them (HID Usage Tables 1.5, page 7), also those
+/// of old keyboards. The layout is the American one.
+///
+/// Only the thread of metal/usb.blood comes here, for every keyboard, on behalf of one person's hands.
+namespace bernel
+
+/// Shift keys that are down, as in a USB report: control, shift, alt and the logo key, left and then right.
+const M_SHIFT: u64 = 520
+/// Locks that are on, as a keyboard's lights count them: 1 numbers, 2 capitals.
+const M_LOCKS: u64 = 528
+/// The key that repeats while it is held, and when it does next.
+const M_HELD: u64 = 536
+const M_HELD_AT: u64 = 544
+
+const REPEAT_AFTER: u64 = 400_000_000
+const REPEAT_EVERY: u64 = 33_000_000
+
+pub fn keys_shift(now: u64) needs { Hw } { set_metal(M_SHIFT, now) }
+
+pub fn keys_shifted() -> u64 needs { Hw } { metal(M_SHIFT) }
+
+pub fn keys_held() -> u64 needs { Hw } { metal(M_HELD) }
+
+pub fn keys_lights() -> u64 needs { Hw } { metal(M_LOCKS) }
+
+/// Every key is up: the keyboard is gone.
+pub fn keys_none() needs { Hw } {
+    set_metal(M_SHIFT, 0)
+    set_metal(M_HELD, 0)
+}
+
+pub fn key_up(key: u64) needs { Hw } { if metal(M_HELD) == key { set_metal(M_HELD, 0) } }
+
+pub fn key_down(key: u64) needs { Hw } {
+    if key == 0x39 { set_metal(M_LOCKS, metal(M_LOCKS) ^ 2); return }
+    if key == 0x53 { set_metal(M_LOCKS, metal(M_LOCKS) ^ 1); return }
+    if key >= 0xe0 { return }
+    set_metal(M_HELD_AT, nanos() + REPEAT_AFTER)
+    set_metal(M_HELD, key)
+    key_type(key)
+}
+
+/// Called often: type the key that is held again when it is time.
+pub fn keys_repeat() needs { Hw } {
+    let key = metal(M_HELD)
+    if key == 0 || nanos() < metal(M_HELD_AT) { return }
+    set_metal(M_HELD_AT, nanos() + REPEAT_EVERY)
+    key_type(key)
+}
+
+// ---- on to the terminal, which takes bytes only in an interrupt of the first processor
+
+/// Bytes typed but not passed on: how many were put in, how many taken out, and the vector that passes them on.
+const M_TYPED_IN: u64 = 568
+const M_TYPED_OUT: u64 = 576
+const M_KEYS_VECTOR: u64 = 584
+const M_TYPED: u64 = 2816
+const TYPED_ROOM: u64 = 256
+/// What [[vector_owner]] says for that vector. No address looks like this.
+pub const OWNER_KEYS: u64 = 2
+
+pub fn keys_start() needs { Hw } fails { Errno } { set_metal(M_KEYS_VECTOR, vector_new(OWNER_KEYS)?) }
+
+fn type_byte(b: u8) needs { Hw } {
+    let n = metal(M_TYPED_IN)
+    // Nobody types that far ahead of a processor that answers.
+    if n - Hw.load_acq64(Hw.at_k_metal() + M_TYPED_OUT) >= TYPED_ROOM { return }
+    Hw.w8(Hw.at_k_metal() + M_TYPED + n % TYPED_ROOM, b)
+    Hw.store_rel64(Hw.at_k_metal() + M_TYPED_IN, n + 1)
+}
+
+fn type_send() needs { Hw } {
+    if metal(M_KEYS_VECTOR) != 0 { apic_send(Hw.r64(cpu_at(0) + C_APIC), 0x4000 | metal(M_KEYS_VECTOR)) }
+}
+
+/// The interrupt.
+pub fn keys_interrupt() needs { Hw } {
+    let out = metal(M_TYPED_OUT)
+    let end = Hw.load_acq64(Hw.at_k_metal() + M_TYPED_IN)
+    while out < end {
+        console_typed(Hw.r8(Hw.at_k_metal() + M_TYPED + out % TYPED_ROOM))
+        out += 1
+    }
+    Hw.store_rel64(Hw.at_k_metal() + M_TYPED_OUT, out)
+}
+
+fn type_text(s: str) needs { Hw } { for i in 0..s.len() { type_byte(s.byte(i)) } }
+
+fn key_type(key: u64) needs { Hw } {
+    key_bytes(key)
+    type_send()
+}
+
+fn key_bytes(key: u64) needs { Hw } {
+    let shift = metal(M_SHIFT) & 0x22 != 0
+    let control = metal(M_SHIFT) & 0x11 != 0
+    let c = key_letter(key, shift, metal(M_LOCKS) & 2 != 0)
+    if c != 0 {
+        // Alt is an escape in front, and control leaves the low five bits.
+        if metal(M_SHIFT) & 0x44 != 0 { type_byte(27) }
+        if control {
+            if (c >= 64 && c < 127) { c = c & 31 } else { c = match c { 32 | 50 => 0, 47 | 45 => 31, 51 => 27, 52 => 28, 53 => 29, 54 => 30, 55 => 31, 56 => 127, _ => c } }
+        }
+        type_byte(c.to_u8())
+        return
+    }
+    let s: str = match key {
+        0x2b => if shift { "\x1b[Z" } else { "\t" },
+        0x3a => "\x1b[[A", 0x3b => "\x1b[[B", 0x3c => "\x1b[[C", 0x3d => "\x1b[[D", 0x3e => "\x1b[[E",
+        0x3f => "\x1b[17~", 0x40 => "\x1b[18~", 0x41 => "\x1b[19~", 0x42 => "\x1b[20~", 0x43 => "\x1b[21~", 0x44 => "\x1b[23~", 0x45 => "\x1b[24~",
+        0x49 => "\x1b[2~", 0x4a => "\x1b[1~", 0x4b => "\x1b[5~", 0x4c => "\x1b[3~", 0x4d => "\x1b[4~", 0x4e => "\x1b[6~",
+        0x4f => "\x1b[C", 0x50 => "\x1b[D", 0x51 => "\x1b[B", 0x52 => "\x1b[A",
+        _ => "",
+    }
+    type_text(s)
+}
+
+/// The byte a key types by itself, or 0.
+fn key_letter(key: u64, shift: bool, capitals: bool) -> u64 {
+    // Letters.
+    if key >= 4 && key < 30 { return key + (if shift != capitals { 61 } else { 93 }) }
+    if key >= 30 && key < 40 { return (if shift { "!@#$%^&*()" } else { "1234567890" }).byte(key - 30).to_u64() }
+    if key >= 0x2c && key < 0x39 {
+        // From the space bar to the slash. The sixth is a second key for the fifth.
+        return (if shift { " _+{}||:\"~<>?" } else { " -=[]\\\\;'`,./" }).byte(key - 0x2c).to_u64()
+    }
+    // The block of numbers, as if its lock were always on.
+    if key >= 0x54 && key < 0x64 { return "/*-+\r1234567890.".byte(key - 0x54).to_u64() }
+    match key { 0x28 => 13, 0x29 => 27, 0x2a => 127, 0x64 => if shift { 124 } else { 92 }, _ => 0 }
+}

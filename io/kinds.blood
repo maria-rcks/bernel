@@ -220,6 +220,7 @@ pub fn io_start() needs { Hw } {
     if !root { panic("there is no root file system") }
     let writer = try { thread_start(thread_new(RUN_WRITER, 0)?); true } catch { Errno { .. } => false }
     if !writer { panic("no memory for the thread that writes back") }
+    metal_start()
     if has_word("test=disk") { disk_test() }
     if has_word("test=pages") { pages_test() }
 }
@@ -237,6 +238,7 @@ pub fn io_thread(what: u64, arg: u64) needs { Hw } {
         RUN_DISK_TEST => disk_test_thread(arg),
         RUN_WRITER => writer_run(),
         RUN_TERMINAL => terminal_run(),
+        RUN_USB => usb_run(),
         _ => panic("an unknown kind of thread"),
     }
 }
@@ -247,6 +249,7 @@ pub fn io_interrupt(vector: u64) needs { Hw } {
     match g {
         0 => {}
         OWNER_SERIAL => serial_interrupt(),
+        OWNER_KEYS => keys_interrupt(),
         _ => disk_interrupt(g),
     }
 }

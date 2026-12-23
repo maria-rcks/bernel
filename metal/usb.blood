@@ -1,0 +1,533 @@
+/// What is plugged into USB: hubs and keyboards (USB 2.0 chapters 9 and 11, HID 1.11).
+///
+/// Each controller is looked at by one thread, a few hundred times a second. It finds devices that come and go, also
+/// behind hubs, asks each what it is, and passes on what keyboards say.
+namespace bernel
+
+/// From [[RUN_IO]] on.
+pub const RUN_USB: u64 = 24
+
+/// The first controller.
+const M_USB: u64 = 512
+
+// ---- a device: one frame
+
+const U_CONTROLLER: u64 = 0
+const U_SLOT: u64 = 8
+/// As the controller counts: 1 full, 2 low, 3 high, 4 and up super.
+const U_SPEED: u64 = 16
+/// The way to it: the port on the controller, four bits for each hub, and how many hubs.
+const U_ROOT: u64 = 24
+const U_ROUTE: u64 = 32
+const U_DEPTH: u64 = 40
+/// The hub it is on, and the port there.
+const U_HUB: u64 = 48
+const U_HUB_PORT: u64 = 56
+/// The fast hub that translates for a slow device: its slot, and the port there.
+const U_TRANSLATOR: u64 = 64
+const U_INPUT: u64 = 72
+const U_CONTEXTS: u64 = 80
+const U_CONTROL: u64 = 88
+/// The entry waited for on the control endpoint, how it ended, and bytes that didn't come.
+const U_ASKED: u64 = 112
+const U_CODE: u64 = 120
+/// A frame for data: the first half for control, the second for what a keyboard sends.
+const U_ROOM: u64 = 136
+const U_KIND: u64 = 144
+const U_INTERFACE: u64 = 152
+/// The endpoint a keyboard reports on: a ring, its number, how long a report is, and failures in a row.
+const U_IN: u64 = 160
+const U_IN_NUMBER: u64 = 184
+const U_IN_LEN: u64 = 192
+const U_IN_FAILED: u64 = 200
+/// The keys that were down last time.
+const U_KEYS: u64 = 208
+const U_LIGHTS: u64 = 216
+const U_PORTS: u64 = 224
+const U_LOOKED: u64 = 232
+/// The slot of the device on each port of a hub, 1 byte each.
+const U_PORT_TABLE: u64 = 256
+
+const IS_KEYBOARD: u64 = 1
+const IS_HUB: u64 = 2
+
+/// A device on PCI that `metal/` has a driver for? Called for each, before anything else runs.
+pub fn metal_found(dev: u64) needs { Hw } {
+    // The class: a USB controller of the kind every PC of the last ten years has.
+    if pci_r32(dev, 8) >> 8 != 0x0c_0330 { return }
+    // A list of frames, each with the controller's place on PCI until the thread starts it.
+    let ok = try {
+        let x = metal_frame()?
+        Hw.w64(x, dev)
+        Hw.w64(x + XC_NEXT, metal(M_USB))
+        set_metal(M_USB, x)
+        true
+    } catch { Errno { .. } => false }
+    if !ok { log("no memory for USB") }
+}
+
+/// After the last device: start the thread, which starts them. Real machines have keyboards; a virtual one started
+/// without the boot program has none, unless there is a controller.
+pub fn metal_start() needs { Hw } {
+    if metal(M_USB) == 0 && metal(M_MAGIC) == 0 { return }
+    let ok = try { keys_start()?; thread_start(thread_new(RUN_USB, 0)?); true } catch { Errno { .. } => false }
+    if !ok { log("no memory for keyboards") }
+}
+
+/// The thread. It never ends.
+pub fn usb_run() needs { Hw } {
+    // Nobody may wait for that.
+    let _ = Hw.add64(Hw.at_k_vars() + V_THREADS, NONE)
+    if metal(M_MAGIC) != 0 { old_keyboard_start() }
+    let noted = metal(M_USB)
+    set_metal(M_USB, 0)
+    while noted != 0 {
+        let next = Hw.r64(noted + XC_NEXT)
+        let dev = Hw.r64(noted)
+        metal_frame_free(noted)
+        let x = try { xhci_start(dev)? } catch { Errno { code } => {
+            log_num("a USB controller doesn't start: error ", code, "")
+            0
+        } }
+        if x != 0 {
+            Hw.w64(x + XC_NEXT, metal(M_USB))
+            Hw.w64(x + XC_PORT_EVENT, 1)
+            set_metal(M_USB, x)
+        }
+        noted = next
+    }
+    while true {
+        let x = metal(M_USB)
+        while x != 0 {
+            let _ = xhci_events(x)
+            if Hw.r64(x + XC_BROKEN) == 0 {
+                if Hw.r64(x + XC_PORT_EVENT) != 0 {
+                    Hw.w64(x + XC_PORT_EVENT, 0)
+                    ports_look(x)
+                }
+                for slot in 1..Hw.r64(x + XC_SLOTS) + 1 {
+                    let u = Hw.r64(x + XC_SLOT_TABLE + slot * 8)
+                    if u != 0 { usb_look(u) }
+                }
+            }
+            x = Hw.r64(x + XC_NEXT)
+        }
+        old_keyboard_look()
+        keys_repeat()
+        usb_sleep(3)
+    }
+}
+
+// ---- ports of the controller itself
+
+fn ports_look(x: u64) needs { Hw } {
+    for p in 1..Hw.r64(x + XC_PORTS) + 1 {
+        let at = O_PORT + (p - 1) * 16
+        let now = x_read(x, at)
+        if now == 0xffff_ffff { return }
+        let slot = Hw.r8(x + XC_PORT_TABLE + p).to_u64()
+        x_write(x, at, (now & PORT_KEEP) | (now & PORT_CHANGES))
+        // Gone, or gone and back.
+        if slot != 0 && (now & PORT_CONNECTED == 0 || now & 0x2_0000 != 0) {
+            usb_gone(Hw.r64(x + XC_SLOT_TABLE + slot * 8))
+            Hw.w8(x + XC_PORT_TABLE + p, 0)
+            slot = 0
+        }
+        if slot == 0 && now & PORT_CONNECTED != 0 {
+            let found = try { port_start(x, p)? } catch { Errno { code } => {
+                log_num("a USB device doesn't work: error ", code, "")
+                0
+            } }
+            Hw.w8(x + XC_PORT_TABLE + p, found.to_u8())
+        }
+    }
+}
+
+/// Reset a port with something on it, and find out what.
+fn port_start(x: u64, p: u64) -> u64 needs { Hw } fails { Errno } {
+    let at = O_PORT + (p - 1) * 16
+    // Contacts bounce while a plug goes in.
+    usb_sleep(100)
+    if x_read(x, at) & PORT_CONNECTED == 0 { return 0 }
+    // Ports for USB 3 are ready by themselves. The others learn the speed in the reset.
+    if x_read(x, at) & PORT_ENABLED == 0 {
+        x_write(x, at, (x_read(x, at) & PORT_KEEP) | PORT_RESET)
+        x_until(Hw.r64(x + XC_OP) + at, PORT_RESET_DONE, PORT_RESET_DONE, 800)?
+        x_write(x, at, (x_read(x, at) & PORT_KEEP) | PORT_RESET_DONE)
+    }
+    usb_sleep(20)
+    let now = x_read(x, at)
+    if now & PORT_ENABLED == 0 { fail ENODEV }
+    usb_start(x, p, 0, 0, (now >> 10) & 15)?
+}
+
+// ---- a device from its reset to its work
+
+fn context(u: u64, i: u64) -> u64 needs { Hw } { Hw.r64(u + U_INPUT) + (i + 1) * Hw.r64(Hw.r64(u + U_CONTROLLER) + XC_CONTEXT) }
+
+/// The controller's description of the device as a whole: `last` is its highest endpoint.
+fn slot_describe(u: u64, last: u64, ports: u64) needs { Hw } {
+    let c = context(u, 0)
+    let hub: u64 = if ports != 0 { 1 << 26 } else { 0 }
+    Hw.w32(c, (Hw.r64(u + U_ROUTE) | (Hw.r64(u + U_SPEED) << 20) | hub | (last << 27)).to_u32())
+    Hw.w32(c + 4, ((Hw.r64(u + U_ROOT) << 16) | (ports << 24)).to_u32())
+    Hw.w32(c + 8, Hw.r64(u + U_TRANSLATOR).to_u32())
+}
+
+/// `kind`: 4 control, 2 and 6 bulk out and in, 7 interrupt in.
+fn endpoint_describe(u: u64, number: u64, kind: u64, ring: u64, packet: u64, burst: u64, interval: u64) needs { Hw } {
+    let c = context(u, number)
+    Hw.w32(c, (interval << 16).to_u32())
+    Hw.w32(c + 4, (6 | (kind << 3) | (burst << 8) | (packet << 16)).to_u32())
+    Hw.w64(c + 8, usb_ring_here(ring))
+    let each = packet * (burst + 1)
+    let usual: u64 = if kind == 7 { each | (each << 16) } else { if kind == 4 { 8 } else { 1024 } }
+    Hw.w32(c + 16, usual.to_u32())
+}
+
+/// Which parts of the description count: `add` is a bit for each.
+fn describe_start(u: u64, add: u64) needs { Hw } {
+    Hw.zero(Hw.r64(u + U_INPUT), PAGE)
+    Hw.w32(Hw.r64(u + U_INPUT) + 4, add.to_u32())
+}
+
+/// A device that was just reset: give it an address, ask what it is, and set it up. Returns its slot.
+fn usb_start(x: u64, root: u64, hub: u64, port: u64, speed: u64) -> u64 needs { Hw } fails { Errno } {
+    let slot = xhci_do(x, DO_ENABLE_SLOT, 0, 0, 0)?
+    if slot == 0 || slot > Hw.r64(x + XC_SLOTS) || Hw.r64(x + XC_SLOT_TABLE + slot * 8) != 0 { fail EIO }
+    let u = try { metal_frame()? } catch { e => {
+        let _ = xhci_do(x, DO_DISABLE_SLOT, slot, 0, 0) ?? 0
+        fail e
+    } }
+    Hw.w64(u + U_CONTROLLER, x)
+    Hw.w64(u + U_SLOT, slot)
+    Hw.w64(u + U_SPEED, speed)
+    Hw.w64(u + U_ROOT, root)
+    if hub != 0 {
+        let depth = Hw.r64(hub + U_DEPTH)
+        Hw.w64(u + U_HUB, hub)
+        Hw.w64(u + U_HUB_PORT, port)
+        Hw.w64(u + U_DEPTH, depth + 1)
+        Hw.w64(u + U_ROUTE, Hw.r64(hub + U_ROUTE) | (smaller(port, 15) << (depth * 4)))
+        if speed < 3 { Hw.w64(u + U_TRANSLATOR, if Hw.r64(hub + U_SPEED) == 3 { Hw.r64(hub + U_SLOT) | (port << 8) } else { Hw.r64(hub + U_TRANSLATOR) }) }
+    }
+    Hw.w64(x + XC_SLOT_TABLE + slot * 8, u)
+    let ok = try { usb_ask(u)?; true } catch { e => {
+        usb_gone(u)
+        fail e
+    } }
+    if ok { slot } else { 0 }
+}
+
+fn usb_ask(u: u64) needs { Hw } fails { Errno } {
+    let x = Hw.r64(u + U_CONTROLLER)
+    let slot = Hw.r64(u + U_SLOT)
+    let speed = Hw.r64(u + U_SPEED)
+    Hw.w64(u + U_INPUT, metal_frame()?)
+    Hw.w64(u + U_CONTEXTS, metal_frame()?)
+    Hw.w64(u + U_ROOM, metal_frame()?)
+    usb_ring_start(u + U_CONTROL)?
+    Hw.w64(Hw.r64(x + XC_DEVICES) + slot * 8, Hw.r64(u + U_CONTEXTS) - DIRECT)
+    let packet: u64 = if speed >= 4 { 512 } else { if speed == 3 { 64 } else { 8 } }
+    describe_start(u, 3)
+    slot_describe(u, 1, 0)
+    endpoint_describe(u, 1, 4, u + U_CONTROL, packet, 0, 0)
+    let _ = xhci_do(x, DO_ADDRESS, slot, Hw.r64(u + U_INPUT) - DIRECT, 0)?
+    usb_sleep(5)
+
+    let d = Hw.r64(u + U_ROOM)
+    // The first 8 bytes say how large its packets really are.
+    control_in(u, 0x80, 6, 0x100, 0, 8)?
+    let size = Hw.r8(d + 7).to_u64()
+    if speed == 1 && size != packet {
+        if size != 16 && size != 32 && size != 64 { fail EIO }
+        describe_start(u, 2)
+        endpoint_describe(u, 1, 4, u + U_CONTROL, size, 0, 0)
+        let _ = xhci_do(x, DO_EVALUATE, slot, Hw.r64(u + U_INPUT) - DIRECT, 0)?
+    }
+    control_in(u, 0x80, 6, 0x100, 0, 18)?
+    let class = Hw.r8(d + 4).to_u64()
+    let maker = Hw.r16(d + 8).to_u64()
+    let product = Hw.r16(d + 10).to_u64()
+    control_in(u, 0x80, 6, 0x200, 0, 9)?
+    let len = smaller(Hw.r16(d + 2).to_u64(), 2048)
+    if len < 9 { fail EIO }
+    control_in(u, 0x80, 6, 0x200, 0, len)?
+    let configuration = Hw.r8(d + 5).to_u64()
+    if class == 9 { hub_start(u, configuration)? } else { keyboard_start(u, configuration, len)? }
+    let flags = log_start()
+    put("USB ")
+    put(match Hw.r64(u + U_KIND) { IS_KEYBOARD => "keyboard", IS_HUB => "hub", _ => "device" })
+    put(" ")
+    put_hex4(maker)
+    put(":")
+    put_hex4(product)
+    put(match speed { 1 => ", full speed", 2 => ", low speed", 3 => ", high speed", _ => ", super speed" })
+    log_end(flags)
+}
+
+pub fn put_hex4(n: u64) needs { Hw } {
+    for i in 0..4 {
+        let d = (n >> (12 - i * 4)) & 15
+        put_byte(if d < 10 { d.to_u8() + 48 } else { d.to_u8() + 87 })
+    }
+}
+
+/// A device was unplugged or never worked: give everything back, first for what is behind it.
+fn usb_gone(u: u64) needs { Hw } {
+    if u == 0 { return }
+    let x = Hw.r64(u + U_CONTROLLER)
+    let slot = Hw.r64(u + U_SLOT)
+    for i in 1..256 {
+        let other = Hw.r64(x + XC_SLOT_TABLE + i * 8)
+        if other != 0 && Hw.r64(other + U_HUB) == u { usb_gone(other) }
+    }
+    if Hw.r64(u + U_KIND) == IS_KEYBOARD { keys_none() }
+    let stopped = try { let _ = xhci_do(x, DO_DISABLE_SLOT, slot, 0, 0)?; true } catch { Errno { .. } => false }
+    Hw.w64(x + XC_SLOT_TABLE + slot * 8, 0)
+    // While the controller may still write there, the memory stays its own.
+    if !stopped { return }
+    Hw.w64(Hw.r64(x + XC_DEVICES) + slot * 8, 0)
+    for at in [U_INPUT, U_CONTEXTS, U_ROOM, U_CONTROL, U_IN] { metal_frame_free(Hw.r64(u + at)) }
+    metal_frame_free(u)
+}
+
+// ---- requests on the control endpoint
+
+/// Ask for `len` bytes, which arrive at the start of the device's room.
+fn control_in(u: u64, kind: u64, what: u64, value: u64, index: u64, len: u64) needs { Hw } fails { Errno } {
+    Hw.zero(Hw.r64(u + U_ROOM), len)
+    control(u, kind, what, value, index, len)?
+}
+
+/// One request: what it is, and `len` bytes from or to the start of the device's room.
+fn control(u: u64, kind: u64, what: u64, value: u64, index: u64, len: u64) needs { Hw } fails { Errno } {
+    let r = u + U_CONTROL
+    let inward = kind & 0x80 != 0
+    let data: u64 = if len == 0 { 0 } else { if inward { 3 } else { 2 } }
+    let _ = usb_ring_put(r, kind | (what << 8) | (value << 16) | (index << 32) | (len << 48), 8, (TRB_SETUP << 10) | 0x40 | (data << 16))
+    if len != 0 { let _ = usb_ring_put(r, Hw.r64(u + U_ROOM) - DIRECT, len, (TRB_DATA << 10) | (if inward { 1 << 16 } else { 0 })) }
+    Hw.w64(u + U_CODE, 0)
+    Hw.w64(u + U_ASKED, usb_ring_put(r, 0, 0, (TRB_STATUS << 10) | 0x20 | (if inward && len != 0 { 0 } else { 1 << 16 })))
+    let x = Hw.r64(u + U_CONTROLLER)
+    xhci_ring_bell(x, Hw.r64(u + U_SLOT), 1)
+    let end = nanos() + 1_000_000_000
+    while Hw.r64(u + U_CODE) == 0 {
+        if xhci_events(x) { continue }
+        if Hw.r64(x + XC_BROKEN) != 0 || nanos() > end { fail ETIMEDOUT }
+        usb_pause()
+    }
+    let code = Hw.r64(u + U_CODE)
+    if code != CODE_DONE && code != CODE_SHORT {
+        endpoint_restart(u, 1, r)?
+        fail EIO
+    }
+}
+
+/// After an error an endpoint stands still. Go on behind what failed.
+fn endpoint_restart(u: u64, number: u64, ring: u64) needs { Hw } fails { Errno } {
+    let x = Hw.r64(u + U_CONTROLLER)
+    let slot = Hw.r64(u + U_SLOT)
+    let _ = xhci_do(x, DO_RESET_ENDPOINT, slot, 0, number << 16)?
+    let _ = xhci_do(x, DO_MOVE_ENDPOINT, slot, usb_ring_here(ring), number << 16)?
+}
+
+/// The controller moved something for a device, or failed to.
+fn usb_moved(u: u64, number: u64, entry: u64, code: u64, left: u64) needs { Hw } {
+    if number == 1 {
+        // An error ends the request at whatever part it hit.
+        if entry == Hw.r64(u + U_ASKED) || (code != CODE_DONE && code != CODE_SHORT) { Hw.w64(u + U_CODE, if code == 0 { 5 } else { code }) }
+        return
+    }
+    if number != Hw.r64(u + U_IN_NUMBER) || Hw.r64(u + U_KIND) != IS_KEYBOARD { return }
+    if code == CODE_DONE || code == CODE_SHORT {
+        Hw.w64(u + U_IN_FAILED, 0)
+        if left == 0 || Hw.r64(u + U_IN_LEN) - smaller(left, Hw.r64(u + U_IN_LEN)) >= 8 { keyboard_report(u) }
+        keyboard_listen(u)
+    } else {
+        // Not here: restarting waits for events, and this is one. [[usb_look]] does it.
+        Hw.w64(u + U_IN_FAILED, (Hw.r64(u + U_IN_FAILED) & 0xff) + 1 + 0x100)
+    }
+}
+
+/// What a device needs now and then.
+fn usb_look(u: u64) needs { Hw } {
+    match Hw.r64(u + U_KIND) {
+        IS_HUB => if nanos() > Hw.r64(u + U_LOOKED) + 250_000_000 {
+            hub_look(u)
+            Hw.w64(u + U_LOOKED, nanos())
+        },
+        IS_KEYBOARD => {
+            let failed = Hw.r64(u + U_IN_FAILED)
+            if failed & 0x100 != 0 {
+                Hw.w64(u + U_IN_FAILED, failed & 0xff)
+                // One that was just unplugged fails a few times before its port says so.
+                if failed & 0xff < 20 {
+                    let ok = try { endpoint_restart(u, Hw.r64(u + U_IN_NUMBER), u + U_IN)?; true } catch { Errno { .. } => false }
+                    if ok { keyboard_listen(u) }
+                }
+            }
+            if Hw.r64(u + U_LIGHTS) != keys_lights() {
+                Hw.w64(u + U_LIGHTS, keys_lights())
+                Hw.w8(Hw.r64(u + U_ROOM), keys_lights().to_u8())
+                let _ = try { control(u, 0x21, 9, 0x200, Hw.r64(u + U_INTERFACE), 1)?; true } catch { Errno { .. } => false }
+            }
+        },
+        _ => {},
+    }
+}
+
+// ---- keyboards
+
+/// Look for a keyboard among the interfaces of `len` bytes of description, and listen to it. Anything else is left alone.
+fn keyboard_start(u: u64, configuration: u64, len: u64) needs { Hw } fails { Errno } {
+    let d = Hw.r64(u + U_ROOM)
+    let speed = Hw.r64(u + U_SPEED)
+    let at: u64 = 0
+    let interface: u64 = 256
+    let found = false
+    let address: u64 = 0
+    let packet: u64 = 0
+    let every: u64 = 0
+    while at + 2 <= len && !found {
+        let size = Hw.r8(d + at).to_u64()
+        let kind = Hw.r8(d + at + 1)
+        if size < 2 || at + size > len { break }
+        if kind == 4 && size >= 9 {
+            // Class 3, for use without a driver, keyboard; and the first of its settings.
+            let is = Hw.r8(d + at + 5) == 3 && Hw.r8(d + at + 6) == 1 && Hw.r8(d + at + 7) == 1 && Hw.r8(d + at + 3) == 0
+            interface = if is { Hw.r8(d + at + 2).to_u64() } else { 256 }
+        }
+        if kind == 5 && size >= 7 && interface < 256 && Hw.r8(d + at + 3) & 3 == 3 && Hw.r8(d + at + 2) & 0x80 != 0 {
+            address = (Hw.r8(d + at + 2) & 15).to_u64()
+            packet = Hw.r16(d + at + 4).to_u64() & 0x7ff
+            every = Hw.r8(d + at + 6).to_u64()
+            found = true
+        }
+        at += size
+    }
+    if !found { return }
+    if address == 0 || packet < 8 || packet > 1024 { fail EIO }
+    let x = Hw.r64(u + U_CONTROLLER)
+    let number = address * 2 + 1
+    usb_ring_start(u + U_IN)?
+    describe_start(u, 1 | (1 << number))
+    slot_describe(u, number, 0)
+    endpoint_describe(u, number, 7, u + U_IN, packet, 0, interval(speed, every))
+    let _ = xhci_do(x, DO_CONFIGURE, Hw.r64(u + U_SLOT), Hw.r64(u + U_INPUT) - DIRECT, 0)?
+    control(u, 0, 9, configuration, 0, 0)?
+    // The simple report every keyboard knows, and only when something changes. Not all know the second.
+    control(u, 0x21, 11, 0, interface, 0)?
+    let _ = try { control(u, 0x21, 10, 0, interface, 0)?; true } catch { Errno { .. } => false }
+    Hw.w64(u + U_INTERFACE, interface)
+    Hw.w64(u + U_IN_NUMBER, number)
+    Hw.w64(u + U_IN_LEN, smaller(packet, 64))
+    Hw.w64(u + U_KIND, IS_KEYBOARD)
+    keyboard_listen(u)
+}
+
+/// A period from an endpoint's description as the controller wants it: a power of two times 125 microseconds (6.2.3.6).
+fn interval(speed: u64, every: u64) -> u64 {
+    if speed >= 3 { return if every == 0 { 0 } else { smaller(every - 1, 15) } }
+    let n: u64 = 3
+    while n < 10 && (1 << (n + 1)) <= every * 8 { n += 1 }
+    n
+}
+
+fn keyboard_listen(u: u64) needs { Hw } {
+    // An interrupt when it comes, also when it is short.
+    let _ = usb_ring_put(u + U_IN, Hw.r64(u + U_ROOM) + 2048 - DIRECT, Hw.r64(u + U_IN_LEN), (TRB_NORMAL << 10) | 0x24)
+    xhci_ring_bell(Hw.r64(u + U_CONTROLLER), Hw.r64(u + U_SLOT), Hw.r64(u + U_IN_NUMBER))
+}
+
+/// A report: a byte of shift keys, one of nothing, and up to six keys that are down (HID 1.11, appendix B).
+fn keyboard_report(u: u64) needs { Hw } {
+    let new = Hw.vr64(Hw.r64(u + U_ROOM) + 2048)
+    let old = Hw.r64(u + U_KEYS)
+    // More keys than it can tell apart.
+    if (new >> 16) & 0xff == 1 { return }
+    Hw.w64(u + U_KEYS, new)
+    keys_shift(new & 0xff)
+    for i in 2..8 {
+        let key = (old >> (i * 8)) & 0xff
+        if key > 3 && !report_has(new, key) { key_up(key) }
+    }
+    for i in 2..8 {
+        let key = (new >> (i * 8)) & 0xff
+        if key > 3 && !report_has(old, key) { key_down(key) }
+    }
+}
+
+fn report_has(report: u64, key: u64) -> bool {
+    for i in 2..8 { if (report >> (i * 8)) & 0xff == key { return true } }
+    false
+}
+
+// ---- hubs
+
+fn hub_start(u: u64, configuration: u64) needs { Hw } fails { Errno } {
+    let super = Hw.r64(u + U_SPEED) >= 4
+    // Five hubs in a row are the most there can be.
+    if Hw.r64(u + U_DEPTH) >= 5 { fail ENOTSUP }
+    control(u, 0, 9, configuration, 0, 0)?
+    if super { control(u, 0x20, 12, Hw.r64(u + U_DEPTH), 0, 0)? }
+    let d = Hw.r64(u + U_ROOM)
+    control_in(u, 0xa0, 6, if super { 0x2a00 } else { 0x2900 }, 0, 8)?
+    let ports = Hw.r8(d + 2).to_u64()
+    let wait = Hw.r8(d + 5).to_u64() * 2
+    if ports == 0 || ports > 127 { fail EIO }
+    describe_start(u, 1)
+    slot_describe(u, 1, ports)
+    let _ = xhci_do(Hw.r64(u + U_CONTROLLER), if super || Hw.r64(u + U_SPEED) == 3 { DO_CONFIGURE } else { DO_EVALUATE }, Hw.r64(u + U_SLOT), Hw.r64(u + U_INPUT) - DIRECT, 0)?
+    for p in 1..ports + 1 { control(u, 0x23, 3, 8, p, 0)? }
+    usb_sleep(wait + 20)
+    Hw.w64(u + U_PORTS, ports)
+    Hw.w64(u + U_KIND, IS_HUB)
+}
+
+/// The state of a hub's port: what is in the low half, and what changed in the high one.
+fn hub_port(u: u64, p: u64) -> u64 needs { Hw } fails { Errno } {
+    control_in(u, 0xa3, 0, 0, p, 4)?
+    Hw.r32(Hw.r64(u + U_ROOM)).to_u64()
+}
+
+fn hub_look(u: u64) needs { Hw } {
+    for p in 1..Hw.r64(u + U_PORTS) + 1 {
+        let ok = try { hub_port_look(u, p)?; true } catch { Errno { .. } => false }
+        // A hub that doesn't answer was most likely unplugged, and its own port will say so.
+        if !ok { return }
+    }
+}
+
+fn hub_port_look(u: u64, p: u64) needs { Hw } fails { Errno } {
+    let x = Hw.r64(u + U_CONTROLLER)
+    let now = hub_port(u, p)?
+    let slot = Hw.r8(u + U_PORT_TABLE + p).to_u64()
+    // What changed stays set until told that it was seen.
+    for bit in 16..21 { if (now >> bit) & 1 != 0 { control(u, 0x23, 1, bit, p, 0)? } }
+    if slot != 0 && (now & 1 == 0 || now & 0x1_0000 != 0) {
+        usb_gone(Hw.r64(x + XC_SLOT_TABLE + slot * 8))
+        Hw.w8(u + U_PORT_TABLE + p, 0)
+        slot = 0
+    }
+    // One that failed isn't tried again until it is plugged in again.
+    if now & 1 == 0 || slot != 0 || (now & 0x1_0000 == 0 && Hw.r64(u + U_LOOKED) != 0) { return }
+    usb_sleep(100)
+    control(u, 0x23, 3, 4, p, 0)?
+    let end = nanos() + 800_000_000
+    now = hub_port(u, p)?
+    while now & 0x10_0000 == 0 {
+        if nanos() > end { fail ETIMEDOUT }
+        usb_sleep(10)
+        now = hub_port(u, p)?
+    }
+    control(u, 0x23, 1, 20, p, 0)?
+    usb_sleep(20)
+    if now & 2 == 0 { return }
+    let speed: u64 = if Hw.r64(u + U_SPEED) >= 4 { Hw.r64(u + U_SPEED) } else { if now & 0x200 != 0 { 2 } else { if now & 0x400 != 0 { 3 } else { 1 } } }
+    let found = try { usb_start(x, Hw.r64(u + U_ROOT), u, p, speed)? } catch { Errno { code } => {
+        log_num("a USB device behind a hub doesn't work: error ", code, "")
+        0
+    } }
+    Hw.w8(u + U_PORT_TABLE + p, found.to_u8())
+}

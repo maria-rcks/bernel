@@ -45,7 +45,10 @@ pub fn pci_scan(bus: u64) needs { Hw } {
 }
 
 fn device_found(dev: u64, vendor: u64, device: u64) needs { Hw } {
-    if vendor != 0x1af4 { return }
+    if vendor != 0x1af4 {
+        metal_found(dev)
+        return
+    }
     let ok = try {
         // The modern numbers are 0x1040 and the kind; the old ones, for devices that speak both, say it elsewhere.
         if device == 0x1042 || device == 0x1001 { disk_start(dev)? }

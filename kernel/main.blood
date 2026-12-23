@@ -113,7 +113,11 @@ pub fn finish(ok: bool) needs { Hw } {
     if has_word("marks") { marks_show() }
     io_stop()
     log(if ok { "all ok" } else { "FAILED" })
-    if has_word("stay") { while true { Hw.sti_hlt() } }
+    if has_word("stay") {
+        // Asleep, if this is a thread, so others go on.
+        while this_cpu(C_THREAD) != 0 { sleep_prepare(); sleep_until(NEVER) }
+        while true { Hw.sti_hlt() }
+    }
     power_off(if ok { 0x10 } else { 0x11 })
 }
 

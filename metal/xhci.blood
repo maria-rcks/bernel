@@ -1,0 +1,325 @@
+/// USB controllers (xHCI 1.2, Intel): starting one, its rings, and commands. What is plugged in is in metal/usb.blood.
+///
+/// One thread does everything for all controllers, so nothing here is locked. What a controller writes is checked before
+/// it is used, and every wait has an end: one that doesn't answer is marked broken and left alone.
+namespace bernel
+
+// ---- a controller: one frame
+
+/// Its registers: operational, runtime, doorbells.
+const XC_OP: u64 = 0
+const XC_RUN: u64 = 8
+const XC_BELLS: u64 = 16
+const XC_PORTS: u64 = 24
+const XC_SLOTS: u64 = 32
+/// Bytes per context: 32 or 64.
+const XC_CONTEXT: u64 = 40
+/// Addresses of the devices' contexts, for the controller.
+const XC_DEVICES: u64 = 48
+const XC_EVENTS: u64 = 56
+const XC_EVENT_AT: u64 = 64
+const XC_EVENT_CYCLE: u64 = 72
+const XC_COMMANDS: u64 = 80
+/// The command waited for, by the address of its entry, and what came back.
+const XC_ASKED: u64 = 104
+const XC_CODE: u64 = 112
+const XC_SLOT: u64 = 120
+const XC_BROKEN: u64 = 128
+const XC_NEXT: u64 = 136
+/// Set when some port changed.
+const XC_PORT_EVENT: u64 = 144
+/// The device in each slot, 8 bytes, and the slot on each port, 1 byte.
+const XC_SLOT_TABLE: u64 = 1024
+const XC_PORT_TABLE: u64 = 3072
+
+// ---- registers
+
+const O_COMMAND: u64 = 0
+const O_STATUS: u64 = 4
+const O_COMMAND_RING: u64 = 0x18
+const O_DEVICES: u64 = 0x30
+const O_CONFIG: u64 = 0x38
+const O_PORT: u64 = 0x400
+
+const PORT_CONNECTED: u64 = 1
+const PORT_ENABLED: u64 = 2
+const PORT_RESET: u64 = 0x10
+const PORT_POWER: u64 = 0x200
+const PORT_CHANGES: u64 = 0xfe_0000
+const PORT_RESET_DONE: u64 = 0x20_0000
+/// What a write must repeat so it changes nothing: power, the lights, and what wakes the machine.
+const PORT_KEEP: u64 = 0x0e00_c200
+
+// ---- a ring: 24 bytes. Its frame, the next free entry, and the mark of this round
+
+const RN_ENTRIES: u64 = 0
+const RN_AT: u64 = 8
+const RN_ROUND: u64 = 16
+/// The last of a frame's 256 leads back to the first.
+const RN_LAST: u64 = 255
+
+const TRB_NORMAL: u64 = 1
+const TRB_SETUP: u64 = 2
+const TRB_DATA: u64 = 3
+const TRB_STATUS: u64 = 4
+const TRB_LINK: u64 = 6
+const DO_ENABLE_SLOT: u64 = 9
+const DO_DISABLE_SLOT: u64 = 10
+const DO_ADDRESS: u64 = 11
+const DO_CONFIGURE: u64 = 12
+const DO_EVALUATE: u64 = 13
+const DO_RESET_ENDPOINT: u64 = 14
+const DO_MOVE_ENDPOINT: u64 = 16
+const CODE_DONE: u64 = 1
+const CODE_SHORT: u64 = 13
+
+/// A zeroed frame for the hardware. Counted as the kernel's own, so programs that end still leave as much as they found.
+pub fn metal_frame() -> u64 needs { Hw } fails { Errno } {
+    let f = frame_try()
+    if f == 0 { fail ENOMEM }
+    let _ = Hw.add64(Hw.at_k_vars() + V_TABLE_FRAMES, 1)
+    DIRECT + f
+}
+
+pub fn metal_frame_free(at: u64) needs { Hw } {
+    if at == 0 { return }
+    let _ = Hw.add64(Hw.at_k_vars() + V_TABLE_FRAMES, NONE)
+    frame_free(at - DIRECT)
+}
+
+fn usb_ring_start(r: u64) needs { Hw } fails { Errno } {
+    let entries = metal_frame()?
+    Hw.w64(entries + RN_LAST * 16, entries - DIRECT)
+    // Back to the first, and turn the mark around there.
+    Hw.w32(entries + RN_LAST * 16 + 12, ((TRB_LINK << 10) | 2).to_u32())
+    Hw.w64(r + RN_ENTRIES, entries)
+    Hw.w64(r + RN_AT, 0)
+    Hw.w64(r + RN_ROUND, 1)
+}
+
+/// Where the controller should read next, with the mark it finds there.
+fn usb_ring_here(r: u64) -> u64 needs { Hw } { (Hw.r64(r + RN_ENTRIES) + Hw.r64(r + RN_AT) * 16 - DIRECT) | Hw.r64(r + RN_ROUND) }
+
+/// Add an entry: two words, and the type with its flags. Its physical address comes back with the event about it.
+fn usb_ring_put(r: u64, data: u64, len: u64, what: u64) -> u64 needs { Hw } {
+    let entries = Hw.r64(r + RN_ENTRIES)
+    let at = entries + Hw.r64(r + RN_AT) * 16
+    let round = Hw.r64(r + RN_ROUND)
+    Hw.vw64(at, data)
+    Hw.vw32(at + 8, len.to_u32())
+    // The mark makes it the controller's, so it goes last.
+    Hw.store_rel32(at + 12, (what | round).to_u32())
+    let next = Hw.r64(r + RN_AT) + 1
+    if next == RN_LAST {
+        let link = entries + RN_LAST * 16 + 12
+        // A link in the middle of a chain is part of it.
+        Hw.store_rel32(link, ((TRB_LINK << 10) | 2 | (what & 0x10) | round).to_u32())
+        next = 0
+        Hw.w64(r + RN_ROUND, round ^ 1)
+    }
+    Hw.w64(r + RN_AT, next)
+    at - DIRECT
+}
+
+fn x_read(x: u64, at: u64) -> u64 needs { Hw } { Hw.vr32(Hw.r64(x + XC_OP) + at).to_u64() }
+
+fn x_write(x: u64, at: u64, v: u64) needs { Hw } { Hw.vw32(Hw.r64(x + XC_OP) + at, (v & 0xffff_ffff).to_u32()) }
+
+/// Some controllers take 64-bit registers only in halves.
+fn w64_halves(at: u64, v: u64) needs { Hw } {
+    Hw.vw32(at, (v & 0xffff_ffff).to_u32())
+    Hw.vw32(at + 4, (v >> 32).to_u32())
+}
+
+/// Wait until the bits `mask` of a register are `want`, at most `ms` milliseconds.
+fn x_until(at: u64, mask: u64, want: u64, ms: u64) needs { Hw } fails { Errno } {
+    let end = nanos() + ms * 1_000_000
+    while Hw.vr32(at).to_u64() & mask != want {
+        if nanos() > end { fail ETIMEDOUT }
+        usb_pause()
+    }
+}
+
+/// Let others run for a moment. The thread that runs this may sleep; at the end of the boot it may not.
+fn usb_pause() needs { Hw } { usb_sleep(1) }
+
+pub fn usb_sleep(ms: u64) needs { Hw } {
+    sleep_prepare()
+    sleep_until(nanos() + ms * 1_000_000)
+}
+
+/// Take a controller over from the firmware and start it.
+fn xhci_start(dev: u64) -> u64 needs { Hw } fails { Errno } {
+    // Registers in memory, memory by itself, no old-style interrupts.
+    pci_w32(dev, 4, (pci_r32(dev, 4) & 0xffff) | 0x406)
+    let caps = pci_map(dev, 0, 0, 0x1_0000)?
+    let first = Hw.vr32(caps).to_u64()
+    if first == 0xffff_ffff { fail ENODEV }
+    let op = caps + (first & 0xff)
+    let params = Hw.vr32(caps + 4).to_u64()
+    let params2 = Hw.vr32(caps + 8).to_u64()
+    let has = Hw.vr32(caps + 0x10).to_u64()
+    let bells = Hw.vr32(caps + 0x14).to_u64() & 0xffff_fffc
+    let run = Hw.vr32(caps + 0x18).to_u64() & 0xffff_ffe0
+    let ports = params >> 24
+    // Everything used must lie in what is mapped.
+    if bells > 0xf000 || run > 0xf000 || (first & 0xff) + O_PORT + ports * 16 > 0x1_0000 || params & 0xff == 0 { fail ENODEV }
+    xhci_take_over(caps, (has >> 16) * 4)
+    x_until(op + O_STATUS, 0x800, 0, 1000)?
+    Hw.vw32(op + O_COMMAND, Hw.vr32(op + O_COMMAND) & 0xffff_fffa)
+    x_until(op + O_STATUS, 1, 1, 100)?
+    Hw.vw32(op + O_COMMAND, 2)
+    // Intel's need a moment before they may be asked.
+    usb_sleep(1)
+    x_until(op + O_COMMAND, 2, 0, 1000)?
+    x_until(op + O_STATUS, 0x800, 0, 1000)?
+    if Hw.vr32(op + 8) & 1 == 0 { fail ENODEV }
+
+    let x = metal_frame()?
+    Hw.w64(x + XC_OP, op)
+    Hw.w64(x + XC_RUN, caps + run)
+    Hw.w64(x + XC_BELLS, caps + bells)
+    Hw.w64(x + XC_PORTS, ports)
+    Hw.w64(x + XC_CONTEXT, if has & 4 != 0 { 64 } else { 32 })
+    let slots = params & 0xff
+    Hw.w64(x + XC_SLOTS, slots)
+    x_write(x, O_CONFIG, slots)
+
+    let devices = metal_frame()?
+    Hw.w64(x + XC_DEVICES, devices)
+    // A controller of 32 bits can't reach memory past 4 GiB, and all of this comes from the same place.
+    if has & 1 == 0 && devices - DIRECT >= 1 << 32 { fail ENOTSUP }
+    // Memory it wants for itself.
+    let own = ((params2 >> 16) & 0x3e0) | (params2 >> 27)
+    if own > 512 { fail ENOTSUP }
+    if own != 0 {
+        let list = metal_frame()?
+        for i in 0..own { Hw.w64(list + i * 8, metal_frame()? - DIRECT) }
+        Hw.w64(devices, list - DIRECT)
+    }
+    w64_halves(op + O_DEVICES, devices - DIRECT)
+
+    usb_ring_start(x + XC_COMMANDS)?
+    w64_halves(op + O_COMMAND_RING, usb_ring_here(x + XC_COMMANDS))
+
+    // One ring of events. Its table is behind the device addresses, which take half a frame at most.
+    let events = metal_frame()?
+    Hw.w64(x + XC_EVENTS, events)
+    Hw.w64(x + XC_EVENT_CYCLE, 1)
+    let table = devices + 2112
+    Hw.w64(table, events - DIRECT)
+    Hw.w64(table + 8, 256)
+    let r = caps + run + 0x20
+    Hw.vw32(r + 8, 1)
+    w64_halves(r + 0x18, events - DIRECT)
+    w64_halves(r + 0x10, table - DIRECT)
+    // At most one interrupt in a millisecond, and nobody types faster.
+    Hw.vw32(r + 4, 4000)
+    Hw.vw32(r, 3)
+    Hw.fence()
+    Hw.vw32(op + O_COMMAND, 5)
+    x_until(op + O_STATUS, 1, 0, 100)?
+    if has & 8 != 0 {
+        for p in 1..ports + 1 { x_write(x, O_PORT + (p - 1) * 16, (x_read(x, O_PORT + (p - 1) * 16) & PORT_KEEP) | PORT_POWER) }
+    }
+    x
+}
+
+/// The firmware used the controller for its own keyboard. Ask for it, and switch off its hidden interrupts, whatever it
+/// answers (7.1).
+fn xhci_take_over(caps: u64, start: u64) needs { Hw } {
+    let at = start
+    for _ in 0..64 {
+        if at < 0x20 || at > 0xfff0 { return }
+        let c = Hw.vr32(caps + at).to_u64()
+        if c & 0xff == 1 {
+            Hw.vw8(caps + at + 3, 1)
+            let _ = try { x_until(caps + at, 0x1_0000, 0, 1000)?; true } catch { Errno { .. } => {
+                Hw.vw8(caps + at + 2, 0)
+                false
+            } }
+            // Enables off; the three marks of what happened go away when written.
+            Hw.vw32(caps + at + 4, (Hw.vr32(caps + at + 4) & 0x1fff_1fee) | 0xe000_0000)
+        }
+        if (c >> 8) & 0xff == 0 { return }
+        at += ((c >> 8) & 0xff) * 4
+    }
+}
+
+/// Send a command and wait for its end: the slot it names.
+fn xhci_do(x: u64, what: u64, slot: u64, data: u64, more: u64) -> u64 needs { Hw } fails { Errno } {
+    if Hw.r64(x + XC_BROKEN) != 0 { fail EIO }
+    Hw.w64(x + XC_CODE, 0)
+    Hw.w64(x + XC_ASKED, usb_ring_put(x + XC_COMMANDS, data, 0, (what << 10) | (slot << 24) | more))
+    Hw.fence()
+    Hw.vw32(Hw.r64(x + XC_BELLS), 0)
+    let end = nanos() + 3_000_000_000
+    while Hw.r64(x + XC_CODE) == 0 {
+        if xhci_events(x) { continue }
+        if nanos() > end {
+            // Without its commands a controller is of no use.
+            xhci_give_up(x, "a USB controller doesn't answer")
+            fail ETIMEDOUT
+        }
+        usb_pause()
+    }
+    if Hw.r64(x + XC_CODE) != CODE_DONE { fail EIO }
+    Hw.r64(x + XC_SLOT)
+}
+
+fn xhci_give_up(x: u64, why: str) needs { Hw } {
+    if Hw.r64(x + XC_BROKEN) != 0 { return }
+    Hw.w64(x + XC_BROKEN, 1)
+    // Stop it, so it touches no more memory.
+    x_write(x, O_COMMAND, 0)
+    log(why)
+}
+
+/// Look at everything the controller has reported. False when there was nothing.
+fn xhci_events(x: u64) -> bool needs { Hw } {
+    if Hw.r64(x + XC_BROKEN) != 0 { return false }
+    let any = false
+    // At most a round at a time, so a controller that never stops can't keep the thread.
+    for _ in 0..256 {
+        let i = Hw.r64(x + XC_EVENT_AT)
+        let e = Hw.r64(x + XC_EVENTS) + i * 16
+        let last = Hw.load_acq32(e + 12).to_u64()
+        if last & 1 != Hw.r64(x + XC_EVENT_CYCLE) { break }
+        any = true
+        let data = Hw.vr64(e)
+        let middle = Hw.vr32(e + 8).to_u64()
+        if i == 255 {
+            Hw.w64(x + XC_EVENT_AT, 0)
+            Hw.w64(x + XC_EVENT_CYCLE, Hw.r64(x + XC_EVENT_CYCLE) ^ 1)
+        } else { Hw.w64(x + XC_EVENT_AT, i + 1) }
+        let code = middle >> 24
+        let slot = last >> 24
+        match (last >> 10) & 63 {
+            32 => {
+                let u = Hw.r64(x + XC_SLOT_TABLE + slot * 8)
+                if u != 0 { usb_moved(u, (last >> 16) & 31, data, code, middle & 0xff_ffff) }
+            },
+            33 => if data == Hw.r64(x + XC_ASKED) {
+                Hw.w64(x + XC_ASKED, 0)
+                Hw.w64(x + XC_SLOT, slot)
+                Hw.w64(x + XC_CODE, if code == 0 { 5 } else { code })
+            },
+            34 => Hw.w64(x + XC_PORT_EVENT, 1),
+            37 => xhci_give_up(x, "a USB controller lost events"),
+            _ => {},
+        }
+    }
+    if any && Hw.r64(x + XC_BROKEN) == 0 {
+        // Where we are, and that the interrupt was seen.
+        w64_halves(Hw.r64(x + XC_RUN) + 0x38, (Hw.r64(x + XC_EVENTS) + Hw.r64(x + XC_EVENT_AT) * 16 - DIRECT) | 8)
+        Hw.vw32(Hw.r64(x + XC_RUN) + 0x20, 3)
+    }
+    let status = x_read(x, O_STATUS)
+    if status & 0x1004 != 0 { xhci_give_up(x, "a USB controller stopped with an error") }
+    any
+}
+
+fn xhci_ring_bell(x: u64, slot: u64, endpoint: u64) needs { Hw } {
+    Hw.fence()
+    Hw.vw32(Hw.r64(x + XC_BELLS) + slot * 4, endpoint.to_u32())
+}

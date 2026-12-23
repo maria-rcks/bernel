@@ -1,0 +1,91 @@
+/// Old keyboards, on the controller that PCs have had since 1984 and many laptops still use for their own keys. It is looked
+/// at by the thread for USB, which is simple and needs no interrupt line.
+namespace bernel
+
+/// 1 when there is such a controller. 1 after the byte that announces an extended key.
+const M_OLD: u64 = 552
+const M_EXTENDED: u64 = 560
+
+const DATA: u16 = 0x60
+const STATUS: u16 = 0x64
+
+fn old_wait(mask: u8, want: u8) -> bool needs { Hw } {
+    let end = micros() + 50_000
+    while Hw.in8(STATUS) & mask != want { if micros() > end { return false } }
+    true
+}
+
+fn old_send(port: u16, b: u8) needs { Hw } { if old_wait(2, 0) { Hw.out8(port, b) } }
+
+/// Set the controller up: keys in the oldest set of numbers, no interrupts, no mouse. Does nothing when nobody answers.
+pub fn old_keyboard_start() needs { Hw } {
+    // A port that isn't there reads as all ones.
+    if Hw.in8(STATUS) == 0xff { return }
+    old_send(STATUS, 0xad)
+    old_send(STATUS, 0xa7)
+    for _ in 0..64 { if Hw.in8(STATUS) & 1 == 0 { break }; let _ = Hw.in8(DATA) }
+    old_send(STATUS, 0x20)
+    if !old_wait(1, 1) { return }
+    let config = Hw.in8(DATA)
+    old_send(STATUS, 0x60)
+    old_send(DATA, (config & 0xac) | 0x40)
+    old_send(STATUS, 0xae)
+    // Report keys. A controller without a keyboard doesn't answer, which does no harm.
+    old_send(DATA, 0xf4)
+    set_metal(M_OLD, 1)
+}
+
+/// Take what was typed. At most as much as a hand can do between two looks.
+pub fn old_keyboard_look() needs { Hw } {
+    if metal(M_OLD) == 0 { return }
+    for _ in 0..16 {
+        let status = Hw.in8(STATUS)
+        if status == 0xff || status & 1 == 0 { return }
+        let b = Hw.in8(DATA).to_u64()
+        // From the mouse.
+        if status & 0x20 == 0 { old_byte(b) }
+    }
+}
+
+fn old_byte(b: u64) needs { Hw } {
+    if b == 0xe0 || b == 0xe1 { set_metal(M_EXTENDED, 1); return }
+    let extended = metal(M_EXTENDED) == 1
+    set_metal(M_EXTENDED, 0)
+    let code = b & 0x7f
+    let key = if extended { old_extended(code) } else { old_key(code) }
+    if key == 0 { return }
+    let up = b & 0x80 != 0
+    if key >= 0xe0 {
+        let bit = 1 << (key - 0xe0)
+        keys_shift(if up { keys_shifted() & (bit ^ 0xff) } else { keys_shifted() | bit })
+        return
+    }
+    // It repeats by itself while held. Ours does that for all keyboards alike.
+    if up { key_up(key) } else { if keys_held() != key { key_down(key) } }
+}
+
+/// The number USB gives a key of the oldest set.
+fn old_key(code: u64) -> u64 {
+    if code >= 0x3b && code <= 0x44 { return code - 1 }
+    if code >= 2 && code <= 0xb { return code + 28 }
+    let s: str = "qwertyuiopasdfghjklzxcvbnm"
+    if code >= 0x10 && code < 0x1a { return s.byte(code - 0x10).to_u64() - 93 }
+    if code >= 0x1e && code < 0x27 { return s.byte(code - 0x1e + 10).to_u64() - 93 }
+    if code >= 0x2c && code < 0x33 { return s.byte(code - 0x2c + 19).to_u64() - 93 }
+    match code {
+        0x01 => 0x29, 0x0c => 0x2d, 0x0d => 0x2e, 0x0e => 0x2a, 0x0f => 0x2b, 0x1a => 0x2f, 0x1b => 0x30, 0x1c => 0x28, 0x1d => 0xe0,
+        0x27 => 0x33, 0x28 => 0x34, 0x29 => 0x35, 0x2a => 0xe1, 0x2b => 0x31, 0x33 => 0x36, 0x34 => 0x37, 0x35 => 0x38, 0x36 => 0xe5,
+        0x37 => 0x55, 0x38 => 0xe2, 0x39 => 0x2c, 0x3a => 0x39, 0x45 => 0x53, 0x46 => 0x47,
+        0x47 => 0x5f, 0x48 => 0x60, 0x49 => 0x61, 0x4a => 0x56, 0x4b => 0x5c, 0x4c => 0x5d, 0x4d => 0x5e, 0x4e => 0x57,
+        0x4f => 0x59, 0x50 => 0x5a, 0x51 => 0x5b, 0x52 => 0x62, 0x53 => 0x63, 0x56 => 0x64, 0x57 => 0x44, 0x58 => 0x45,
+        _ => 0,
+    }
+}
+
+fn old_extended(code: u64) -> u64 {
+    match code {
+        0x1c => 0x58, 0x1d => 0xe4, 0x35 => 0x54, 0x38 => 0xe6, 0x47 => 0x4a, 0x48 => 0x52, 0x49 => 0x4b, 0x4b => 0x50, 0x4d => 0x4f,
+        0x4f => 0x4d, 0x50 => 0x51, 0x51 => 0x4e, 0x52 => 0x49, 0x53 => 0x4c, 0x5b => 0xe3, 0x5c => 0xe7,
+        _ => 0,
+    }
+}
