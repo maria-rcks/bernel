@@ -11,10 +11,10 @@ It boots in a virtual machine, or [from a USB stick](docs/metal.md) on a PC with
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
-  <img src="docs/numbers-light.svg" alt="Start the machine: gVisor 40 ms, bernel 56 ms, Unikraft 167 ms, small Linux 274 ms, Asterinas 482 ms, Ubuntu 809 ms. Start a program: bernel 38 µs, small Linux 54 µs, Ubuntu 63 µs, Asterinas 116 µs, gVisor 409 µs. Fork a process: bernel 21 µs, Ubuntu 47 µs, small Linux 53 µs, Asterinas 96 µs, gVisor 230 µs. Start and join a thread: bernel 11 µs, Ubuntu 22 µs, small Linux 29 µs, gVisor 52 µs, Asterinas 62 µs, Unikraft 191 µs. Page fault: bernel 373 ns, small Linux 517 ns, Ubuntu 600 ns, Unikraft 1.5 µs, gVisor 1.5 µs, Asterinas 2.7 µs. One byte through a pipe: bernel 142 ns, small Linux 184 ns, Ubuntu 189 ns, Asterinas 405 ns, Unikraft 1.4 µs, gVisor 1.6 µs." width="760">
+  <img src="docs/numbers-light.svg" alt="Start the machine: gVisor 42 ms, bernel 59 ms, Unikraft 166 ms, small Linux 284 ms, Asterinas 489 ms, Ubuntu 833 ms. Start a program: bernel 35 µs, small Linux 39 µs, Ubuntu 46 µs, Asterinas 100 µs, gVisor 355 µs. Fork a process: bernel 20 µs, small Linux 50 µs, Ubuntu 56 µs, Asterinas 93 µs, gVisor 207 µs. Start and join a thread: bernel 10 µs, small Linux 28 µs, Ubuntu 29 µs, gVisor 45 µs, Asterinas 59 µs, Unikraft 182 µs. Page fault: bernel 357 ns, small Linux 494 ns, Ubuntu 590 ns, gVisor 1.3 µs, Unikraft 1.4 µs, Asterinas 2.5 µs. One byte through a pipe: bernel 138 ns, small Linux 178 ns, Ubuntu 184 ns, Asterinas 384 ns, Unikraft 1.4 µs, gVisor 1.5 µs." width="760">
 </picture>
 
-Of 18 rows bernel is fastest in 11, level in 3 and behind in 4: gVisor starts sooner and forks 64 MiB faster, and Asterinas is ahead with 64 KiB through a pipe and with unmapping a page. Much of the lead over Linux comes from what bernel leaves out, such as most defenses against processor bugs. [All rows, the versions, what was left out and how to repeat it](docs/numbers.md).
+Of 18 rows bernel is fastest in 13, level in 3 and behind in 2: Asterinas is ahead with 64 KiB through a pipe and with unmapping a page. Much of the lead over Linux comes from what bernel leaves out, such as most defenses against processor bugs. [All rows, the versions, what was left out and how to repeat it](docs/numbers.md).
 
 ## License
 
