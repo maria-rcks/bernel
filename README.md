@@ -11,10 +11,10 @@ It boots in a virtual machine on all processors and runs static Linux programs, 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
-  <img src="docs/numbers-light.svg" alt="Start a program: 46 µs, Linux 88. Fork a process: 33, Linux 76. Start and join a thread: 15, Linux 35. Map and unmap memory: 0.39, Linux 1.35. Page fault: 0.50, Linux 0.74. One byte through a pipe: 0.30, Linux 0.23." width="760">
+  <img src="docs/numbers-light.svg" alt="Start a program: 32 µs, Linux 48. Fork a process: 24, Linux 33. Start and join a thread: 11, Linux 25. Map and unmap memory: 0.18, Linux 0.70. Page fault: 0.29, Linux 0.52. One byte through a pipe: 0.20, Linux 0.16." width="760">
 </picture>
 
-The same program in the same virtual machine, middle of three boots. bernel still does less per call than Linux: no accounting, no limits, no mitigations for processor bugs. Part of the lead will go as those arrive. [All 15 rows](STATUS.md#against-linux).
+The same program in the same virtual machine, middle of nine boots. bernel still does less per call than Linux: no accounting, no limits, no mitigations for processor bugs. Part of the lead will go as those arrive. [All 15 rows](STATUS.md#against-linux).
 
 ## License
 

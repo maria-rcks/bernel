@@ -61,49 +61,55 @@ Milliseconds from starting QEMU to the first line the first program prints, and 
 
 | | processors | memory | bernel | small Linux | Ubuntu |
 |---|---|---|---|---|---|
-| to the first program | 1 | 512 MiB | 54 (91) | 290 (312) | 840 (927) |
-| | 2 | 512 MiB | 58 (70) | 258 (278) | 821 (882) |
-| | 16 | 512 MiB | 71 (75) | 330 (345) | 929 (1045) |
-| | 1 | 8 GiB | 58 (66) | 345 (463) | 1181 (1545) |
-| | 2 | 8 GiB | 55 (62) | 305 (342) | 911 (1012) |
-| | 16 | 8 GiB | 67 (76) | 343 (390) | 920 (1180) |
-| to the end of a script | 1 | 512 MiB | 68 (73) | 301 (312) | 833 (991) |
-| | 2 | 512 MiB | 67 (81) | 316 (327) | 825 (913) |
-| | 16 | 512 MiB | 79 (84) | 334 (343) | 946 (1088) |
-| | 1 | 8 GiB | 71 (91) | 334 (360) | 974 (1472) |
-| | 2 | 8 GiB | 68 (77) | 328 (368) | 880 (1032) |
-| | 16 | 8 GiB | 78 (87) | 373 (405) | 968 (1105) |
-| MiB in use after it | 2 | 512 MiB | 11.6 | 51.8 | 102.6 |
-| | 16 | 8 GiB | 21.9 | 308.4 | 344.7 |
-| MiB on disk | | | 0.5 | 28.1, or 9.0 compressed | 16.3 compressed |
+| to the first program | 1 | 512 MiB | 53 (67) | 283 (292) | 835 (881) |
+| | 2 | 512 MiB | 57 (63) | 272 (299) | 809 (898) |
+| | 16 | 512 MiB | 71 (75) | 336 (373) | 932 (1003) |
+| | 1 | 8 GiB | 54 (67) | 334 (352) | 999 (1233) |
+| | 2 | 8 GiB | 54 (61) | 313 (338) | 865 (1213) |
+| | 16 | 8 GiB | 67 (76) | 359 (390) | 927 (1124) |
+| to the end of a script | 1 | 512 MiB | 68 (80) | 311 (330) | 836 (891) |
+| | 2 | 512 MiB | 66 (72) | 308 (350) | 863 (959) |
+| | 16 | 512 MiB | 85 (88) | 353 (363) | 926 (1136) |
+| | 1 | 8 GiB | 68 (81) | 339 (432) | 874 (1191) |
+| | 2 | 8 GiB | 66 (79) | 328 (400) | 896 (1004) |
+| | 16 | 8 GiB | 81 (102) | 385 (396) | 1066 (1092) |
+| MiB in use after it | 2 | 512 MiB | 11.6 | 52.0 | 100.3 |
+| | 16 | 8 GiB | 21.9 | 313.0 | 346.0 |
+| MiB on disk | | | 0.8 | 28.1, or 9.0 compressed | 16.3 compressed |
 
-About 50 ms of every row are QEMU and its firmware. bernel's part is 3 to 4 ms.
+About 50 ms of every row are QEMU and its firmware. bernel's own part was 3 to 4 ms when it was last measured from inside, before ext4 came.
+
+A boot is repeated when the host took more than 0.5% of its time. That is stricter for short boots, so bernel had 18 repeated, the small Linux 11 and Ubuntu 3. An earlier run without that rule gave the same picture.
 
 Read these with care. bernel has far fewer drivers and features to set up, and no defenses against processor bugs yet. Its other processors join while the first program already runs; Linux waits for them. And a Linux tuned further than Firecracker's configuration would come closer. `bench/boot.py` makes these numbers, and [docs/climb.md](docs/climb.md) says how they came about.
 
 ## Against Linux
 
-Nanoseconds each, the same static program in the same virtual machine (2 processors, 1 GiB, nested KVM on an AMD EPYC), three boots each in turn, December 23, 2026. Linux is Ubuntu's 7.0.0-44. The middle value, and the slowest boot in brackets.
+Nanoseconds each, the same static program in the same virtual machine (2 processors, 1 GiB, nested KVM on an AMD EPYC), nine boots each in turn, December 23, 2026. Linux is Ubuntu's 7.0.0-44. The middle boot, and the fastest and slowest in brackets.
 
 | | bernel | Linux | Linux, `mitigations=off` |
 |---|---|---|---|
-| `getppid` | 66 (71) | 62 (70) | 64 (75) |
-| `clock_gettime` as a system call | 80 (83) | 109 (116) | 116 (118) |
-| a call that doesn't exist | 50 (50) | 57 (58) | 62 (62) |
-| `mmap` and `munmap` of a page | 390 (393) | 1348 (1457) | 1264 (1398) |
-| the same, touching the page | 950 (979) | 2596 (2909) | 2899 (3048) |
-| page fault, 4 KiB | 495 (567) | 740 (831) | 785 (941) |
-| unmapping a touched page | 90 (91) | 98 (121) | 108 (125) |
-| pipe, one byte in and out | 296 (298) | 232 (299) | 323 (346) |
-| pipe, 64 KiB in and out | 3330 (3465) | 3846 (4375) | 3665 (5419) |
-| pipe, to a thread and back | 13129 (14585) | 22416 (24033) | 24201 (25868) |
-| a signal to itself, handled | 1112 (1126) | 1266 (1268) | 1209 (1348) |
-| thread, start and join | 15212 (17531) | 35029 (40002) | 42202 (46159) |
-| `fork`, exit, wait | 33074 (34761) | 76166 (76738) | 85630 (92203) |
-| `fork` with 64 MiB, exit, wait | 345591 (368267) | 1118010 (1162821) | 1253922 (1334172) |
-| `vfork`, `execve`, exit, wait | 46106 (47972) | 88306 (93280) | 98769 (104485) |
+| `getppid` | 35 (33 to 39) | 38 (37 to 41) | 39 (38 to 43) |
+| `clock_gettime` as a system call | 64 (63 to 71) | 65 (63 to 68) | 68 (62 to 76) |
+| a call that doesn't exist | 31 (30 to 32) | 35 (34 to 37) | 36 (34 to 42) |
+| `mmap` and `munmap` of a page | 180 (176 to 187) | 700 (669 to 824) | 718 (652 to 1000) |
+| the same, touching the page | 513 (506 to 541) | 1813 (1730 to 2009) | 1811 (1715 to 2215) |
+| page fault, 4 KiB | 292 (277 to 371) | 523 (456 to 605) | 460 (436 to 650) |
+| unmapping a touched page | 55 (52 to 61) | 59 (57 to 70) | 57 (55 to 61) |
+| pipe, one byte in and out | 201 (195 to 217) | 156 (152 to 204) | 156 (151 to 162) |
+| pipe, 64 KiB in and out | 1896 (1852 to 2075) | 2363 (2237 to 2710) | 2266 (2196 to 2741) |
+| a signal to itself, handled | 651 (624 to 697) | 719 (714 to 823) | 721 (694 to 789) |
+| thread, start and join | 11028 (10705 to 12217) | 25321 (20616 to 29525) | 20549 (17616 to 25730) |
+| pipe, to a thread and back | 9140 (8974 to 10942) | 14007 (10409 to 16486) | 10605 (10391 to 15232) |
+| `fork`, exit, wait | 24365 (21128 to 27290) | 32766 (28906 to 49696) | 32002 (29558 to 51009) |
+| `vfork`, `execve`, exit, wait | 31557 (26071 to 38410) | 47507 (41733 to 57216) | 45322 (40584 to 54018) |
+| `fork` with 64 MiB, exit, wait | 215214 (210000 to 233514) | 701091 (645271 to 768317) | 706964 (586919 to 829597) |
 
-Read these with care. bernel does less per call: no accounting, no memory or process limits, no security modules, no tracing, and no mitigations for processor bugs. It also finds programs in memory and not in a file system. Some of the lead will go as those arrive. Mitigations cost Linux nothing visible here: the differences between its two columns are within the noise. An earlier table came from another machine and can't be compared with this one. Programs normally read the clock without a system call on Linux, and bernel can't do that yet.
+**One byte through a pipe is slower than on Linux**, by 29% here and 24% on a second machine. `getppid`, `clock_gettime` and unmapping a page are close: their ranges overlap or nearly do.
+
+These replace an earlier table that nobody had checked for a busy host. It gave `fork` as 33 against 76 microseconds, a lead that didn't hold. Linux's `fork` has two speeds on these machines, around 30 and around 55 microseconds, and which one a boot gets changes the middle. A second machine measured the same way gave 33 against 58, and one byte through a pipe as 230 against 185. The table shows the machine where bernel's lead in `fork` is smaller. `test/bench.sh` now repeats every boot during which the host took more than 20 ms, for all kernels alike.
+
+Read these with care. bernel does less per call: no accounting, no memory or process limits, no security modules, no tracing, and no mitigations for processor bugs. Some of the lead will go as those arrive. Mitigations cost Linux nothing visible here: the ranges of its two columns overlap in every row. Programs normally read the clock without a system call on Linux, and bernel can't do that yet.
 
 ## Known gaps
 

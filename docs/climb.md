@@ -2,6 +2,10 @@
 
 What was tried to make bernel faster or smaller, and what came of it, so that nobody tries the same twice. Every kept change is a commit with its own numbers. Numbers are the middle of several runs, old and new in turn, on one quiet virtual machine of a fixed size (16 processors, 32 GiB, an AMD EPYC, nested KVM).
 
+## Before trusting a number
+
+A virtual machine shares its host. Of 14 fresh ones, 8 lost between 2% and 60% of their time to others when all processors were busy, and one that began quiet didn't stay so. That can slow some kernels more than others. bernel's first lead in `fork`, 2.3 times, was measured without looking, and came out as 1.3 and 1.8 on two quiet machines. So look for a quiet machine first, and let `bench/boot.py` and `test/bench.sh` repeat the boots the host disturbed. They go only by the time the host took, never by the result.
+
 ## Boot time
 
 `bench/boot.py` starts the clock right before QEMU and reads the serial port, so firmware and loading count for everyone. `marks` on bernel's command line shows the time inside, step by step.
