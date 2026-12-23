@@ -288,15 +288,17 @@ fn usb_ask(u: u64) needs { Hw } fails { Errno } {
         keyboard_start(u, configuration, len)?
         if Hw.r64(u + U_KIND) == 0 { storage_start(u, configuration, len)? }
     }
-    let flags = log_start()
-    put("USB ")
-    put(match Hw.r64(u + U_KIND) { IS_KEYBOARD => "keyboard", IS_HUB => "hub", IS_STORAGE => "storage", _ => "device" })
-    put(" ")
-    put_hex4(maker)
-    put(":")
-    put_hex4(product)
-    put(match speed { 1 => ", full speed", 2 => ", low speed", 3 => ", high speed", _ => ", super speed" })
-    log_end(flags)
+    if global(V_QUIET) == 0 {
+        let flags = log_start()
+        put("USB ")
+        put(match Hw.r64(u + U_KIND) { IS_KEYBOARD => "keyboard", IS_HUB => "hub", IS_STORAGE => "storage", _ => "device" })
+        put(" ")
+        put_hex4(maker)
+        put(":")
+        put_hex4(product)
+        put(match speed { 1 => ", full speed", 2 => ", low speed", 3 => ", high speed", _ => ", super speed" })
+        log_end(flags)
+    }
 }
 
 pub fn put_hex4(n: u64) needs { Hw } {

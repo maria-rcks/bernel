@@ -162,12 +162,14 @@ fn ahci_port(c: u64, p: u64, far: bool, depth: u64) needs { Hw } fails { Errno }
     let serial = Bytes { at: room + 20, len: 20 }
     let writes = disk_may_write(serial)
     Hw.w64(q + AP_WRITES, if writes { 1 } else { 0 })
-    let flags = log_start()
-    put("SATA ")
-    put_words(Bytes { at: room + 54, len: 40 })
-    put(", serial ")
-    put_words(serial)
-    log_end(flags)
+    if global(V_QUIET) == 0 {
+        let flags = log_start()
+        put("SATA ")
+        put_words(Bytes { at: room + 54, len: 40 })
+        put(", serial ")
+        put_words(serial)
+        log_end(flags)
+    }
     Hw.w64(c + AH_PORT_TABLE + p * 8, q)
     Hw.vw32(r + PORT_IS, 0xffff_ffff)
     Hw.vw32(r + PORT_IE, 0x7c00_000f)

@@ -59,6 +59,8 @@ NVMe, with a queue for each processor as far as the disk has enough, and SATA th
 
 **They are only read.** Writing needs `write=SERIAL` among the kernel's options, with the serial number the kernel prints at start. The drivers check this themselves before every command.
 
+The root can be on one: `root=/dev/vda rw write=SERIAL`. Names go by the order in which disks are found, so they may differ on another machine.
+
 A disk that reports an error passes it on. One that doesn't answer for 20 seconds (SATA: 30) is switched off first, so it can't write to memory any more, and then its requests fail. A finished command whose interrupt got lost is found within a second.
 
 Not used yet: disks with sectors of other sizes than 512 bytes or, on NVMe, 4 KiB; SATA in the old IDE mode; drives behind RAID or Intel's VMD.

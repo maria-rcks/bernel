@@ -137,12 +137,14 @@ fn card_start(dev: u64, new: bool) needs { Hw } fails { Errno } {
     if heard { card_w(c, if new { 0x1508 } else { 0xd0 }, 0x95) } else { log("a network card without message interrupts") }
     set_metal(M_CARDS, c)
     set_metal(M_CARD_COUNT, metal(M_CARD_COUNT) + 1)
-    let flags = log_start()
-    put("network card ")
-    put_dec(Hw.r64(c + CD_NUMBER))
-    put(": Intel ")
-    put_hex4(pci_r32(dev, 0) >> 16)
-    log_end(flags)
+    if global(V_QUIET) == 0 {
+        let flags = log_start()
+        put("network card ")
+        put_dec(Hw.r64(c + CD_NUMBER))
+        put(": Intel ")
+        put_hex4(pci_r32(dev, 0) >> 16)
+        log_end(flags)
+    }
 }
 
 /// No interrupts, and forget those that wait.

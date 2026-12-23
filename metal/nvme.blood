@@ -122,12 +122,14 @@ fn nvme_start(dev: u64) needs { Hw } fails { Errno } {
     let serial = Bytes { at: room + 4, len: 20 }
     let writes = disk_may_write(serial)
     Hw.w64(c + NC_WRITES, if writes { 1 } else { 0 })
-    let flags = log_start()
-    put("NVMe ")
-    put_words(Bytes { at: room + 24, len: 40 })
-    put(", serial ")
-    put_words(serial)
-    log_end(flags)
+    if global(V_QUIET) == 0 {
+        let flags = log_start()
+        put("NVMe ")
+        put_words(Bytes { at: room + 24, len: 40 })
+        put(", serial ")
+        put_words(serial)
+        log_end(flags)
+    }
 
     let (table, vectors) = msix_start(dev)?
     // The disk says how many queues of each sort it gives, less one.
