@@ -37,6 +37,7 @@
 - `pidfd_open`, `pidfd_send_signal`, a descriptor from `clone`, and `waitid`
 - `membarrier`, `mlock`, `mincore`, and another process's memory with `process_vm_readv` and `process_vm_writev`
 - about 230 system calls
+- `sendfile` and `copy_file_range`, without a copy when a file goes to a TCP connection
 - ext4 on virtio disks, read and written, with its journal: what `mke2fs` makes today, 4 KiB blocks only. Either system can recover the other's disk
 - a page cache for all files, `tmpfs`, `/dev` with the simple devices, hard and symbolic links, and paths walked without a lock
 - partitions, from a GPT or an MBR with its chain of logical ones, as `/dev/vda1` and on; `BLKRRPART` reads a changed table

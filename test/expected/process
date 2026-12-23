@@ -81,7 +81,7 @@ futex: Resource temporarily unavailable
 wait4: No child process
 close: Bad file descriptor
 getdents64: Bad file descriptor
-133 calls, answered otherwise with rubbish above bit 31: 0
+137 calls, answered otherwise with rubbish above bit 31: 0
 pause, stopped: -1 Interrupted system call, in time
 pause, a handler: -1 Interrupted system call, early
 poll, stopped: 0 , in time

@@ -15,7 +15,7 @@ A design, written before the code. The aim is one copy and no shared lock betwee
 
 1. `send` copies once, from the program into frames that belong to the connection. They stay until the other side has confirmed them, so sending again costs no copy.
 2. The card gets the header and those frames as one piece of up to 64 KiB, and cuts it into packets itself (`HOST_TSO`), checksums included. Without that feature the kernel cuts, at the last moment.
-3. `sendfile` shares the frames of the page cache instead of copying. So a file goes from the disk to the card without the kernel touching its bytes.
+3. *Works.* `sendfile` shares the frames of the page cache instead of copying. So a file goes from the disk to the card without the kernel touching its bytes.
 4. Each processor sends on its own queue. A virtio card answers on the queue that last sent for that connection, so a connection stays where its program runs.
 
 ## Who may touch what

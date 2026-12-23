@@ -392,7 +392,7 @@ fn page_bury(p: u64) needs { Hw } {
     let was = Hw.and64(p + PG_FLAGS, PAGE_DIRTY ^ NONE)
     if was & PAGE_DIRTY != 0 { tally(TALLY_DIRTY, NONE) }
     if page_only_copy(p) { tally(TALLY_MEMORY, NONE) }
-    if was & PAGE_PROMISED != 0 { fs_unpromise(Hw.r64(Hw.r64(p + PG_NODE) + N_FS), 1) }
+    if was & PAGE_PROMISED != 0 { fs_unpromise(Hw.r64(p + PG_NODE), 1) }
     tree_remove(Hw.r64(p + PG_NODE), Hw.r64(p + PG_INDEX))
     io_frame_free(Hw.r64(p + PG_FRAME))
     retire(K_PAGE, p)

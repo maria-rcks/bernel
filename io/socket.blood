@@ -95,6 +95,8 @@ pub struct Ask {
     name_len: u64
     /// Descriptors to pass, or that came: a list, see [[rights_new]].
     files: u64
+    /// A chunk with what to send at its end, instead of bytes to copy, or 0. For streams of the internet.
+    made: u64
     /// Another socket the kind found, held until the call is over, and the queue to wait in for room.
     other: u64
     room: u64
@@ -116,7 +118,7 @@ pub const ASK_CONNECT: u64 = 4
 
 fn ask_new(what: u64, s: u64, v: Pieces, flags: u64) -> Ask needs { Hw } {
     let r = this_process()
-    Ask { what, s, v, flags, name: 0, name_len: 0, files: 0, other: 0, room: s + S_WRITERS, pid: Hw.r64(r + R_ID), uid: Hw.r64(r + R_UID), gid: Hw.r64(r + R_GID), has_creds: false, peer: NOBODY, here: ANY6, ttl: 0 }
+    Ask { what, s, v, flags, name: 0, name_len: 0, files: 0, made: 0, other: 0, room: s + S_WRITERS, pid: Hw.r64(r + R_ID), uid: Hw.r64(r + R_UID), gid: Hw.r64(r + R_GID), has_creds: false, peer: NOBODY, here: ANY6, ttl: 0 }
 }
 
 /// One try. `EAGAIN` when it would have to wait, and then nothing has changed.
@@ -226,6 +228,15 @@ pub fn socket_write(f: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
     ask_end(a)
     b.at += b.left - a.v.left
     b.left = a.v.left
+    unpack(r)?
+}
+
+/// Send the last `n` bytes of a chunk, which stays the caller's too.
+pub fn socket_pour(f: u64, c: u64, n: u64) -> u64 needs { Hw } fails { Errno } {
+    let a = ask_new(ASK_SEND, file_data(f), pieces_of(Buf { at: 0, left: n, user: false }), 0)
+    a.made = c
+    let r: Result<u64, Errno> = try { send_all(f, mut a)? }
+    ask_end(a)
     unpack(r)?
 }
 

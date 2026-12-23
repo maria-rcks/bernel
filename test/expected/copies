@@ -1,0 +1,90 @@
+sendfile: 7
+from: position 7
+to: position 7
+with an offset: 6
+offset 11
+from: position 7
+to: position 13
+b: 13 '012345656789a'
+the rest: 13
+at the end: 0
+nothing: 0
+b: 26 '012345656789a789abcdefghij'
+a negative offset: Invalid argument
+a bad pointer: Bad address
+from one only written: Bad file descriptor
+to one only read: Bad file descriptor
+to one that appends: Invalid argument
+from a directory: Invalid argument
+no such file: Bad file descriptor
+nor this: Bad file descriptor
+to a pipe: 11
+read 11
+from a pipe: Invalid argument
+to a socket: 11
+read 11 234
+from a socket: Invalid argument
+to a broken pipe: Broken pipe
+from /proc: 1
+has 1
+to /dev/null: 20
+to itself: 4
+c: 8 'abcdabcd'
+by TCP: 1048576 bytes, wrong 0
+child 0
+the file is as it was: 1
+range: 4
+from: position 4
+to: position 4
+with places: 3
+places 5 8
+b: 15 '0123x234xxxxxxx'
+from: position 4
+to: position 4
+past the end: 6
+at the end: 0
+b: 15 '0123456789xxxxx'
+flags: Invalid argument
+within itself: 4
+a: 10 '0123012389'
+over itself: Invalid argument
+leaves a hole: 3
+size 23
+from one only written: Bad file descriptor
+to one only read: Bad file descriptor
+to one that appends: Bad file descriptor
+a directory: Is a directory
+to a directory: Is a directory
+a pipe: Invalid argument
+no file: Bad file descriptor
+a negative place: Invalid argument
+nothing: 0
+from /proc: Cross-device link
+to another file system: Cross-device link
+a big one: 1048576, right 1
+utimes: 0
+1000.000005000 2000.999999000
+utime: 0
+3000.000000000 4000.000000000
+the raw utimes: 0
+too many microseconds: Invalid argument
+futimesat: 0
+of an open one: 0
+1000.000001000
+now: 0
+recent 1
+none: No such file or directory
+fchmodat2: 0
+100600
+of a link: Not supported
+by descriptor: 0
+100640
+bad flags: Invalid argument
+readahead: 0
+of one only written: Bad file descriptor
+of a pipe: Invalid argument
+sync_file_range: 0
+bad flags: Invalid argument
+of a pipe: Invalid seek
+no file: Bad file descriptor
+a negative place: Invalid argument

@@ -192,7 +192,10 @@ pub fn fs_place(n: u64, index: u64) -> bool needs { Hw } fails { Errno } {
     }
 }
 
-pub fn fs_unpromise(fs: u64, count: u64) needs { Hw } { room_give(fs, count) }
+/// Pages of a file that will get a block when they are written back.
+pub fn node_promised(n: u64) -> u64 needs { Hw } { if kind_of(n) == FS_EXT4 { Hw.vr64(n + E4_PROMISED) } else { 0 } }
+
+pub fn fs_unpromise(n: u64, count: u64) needs { Hw } { ext4_unpromise(n, count) }
 
 /// Write dirty pages `from..=last` to the disk, and with `times` also what else is new about the file. An error is kept
 /// in [[NODE_LOST]].

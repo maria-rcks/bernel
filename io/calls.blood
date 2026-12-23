@@ -26,6 +26,7 @@ pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         19 => call_pieces(low(a), b, c, HERE, 0, false)?,
         20 => call_pieces(low(a), b, c, HERE, 0, true)?,
         21 => call_access(AT_HERE, a, low(b), 0)?,
+        40 => call_sendfile(low(a), low(b), c, d)?,
         41 => call_socket(low(a), low(b), low(c))?,
         42 => call_connect(low(a), b, low(c))?,
         43 => call_accept(low(a), b, c, 0)?,
@@ -63,6 +64,7 @@ pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         93 => call_fchown(low(a), low(b), low(c))?,
         94 => call_chown(AT_HERE, a, low(b), low(c), AT_NOFOLLOW)?,
         95 => my_umask_set(low(a)),
+        132 => call_times(AT_HERE, a, b, false)?,
         133 => call_mknod(AT_HERE, a, low(b), low(c))?,
         137 => call_statfs(a, b)?,
         138 => call_fstatfs(low(a), b)?,
@@ -71,9 +73,11 @@ pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         161 => call_chroot(a)?,
         165 => call_mount(a, b, c, d, e)?,
         166 => call_umount(a, low(b))?,
+        187 => call_readahead(low(a), b, c)?,
         x if x >= 188 && x <= 199 => fail ENOTSUP,
         217 => call_getdents(low(a), b, low(c))?,
         221 => 0,
+        235 => call_times(AT_HERE, a, b, true)?,
         253 => call_inotify(0)?,
         254 => call_watch_add(low(a), b, low(c))?,
         255 => call_watch_remove(low(a), low(b))?,
@@ -82,6 +86,7 @@ pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         258 => call_mknod(low(a), b, S_IFDIR | (c & 0x3ff), 0)?,
         259 => call_mknod(low(a), b, low(c), low(d))?,
         260 => call_chown(low(a), b, low(c), low(d), low(e))?,
+        261 => call_times(low(a), b, c, true)?,
         262 => call_stat(low(a), b, c, low(d))?,
         263 => call_unlink(low(a), b, low(c))?,
         264 => call_rename(low(a), b, low(c), d, 0)?,
@@ -90,6 +95,7 @@ pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         267 => call_readlink(low(a), b, c, low(d))?,
         268 => call_chmod(low(a), b, low(c))?,
         269 => call_access(low(a), b, low(c), 0)?,
+        277 => call_sync_range(low(a), b, c, low(d))?,
         280 => call_utimens(low(a), b, c, low(d))?,
         288 => call_accept(low(a), b, c, low(d))?,
         295 => call_pieces(low(a), b, c, position(d)?, 0, false)?,
@@ -98,10 +104,12 @@ pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         306 => call_syncfs(low(a))?,
         307 => call_many(low(a), b, low(c), low(d), 0, true)?,
         316 => call_rename(low(a), b, low(c), d, low(e))?,
+        326 => call_copy_range(low(a), b, low(c), d, e, low(g))?,
         327 => call_pieces(low(a), b, c, d, g & 0xffff_ffff, false)?,
         328 => call_pieces(low(a), b, c, d, g & 0xffff_ffff, true)?,
         332 => call_statx(low(a), b, low(c), e)?,
         439 => call_access(low(a), b, low(c), low(d))?,
+        452 => call_chmod_flags(low(a), b, low(c), low(d))?,
         _ => fail ENOSYS,
     }
 }
@@ -803,7 +811,11 @@ fn stat_out(n: u64, f: u64, to: u64) needs { Hw } fails { Errno } {
 }
 
 pub fn node_sectors(n: u64) -> u64 needs { Hw } {
-    if node_flags(n) & NODE_IN_MEMORY != 0 { Hw.vr64(n + N_PAGES) * 8 } else { Hw.vr64(n + N_SECTORS) }
+    if node_flags(n) & NODE_IN_MEMORY != 0 {
+        // The text of a short link isn't in a page of its own on Linux.
+        return if node_kind(n) == S_IFLNK && Hw.vr64(n + N_SIZE) < 128 { 0 } else { Hw.vr64(n + N_PAGES) * 8 }
+    }
+    Hw.vr64(n + N_SECTORS) + node_promised(n) * 8
 }
 
 fn stat_time(at: u64, t: u64) needs { Hw } {

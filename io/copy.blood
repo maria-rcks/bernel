@@ -1,0 +1,221 @@
+/// Bytes from one open file to another, without a trip through the program: `sendfile`, `copy_file_range`, and what goes
+/// with them.
+namespace bernel
+
+/// The most one call moves, as on Linux.
+const COPY_MOST: u64 = 0x7fff_f000
+
+/// Up to `want` bytes from file `f` at `from` to file `g` at `to`; [[HERE]] for a file without positions. Returns how many
+/// were taken and arrived. Holds no lock of a position, so the caller moves those.
+fn bytes_between(f: u64, from: u64, g: u64, to: u64, want: u64) -> u64 needs { Hw } fails { Errno } {
+    let done: u64 = 0
+    // The pages of a file go as they are. Everything else is read into a frame first.
+    let cached = file_kind(f) == KIND_FILE
+    let shares = cached && file_kind(g) == KIND_SOCKET && is_inet(file_data(g)) && Hw.r64(file_data(g) + S_TYPE) == SOCK_STREAM
+    let page: u64 = if cached { 0 } else { frame_try() }
+    if !cached && page == 0 { fail ENOMEM }
+    let r: Result<u64, Errno> = try {
+        while done < want {
+            let place = from + done
+            let there = if to == HERE { HERE } else { to + done }
+            let left = want - done
+            let n: u64 = 0
+            let got: u64 = 0
+            if shares {
+                n = pages_pour(f, place, g, left, mut got)?
+            } else if cached {
+                let node = file_node(f)
+                let size = Hw.vr64(node + N_SIZE)
+                if place >= size { break }
+                got = smaller(smaller(left, size - place), PAGE - place % PAGE)
+                let p = page_ready(node, place / PAGE, (left - 1) / PAGE + 1, file_data(f) + OP_AHEAD)?
+                if p == 0 { break }
+                let w = try file_move(g, Buf { at: page_data(p) + place % PAGE, left: got, user: false }, there, true)
+                page_drop(p)
+                n = unpack(w)?
+            } else {
+                got = file_move(f, Buf { at: DIRECT + page, left: smaller(left, PAGE), user: false }, place, false)?
+                if got != 0 { n = file_move(g, Buf { at: DIRECT + page, left: got, user: false }, there, true)? }
+            }
+            done += n
+            // The end of the one, or the other took only a part.
+            if n == 0 || n < got || signal_waits() { break }
+            give_way()
+        }
+        0
+    }
+    if page != 0 { frame_free(page) }
+    if r is .Err(e) && done == 0 { fail e }
+    if done != 0 && cached { node_was_read(file_node(f), Hw.r64(file_data(f) + OP_MOUNT)) }
+    done
+}
+
+/// Up to 64 KiB of a file to a stream of the internet, which takes the frames of the cache themselves: no byte is copied.
+/// Who changes the file before they are sent changes what is sent, as on Linux. `got` is how many there were to send.
+fn pages_pour(f: u64, from: u64, g: u64, want: u64, mut got: u64) -> u64 needs { Hw } fails { Errno } {
+    let node = file_node(f)
+    let size = Hw.vr64(node + N_SIZE)
+    got = 0
+    if from >= size { return 0 }
+    let skip = from % PAGE
+    let n = smaller(smaller(want, size - from), CHUNK_MOST - skip)
+    let c = chunk_empty()
+    if c == 0 { fail ENOMEM }
+    let r: Result<u64, Errno> = try {
+        let first = from / PAGE
+        let last = (from + n - 1) / PAGE
+        for i in first..last + 1 {
+            let p = page_ready(node, i, last - i + 1, file_data(f) + OP_AHEAD)?
+            if p == 0 { break }
+            frame_share(Hw.r64(p + PG_FRAME))
+            chunk_append(c, Hw.r64(p + PG_FRAME))
+            page_drop(p)
+            got = smaller((i + 1) * PAGE - from, n)
+        }
+        if got != 0 {
+            Hw.w64(c + CH_LEN, skip + got)
+            // Nothing may ever be put behind it: those are the file's pages.
+            Hw.w64(c + CH_ROOM, skip + got)
+            socket_pour(g, c, got)?
+        } else { 0 }
+    }
+    chunk_drop(c)
+    unpack(r)?
+}
+
+/// Where a call reads or writes: at the position a program keeps at user address `at`, or with 0 there, at the file's own.
+fn place_in(f: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
+    if at == 0 { return if kind_has_position(f) { Hw.vr64(f + O_POSITION) } else { HERE } }
+    let place = get_user64(at)?
+    if place >= 1 << 63 { fail EINVAL }
+    if !kind_has_position(f) { fail ESPIPE }
+    place
+}
+
+fn place_moves(f: u64, at: u64, place: u64) needs { Hw } fails { Errno } {
+    if at != 0 { put_user64(at, place)? } else { if place != HERE { Hw.vw64(f + O_POSITION, place) } }
+}
+
+fn call_sendfile(to: u64, from: u64, at: u64, count: u64) -> u64 needs { Hw } fails { Errno } {
+    if at != 0 && !user_range(at, 8) { fail EFAULT }
+    let f = fd_file(from)?
+    let r: Result<u64, Errno> = try {
+        let g = fd_file(to)?
+        let r: Result<u64, Errno> = try {
+            if file_flags(f) & 3 == O_WRONLY || file_flags(g) & 3 == 0 { fail EBADF }
+            let kind = file_kind(f)
+            if kind != KIND_FILE && kind != KIND_PROC || file_flags(g) & O_APPEND != 0 { fail EINVAL }
+            let a = place_in(f, at)?
+            let b = place_in(g, 0)?
+            let n = bytes_between(f, a, g, b, smaller(count, COPY_MOST))?
+            place_moves(f, at, a + n)?
+            if b != HERE { place_moves(g, 0, b + n)? }
+            n
+        }
+        file_drop(g)
+        unpack(r)?
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+fn call_copy_range(from: u64, at: u64, to: u64, there: u64, count: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(from)?
+    let r: Result<u64, Errno> = try {
+        let g = fd_file(to)?
+        let r: Result<u64, Errno> = try { range_copy(f, at, g, there, count, flags)? }
+        file_drop(g)
+        unpack(r)?
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+fn range_copy(f: u64, at: u64, g: u64, there: u64, count: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if flags != 0 { fail EINVAL }
+    let a = place_in(f, at)?
+    let b = place_in(g, there)?
+    if file_kind(f) == KIND_DIRECTORY || file_kind(g) == KIND_DIRECTORY { fail EISDIR }
+    let n = file_node(f)
+    let m = file_node(g)
+    if n == 0 || m == 0 || node_kind(n) != S_IFREG || node_kind(m) != S_IFREG { fail EINVAL }
+    if file_flags(f) & 3 == O_WRONLY || file_flags(g) & 3 == 0 || file_flags(g) & O_APPEND != 0 { fail EBADF }
+    if a + smaller(count, 1 << 62) >= 1 << 63 || b + smaller(count, 1 << 62) >= 1 << 63 { fail EOVERFLOW }
+    if Hw.r64(n + N_FS) != Hw.r64(m + N_FS) || file_kind(f) != KIND_FILE || file_kind(g) != KIND_FILE { fail EXDEV }
+    let size = Hw.vr64(n + N_SIZE)
+    let want = smaller(smaller(count, if a < size { size - a } else { 0 }), COPY_MOST)
+    if n == m && a < b + want && b < a + want { fail EINVAL }
+    if want == 0 { return 0 }
+    let done = bytes_between(f, a, g, b, want)?
+    place_moves(f, at, a + done)?
+    place_moves(g, there, b + done)?
+    done
+}
+
+// ---- hints
+
+fn call_readahead(fd: u64, at: u64, count: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let r: Result<u64, Errno> = try {
+        if file_flags(f) & 3 == O_WRONLY { fail EBADF }
+        if file_kind(f) != KIND_FILE || at >= 1 << 63 { fail EINVAL }
+        let _ = page_read(file_node(f), at / PAGE, smaller(count / PAGE + 1, 512), false, 0)
+        0
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+const RANGE_WAIT_BEFORE: u64 = 1
+const RANGE_WRITE: u64 = 2
+const RANGE_WAIT_AFTER: u64 = 4
+
+/// Write a part of a file back. It promises nothing about a power cut, here neither.
+fn call_sync_range(fd: u64, at: u64, count: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let r: Result<u64, Errno> = try {
+        if flags & ((RANGE_WAIT_BEFORE | RANGE_WRITE | RANGE_WAIT_AFTER) ^ NONE) != 0 || at >= 1 << 63 || count >= 1 << 63 { fail EINVAL }
+        let n = file_node(f)
+        if n == 0 { fail ESPIPE }
+        if flags & (RANGE_WRITE | RANGE_WAIT_BEFORE | RANGE_WAIT_AFTER) != 0 { fs_write_back(n, at / PAGE, if count == 0 { NONE } else { (at + count - 1) / PAGE }, false) }
+        0
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+/// `fchmodat2`: with flags, which the older one never had.
+fn call_chmod_flags(fd: u64, at: u64, mode: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if flags & ((AT_NOFOLLOW | AT_EMPTY_PATH) ^ NONE) != 0 { fail EINVAL }
+    if flags & AT_NOFOLLOW != 0 {
+        let p = place_of(fd, at, 0)?
+        let link = node_kind(node_of(p)) == S_IFLNK
+        place_let_go(p)
+        // A link has no rights of its own.
+        if link { fail ENOTSUP }
+    }
+    attributes_at(fd, at, flags, CHANGE_MODE, mode, 0)?
+}
+
+// ---- times in older forms
+
+/// `utime`, with whole seconds, and `utimes` and `futimesat`, with microseconds.
+fn call_times(fd: u64, at: u64, times: u64, long: bool) -> u64 needs { Hw } fails { Errno } {
+    let x = wall_nanos()
+    let y = x
+    if times != 0 {
+        if !user_range(times, if long { 32 } else { 16 }) { fail EFAULT }
+        x = moment_in(times, long)?
+        y = moment_in(times + (if long { 16 } else { 8 }), long)?
+    }
+    if at == 0 && long { return attributes_fd(fd, CHANGE_TIMES, x, y)? }
+    attributes_at(fd, at, 0, CHANGE_TIMES, x, y)?
+}
+
+fn moment_in(at: u64, long: bool) -> u64 needs { Hw } fails { Errno } {
+    let seconds = get_user64(at)?
+    let part: u64 = if long { get_user64(at + 8)? } else { 0 }
+    if part >= 1_000_000 { fail EINVAL }
+    if seconds >= 1 << 63 { return 0 }
+    smaller(seconds, 15_032_385_535) * 1_000_000_000 + part * 1000
+}

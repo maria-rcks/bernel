@@ -1754,14 +1754,23 @@ pub fn tcp_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
     if a.v.left == 0 { return 0 }
     let room = tcp_room(t)
     if room == 0 { fail EAGAIN }
-    let n = smaller(smaller(a.v.left, CHUNK_MOST), larger(room, 4096))
-    let c = chunk_new(n)?
-    let r: Result<u64, Errno> = try { chunk_fill(c, 0, n, mut a.v)?; 0 }
-    if r is .Err(e) {
-        chunk_drop(c)
-        fail e
+    // A chunk that comes ready goes whole, a little past the limit if need be.
+    let n = if a.made != 0 { a.v.left } else { smaller(smaller(a.v.left, CHUNK_MOST), larger(room, 4096)) }
+    let c = a.made
+    let skip: u64 = 0
+    if c != 0 {
+        chunk_keep(c)
+        skip = Hw.r64(c + CH_LEN) - n
+        a.v.left = 0
+    } else {
+        c = chunk_new(n)?
+        let r: Result<u64, Errno> = try { chunk_fill(c, 0, n, mut a.v)?; 0 }
+        if r is .Err(e) {
+            chunk_drop(c)
+            fail e
+        }
+        Hw.w64(c + CH_LEN, n)
     }
-    Hw.w64(c + CH_LEN, n)
     tcp_enter(t)
     s = state(t)
     if s != ST_OPEN && s != ST_LEFT || Hw.r64(t + TC_ENDS) != 0 {
@@ -1774,8 +1783,9 @@ pub fn tcp_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
     let at = Hw.r64(t + TC_WRITTEN)
     let last = Hw.r64(t + TC_CHUNKS_LAST)
     // Small pieces share a chunk. Those that couldn't go yet then go in one packet, and the rest saves memory.
-    if last != 0 && chunk_join(last, c) { chunk_drop(c) } else {
-        Hw.w64(c + CH_AT, at)
+    if last != 0 && a.made == 0 && chunk_join(last, c) { chunk_drop(c) } else {
+        // What comes before the bytes to send was sent by nobody. Positions begin above 4 GiB, so this is one.
+        Hw.w64(c + CH_AT, at - skip)
         Hw.w64(if last == 0 { t + TC_CHUNKS } else { last + CH_NEXT }, c)
         Hw.w64(t + TC_CHUNKS_LAST, c)
         if Hw.r64(t + TC_CHUNK_NOW) == 0 { Hw.w64(t + TC_CHUNK_NOW, c) }

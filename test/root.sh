@@ -11,7 +11,7 @@ on=$(cat /etc/on)
 echo "a shell from the disk, $0"
 echo x > /new || echo "the root is read-only"
 mount -o remount,rw $on / && echo "writable now"
-echo "kept" > /new && cat /new; ls -1 /dev/null /dev/vd*; blockdev --getsize64 $on; blockdev --rereadpt /dev/vda; for at in $(($(blockdev --getsize64 $on) / 4096)) 99999999; do dd if=/dev/zero of=$on bs=4096 seek=$at count=1 2>&1 | grep -v records; done; id -u; stat -c '%A %h' /etc
+echo "kept" > /new && cat /new; stat -c '%b blocks' /new; ls -1 /dev/null /dev/vd*; blockdev --getsize64 $on; blockdev --rereadpt /dev/vda; for at in $(($(blockdev --getsize64 $on) / 4096)) 99999999; do dd if=/dev/zero of=$on bs=4096 seek=$at count=1 2>&1 | grep -v records; done; id -u; stat -c '%A %h' /etc
 mkdir -p /mnt/t && mount -t tmpfs -o mode=700 none /mnt/t && stat -c %a /mnt/t && cp /bin/busybox /mnt/t/ && chroot /mnt/t /busybox echo "another root"
 cd /mnt/t && mkdir old && pivot_root . old && /old/bin/ls -1d /busybox /old/etc && /old/bin/pivot_root /old /old/mnt/t; cd / ; ls -1d /etc /mnt/t/busybox
 umount /mnt/t && echo "back"

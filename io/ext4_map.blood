@@ -588,16 +588,32 @@ fn map_look(n: u64, index: u64) -> Run needs { Hw } fails { Errno } {
     r
 }
 
+/// `count` pages more have a promise, or fewer.
+fn ext4_promised(n: u64, count: u64) needs { Hw } { let _ = Hw.add64(n + E4_PROMISED, count) }
+
+/// Promises that nobody needs any more.
+@overflow(wrap)
+pub fn ext4_unpromise(n: u64, count: u64) needs { Hw } {
+    room_give(x4(n), count)
+    ext4_promised(n, 0 - count)
+}
+
 /// Promise a block for page `index`, unless it has one.
 pub fn ext4_place(n: u64, index: u64) -> bool needs { Hw } fails { Errno } {
     let fs = x4(n)
     if Hw.r64(n + E4_FLAGS) & EXTENTS_FLAG == 0 { fail EROFS }
     if index * PAGE < Hw.r64(n + E4_SIZE) && map_look(n, index)?.what != HOLE { return false }
-    if room_take(fs) { return true }
+    if room_take(fs) {
+        ext4_promised(n, 1)
+        return true
+    }
     // Something freed a moment ago can be had once that is safe.
     if frees_wait(fs) {
         journal_save_all(fs)?
-        if room_take(fs) { return true }
+        if room_take(fs) {
+            ext4_promised(n, 1)
+            return true
+        }
     }
     fail ENOSPC
 }
@@ -669,13 +685,13 @@ fn taken_place(n: u64, t: Taken, news: u64) -> bool needs { Hw } {
                 r = try { Run { block: space_take(fs, near, k, mut got)?, count: got, what: HOLE } } catch { Errno { .. } => Run { block: 0, count: 0, what: HOLE } }
                 if r.count != 0 {
                     k = r.count
-                    promises_used(t, done, k)
+                    promises_used(n, t, done, k)
                 }
             }
             if r.count == 0 {
                 // No way to place these. Their bytes stay in memory for whoever still reads them.
                 ok = false
-                promises_break(fs, t, done, k)
+                promises_break(n, t, done, k)
                 done += k
                 continue
             }
@@ -714,19 +730,23 @@ fn file_near(n: u64, index: u64, news: u64, made: u64) -> u64 needs { Hw } {
 }
 
 /// The promises of these pages were kept: they have blocks.
-fn promises_used(t: Taken, i: u64, k: u64) needs { Hw } {
-    for j in i..i + k { let _ = Hw.and64(taken_page(t, j) + PG_FLAGS, PAGE_PROMISED ^ NONE) }
+fn promises_used(n: u64, t: Taken, i: u64, k: u64) needs { Hw } {
+    let without: u64 = 0
+    for j in i..i + k { if Hw.and64(taken_page(t, j) + PG_FLAGS, PAGE_PROMISED ^ NONE) & PAGE_PROMISED == 0 { without += 1 } }
+    // They count as promised until the file has them, see [[news_add]].
+    if without != 0 { ext4_promised(n, without) }
 }
 
 /// They can't be kept. The next write asks again.
-fn promises_break(fs: u64, t: Taken, i: u64, k: u64) needs { Hw } {
+fn promises_break(n: u64, t: Taken, i: u64, k: u64) needs { Hw } {
     for j in i..i + k {
         let was = Hw.and64(taken_page(t, j) + PG_FLAGS, (PAGE_PROMISED | PAGE_PLACED) ^ NONE)
-        if was & PAGE_PROMISED != 0 { room_give(fs, 1) }
+        if was & PAGE_PROMISED != 0 { ext4_unpromise(n, 1) }
     }
 }
 
 /// Add runs whose data was written. If it wasn't, give their blocks back instead.
+@overflow(wrap)
 fn news_add(n: u64, news: u64, made: u64, written: bool) -> bool needs { Hw } {
     let fs = x4(n)
     let i: u64 = 0
@@ -742,11 +762,16 @@ fn news_add(n: u64, news: u64, made: u64, written: bool) -> bool needs { Hw } {
             let block = Hw.r64(news + j * 24 + 16)
             let count = word & 0xffff_ffff
             if !started {
-                if word >> 32 == HOLE { space_release(fs, block, count) }
+                if word >> 32 == HOLE {
+                    space_release(fs, block, count)
+                    ext4_promised(n, 0 - count)
+                }
                 ok = false
                 continue
             }
-            if !new_add(n, index, count, block, word >> 32 == UNWRITTEN) { ok = false } else {
+            let added = new_add(n, index, count, block, word >> 32 == UNWRITTEN)
+            if word >> 32 == HOLE { ext4_promised(n, 0 - count) }
+            if !added { ok = false } else {
                 // The size grows with the blocks: one without the other is a damaged file.
                 let end = smaller(Hw.vr64(n + N_SIZE), (index + count) * PAGE)
                 if end > Hw.r64(n + E4_SIZE) { Hw.w64(n + E4_SIZE, end) }

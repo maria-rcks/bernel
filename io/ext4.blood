@@ -424,6 +424,8 @@ const E4_IS_ORPHAN: u64 = N_OWN + 168
 const E4_ORPHAN_NUMBER: u64 = N_OWN + 200
 /// The last run found: first page, block, count.
 pub const E4_LAST: u64 = N_OWN + 176
+/// Pages that have the promise of a block. `stat` counts them, as on Linux.
+pub const E4_PROMISED: u64 = N_OWN + 208
 
 pub const EXTENTS_FLAG: u64 = 0x8_0000
 pub const INDEX_FLAG: u64 = 0x1000

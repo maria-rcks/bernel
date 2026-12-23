@@ -569,7 +569,7 @@ fn page_place(n: u64, index: u64, p: u64) needs { Hw } fails { Errno } {
 
 fn page_give_back(n: u64, p: u64) needs { Hw } {
     let flags = page_flags_now(p)
-    if flags & PAGE_PROMISED != 0 { fs_unpromise(Hw.r64(n + N_FS), 1) }
+    if flags & PAGE_PROMISED != 0 { fs_unpromise(n, 1) }
     if flags & PAGE_PLACED != 0 && node_flags(n) & NODE_IN_MEMORY != 0 { tally(TALLY_MEMORY, NONE) }
 }
 
