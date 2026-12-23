@@ -2,7 +2,7 @@
 ///
 /// A path whose names are all cached is walked without a lock and without writing to shared memory, so processors don't
 /// slow each other down. It works because a name stays readable until no processor can be looking at it ([[retire]]),
-/// and because every rename changes a count that the walk compares at its end. Where a walk has to sleep, it first
+/// and because every rename of a directory changes a count that the walk compares at its end. Where a walk has to sleep, it first
 /// takes references and keeps them from there on.
 namespace bernel
 
@@ -38,7 +38,7 @@ const NAME_USED: u64 = 4
 
 const V_NAME_TABLE: u64 = V_IO + 184
 const NAME_CHAINS: u64 = 16384
-/// Odd while a rename changes names. Different after every one.
+/// Odd while a directory gets another name. Different after every time.
 const V_RENAMES: u64 = V_IO + 192
 const V_NAMES_MOST: u64 = V_IO + 200
 const V_NAMES_HAND: u64 = V_IO + 208
@@ -374,8 +374,12 @@ pub fn name_leave(nm: u64) needs { Hw } {
     if Hw.r64(nm + NM_NODE) != 0 && node_flags(dir) & NODE_IN_MEMORY != 0 { memory_leave(dir, nm) }
 }
 
-/// Make `nm` the name `t` in directory `parent`, where `over` stood. The caller holds the rename mutex, both
-/// directories, and references to both names; `over` is still the caller's to drop.
+/// Make `nm` the name `t` in directory `parent`, where `over` stood. The caller holds both directories, references to
+/// both names, and the rename mutex if `nm` is a directory or goes to another one. `over` is still the caller's to drop.
+///
+/// Only a directory that moves counts as a rename for [[walk]], whose `..` could lead out of where it began. For other
+/// names a walk without a lock is right by itself: the text is changed before the hash that leads to it, so it finds
+/// the old name, the new one, or none, and with none it asks again with the directory locked.
 pub fn name_move(nm: u64, parent: u64, t: Bytes, over: u64) needs { Hw } fails { Errno } {
     // What can fail comes first.
     let long: u64 = if t.len > TEXT_OWN { object_new(K_LONG_NAME)? } else { 0 }
@@ -391,15 +395,16 @@ pub fn name_move(nm: u64, parent: u64, t: Bytes, over: u64) needs { Hw } fails {
         kid_remove(old_parent, nm)
         kid_add(parent, nm)
     }
+    let counts = node_kind(Hw.r64(nm + NM_NODE)) == S_IFDIR
     let flags = Hw.irq_save()
-    let _ = Hw.add64(Hw.at_k_vars() + V_RENAMES, 1)
+    if counts { let _ = Hw.add64(Hw.at_k_vars() + V_RENAMES, 1) }
     chain_remove(nm)
     if long != 0 { Hw.copy(long, t.at, t.len) } else { Hw.copy(nm + NM_TEXT, t.at, t.len) }
     Hw.vw64(nm + NM_AT, if long != 0 { long } else { nm + NM_TEXT })
     Hw.vw64(nm + NM_LEN, t.len)
     Hw.vw64(nm + NM_PARENT, parent)
     chain_add(nm, hash)
-    let _ = Hw.add64(Hw.at_k_vars() + V_RENAMES, 1)
+    if counts { let _ = Hw.add64(Hw.at_k_vars() + V_RENAMES, 1) }
     Hw.irq_restore(flags)
     if old_text != nm + NM_TEXT { retire(K_LONG_NAME, old_text) }
     if node_flags(to) & NODE_IN_MEMORY != 0 { memory_enter(to, nm) }

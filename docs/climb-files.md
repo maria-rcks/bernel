@@ -260,6 +260,7 @@ Each line is old against new, booted in turns on two machines. The factor is the
 4. **Pages the disk or a program fills completely aren't zeroed first.** Reading in order with a cold cache: 1.21x and 1.08x with one process (0.84 to 1.53), 1.15x and 1.17x with 16.
 5. **Writing back starts in the background, at 10% of memory, and a writer helps from 20% on.** Those are Linux's limits. Before, a writer wrote everything back itself from 12.5% on, and waited. Writing 512 MiB in order over old data: 3.7x and 4.1x with one process, 3.8x and 3.7x with 16 (3.0 to 4.6). A part of that is only that the file now stays below the limit, as on Linux: how fast data reaches the disk is the row "write a new file, safe", which didn't change.
 6. **The tree of dirty pages is marked once per write**, not once per page. It won nothing before change 5 and wins now: writing in order over old data 1.14x and 1.24x with one process (0.86 to 1.96), 1.12x and 1.18x with 16 (1.06 to 1.40).
+7. **Renaming a file within its folder takes only that folder's lock.** Every rename took one lock for the whole system and sent all path walks back to their start, though only a folder that moves can lead a walk astray. With 16 processes in folders of their own: `tmpfs` 20.8x (18.6 to 24.2, one machine), ext4 7.6x (6.0 to 9.7, one machine). `test/programs/names.c` checks that names stay findable meanwhile.
 
 ## Tried and undone
 

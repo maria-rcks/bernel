@@ -58,6 +58,7 @@ one crowded 4 2G 33 'programs finished: 400' 'init=files runs=400 at-once=40' &
 one crowded-processes 4 2G 33 'programs finished: 60' 'init=/process runs=60 at-once=12' &
 one crowded-threads 6 2G 33 'programs finished: 30' 'init=/threads-glibc runs=30 at-once=6' &
 wait
+one names 16 4G 33 'something wrong 0' 'init=/names -- 5'
 one everywhere 16 8G 33 'programs finished: 160' 'init=memory everywhere runs=10'
 one glibc-everywhere 16 8G 33 'programs finished: 1600' 'init=glibc everywhere runs=100'
 one shells 16 8G 33 'programs finished: 160' 'init=/bin/sh everywhere runs=10 -- /script.sh a b'

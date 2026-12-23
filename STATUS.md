@@ -39,6 +39,7 @@
 | `test/bench.sh`, `bench/boot.py` | times against Linux in the same machine |
 | `test/crash.py` | cuts the power at every write of a run, see below. Needs root for loop mounts |
 | `init=/disk -- stress 8 16 1`, with `DISK=` an ext4 image | 16 processes write, cut, rename and delete for 8 seconds, every byte compared, also after mounting again |
+| `init=/names -- 25`, also with `ext4` and `DISK=` | 16 processes look names up while others rename, make and delete them |
 | `test/fsbench.sh` | what programs do with files, against Linux with ext4, XFS and `tmpfs`: [docs/climb-files.md](docs/climb-files.md) |
 | `tools/run.sh threads=60 init=hello` | pipes, mutexes and timed sleep between many kernel threads, every byte checked |
 | `tools/run.sh soak=300` with 16 processors | five minutes of contended locks, frames and timers; compares the clocks of the processors |
@@ -109,7 +110,7 @@ Read these with care. bernel does less per call: no accounting, no memory or pro
 - ext4 refuses blocks of 1 and 2 KiB, encryption, inline data and the bitmap clusters of `bigalloc`. Files without extents (from ext2 and ext3) and disks with an unfinished orphan file can only be read.
 - An indexed directory that grows while a program lists it may show a name twice or not at all.
 - Damaged disks are checked for at every step, but not fuzzed yet.
-- One rename at a time in the whole system.
+- Renames of folders, and from one folder to another, happen one at a time in the whole system.
 - Files in `tmpfs` share half of the memory. `size=` is ignored, and names and empty files don't count.
 
 - No mitigations for processor bugs such as Spectre and Meltdown.

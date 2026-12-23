@@ -436,9 +436,11 @@ fn call_rename(from: u64, was: u64, to: u64, at: u64, flags: u64) -> u64 needs {
 fn rename_spots(a: Spot, b: Spot, flags: u64) needs { Hw } fails { Errno } {
     if a.dir.mount != b.dir.mount { fail EXDEV }
     if is_dots(a.name) || is_dots(b.name) { fail EBUSY }
+    // A file that stays in its directory moves nothing in the tree, so its directory's lock is enough.
+    if a.dir.name == b.dir.name && rename_here(a, b, flags)? { return }
     let da = node_of(a.dir)
     let db = node_of(b.dir)
-    // One rename at a time, so directories can't move while their order is looked at.
+    // One rename of the others at a time, so directories can't move while their order is looked at.
     mutex_lock(Hw.at_k_vars() + V_RENAME_MUTEX)
     // A directory is locked before what is in it, also here.
     let first: u64 = if is_under(a.dir.name, b.dir.name) { db } else { if is_under(b.dir.name, a.dir.name) || da < db { da } else { db } }
@@ -455,13 +457,41 @@ fn rename_spots(a: Spot, b: Spot, flags: u64) needs { Hw } fails { Errno } {
     if da != db { mutex_unlock(db + N_LOCK) }
     mutex_unlock(da + N_LOCK)
     mutex_unlock(Hw.at_k_vars() + V_RENAME_MUTEX)
+    rename_end(x, y, r is .Ok(_))
+    let _ = unpack(r)?
+}
+
+/// Rename within one directory, unless what gets the new name is a directory: false then, and nothing happened.
+fn rename_here(a: Spot, b: Spot, flags: u64) -> bool needs { Hw } fails { Errno } {
+    let d = node_of(a.dir)
+    let x: u64 = 0
+    let y: u64 = 0
+    let here = true
+    mutex_lock(d + N_LOCK)
+    let r: Result<u64, Errno> = try {
+        x = name_look(a.dir.name, a.name)?
+        let n = Hw.r64(x + NM_NODE)
+        here = n == 0 || node_kind(n) != S_IFDIR
+        if here {
+            y = name_look(b.dir.name, b.name)?
+            rename_locked(a, b, x, y, flags)?
+        }
+        0
+    }
+    mutex_unlock(d + N_LOCK)
+    rename_end(x, y, here && r is .Ok(_))
+    let _ = unpack(r)?
+    here
+}
+
+/// Let go of both names, without any lock: the last use of a big file takes a while.
+fn rename_end(x: u64, y: u64, done: bool) needs { Hw } {
     if x != 0 { name_drop(x) }
     if y != 0 {
         let old = Hw.r64(y + NM_NODE)
-        if old != 0 && r is .Ok(_) && node_flags(old) & NODE_GONE != 0 { kids_forget(y) }
+        if old != 0 && done && node_flags(old) & NODE_GONE != 0 { kids_forget(y) }
         name_drop(y)
     }
-    let _ = unpack(r)?
 }
 
 /// Whether name `nm` is `top` or somewhere below it. Nothing may be renamed meanwhile.
