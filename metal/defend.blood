@@ -93,7 +93,19 @@ fn defenses_put() needs { Hw } {
 
 /// Give this processor the newest update in the file that is for it. Before anything asks what the processor can do. Under
 /// a virtual machine only say which it would be.
+///
+/// Two threads of one core must not load at the same time, and nothing says yet which are, so all processors take turns.
+/// Who comes second on a core finds the new one there.
 fn microcode_update() needs { Hw } {
+    if metal(M_MICROCODE_FILE) == 0 { return }
+    while Hw.cas64(Hw.at_k_metal() + M_MICROCODE_LOCK, 0, 1) != 0 { Hw.pause() }
+    microcode_load()
+    Hw.store_rel64(Hw.at_k_metal() + M_MICROCODE_LOCK, 0)
+}
+
+const M_MICROCODE_LOCK: u64 = 1600
+
+fn microcode_load() needs { Hw } {
     let file = metal(M_MICROCODE_FILE)
     if file == 0 || !is_intel() { return }
     let size = metal(M_MICROCODE_LEN)
@@ -109,13 +121,15 @@ fn microcode_update() needs { Hw } {
         let h = DIRECT + file + at
         let data = if Hw.r32(h + 28) == 0 { 2000 } else { Hw.r32(h + 28).to_u64() }
         let all = if Hw.r32(h + 32) == 0 { 2048 } else { Hw.r32(h + 32).to_u64() }
-        if Hw.r32(h) != 1 || data + 48 > all || all > size - at || all % 4 != 0 { break }
+        if Hw.r32(h) != 1 || data + 48 > all || all > size - at || all % 16 != 0 { break }
         let revision = Hw.r32(h + 4).to_u64()
         if update_fits(h, data, all, me, place) && revision > newest && sum32(h, all) == 0 { best = h; newest = revision }
         at += all
     }
     if best == 0 { return }
     if !virtual {
+        // Some of the 5th generation want empty caches for this.
+        Hw.wbinvd()
         Hw.wrmsr(0x79, best + 48)
         Hw.wrmsr(0x8b, 0)
         let _ = Hw.cpuid_ab(1, 0)

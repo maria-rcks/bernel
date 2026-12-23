@@ -231,12 +231,13 @@ fn xhci_start(dev: u64) -> u64 needs { Hw } fails { Errno } {
 }
 
 /// Intel's chipsets of 2012 to 2014 have an older controller too, and give it the ports until told otherwise (datasheet of
-/// the 7 series, 17.1). Each pair is a register and, behind it, the ports that may move.
+/// the 7 series, 17.1.33 to 17.1.36). Each pair is a register with a bit for each port and, behind it, the ports whose bit
+/// may be changed. The others must stay as they are, and may have been moved already.
 fn ports_claim(dev: u64) needs { Hw } {
     match pci_r32(dev, 0) {
         0x1e31_8086 | 0x8c31_8086 | 0x9c31_8086 | 0x8cb1_8086 | 0x9cb1_8086 => {
-            pci_w32(dev, 0xd8, pci_r32(dev, 0xdc))
-            pci_w32(dev, 0xd0, pci_r32(dev, 0xd4))
+            pci_w32(dev, 0xd8, pci_r32(dev, 0xd8) | pci_r32(dev, 0xdc))
+            pci_w32(dev, 0xd0, pci_r32(dev, 0xd0) | pci_r32(dev, 0xd4))
         },
         _ => {},
     }
