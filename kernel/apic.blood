@@ -194,12 +194,20 @@ pub fn timer_tick() needs { Hw } {
     apic_done()
 }
 
+/// The TSC now, and not a little earlier: without the fence the processor may read it before it has finished what comes
+/// first in the program, such as taking a lock.
+@inline
+pub fn ticks() -> u64 needs { Hw } {
+    Hw.lfence()
+    Hw.rdtsc()
+}
+
 /// Nanoseconds since the first instruction of Blood code; 0 until the clock is measured. Whole milliseconds and the
 /// rest are turned separately, so nothing overflows for centuries.
 pub fn nanos() -> u64 needs { Hw } {
     let khz = global(V_TSC_KHZ)
     if khz == 0 { return 0 }
-    let t = Hw.rdtsc() - global(V_BOOT_TSC)
+    let t = ticks() - global(V_BOOT_TSC)
     t / khz * 1_000_000 + t % khz * 1_000_000 / khz
 }
 

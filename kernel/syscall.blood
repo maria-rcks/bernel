@@ -152,13 +152,7 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             process_set_group(a & 0xffff_ffff, b & 0xffff_ffff)?
             0
         }
-        110 => {
-            let flags = family_lock()
-            let parent = Hw.r64(this_process() + R_PARENT)
-            let id: u64 = if parent == 0 { 0 } else { Hw.r64(parent + R_ID) }
-            family_unlock(flags)
-            id
-        }
+        110 => Hw.vr64(this_process() + R_PARENT_ID),
         111 => Hw.r64(this_process() + R_GROUP),
         112 => process_new_session()?,
         121 => process_field(a, R_GROUP)?,

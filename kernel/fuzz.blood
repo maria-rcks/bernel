@@ -168,12 +168,17 @@ pub fn soak_work(seconds: u64) needs { Hw } {
     let start = nanos()
     // `alone` leaves out the lock everyone wants, to tell its effect from the machine's.
     let alone = has_word("alone")
+    let unfenced = has_word("unfenced")
     while nanos() < end {
         let times: u64 = if alone { 0 } else { 2000 }
         for _ in 0..times {
             let flags = lock(vars + V_TEST_LOCK)
-            let now = Hw.rdtsc()
-            if now < Hw.r64(vars + V_TEST_TSC) { let _ = Hw.add64(vars + V_TEST_BACK, 1) }
+            let now = if unfenced { Hw.rdtsc() } else { ticks() }
+            let seen = Hw.r64(vars + V_TEST_TSC)
+            if now < seen {
+                let _ = Hw.add64(vars + V_TEST_BACK, 1)
+                if seen - now > Hw.r64(vars + V_TEST_FAR) { Hw.w64(vars + V_TEST_FAR, seen - now) }
+            }
             Hw.w64(vars + V_TEST_TSC, now)
             Hw.w64(vars + V_TEST_SUM, Hw.r64(vars + V_TEST_SUM) + 1)
             unlock(vars + V_TEST_LOCK, flags)

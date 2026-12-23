@@ -59,6 +59,8 @@ pub const V_STATUS: u64 = 4624
 pub const V_FRAMES_BEFORE: u64 = 4632
 pub const V_TEST_TSC: u64 = 4640
 pub const V_TEST_BACK: u64 = 4648
+/// The furthest it went back, in ticks.
+pub const V_TEST_FAR: u64 = 4912
 pub const V_DEFAULT_NAME: u64 = 4656
 /// Threads that exist, and the count `main` waits on to end.
 pub const V_THREADS: u64 = 4664

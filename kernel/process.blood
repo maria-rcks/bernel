@@ -42,6 +42,8 @@ const R_ALL_BEFORE: u64 = 248
 const R_PLACE: u64 = 256
 /// 1 for a process the kernel started. An orphan has no parent either, but doesn't count as a program.
 const R_FIRST: u64 = 264
+/// The parent's number, or 0: the same as asking the parent, without a lock.
+pub const R_PARENT_ID: u64 = 272
 /// Real and effective user and group.
 pub const R_UID: u64 = 280
 pub const R_EUID: u64 = 288
@@ -235,6 +237,7 @@ fn family_join(t: u64, r: u64, parent: u64) needs { Hw } fails { Errno } {
     if first {
         Hw.w64(r + R_ID, id)
         Hw.w64(r + R_PARENT, parent)
+        Hw.w64(r + R_PARENT_ID, if parent == 0 { 0 } else { Hw.r64(parent + R_ID) })
         if parent == 0 {
             Hw.w64(r + R_GROUP, id)
             Hw.w64(r + R_SESSION, id)
@@ -444,6 +447,7 @@ fn process_end(r: u64) needs { Hw } {
     while c != 0 {
         let next = Hw.r64(c + R_SIBLING_NEXT)
         Hw.w64(c + R_PARENT, heir)
+        Hw.vw64(c + R_PARENT_ID, if heir == 0 { 0 } else { Hw.r64(heir + R_ID) })
         let over = Hw.r64(c + R_ZOMBIE) == 1
         if heir != 0 {
             child_add(heir, c)

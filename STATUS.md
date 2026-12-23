@@ -69,7 +69,7 @@ Read these with care. bernel does less per call: no accounting, no memory or pro
 - No mitigations for processor bugs such as Spectre and Meltdown.
 - A lock's queue stops while the host has paused the processor that is next in it. Interrupts still arrive. KVM has a call to wake that processor, not used yet.
 - A space holds 82 areas, with one mutex for all of them. A process has 512 descriptors.
-- One lock covers the whole family of processes: `fork`, exit, `wait4`, sending signals and `getppid`.
+- One lock covers the whole family of processes: `fork`, exit, `wait4` and sending signals.
 - Shared anonymous memory is filled in whole at the first `fork`.
 - `execve` looks only in the archive, and copies a program's pages instead of sharing them.
 - Small objects and thread stacks keep the memory they once took.

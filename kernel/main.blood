@@ -183,6 +183,7 @@ fn check() -> bool needs { Hw } {
     if option_number("soak=", 0) == 0 && Hw.r64(vars + V_TEST_SUM) != n * LOCK_ROUNDS { ok = false }
     if global(V_TEST_BACK) != 0 {
         log_num("times the clock went back between processors: ", global(V_TEST_BACK), "")
+        log_num("furthest, in ticks: ", global(V_TEST_FAR), "")
         ok = false
     }
     if frames_count() != free {
