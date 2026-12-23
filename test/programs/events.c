@@ -131,7 +131,7 @@ int main(void) {
     watch(EPOLL_CTL_ADD, tf, EPOLLIN, 2), t = ms(), look("over", 8, 1000), t = ms() - t, printf("in time: %d, %ld\n", t >= 28 && t < 100, (long)number(tf));
     usleep(75000); n = number(tf), printf("several: %d\n", n >= 3 && n <= 6), timerfd_gettime(tf, &o), printf("every %ld, left %d\n", o.it_interval.tv_nsec, o.it_value.tv_nsec > 0 && o.it_value.tv_nsec <= 20000000);
     memset(&i, 0, sizeof i), timerfd_settime(tf, 0, &i, &o), printf("was every %ld\n", o.it_interval.tv_nsec), usleep(30000), printf("stopped %ld\n", (long)number(tf)), look("quiet", 8, 0);
-    clock_gettime(CLOCK_MONOTONIC, &i.it_value), i.it_value.tv_sec -= 1, timerfd_settime(tf, TFD_TIMER_ABSTIME, &i, 0), usleep(10000), printf("long over %ld\n", (long)number(tf));
+    i.it_value.tv_sec = 0, i.it_value.tv_nsec = 1, timerfd_settime(tf, TFD_TIMER_ABSTIME, &i, 0), usleep(10000), printf("long over %ld\n", (long)number(tf));
     int wall = timerfd_create(CLOCK_REALTIME, 0); clock_gettime(CLOCK_REALTIME, &i.it_value), i.it_value.tv_nsec += 40000000; if (i.it_value.tv_nsec >= 1000000000) i.it_value.tv_nsec -= 1000000000, i.it_value.tv_sec++;
     t = ms(), timerfd_settime(wall, TFD_TIMER_ABSTIME, &i, 0), printf("time of day %ld", (long)number(wall)), t = ms() - t, printf(", in time: %d\n", t >= 35 && t < 120);
     say("a clock that isn't", timerfd_create(77, 0));
