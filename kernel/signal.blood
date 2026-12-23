@@ -396,7 +396,7 @@ pub fn signal_wait(set: u64, info: u64, time: u64) -> u64 needs { Hw } fails { E
         if n.sig != 0 {
             if info != 0 {
                 zero_out(info, 128)?
-                info_out(info, n)?
+                info_out(info, n, true)?
             }
             return n.sig
         }
@@ -406,14 +406,21 @@ pub fn signal_wait(set: u64, info: u64, time: u64) -> u64 needs { Hw } fails { E
     0
 }
 
-/// `siginfo_t`, in zeroed memory.
-fn info_out(at: u64, what: News) needs { Hw } fails { Errno } {
-    put_user64(at, what.sig)?
-    put_user64(at + 8, what.code)?
-    if what.who != 0 {
-        put_user64(at + 16, what.who)?
-        put_user64(at + 24, child_status(what.value))?
-    } else { put_user64(at + 16, what.value)? }
+/// `siginfo_t`, in zeroed memory: a program's, or the kernel's if not `user`.
+fn info_out(at: u64, what: News, user: bool) needs { Hw } fails { Errno } {
+    let third = if what.who != 0 { what.who } else { what.value }
+    let last = if what.who != 0 { child_status(what.value) } else { 0 }
+    if user {
+        put_user64(at, what.sig)?
+        put_user64(at + 8, what.code)?
+        put_user64(at + 16, third)?
+        put_user64(at + 24, last)?
+        return
+    }
+    Hw.w64(at, what.sig)
+    Hw.w64(at + 8, what.code)
+    Hw.w64(at + 16, third)
+    Hw.w64(at + 24, last)
 }
 
 // ---- the frame a handler runs in, as the C library and debuggers know it
@@ -447,6 +454,13 @@ fn signal_enter(frame: u64, h: Handler, what: News) needs { Hw } {
     if !ok { process_exit(SIGSEGV) }
 }
 
+/// Room for a handler's frame behind the vector state in the thread's frame for that, which a switch to another thread
+/// doesn't touch.
+fn frame_room(page: u64, wide: u64) -> u64 needs { Hw } {
+    if wide + 8 + FRAME_BYTES > PAGE { panic("the vector state leaves no room for a signal") }
+    page + PAGE - FRAME_BYTES
+}
+
 fn signal_push(frame: u64, h: Handler, what: News) needs { Hw } fails { Errno } {
     let t = this_thread()
     let sp = Hw.r64(frame + F_RSP)
@@ -459,31 +473,34 @@ fn signal_push(frame: u64, h: Handler, what: News) needs { Hw } fails { Errno } 
     let fpu = round_down(top - wide - 4, 64)
     let at = round_down(fpu - FRAME_BYTES, 16) - 8
 
-    // The registers as they are now, then the marks after which the C library finds the wide part.
+    // The registers as they are now, with the marks after which the C library finds the wide part. All of it is put
+    // together in the thread's own frame and copied at once.
     let page = DIRECT + Hw.r64(t + T_FPU)
     Hw.xsave(page)
-    copy_out(fpu, page, wide)?
-    put_user32(fpu + FPU_MARK, MAGIC1)?
-    put_user32(fpu + FPU_MARK + 4, (wide + 4).to_u32())?
-    put_user64(fpu + FPU_MARK + 8, global(V_FPU_PARTS))?
-    put_user64(fpu + FPU_MARK + 16, wide)?
-    put_user32(fpu + wide, MAGIC2)?
+    Hw.w32(page + FPU_MARK, MAGIC1)
+    Hw.w32(page + FPU_MARK + 4, (wide + 4).to_u32())
+    Hw.w64(page + FPU_MARK + 8, global(V_FPU_PARTS))
+    Hw.w64(page + FPU_MARK + 16, wide)
+    Hw.w32(page + wide, MAGIC2)
+    copy_out(fpu, page, wide + 4)?
 
-    zero_out(at, FRAME_BYTES)?
-    put_user64(at, h.restorer)?
-    put_user64(at + UC, 7)?
-    put_user64(at + UC + 16, alt)?
-    put_user64(at + UC + 24, if alt_size == 0 { 2 } else { if on_alt { 1 } else { 0 } })?
-    put_user64(at + UC + 32, alt_size)?
-    for i in 0..18 { put_user64(at + UC_REGISTERS + i * 8, Hw.r64(frame + register_place(i)))? }
-    put_user64(at + UC_REGISTERS + 144, 0x2b | (0x23 << 48))?
-    put_user64(at + UC_REGISTERS + 152, Hw.r64(frame + F_ERROR))?
-    put_user64(at + UC_REGISTERS + 160, Hw.r64(frame + F_VECTOR))?
-    put_user64(at + UC_REGISTERS + 176, if what.sig == SIGSEGV { what.value } else { 0 })?
-    put_user64(at + UC_REGISTERS + 184, fpu)?
+    let b = frame_room(page, wide)
+    Hw.zero(b, FRAME_BYTES)
+    Hw.w64(b, h.restorer)
+    Hw.w64(b + UC, 7)
+    Hw.w64(b + UC + 16, alt)
+    Hw.w64(b + UC + 24, if alt_size == 0 { 2 } else { if on_alt { 1 } else { 0 } })
+    Hw.w64(b + UC + 32, alt_size)
+    for i in 0..18 { Hw.w64(b + UC_REGISTERS + i * 8, Hw.r64(frame + register_place(i))) }
+    Hw.w64(b + UC_REGISTERS + 144, 0x2b | (0x23 << 48))
+    Hw.w64(b + UC_REGISTERS + 152, Hw.r64(frame + F_ERROR))
+    Hw.w64(b + UC_REGISTERS + 160, Hw.r64(frame + F_VECTOR))
+    Hw.w64(b + UC_REGISTERS + 176, if what.sig == SIGSEGV { what.value } else { 0 })
+    Hw.w64(b + UC_REGISTERS + 184, fpu)
     let mask = Hw.r64(t + T_MASK)
-    put_user64(at + UC_MASK, if Hw.r64(t + T_HAS_SAVED) != 0 { Hw.r64(t + T_SAVED_MASK) } else { mask })?
-    info_out(at + INFO, what)?
+    Hw.w64(b + UC_MASK, if Hw.r64(t + T_HAS_SAVED) != 0 { Hw.r64(t + T_SAVED_MASK) } else { mask })
+    info_out(b + INFO, what, false)?
+    copy_out(at, b, FRAME_BYTES)?
 
     Hw.w64(t + T_HAS_SAVED, 0)
     let more: u64 = h.mask | (if h.flags & SA_NODEFER != 0 { 0 } else { bit(what.sig) })
@@ -508,18 +525,20 @@ pub fn signal_return(frame: u64) -> u64 needs { Hw } fails { Errno } {
     let t = this_thread()
     let at = Hw.r64(frame + F_RSP) - 8
     if !user_range(at, FRAME_BYTES) { fail EFAULT }
+    let page = DIRECT + Hw.r64(t + T_FPU)
+    let wide = global(V_FPU_SIZE)
+    let b = frame_room(page, wide)
+    copy_in(b, at, FRAME_BYTES)?
     let flags = Hw.r64(frame + F_FLAGS)
-    for i in 0..18 { Hw.w64(frame + register_place(i), get_user64(at + UC_REGISTERS + i * 8)?) }
+    for i in 0..18 { Hw.w64(frame + register_place(i), Hw.r64(b + UC_REGISTERS + i * 8)) }
     Hw.w64(frame + F_FLAGS, (Hw.r64(frame + F_FLAGS) & 0x5_0dd5) | (flags & 0) | 0x202)
     Hw.w64(frame + F_CS, 0x2b)
     Hw.w64(frame + F_SS, 0x23)
     Hw.w64(frame + F_VECTOR, 0)
     if Hw.r64(frame + F_RIP) >= USER_END { fail EFAULT }
-    let mask = get_user64(at + UC_MASK)?
-    let fpu = get_user64(at + UC_REGISTERS + 184)?
+    let mask = Hw.r64(b + UC_MASK)
+    let fpu = Hw.r64(b + UC_REGISTERS + 184)
     if fpu != 0 {
-        let wide = global(V_FPU_SIZE)
-        let page = DIRECT + Hw.r64(t + T_FPU)
         // Loading a state that breaks the rules is a fault in the kernel, so make it follow them.
         copy_in(page, fpu, wide)?
         Hw.w32(page + 24, Hw.r32(page + 24) & 0xffff)
@@ -535,9 +554,10 @@ pub fn signal_return(frame: u64) -> u64 needs { Hw } fails { Errno } {
 
 pub fn signal_set_mask(mask: u64) needs { Hw } {
     let t = this_thread()
-    Hw.w64(t + T_MASK, mask & ALWAYS_OK)
-    // Something may have waited for this.
-    let _ = Hw.swap32(t + T_ALERT, 1)
+    // Something may have waited for this. Whoever sends a signal notes it first and then looks at the mask, so with the
+    // other order here one of the two sees it.
+    let _ = Hw.swap64(t + T_MASK, mask & ALWAYS_OK)
+    if signals_pending() & ((mask & ALWAYS_OK) ^ 0xffff_ffff_ffff_ffff) != 0 { let _ = Hw.swap32(t + T_ALERT, 1) }
 }
 
 // ---- system calls that a signal interrupted
