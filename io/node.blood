@@ -73,6 +73,8 @@ const V_NODE_TABLE: u64 = V_IO + 160
 const NODE_CHAINS: u64 = 4096
 /// Dirty pages from which writers must help, and from which writing back starts.
 const V_DIRTY_MOST: u64 = V_IO + 168
+/// Pages that files in memory may have together.
+pub const V_MEMORY_MOST: u64 = V_IO + 464
 
 pub fn nodes_start() needs { Hw } {
     let pa = frames_run(NODE_CHAINS * 32 / PAGE)
@@ -80,6 +82,7 @@ pub fn nodes_start() needs { Hw } {
     Hw.zero(DIRECT + pa, NODE_CHAINS * 32)
     set_global(V_NODE_TABLE, DIRECT + pa)
     set_global(V_DIRTY_MOST, global(V_FRAMES_FREE) / 8 + 64)
+    set_global(V_MEMORY_MOST, global(V_FRAMES_FREE) / 2)
 }
 
 @inline
@@ -509,12 +512,22 @@ fn write_page(n: u64, mut b: Buf, place: u64, k: u64) needs { Hw } fails { Errno
 
 /// Have the file system promise a block for a page about to become dirty.
 fn page_place(n: u64, index: u64, p: u64) needs { Hw } fails { Errno } {
-    if page_flags_now(p) & PAGE_PLACED != 0 || node_flags(n) & NODE_IN_MEMORY != 0 { return }
+    if page_flags_now(p) & PAGE_PLACED != 0 { return }
+    if node_flags(n) & NODE_IN_MEMORY != 0 {
+        // Files in memory get half of it, so programs still have some.
+        if tally_about(TALLY_MEMORY) >= global(V_MEMORY_MOST) { fail ENOSPC }
+        if page_set(p, PAGE_PLACED) & PAGE_PLACED == 0 { tally(TALLY_MEMORY, 1) }
+        return
+    }
     let promised = fs_place(n, index)?
     let _ = page_set(p, PAGE_PLACED | (if promised { PAGE_PROMISED } else { 0 }))
 }
 
-fn page_give_back(n: u64, p: u64) needs { Hw } { if page_flags_now(p) & PAGE_PROMISED != 0 { fs_unpromise(Hw.r64(n + N_FS), 1) } }
+fn page_give_back(n: u64, p: u64) needs { Hw } {
+    let flags = page_flags_now(p)
+    if flags & PAGE_PROMISED != 0 { fs_unpromise(Hw.r64(n + N_FS), 1) }
+    if flags & PAGE_PLACED != 0 && node_flags(n) & NODE_IN_MEMORY != 0 { tally(TALLY_MEMORY, NONE) }
+}
 
 /// Zero the rest of the last page after `size`, before the file grows past it. The disk may hold anything there.
 pub fn node_zero_tail(n: u64, size: u64) needs { Hw } fails { Errno } {

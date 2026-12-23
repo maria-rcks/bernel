@@ -110,7 +110,7 @@ Read these with care. bernel does less per call: no accounting, no memory or pro
 - An indexed directory that grows while a program lists it may show a name twice or not at all.
 - Damaged disks are checked for at every step, but not fuzzed yet.
 - One rename at a time in the whole system.
-- A page of a file has no limit per program: a full `tmpfs` can use up all memory.
+- Files in `tmpfs` share half of the memory. `size=` is ignored, and names and empty files don't count.
 
 - No mitigations for processor bugs such as Spectre and Meltdown.
 - Forgetting page tables waits for every processor of a program, also one the host has paused.

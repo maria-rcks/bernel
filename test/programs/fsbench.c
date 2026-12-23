@@ -1,6 +1,7 @@
 // Times what programs do with files, on bernel and Linux. As the first program it mounts what it is told and works
-// there: fsbench KIND [seconds per row, in tenths] [threads] [set]. KIND is ext4, xfs or tmpfs. `set` 2 is the second
-// set of inputs, which nobody looks at while tuning.
+// there: fsbench KIND [seconds per row, in tenths] [processes] [set] [parts]. KIND is ext4, xfs or tmpfs. `set` 2 is the
+// second set of inputs, which nobody looks at while tuning. `parts` picks some: s for small files and calls, b for a big
+// file, f for a folder of 100000 files.
 //
 // Every row prints "row NAME VALUE UNIT". ns is time per operation as a whole machine sees it: with 16 processes, the
 // time all of them took divided by all they did. Smaller is better, except for MB/s.
@@ -23,6 +24,7 @@ typedef uint64_t u64;
 static const char *kind;
 static double limit = 0.2;
 static int many = 16, set = 1;
+static const char *some = "sbf";
 static __thread u64 seed = 88172645463325252u;
 static u64 draw(void) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed; }
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
@@ -113,8 +115,45 @@ static void f_list(u64 i) {
 static void f_stat_huge(u64 i) { struct stat s; sprintf(name, "/w/huge/entry %lu", draw() % 100000); MUST(stat(name, &s)); }
 static double once(void (*f)(u64)) { double t = now(); f(0); return now() - t; }
 
+static void big_file(void) {
+    sync();
+    int f = open("/w/big", O_CREAT | O_RDWR, 0644); MUST(f);
+    double t = now(); for (u64 at = 0; at < file_bytes; at += chunk) MUST(pwrite(f, big, chunk, at)); if (disk) MUST(fsync(f));
+    row("write a new file, 1 MB at a time, safe", 1, file_bytes / 1e6 / (now() - t), "MB/s"); close(f);
+    double keep = limit; limit = 30;
+    for (int k = 0; k < 2; k++) {
+        int n = parts = k ? many : 1; u64 each = part() / chunk;
+        if (disk) { again(); rate("read in order, cold", n, each, chunk, open_big, f_big_read, 0); }
+        else rate("read in order, first time", n, each, chunk, open_big, f_big_read, 0);
+        rate("read in order, cached", n, each, chunk, open_big, f_big_read, 0);
+        rate("write in order over old, not safe yet", n, each, chunk, open_big, f_big_write, 0);
+        sync();
+        limit = keep;
+        ns("read 4K anywhere, cached", n, -1, open_big, f_random_read, 0);
+        if (disk) { again(); ns("read 4K anywhere, cold", n, 2000, open_big, f_random_read, 0); }
+        limit = 30;
+        ns("write 4K anywhere", n, 32000 / n, open_big, f_random_write, 0);
+        sync();
+    }
+    limit = keep; unlink("/w/big");
+}
+
+static void folder(void) {
+    double t;
+    mkdir("/w/huge", 0755);
+    t = now(); for (int i = 0; i < 100000; i++) { sprintf(name, "/w/huge/entry %d", i); int g = open(name, O_CREAT | O_WRONLY, 0644); MUST(g); close(g); }
+    row("create 100000 in one folder", 1, (now() - t) * 1e9 / 1e5, "ns");
+    again();
+    row("list 100000, cold", 1, once(f_list) * 1e3, "ms"); if (listed != 100002) { printf("FAILED %lu names\n", listed); tcdrain(1); _exit(9); }
+    row("list 100000, again", 1, (once(f_list), once(f_list)) * 1e3, "ms");
+    ns("stat one of 100000", 1, -1, 0, f_stat_huge, 0);
+    ns("stat one of 100000", many, -1, 0, f_stat_huge, 0);
+    t = now(); for (int i = 0; i < 100000; i++) { sprintf(name, "/w/huge/entry %d", i); MUST(unlink(name)); }
+    row("delete 100000 from one folder", 1, (now() - t) * 1e9 / 1e5, "ns");
+}
+
 int main(int argc, char **argv) {
-    kind = argc > 1 ? argv[1] : "ext4"; if (argc > 2) limit = atof(argv[2]) / 10; if (argc > 3) many = atoi(argv[3]); if (argc > 4) set = atoi(argv[4]);
+    kind = argc > 1 ? argv[1] : "ext4"; if (argc > 2) limit = atof(argv[2]) / 10; if (argc > 3) many = atoi(argv[3]); if (argc > 4) set = atoi(argv[4]); if (argc > 5) some = argv[5];
     disk = strcmp(kind, "tmpfs") != 0;
     mkdir("/dev", 0755), mount("dev", "/dev", "devtmpfs", 0, 0), mkdir("/w", 0755);
     int m = open("/xfs.ko", O_RDONLY); if (m >= 0 && !strcmp(kind, "xfs")) MUST(syscall(SYS_finit_module, m, "", 0)); if (m >= 0) close(m);
@@ -123,7 +162,7 @@ int main(int argc, char **argv) {
     big = malloc(1 << 20); for (int i = 0; i < 1 << 20; i++) big[i] = draw();
     int f = open("/w/same", O_CREAT | O_WRONLY, 0644); MUST(f); close(f);
     int counts[2] = {1, many};
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < 2 && strchr(some, 's'); k++) {
         int n = counts[k];
         ns("open+close", n, -1, own_file, f_open, 0);
         ns("open+close, 5 deep", n, -1, own_deep, f_open_deep, 0);
@@ -153,36 +192,8 @@ int main(int argc, char **argv) {
             ns("create+write+fsync", n, 3000, in_own, f_create_fsync, 0);
         }
     }
-    sync();
-    f = open("/w/big", O_CREAT | O_RDWR, 0644); MUST(f);
-    double t = now(); for (u64 at = 0; at < file_bytes; at += chunk) MUST(pwrite(f, big, chunk, at)); if (disk) MUST(fsync(f));
-    row("write a new file, 1 MB at a time, safe", 1, file_bytes / 1e6 / (now() - t), "MB/s"); close(f);
-    double keep = limit; limit = 30;
-    for (int k = 0; k < 2; k++) {
-        int n = parts = counts[k]; u64 each = part() / chunk;
-        if (disk) { again(); rate("read in order, cold", n, each, chunk, open_big, f_big_read, 0); }
-        else rate("read in order, first time", n, each, chunk, open_big, f_big_read, 0);
-        rate("read in order, cached", n, each, chunk, open_big, f_big_read, 0);
-        rate("write in order over old, not safe yet", n, each, chunk, open_big, f_big_write, 0);
-        sync();
-        limit = keep;
-        ns("read 4K anywhere, cached", n, -1, open_big, f_random_read, 0);
-        if (disk) { again(); ns("read 4K anywhere, cold", n, 2000, open_big, f_random_read, 0); }
-        limit = 30;
-        ns("write 4K anywhere", n, 32000 / n, open_big, f_random_write, 0);
-        sync();
-    }
-    limit = keep; unlink("/w/big");
-    mkdir("/w/huge", 0755);
-    t = now(); for (int i = 0; i < 100000; i++) { sprintf(name, "/w/huge/entry %d", i); int g = open(name, O_CREAT | O_WRONLY, 0644); MUST(g); close(g); }
-    row("create 100000 in one folder", 1, (now() - t) * 1e9 / 1e5, "ns");
-    again();
-    row("list 100000, cold", 1, once(f_list) * 1e3, "ms"); if (listed != 100002) { printf("FAILED %lu names\n", listed); return 9; }
-    row("list 100000, again", 1, (once(f_list), once(f_list)) * 1e3, "ms");
-    ns("stat one of 100000", 1, -1, 0, f_stat_huge, 0);
-    ns("stat one of 100000", many, -1, 0, f_stat_huge, 0);
-    t = now(); for (int i = 0; i < 100000; i++) { sprintf(name, "/w/huge/entry %d", i); MUST(unlink(name)); }
-    row("delete 100000 from one folder", 1, (now() - t) * 1e9 / 1e5, "ns");
+    if (strchr(some, 'b')) big_file();
+    if (strchr(some, 'f')) folder();
     printf("fsbench done\n");
     tcdrain(1);
     return 0;

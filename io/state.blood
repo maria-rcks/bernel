@@ -110,6 +110,8 @@ pub fn io_frames() -> u64 needs { Hw } {
 
 pub const TALLY_DIRTY: u64 = 0
 pub const TALLY_NAMES: u64 = 1
+/// Pages that exist only in memory.
+pub const TALLY_MEMORY: u64 = 2
 const V_TALLIES: u64 = V_IO + 128
 
 @overflow(wrap)

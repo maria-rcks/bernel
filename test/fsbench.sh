@@ -2,12 +2,12 @@
 # Runs test/programs/fsbench.c on bernel and on Linux with its mitigations on, booted in turn on the same virtual
 # disk, and prints every row. Needs out/vmlinuz and an idle machine; XFS needs mkfs.xfs and, as out/xfs.ko, the module
 # of that kernel. The disk is a file in memory, so what is timed is the kernels and not a drive.
-# Usage: test/fsbench.sh [-r rounds] [-t tenths of a second per row] [-c processors] [-s set] [-k "kinds"]
+# Usage: test/fsbench.sh [-r rounds] [-t tenths of a second per row] [-c processors] [-s set] [-k "kinds"] [-p parts]
 # The numbers and what they were taken on go to out/climb/.
 set -eu
 cd "$(dirname "$0")/.."
-rounds=2 tenths=1 cpus=16 set=1 kinds='bernel:ext4 linux:ext4 linux:xfs bernel:tmpfs linux:tmpfs'
-while getopts r:t:c:s:k: o; do case $o in r) rounds=$OPTARG;; t) tenths=$OPTARG;; c) cpus=$OPTARG;; s) set=$OPTARG;; k) kinds=$OPTARG;; *) exit 2;; esac; done
+rounds=2 tenths=1 cpus=16 set=1 parts=sbf kinds='bernel:ext4 linux:ext4 linux:xfs bernel:tmpfs linux:tmpfs'
+while getopts r:t:c:s:k:p: o; do case $o in r) rounds=$OPTARG;; t) tenths=$OPTARG;; c) cpus=$OPTARG;; s) set=$OPTARG;; k) kinds=$OPTARG;; p) parts=$OPTARG;; *) exit 2;; esac; done
 work=$(mktemp -d /dev/shm/fsbench.XXXXXX); trap 'rm -rf "$work"' EXIT
 mkdir "$work/root"; musl-gcc -static -O2 -w -o "$work/root/fsbench" test/programs/fsbench.c
 [ -r out/xfs.ko ] && cp out/xfs.ko "$work/root/xfs.ko"
@@ -23,8 +23,8 @@ for r in $(seq "$rounds"); do
     rm -f "$DISK"; truncate -s 3G "$DISK"
     case $fs in ext4) mkfs.ext4 -q "$DISK";; xfs) mkfs.xfs -q "$DISK" || continue;; esac
     case $k in
-      bernel:*) timeout 100 tools/run.sh init=/fsbench -- "$fs" "$tenths" "$cpus" "$set" < /dev/null > "$log" 2>&1 || :;;
-      *) timeout 100 tools/linux.sh fsbench -- "$fs" "$tenths" "$cpus" "$set" < /dev/null > "$log" 2>&1 || :;;
+      bernel:*) timeout 100 tools/run.sh init=/fsbench -- "$fs" "$tenths" "$cpus" "$set" "$parts" < /dev/null > "$log" 2>&1 || :;;
+      *) timeout 100 tools/linux.sh fsbench -- "$fs" "$tenths" "$cpus" "$set" "$parts" < /dev/null > "$log" 2>&1 || :;;
     esac
     tr -d '\r' < "$log" | grep -a ' x[0-9]* [^ ]* [a-zMB/]*$' | sed -n "s/^row /$k $r /p" >> "$out"
     grep -aq 'fsbench done' "$log" || { echo "$k didn't finish:"; grep -av ' to 0x' "$log" | tail -12; }

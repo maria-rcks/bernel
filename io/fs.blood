@@ -219,7 +219,11 @@ pub struct Room { magic: u64, blocks: u64, free: u64, usable: u64, files: u64, f
 pub fn fs_room(fs: u64) -> Room needs { Hw } {
     match Hw.r64(fs + FS_KIND) {
         FS_EXT4 => ext4_room(fs),
-        _ => Room { magic: 0x0102_1994, blocks: 0, free: 0, usable: 0, files: 0, free_files: 0 },
+        _ => {
+            let most = global(V_MEMORY_MOST)
+            let free = most - smaller(tally_about(TALLY_MEMORY), most)
+            Room { magic: 0x0102_1994, blocks: most, free, usable: free, files: most, free_files: free }
+        }
     }
 }
 

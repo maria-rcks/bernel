@@ -316,9 +316,13 @@ fn page_insert(n: u64, index: u64, p: u64) -> bool needs { Hw } fails { Errno } 
     Hw.w64(p + PG_NODE, n)
     Hw.w64(p + PG_INDEX, index)
     if !tree_put(n, index, p)? { return false }
-    if Hw.r64(n + N_FLAGS) & NODE_IN_MEMORY == 0 { page_list(p) }
+    if !page_only_copy(p) { page_list(p) }
     true
 }
+
+/// Whether nothing could bring the page back: it was written to, in a file that lives in memory. One that was only read
+/// there is zeros.
+fn page_only_copy(p: u64) -> bool needs { Hw } { page_flags_now(p) & PAGE_PLACED != 0 && Hw.r64(Hw.r64(p + PG_NODE) + N_FLAGS) & NODE_IN_MEMORY != 0 }
 
 fn page_list(p: u64) needs { Hw } {
     let flags = Hw.irq_save()
@@ -360,6 +364,7 @@ fn page_bury(p: u64) needs { Hw } {
     }
     let was = Hw.and64(p + PG_FLAGS, PAGE_DIRTY ^ NONE)
     if was & PAGE_DIRTY != 0 { tally(TALLY_DIRTY, NONE) }
+    if page_only_copy(p) { tally(TALLY_MEMORY, NONE) }
     if was & PAGE_PROMISED != 0 { fs_unpromise(Hw.r64(Hw.r64(p + PG_NODE) + N_FS), 1) }
     tree_remove(Hw.r64(p + PG_NODE), Hw.r64(p + PG_INDEX))
     io_frame_free(Hw.r64(p + PG_FRAME))
@@ -380,6 +385,12 @@ pub fn pages_trim(want: u64) -> u64 needs { Hw } {
             let flags = lock(list)
             let p = Hw.r64(list + 16)
             let gone = false
+            if p != 0 && page_only_copy(p) {
+                // Written to since it came here. It doesn't belong in this list any more.
+                page_unlink(list, p)
+                unlock(list, flags)
+                continue
+            }
             if p != 0 {
                 let state = page_flags_now(p)
                 // One that programs have mapped stays too: a second copy would go its own way.
