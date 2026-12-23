@@ -9,6 +9,8 @@ pub fn watchdog(frame: u64) needs { Hw } {
     if this_cpu(C_THREAD) == 0 { return }
     let now = nanos()
     if Hw.r64(frame + F_CS) & 3 != 0 || this_cpu(C_THREAD) == this_cpu(C_IDLE) { set_this_cpu(C_GAVE_WAY, now) }
+    // Alone on a processor, a thread is never asked to give way. Ask now and then, so only one that can't is stuck.
+    if now > this_cpu(C_GAVE_WAY) + 1_000_000_000 { set_this_cpu(C_YIELD, 1) }
     if now > this_cpu(C_GAVE_WAY) + STUCK_AFTER { die_at(frame, "a thread kept the processor for 8 seconds") }
     let n = global(V_CPUS)
     if n < 2 { return }

@@ -39,15 +39,26 @@ pub fn trap(frame: u64) needs { Hw } {
     }
     if vector == 2 && global(V_STUCK) == this_cpu(C_INDEX) + 1 { die_at(frame, "this processor took no interrupts for 8 seconds") }
     let from_user = Hw.r64(frame + F_CS) & 3 != 0
+    let allowed = true
     let address = if vector == 14 { Hw.cr2() } else { 0 }
     // From here on a fault may sleep, if what it interrupted could.
     if Hw.r64(frame + F_FLAGS) & 0x200 != 0 { Hw.sti() }
-    if vector == 14 && page_fault(frame, address, from_user) {
-        if from_user { before_user(frame) } else { Hw.cli() }
-        return
+    if vector == 14 {
+        let why = page_fault(frame, address, from_user)
+        allowed = why != .NoRight
+        if why == .Served || (from_user && why == .NoPage) {
+            // The file ends before this page, or can't be read.
+            if why == .NoPage { signal_fault(frame, SIGBUS, 2, address, "page fault past the end of a file") }
+            if from_user { before_user(frame) } else { Hw.cli() }
+            return
+        }
+        if from_user && why == .NoMemory {
+            log("out of memory: the program that asked is killed")
+            process_exit(SIGKILL)
+        }
     }
     if from_user && vector != 2 && vector != 8 && vector != 18 {
-        signal_fault(frame, match vector { 0 | 16 | 19 => SIGFPE, 1 | 3 => SIGTRAP, 6 => SIGILL, 17 => SIGBUS, _ => SIGSEGV }, match vector { 1 => 2, 14 => 1 + (Hw.r64(frame + F_ERROR) & 1), 13 => 128, _ => 1 }, address, trap_name(vector))
+        signal_fault(frame, match vector { 0 | 16 | 19 => SIGFPE, 1 | 3 => SIGTRAP, 6 => SIGILL, 17 => SIGBUS, _ => SIGSEGV }, match vector { 1 => 2, 14 => if allowed { 1 } else { 2 }, 13 => 128, _ => 1 }, address, trap_name(vector))
         before_user(frame)
         return
     }
@@ -84,16 +95,20 @@ pub fn trap(frame: u64) needs { Hw } {
     die_end()
 }
 
-/// Serve a fault on user memory, from the program or from a copy the kernel makes for it. False when it is neither.
-fn page_fault(frame: u64, va: u64, from_user: bool) -> bool needs { Hw } {
+/// Serve a fault on user memory, from the program or from a copy the kernel makes for it. A copy that can't have its
+/// page is served too: it ends early and says so.
+fn page_fault(frame: u64, va: u64, from_user: bool) -> Fault needs { Hw } {
     let rip = Hw.r64(frame + F_RIP)
     let copying = !from_user && rip >= Hw.at_k_user_copy() && rip < Hw.at_k_user_copy_end()
-    if !from_user && !copying { return false }
+    if !from_user && !copying { return .NoArea }
     let space = this_cpu(C_SPACE)
     let error = Hw.r64(frame + F_ERROR)
-    if space != 0 && space_fault(space, va, error & 2 != 0, error & 16 != 0) { return true }
-    if copying { Hw.w64(frame + F_RIP, Hw.at_k_user_copy_fix()) }
-    copying
+    let why: Fault = if space == 0 { .NoArea } else { space_fault(space, va, error & 2 != 0, error & 16 != 0) }
+    if why != .Served && copying {
+        Hw.w64(frame + F_RIP, Hw.at_k_user_copy_fix())
+        return .Served
+    }
+    why
 }
 
 fn trap_name(vector: u64) -> str {

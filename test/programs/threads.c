@@ -81,7 +81,9 @@ int main(void) {
     page = mmap(0, 4096, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), *page = 1;
     pthread_t w[4];
     for (int i = 0; i < 4; i++) pthread_create(w + i, 0, watch, 0);
-    usleep(20000), munmap(page, 4096);
+    usleep(20000);
+    // Replaced and not only unmapped, or the C library may load a library into the gap.
+    mmap(page, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     for (int i = 0; i < 4; i++) pthread_join(w[i], 0);
     printf("all noticed: %ld\n", (long)hits);
     signal(SIGSEGV, SIG_DFL);

@@ -101,12 +101,13 @@ fn measure() -> (u64, u64) needs { Hw } {
     (Hw.rdtsc() - t, a - b)
 }
 
+/// Whether this is a virtual machine of KVM: "KVMK" in the second register of the hypervisor's name.
+pub fn on_kvm() -> bool needs { Hw } { (Hw.cpuid_cd(1, 0) >> 31) & 1 == 1 && Hw.cpuid_ab(0x4000_0000, 0) >> 32 == 0x4b4d_564b }
+
 /// The TSC rate in kHz as KVM publishes it, or 0. KVM fills a page with the factor that turns ticks into nanoseconds:
 /// a 32-bit fraction at byte 24 and a signed shift at byte 28.
 fn clock_told() -> u64 needs { Hw } {
-    if (Hw.cpuid_cd(1, 0) >> 31) & 1 == 0 { return 0 }
-    // "KVMK" in the second register of the hypervisor's name.
-    if Hw.cpuid_ab(0x4000_0000, 0) >> 32 != 0x4b4d_564b { return 0 }
+    if !on_kvm() { return 0 }
     if (Hw.cpuid_ab(0x4000_0001, 0) >> 3) & 1 == 0 { return 0 }
     let page = frame()
     Hw.wrmsr(0x4b56_4d01, page | 1)
@@ -140,7 +141,7 @@ fn has_deadline() -> bool needs { Hw } { this_cpu(C_HAS_DEADLINE) == 1 }
 
 /// Ask KVM to keep account of the time it takes this processor away, if it can.
 pub fn steal_start() needs { Hw } {
-    if (Hw.cpuid_cd(1, 0) >> 31) & 1 == 0 || Hw.cpuid_ab(0x4000_0000, 0) >> 32 != 0x4b4d_564b { return }
+    if !on_kvm() { return }
     if (Hw.cpuid_ab(0x4000_0001, 0) >> 5) & 1 == 0 { return }
     let page = frame()
     Hw.wrmsr(0x4b56_4d03, page | 1)

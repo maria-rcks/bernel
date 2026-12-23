@@ -40,6 +40,8 @@ const R_ALL_NEXT: u64 = 240
 const R_ALL_BEFORE: u64 = 248
 /// What `io/` keeps for it: the root, the working directory and `umask`. 0 until there is one.
 const R_PLACE: u64 = 256
+/// The program's file, open, for `/proc/self/exe`.
+pub const R_PROGRAM: u64 = 328
 /// 1 for a process the kernel started. An orphan has no parent either, but doesn't count as a program.
 const R_FIRST: u64 = 264
 /// The parent's number, or 0: the same as asking the parent, without a lock.
@@ -131,6 +133,7 @@ pub fn processes_start() needs { Hw } {
     Hw.zero(DIRECT + at, count * PAGE)
     set_global(V_IDS, DIRECT + at)
     set_global(V_FUTEXES, DIRECT + futexes)
+    set_global(V_MAPS, DIRECT + frame())
 }
 
 /// Give a thread, and its process if it is the first one, a number. With the family locked; 0 when all are taken.
@@ -200,6 +203,8 @@ fn process_new(from: u64, space: u64) -> u64 needs { Hw } fails { Errno } {
     unlock(from + R_LOCK, flags)
     Hw.copy(r + R_NAME, from + R_NAME, 16)
     Hw.copy(r + R_UID, from + R_UID, 32)
+    Hw.w64(r + R_PROGRAM, Hw.r64(from + R_PROGRAM))
+    if Hw.r64(r + R_PROGRAM) != 0 { file_keep(Hw.r64(r + R_PROGRAM)) }
     r
 }
 
@@ -212,6 +217,7 @@ fn process_empty(r: u64) needs { Hw } {
     }
     frame_free(table - DIRECT)
     place_drop(Hw.r64(r + R_PLACE))
+    if Hw.r64(r + R_PROGRAM) != 0 { file_drop(Hw.r64(r + R_PROGRAM)) }
 }
 
 /// Put a thread, and a new process, into the family. Fails when there is no number left.
@@ -599,9 +605,9 @@ pub fn process_field(id: u64, field: u64) -> u64 needs { Hw } fails { Errno } {
 
 // ---- becoming another program
 
-/// `execve`: run `file` in this process, with the arguments gathered in `words`. On success the thread returns to the
-/// new program's start instead of the old one.
-fn process_become(file: Bytes, name: Bytes, words: u64) needs { Hw } fails { Errno } {
+/// `execve`: run the open file `file` in this process, with the arguments gathered in `words`. On success the thread
+/// returns to the new program's start instead of the old one.
+fn process_become(file: u64, name: Bytes, words: u64) needs { Hw } fails { Errno } {
     let t = this_thread()
     let r = this_process()
     let space = space_new()?
@@ -636,9 +642,13 @@ fn process_become(file: Bytes, name: Bytes, words: u64) needs { Hw } fails { Err
     Hw.w64(t + T_CLEAR_TID, 0)
     Hw.w64(t + T_SET_TID, 0)
     command_name(r, name)
+    file_keep(file)
+    let last = Hw.r64(r + R_PROGRAM)
+    Hw.w64(r + R_PROGRAM, file)
+    if last != 0 { file_drop(last) }
     let frame = thread_frame(t)
     Hw.zero(frame, FRAME_SIZE)
-    if mapped is .Ok(p) { Hw.w64(frame + F_RIP, p.entry) }
+    if mapped is .Ok(p) { Hw.w64(frame + F_RIP, p.start) }
     Hw.w64(frame + F_CS, 0x2b)
     Hw.w64(frame + F_FLAGS, 0x202)
     Hw.w64(frame + F_RSP, sp)
@@ -693,32 +703,60 @@ pub fn process_exec(path: u64, args: u64, env: u64) needs { Hw } fails { Errno }
 }
 
 fn exec_with(name: Bytes, words: u64, args: u64, env: u64) needs { Hw } fails { Errno } {
-    let file = archive_find(name)?
-    let first = args
-    // A script names its interpreter in the first line: that runs, with the script's path in front of its arguments.
-    if file.len > 2 && Hw.r16(file.at) == 0x2123 {
-        let at: u64 = 2
-        while at < file.len && Hw.r8(file.at + at) == 32 { at += 1 }
-        let end = at
-        while end < file.len && end < 255 && Hw.r8(file.at + end) != 32 && Hw.r8(file.at + end) != 10 { end += 1 }
-        let interpreter = Bytes { at: file.at + at, len: end - at }
-        words_add(words, interpreter)?
-        while end < file.len && Hw.r8(file.at + end) == 32 { end += 1 }
-        let stop = end
-        while stop < file.len && stop < 255 && Hw.r8(file.at + stop) != 10 { stop += 1 }
-        if stop > end { words_add(words, Bytes { at: file.at + end, len: stop - end })? }
-        words_add(words, name)?
-        if args != 0 && get_user64(args)? != 0 { first = args + 8 }
-        words_add_list(words, first)?
-        words_next(words)
-        words_add_list(words, env)?
-        file = archive_find(interpreter)?
-    } else {
-        words_add_list(words, args)?
-        words_next(words)
-        words_add_list(words, env)?
+    let file = path_open(name, 0, 0)?
+    let r = try { exec_file(file, name, words, args, env)?; 0u64 }
+    file_drop(file)
+    let _ = unpack(r)?
+}
+
+/// How much of a script's first line counts.
+const FIRST_LINE: u64 = 255
+
+fn exec_file(file: u64, name: Bytes, words: u64, args: u64, env: u64) needs { Hw } fails { Errno } {
+    file_runs(file)?
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let line = Bytes { at: DIRECT + page, len: FIRST_LINE }
+    let r = try {
+        let got = file_read(file, Buf { at: line.at, left: line.len, user: false }, 0)?
+        if got > 2 && Hw.r16(line.at) == 0x2123 { exec_script(Bytes { at: line.at, len: got }, name, words, args, env)? } else {
+            words_add_list(words, args)?
+            words_next(words)
+            words_add_list(words, env)?
+            process_become(file, name, words)?
+        }
+        0u64
     }
-    process_become(file, name, words)?
+    frame_free(page)
+    let _ = unpack(r)?
+}
+
+/// A script names its interpreter in the first line: that runs, with the script's path in front of its arguments.
+fn exec_script(line: Bytes, name: Bytes, words: u64, args: u64, env: u64) needs { Hw } fails { Errno } {
+    let at: u64 = 2
+    while at < line.len && Hw.r8(line.at + at) == 32 { at += 1 }
+    let end = at
+    while end < line.len && Hw.r8(line.at + end) != 32 && Hw.r8(line.at + end) != 10 { end += 1 }
+    if end == at { fail ENOEXEC }
+    let interpreter = Bytes { at: line.at + at, len: end - at }
+    words_add(words, interpreter)?
+    while end < line.len && Hw.r8(line.at + end) == 32 { end += 1 }
+    let stop = end
+    while stop < line.len && Hw.r8(line.at + stop) != 10 { stop += 1 }
+    if stop > end { words_add(words, Bytes { at: line.at + end, len: stop - end })? }
+    words_add(words, name)?
+    let rest: u64 = if args != 0 && get_user64(args)? != 0 { args + 8 } else { 0 }
+    words_add_list(words, rest)?
+    words_next(words)
+    words_add_list(words, env)?
+    let file = path_open(interpreter, 0, 0)?
+    let r = try {
+        file_runs(file)?
+        process_become(file, name, words)?
+        0u64
+    }
+    file_drop(file)
+    let _ = unpack(r)?
 }
 
 // ---- the program the kernel starts
@@ -831,7 +869,8 @@ fn everything_back() -> bool needs { Hw } {
     let files = objects_live(K_FILE)
     let pipes = objects_live(K_PIPE)
     let processes = objects_live(K_PROCESS)
-    if before == after && files + pipes + processes == 0 { return true }
+    let spaces = objects_live(K_SPACE) + objects_live(K_AREA)
+    if before == after && files + pipes + processes + spaces == 0 { return true }
     let flags = log_start()
     put("not given back: frames ")
     put_dec(before)
@@ -843,6 +882,8 @@ fn everything_back() -> bool needs { Hw } {
     put_dec(pipes)
     put(", processes ")
     put_dec(processes)
+    put(", spaces and areas ")
+    put_dec(spaces)
     log_end(flags)
     false
 }
@@ -902,7 +943,7 @@ pub fn program_run() needs { Hw } {
         }
         let name = program_name()
         let words = words_new()?
-        let r = try { program_words(words, name)?; process_become(archive_find(name)?, name, words)?; 0u64 }
+        let r = try { program_words(words, name)?; program_become(name, words)?; 0u64 }
         words_free(words)
         let _ = unpack(r)?
         true
@@ -914,6 +955,17 @@ pub fn program_run() needs { Hw } {
     let frame = thread_frame(this_thread())
     before_user(frame)
     Hw.user_enter(frame)
+}
+
+fn program_become(name: Bytes, words: u64) needs { Hw } fails { Errno } {
+    let file = path_open(name, 0, 0)?
+    let r = try {
+        file_runs(file)?
+        process_become(file, name, words)?
+        0u64
+    }
+    file_drop(file)
+    let _ = unpack(r)?
 }
 
 /// Its arguments: the name, then what follows ` -- ` on the command line, split at spaces.

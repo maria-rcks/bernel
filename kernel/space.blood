@@ -1,27 +1,35 @@
 /// A program's address space: its areas, and the page tables filled in as it touches them.
 ///
-/// For now a space is one frame with a sorted array of areas, and one mutex for all of it. Every `pub fn` here that
-/// takes a space takes that mutex. Threads on several processors may run in it.
+/// One mutex covers the areas and the tables. Every `pub fn` here that takes a space takes that mutex itself. Threads on
+/// several processors may run in one space.
+///
+/// The mutex is never held while asking a file for a page or closing a file: whoever holds that file's locks may be
+/// copying to or from this very space, and wait for the mutex in a page fault.
 namespace bernel
 
 const S_PML4: u64 = 0
-const S_COUNT: u64 = 8
-const S_BRK: u64 = 16
-const S_BRK_START: u64 = 24
-const S_PAGES: u64 = 32
-/// Who uses the space: threads' processes, each once.
-const S_USERS: u64 = 40
+pub const S_COUNT: u64 = 16
+const S_BRK: u64 = 24
+const S_BRK_START: u64 = 32
+const S_PAGES: u64 = 40
+/// The processes that use it.
+const S_USERS: u64 = 48
 /// The processors that run in it now, one bit each.
-const S_CPUS: u64 = 48
+const S_CPUS: u64 = 56
 const S_MUTEX: u64 = 96
-const S_AREAS: u64 = 160
-const AREA_SIZE: u64 = 48
-pub const AREAS_MAX: u64 = 82
-
-/// `from..to` with these rights. The first `file_len` bytes come from the kernel address `file`; the rest is zero.
-/// `shared` is 1 when a forked child writes to the same memory.
-@derive(Copy)
-pub struct Area { from: u64, to: u64, prot: u64, file: u64, file_len: u64, shared: u64 }
+// The areas: the top of their tree, first and last by address, the one found last, removed ones to bury, and a number
+// for ranks.
+pub const S_ROOT: u64 = 144
+pub const S_FIRST: u64 = 152
+pub const S_END: u64 = 160
+pub const S_LAST: u64 = 168
+pub const S_GONE: u64 = 176
+pub const S_SEED: u64 = 184
+/// Goes up whenever the areas change, for who had to let go of the mutex in between.
+const S_CHANGES: u64 = 192
+/// How many look at it for a file that was cut.
+pub const S_PINS: u64 = 200
+pub const SPACE_SIZE: u64 = 208
 
 pub const PROT_READ: u64 = 1
 pub const PROT_WRITE: u64 = 2
@@ -32,83 +40,31 @@ const MMAP_TOP: u64 = 0x7fff_f000_0000
 /// The lowest address a program may map.
 const MMAP_LOW: u64 = 0x1_0000
 
-fn area_at(space: u64, i: u64) -> Area needs { Hw } {
-    let at = space + S_AREAS + i * AREA_SIZE
-    Area { from: Hw.r64(at), to: Hw.r64(at + 8), prot: Hw.r64(at + 16), file: Hw.r64(at + 24), file_len: Hw.r64(at + 32), shared: Hw.r64(at + 40) }
+fn space_lock(space: u64) needs { Hw } { mutex_lock(space + S_MUTEX) }
+
+/// Unlock, and only then close the files of areas that went away.
+fn space_unlock(space: u64) needs { Hw } {
+    let gone = areas_gone(space)
+    mutex_unlock(space + S_MUTEX)
+    areas_bury(gone)
 }
 
-fn area_put(space: u64, i: u64, a: Area) needs { Hw } {
-    let at = space + S_AREAS + i * AREA_SIZE
-    Hw.w64(at, a.from)
-    Hw.w64(at + 8, a.to)
-    Hw.w64(at + 16, a.prot)
-    Hw.w64(at + 24, a.file)
-    Hw.w64(at + 32, a.file_len)
-    Hw.w64(at + 40, a.shared)
-}
-
-/// The first area that ends above `at`: its index, or the count.
-fn area_find(space: u64, at: u64) -> u64 needs { Hw } {
-    let low: u64 = 0
-    let high = Hw.r64(space + S_COUNT)
-    while low < high {
-        let mid = (low + high) / 2
-        if area_at(space, mid).to <= at { low = mid + 1 } else { high = mid }
-    }
-    low
-}
-
-fn area_insert(space: u64, i: u64, a: Area) needs { Hw } fails { Errno } {
-    let n = Hw.r64(space + S_COUNT)
-    if n >= AREAS_MAX { fail ENOMEM }
-    let at = space + S_AREAS + i * AREA_SIZE
-    Hw.copy(at + AREA_SIZE, at, (n - i) * AREA_SIZE)
-    area_put(space, i, a)
-    Hw.w64(space + S_COUNT, n + 1)
-}
-
-fn area_remove(space: u64, i: u64) needs { Hw } {
-    let n = Hw.r64(space + S_COUNT)
-    let at = space + S_AREAS + i * AREA_SIZE
-    Hw.copy(at, at + AREA_SIZE, (n - i - 1) * AREA_SIZE)
-    Hw.w64(space + S_COUNT, n - 1)
-}
-
-/// Make `at` a border between areas.
-fn area_split(space: u64, at: u64) needs { Hw } fails { Errno } {
-    let i = area_find(space, at)
-    if i == Hw.r64(space + S_COUNT) { return }
-    let a = area_at(space, i)
-    if a.from >= at { return }
-    let head = at - a.from
-    let in_head: u64 = if a.file_len < head { a.file_len } else { head }
-    let left = a.file_len - in_head
-    let tail_file: u64 = if left == 0 { 0 } else { a.file + head }
-    area_insert(space, i + 1, Area { from: at, to: a.to, prot: a.prot, file: tail_file, file_len: left, shared: a.shared })?
-    area_put(space, i, Area { from: a.from, to: at, prot: a.prot, file: a.file, file_len: in_head, shared: a.shared })
-}
-
-/// Whether nothing is mapped in `from..to`.
-fn area_free(space: u64, from: u64, to: u64) -> bool needs { Hw } {
-    let i = area_find(space, from)
-    i == Hw.r64(space + S_COUNT) || area_at(space, i).from >= to
-}
+fn space_changed(space: u64) needs { Hw } { Hw.w64(space + S_CHANGES, Hw.r64(space + S_CHANGES) + 1) }
 
 // ---- spaces
 
 /// An empty space that shares the kernel's half.
 pub fn space_new() -> u64 needs { Hw } fails { Errno } {
-    let f = frame_try()
-    if f == 0 { fail ENOMEM }
+    let space = object_new(K_SPACE)?
     let pml4 = frame_try()
     if pml4 == 0 {
-        frame_free(f)
+        object_free(K_SPACE, space)
         fail ENOMEM
     }
     Hw.copy(DIRECT + pml4 + 2048, DIRECT + global(V_PML4) + 2048, 2048)
-    Hw.w64(DIRECT + f + S_PML4, pml4)
-    Hw.w64(DIRECT + f + S_USERS, 1)
-    DIRECT + f
+    Hw.w64(space + S_PML4, pml4)
+    Hw.w64(space + S_USERS, 1)
+    space
 }
 
 /// Make `space` the one this processor runs in; 0 leaves only the kernel.
@@ -131,10 +87,30 @@ pub fn space_keep(space: u64) needs { Hw } { let _ = Hw.add64(space + S_USERS, 1
 /// A process is done with a space no processor runs in for it any more. The last one frees everything mapped there.
 pub fn space_drop(space: u64) needs { Hw } {
     if Hw.add64(space + S_USERS, 0xffff_ffff_ffff_ffff) != 1 { return }
+    // Off the lists of the files first; then nobody new comes, and who is here still finds the tables.
+    space_lock(space)
+    let x = Hw.r64(space + S_FIRST)
+    while x != 0 {
+        map_forget(x)
+        x = area_next(x)
+    }
+    space_unlock(space)
+    while Hw.load_acq64(space + S_PINS) != 0 { thread_yield() }
     let pml4 = Hw.r64(space + S_PML4)
     for i in 0..256 { table_free(Hw.r64(DIRECT + pml4 + i * 8), 3) }
     frame_free(pml4)
-    frame_free(space - DIRECT)
+    // The list is in the same form as that of removed areas.
+    areas_bury(Hw.r64(space + S_FIRST))
+    object_free(K_SPACE, space)
+}
+
+fn table_free(entry: u64, level: u64) needs { Hw } {
+    if entry == 0 { return }
+    let page = entry & PTE_ADDR
+    if level > 0 {
+        for i in 0..512 { table_free(Hw.r64(DIRECT + page + i * 8), level - 1) }
+    }
+    frame_free(page)
 }
 
 /// Make every processor that runs in `space` forget what it remembers of the tables. Interrupts must be on, or a
@@ -177,14 +153,7 @@ fn elsewhere(space: u64) -> bool needs { Hw } {
     false
 }
 
-fn table_free(entry: u64, level: u64) needs { Hw } {
-    if entry == 0 { return }
-    let page = entry & PTE_ADDR
-    if level > 0 {
-        for i in 0..512 { table_free(Hw.r64(DIRECT + page + i * 8), level - 1) }
-    }
-    frame_free(page)
-}
+// ---- pages
 
 /// The page table entry of `va`, as an address. 0 when a table on the way is missing and `make` is false or memory is out.
 fn page_slot(space: u64, va: u64, make: bool) -> u64 needs { Hw } {
@@ -217,35 +186,107 @@ fn page_flags(prot: u64) -> u64 {
     PTE_P | PTE_U | w | x
 }
 
-/// Serve a page fault at `va`. False when the program has no right to what it did.
-fn fault(space: u64, va: u64, write: bool, exec: bool) -> bool needs { Hw } {
-    if va >= USER_END { return false }
-    let i = area_find(space, va)
-    if i == Hw.r64(space + S_COUNT) { return false }
-    let a = area_at(space, i)
-    if va < a.from || a.prot == 0 { return false }
-    if write && a.prot & PROT_WRITE == 0 { return false }
-    if exec && a.prot & PROT_EXEC == 0 { return false }
-    let slot = page_slot(space, va, true)
-    if slot == 0 { return false }
-    let e = Hw.r64(slot)
-    if e & PTE_P != 0 {
-        if !write || e & PTE_W != 0 { return true }
-        return copy_on_write(space, va, slot, e, a.prot)
+/// What came of a page fault.
+@derive(Copy, Eq)
+pub enum Fault { Served, NoArea, NoRight, NoPage, NoMemory }
+
+/// Serve a page fault at `va`.
+pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> Fault needs { Hw } {
+    if va >= USER_END { return .NoArea }
+    let page_at = round_down(va, PAGE)
+    space_lock(space)
+    let r = Fault.Served
+    while true {
+        let x = area_at(space, va)
+        if x == 0 {
+            r = .NoArea
+            break
+        }
+        let a = area_read(x)
+        if a.prot == 0 || (write && a.prot & PROT_WRITE == 0) || (exec && a.prot & PROT_EXEC == 0) {
+            r = .NoRight
+            break
+        }
+        let slot = page_slot(space, va, true)
+        if slot == 0 {
+            r = .NoMemory
+            break
+        }
+        let e = Hw.r64(slot)
+        let off = page_at - a.from
+        let from_file = a.file != 0 && off < a.len
+        if e & PTE_P != 0 && (!write || e & PTE_W != 0) { break }
+        if e & PTE_P != 0 && !(from_file && a.shared == 1) {
+            if !copy_on_write(space, va, slot, e, a.prot) { r = .NoMemory }
+            break
+        }
+        if !from_file {
+            let page = frame_try()
+            if page == 0 { r = .NoMemory } else { page_enter(space, slot, page | page_flags(a.prot)) }
+            break
+        }
+        // Ask the file without the mutex, and look afterwards whether everything is still as it was.
+        let index = (a.offset + off) / PAGE
+        let changes = Hw.r64(space + S_CHANGES)
+        file_keep(a.file)
+        space_unlock(space)
+        let got = try kind_page(a.file, index)
+        let writes = write && a.shared == 1
+        if writes && got is .Ok(frame) {
+            let told = try { kind_page_written(a.file, index)?; 0u64 }
+            if told is .Err(e) {
+                frame_free(frame)
+                got = .Err(e)
+            }
+        }
+        file_drop(a.file)
+        space_lock(space)
+        match got {
+            .Err(why) => {
+                r = if why.code == ENOMEM.code { .NoMemory } else { .NoPage }
+                break
+            }
+            .Ok(frame) => {
+                let now = page_slot(space, va, false)
+                if Hw.r64(space + S_CHANGES) != changes || now == 0 || Hw.r64(now) != e {
+                    frame_free(frame)
+                    continue
+                }
+                if e != 0 {
+                    // It was there to read. The file's page can't have changed under it, but be sure.
+                    Hw.w64(now, frame | page_flags(a.prot))
+                    Hw.invlpg(va)
+                    if e & PTE_ADDR != frame && elsewhere(space) { forget(space) }
+                    frame_free(e & PTE_ADDR)
+                    break
+                }
+                let whole = a.len - off >= PAGE
+                if a.shared == 1 || (!write && whole) {
+                    let shown = page_flags(a.prot) & (if writes { 0xffff_ffff_ffff_ffff } else { PTE_W ^ 0xffff_ffff_ffff_ffff })
+                    page_enter(space, now, frame | shown)
+                    break
+                }
+                // Its own copy, because it writes, or because only a part is the file's and the rest must be zero.
+                let page = frame_try()
+                if page == 0 { r = .NoMemory } else {
+                    Hw.copy(DIRECT + page, DIRECT + frame, if whole { PAGE } else { a.len - off })
+                    page_enter(space, now, page | page_flags(a.prot))
+                }
+                frame_free(frame)
+                break
+            }
+        }
     }
-    let page = frame_try()
-    if page == 0 { return false }
-    let off = round_down(va, PAGE) - a.from
-    if off < a.file_len {
-        let left = a.file_len - off
-        Hw.copy(DIRECT + page, a.file + off, if left < PAGE { left } else { PAGE })
-    }
-    Hw.w64(slot, page | page_flags(a.prot))
-    Hw.w64(space + S_PAGES, Hw.r64(space + S_PAGES) + 1)
-    true
+    space_unlock(space)
+    r
 }
 
-/// The first write to a page after a fork: take it over when nobody else has it, else make a copy.
+fn page_enter(space: u64, slot: u64, e: u64) needs { Hw } {
+    Hw.w64(slot, e)
+    Hw.w64(space + S_PAGES, Hw.r64(space + S_PAGES) + 1)
+}
+
+/// The first write to a page someone else may have too: take it over when nobody does, else make a copy.
 fn copy_on_write(space: u64, va: u64, slot: u64, e: u64, prot: u64) -> bool needs { Hw } {
     let old = e & PTE_ADDR
     if frame_mine(old) {
@@ -326,89 +367,94 @@ fn batch_free(space: u64, batch: u64, held: u64) needs { Hw } {
     for i in 0..held { frame_free(Hw.r64(DIRECT + batch + i * 8)) }
 }
 
+// ---- changing the areas, with the mutex held
+
 /// Whether `from` and `len` name whole pages a program may have, after rounding `len` up.
 fn page_range(from: u64, len: u64) -> bool { from & (PAGE - 1) == 0 && len != 0 && user_range(from, len) }
 
-/// Remove what is mapped in `from..from + len`.
 fn unmap(space: u64, from: u64, len: u64) needs { Hw } fails { Errno } {
     if !page_range(from, len) { fail EINVAL }
     let to = from + round_up(len, PAGE)
     area_split(space, from)?
     area_split(space, to)?
-    let i = area_find(space, from)
-    while i < Hw.r64(space + S_COUNT) && area_at(space, i).from < to { area_remove(space, i) }
+    let x = area_find(space, from)
+    while x != 0 && area_from(x) < to {
+        let next = area_next(x)
+        area_remove(space, x)
+        x = next
+    }
+    space_changed(space)
     pages_drop(space, from, to)
 }
 
-/// Map zeroed or file memory at exactly `from`, over whatever was there.
-fn map_at(space: u64, from: u64, len: u64, prot: u64, file: u64, file_len: u64, shared: u64) needs { Hw } fails { Errno } {
-    if !page_range(from, len) || from < MMAP_LOW { fail EINVAL }
-    unmap(space, from, len)?
-    let a = Area { from, to: from + round_up(len, PAGE), prot: prot & 7, file, file_len, shared }
-    area_insert(space, area_find(space, from), a)?
+/// Map `a` over whatever was there. It takes its own reference to the file.
+fn map_at(space: u64, a: Area) needs { Hw } fails { Errno } {
+    if !page_range(a.from, a.to - a.from) || a.from < MMAP_LOW { fail EINVAL }
+    unmap(space, a.from, a.to - a.from)?
+    let x = area_add(space, a)?
+    if a.file != 0 { file_keep(a.file) }
+    area_join(space, x)
 }
 
-/// Map zeroed memory where there is room, highest first. Returns the address.
-fn map_anywhere(space: u64, len: u64, prot: u64, shared: u64) -> u64 needs { Hw } fails { Errno } {
-    if len == 0 { fail EINVAL }
-    if len > MMAP_TOP { fail ENOMEM }
-    let size = round_up(len, PAGE)
+/// Room for `size` bytes, the highest there is. 0 when there is none.
+fn place_find(space: u64, size: u64) -> u64 needs { Hw } {
     let top = MMAP_TOP
-    let i = area_find(space, top)
-    if i < Hw.r64(space + S_COUNT) && area_at(space, i).from < top { top = area_at(space, i).from }
+    let x = area_find(space, top)
+    // What reaches over the top, and then what lies below it.
+    let below = if x == 0 { Hw.r64(space + S_END) } else { area_before(x) }
+    if x != 0 && area_from(x) < top { top = area_from(x) }
     while top >= MMAP_LOW + size {
-        let bottom: u64 = if i == 0 { MMAP_LOW } else { area_at(space, i - 1).to }
-        if top >= bottom && top - bottom >= size {
-            map_at(space, top - size, size, prot, 0, 0, shared)?
-            return top - size
-        }
-        if i == 0 { break }
-        i -= 1
-        let a = area_at(space, i)
-        if a.from < top { top = a.from }
+        let bottom: u64 = if below == 0 { MMAP_LOW } else { area_to(below) }
+        if top >= bottom && top - bottom >= size { return top - size }
+        if below == 0 { return 0 }
+        if area_from(below) < top { top = area_from(below) }
+        below = area_before(below)
     }
-    fail ENOMEM
+    0
 }
 
-/// Change the rights of `from..from + len`, all of which must be mapped.
 fn protect(space: u64, from: u64, len: u64, prot: u64) needs { Hw } fails { Errno } {
     if from & (PAGE - 1) != 0 { fail EINVAL }
     if len == 0 { return }
     if !user_range(from, len) { fail ENOMEM }
     let to = from + round_up(len, PAGE)
     let at = from
-    let i = area_find(space, from)
+    let x = area_find(space, from)
     while at < to {
-        if i == Hw.r64(space + S_COUNT) || area_at(space, i).from > at { fail ENOMEM }
-        at = area_at(space, i).to
-        i += 1
+        if x == 0 || area_from(x) > at { fail ENOMEM }
+        let a = area_read(x)
+        if a.shared == 1 && a.file != 0 && prot & PROT_WRITE != 0 && file_flags(a.file) & 3 != O_RDWR { fail EACCES }
+        at = a.to
+        x = area_next(x)
     }
     area_split(space, from)?
     area_split(space, to)?
-    i = area_find(space, from)
-    while i < Hw.r64(space + S_COUNT) && area_at(space, i).from < to {
-        let a = area_at(space, i)
-        area_put(space, i, Area { prot: prot & 7, ..a })
-        i += 1
+    space_changed(space)
+    x = area_find(space, from)
+    while x != 0 && area_from(x) < to {
+        area_set_prot(x, prot & 7)
+        let a = area_read(x)
+        pages_protect(space, a)
+        x = area_next(x)
     }
-    let flags = page_flags(prot)
-    at = next_touched(space, from, to)
-    while at < to {
-        let slot = page_slot(space, at, false)
-        let e = Hw.r64(slot)
-        if e != 0 {
-            // A page shared since a fork stays read-only until someone writes to it.
-            let mine = a_shared_or_mine(space, at, e & PTE_ADDR)
-            Hw.w64(slot, (e & PTE_ADDR) | (if mine { flags } else { flags & (PTE_W ^ 0xffff_ffff_ffff_ffff) }))
-            Hw.invlpg(at)
-        }
-        at = next_touched(space, at + PAGE, to)
-    }
+    area_join(space, area_find(space, from))
     if elsewhere(space) { forget(space) }
 }
 
-fn a_shared_or_mine(space: u64, va: u64, frame: u64) -> bool needs { Hw } {
-    frame_mine(frame) || area_at(space, area_find(space, va)).shared == 1
+fn pages_protect(space: u64, a: Area) needs { Hw } {
+    let flags = page_flags(a.prot)
+    let at = next_touched(space, a.from, a.to)
+    while at < a.to {
+        let slot = page_slot(space, at, false)
+        let e = Hw.r64(slot)
+        if e != 0 {
+            // Writing to a page others have, or to a file's, goes through a fault first.
+            let direct = if a.shared == 1 { a.file == 0 } else { frame_mine(e & PTE_ADDR) }
+            Hw.w64(slot, (e & PTE_ADDR) | (if direct { flags } else { flags & (PTE_W ^ 0xffff_ffff_ffff_ffff) }))
+            Hw.invlpg(at)
+        }
+        at = next_touched(space, at + PAGE, a.to)
+    }
 }
 
 /// Where the program's `brk` memory begins.
@@ -417,96 +463,195 @@ pub fn space_set_brk(space: u64, at: u64) needs { Hw } {
     Hw.w64(space + S_BRK_START, at)
 }
 
-/// Move the end of `brk` memory. Returns where it is afterwards, moved or not, as the system call does.
 fn move_brk(space: u64, to: u64) -> u64 needs { Hw } {
     let start = Hw.r64(space + S_BRK_START)
     let now = Hw.r64(space + S_BRK)
     if to < start || to > MMAP_TOP { return now }
     let old_end = round_up(now, PAGE)
     let new_end = round_up(to, PAGE)
-    if new_end > old_end {
-        if !area_free(space, old_end, new_end) { return now }
-        // Grow the area that is there, so a program that calls this a lot stays at one area.
-        let i = area_find(space, old_end)
-        if i > 0 && old_end > start && area_at(space, i - 1).to == old_end {
-            let a = area_at(space, i - 1)
-            area_put(space, i - 1, Area { to: new_end, ..a })
-        } else {
-            let done = try { map_at(space, old_end, new_end - old_end, PROT_READ | PROT_WRITE, 0, 0, 0)?; true } catch { Errno { .. } => false }
-            if !done { return now }
+    let done = try {
+        if new_end > old_end {
+            if !area_free(space, old_end, new_end) { fail ENOMEM }
+            map_at(space, Area { from: old_end, to: new_end, prot: PROT_READ | PROT_WRITE, shared: 0, file: 0, offset: 0, len: 0 })?
         }
-    }
-    if new_end < old_end {
-        let done = try { unmap(space, new_end, old_end - new_end)?; true } catch { Errno { .. } => false }
-        if !done { return now }
-    }
+        if new_end < old_end { unmap(space, new_end, old_end - new_end)? }
+        true
+    } catch { Errno { .. } => false }
+    if !done { return now }
     Hw.w64(space + S_BRK, to)
     to
 }
 
-// ---- the same with the mutex, for everyone else
-
-pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> bool needs { Hw } {
-    mutex_lock(space + S_MUTEX)
-    let ok = fault(space, va, write, exec)
-    mutex_unlock(space + S_MUTEX)
-    ok
+/// `mremap`: the same memory with another length, and another place if `may_move`. `to` is where to, or 0.
+fn remap(space: u64, from: u64, old_len: u64, new_len: u64, may_move: bool, to: u64) -> u64 needs { Hw } fails { Errno } {
+    if !page_range(from, old_len) || new_len == 0 { fail EINVAL }
+    if !user_range(0, new_len) { fail ENOMEM }
+    let old = round_up(old_len, PAGE)
+    let new = round_up(new_len, PAGE)
+    let x = area_at(space, from)
+    if x == 0 || area_to(x) < from + old { fail EFAULT }
+    if to != 0 {
+        if !page_range(to, new) || to < MMAP_LOW || (to < from + old && from < to + new) { fail EINVAL }
+    } else {
+        if new < old { unmap(space, from + new, old - new)? }
+        if new <= old { return from }
+        if area_to(x) == from + old && user_range(from, new) && area_free(space, from + old, from + new) {
+            area_grow(x, from + new)
+            space_changed(space)
+            area_join(space, x)
+            return from
+        }
+        if !may_move { fail ENOMEM }
+    }
+    let place: u64 = if to != 0 { to } else { place_find(space, new) }
+    if place == 0 { fail ENOMEM }
+    let a = area_read(x)
+    let off = from - a.from
+    let left: u64 = if a.len > off { a.len - off } else { 0 }
+    // All of it the file's stays all of it the file's.
+    let whole = a.file != 0 && a.len == a.to - a.from
+    map_at(space, Area {
+        from: place, to: place + new, prot: a.prot, shared: a.shared, file: if left == 0 { 0 } else { a.file },
+        offset: if left == 0 { 0 } else { a.offset + off }, len: if whole { new } else { left }
+    })?
+    let moved = smaller(old, new)
+    let r = try pages_move(space, from, place, moved)
+    if r is .Err(e) {
+        let _ = try { unmap(space, place, new)?; true } catch { Errno { .. } => false }
+        fail e
+    }
+    unmap(space, from, old)?
+    place
 }
+
+fn pages_move(space: u64, from: u64, to: u64, len: u64) -> u64 needs { Hw } fails { Errno } {
+    // Every table first, so nothing can fail half way.
+    let at = next_touched(space, from, from + len)
+    while at < from + len {
+        if Hw.r64(page_slot(space, at, false)) != 0 && page_slot(space, to + (at - from), true) == 0 { fail ENOMEM }
+        at = next_touched(space, at + PAGE, from + len)
+    }
+    at = next_touched(space, from, from + len)
+    while at < from + len {
+        let slot = page_slot(space, at, false)
+        let e = Hw.r64(slot)
+        if e != 0 {
+            Hw.w64(slot, 0)
+            Hw.w64(page_slot(space, to + (at - from), false), e)
+        }
+        at = next_touched(space, at + PAGE, from + len)
+    }
+    forget(space)
+    0
+}
+
+// ---- the same for everyone else
 
 pub fn space_unmap(space: u64, from: u64, len: u64) needs { Hw } fails { Errno } {
-    mutex_lock(space + S_MUTEX)
+    space_lock(space)
     let r = try { unmap(space, from, len)?; 0u64 }
-    mutex_unlock(space + S_MUTEX)
+    space_unlock(space)
     let _ = unpack(r)?
 }
 
-pub fn space_map(space: u64, from: u64, len: u64, prot: u64, file: u64, file_len: u64) needs { Hw } fails { Errno } {
-    mutex_lock(space + S_MUTEX)
-    let r = try { map_at(space, from, len, prot, file, file_len, 0)?; 0u64 }
-    mutex_unlock(space + S_MUTEX)
+/// Map `a` exactly there, over whatever was there. The caller keeps its reference to the file.
+pub fn space_map(space: u64, a: Area) needs { Hw } fails { Errno } {
+    space_lock(space)
+    let r = try { map_at(space, a)?; 0u64 }
+    space_unlock(space)
     let _ = unpack(r)?
 }
 
-/// `mmap` of zeroed memory: at `from` if `fixed`, over what is there unless `keep`; else anywhere.
-pub fn space_mmap(space: u64, from: u64, len: u64, prot: u64, shared: u64, fixed: bool, keep: bool) -> u64 needs { Hw } fails { Errno } {
-    mutex_lock(space + S_MUTEX)
+/// `mmap`. `a.from` is where, exactly if `fixed`, and then over what is there unless `keep`; else a hint. `a.to` is only
+/// the length.
+pub fn space_mmap(space: u64, a: Area, fixed: bool, keep: bool) -> u64 needs { Hw } fails { Errno } {
+    let size = round_up(a.to, PAGE)
+    space_lock(space)
     let r = try {
+        let at = a.from
         if fixed {
-            if keep && !area_free(space, from, from + round_up(len, PAGE)) { fail EEXIST }
-            map_at(space, from, len, prot, 0, 0, shared)?
-            from
-        } else { map_anywhere(space, len, prot, shared)? }
+            if keep && !area_free(space, at, at + size) { fail EEXIST }
+        } else {
+            at = round_down(at, PAGE)
+            if at < MMAP_LOW || !user_range(at, size) || !area_free(space, at, at + size) { at = place_find(space, size) }
+            if at == 0 { fail ENOMEM }
+        }
+        map_at(space, Area { from: at, to: at + size, len: if a.file != 0 { size } else { 0 }, ..a })?
+        at
     }
-    mutex_unlock(space + S_MUTEX)
+    space_unlock(space)
     unpack(r)?
 }
 
+/// Zeroed memory of its own where there is room.
 pub fn space_map_anywhere(space: u64, len: u64, prot: u64) -> u64 needs { Hw } fails { Errno } {
-    space_mmap(space, 0, len, prot, 0, false, false)?
+    if len == 0 { fail EINVAL }
+    if len > MMAP_TOP { fail ENOMEM }
+    space_mmap(space, Area { from: 0, to: len, prot: prot & 7, shared: 0, file: 0, offset: 0, len: 0 }, false, false)?
+}
+
+/// Where `len` bytes would fit, without taking them. For a program that nothing else uses yet.
+pub fn space_room(space: u64, len: u64) -> u64 needs { Hw } fails { Errno } {
+    space_lock(space)
+    let at = place_find(space, len)
+    space_unlock(space)
+    if at == 0 { fail ENOMEM }
+    at
 }
 
 pub fn space_protect(space: u64, from: u64, len: u64, prot: u64) needs { Hw } fails { Errno } {
-    mutex_lock(space + S_MUTEX)
+    space_lock(space)
     let r = try { protect(space, from, len, prot)?; 0u64 }
-    mutex_unlock(space + S_MUTEX)
+    space_unlock(space)
     let _ = unpack(r)?
 }
 
+/// Move the end of `brk` memory. Returns where it is afterwards, moved or not, as the system call does.
 pub fn space_brk(space: u64, to: u64) -> u64 needs { Hw } {
-    mutex_lock(space + S_MUTEX)
+    space_lock(space)
     let r = move_brk(space, to)
-    mutex_unlock(space + S_MUTEX)
+    space_unlock(space)
     r
+}
+
+pub fn space_remap(space: u64, from: u64, old_len: u64, new_len: u64, may_move: bool, to: u64) -> u64 needs { Hw } fails { Errno } {
+    space_lock(space)
+    let r = try remap(space, from, old_len, new_len, may_move, to)
+    space_unlock(space)
+    unpack(r)?
+}
+
+/// Forget what is in `from..from + len`, as `madvise` does with `MADV_DONTNEED`: memory of its own is zero afterwards,
+/// a file's is read again.
+pub fn space_forget(space: u64, from: u64, len: u64) needs { Hw } fails { Errno } {
+    if from & (PAGE - 1) != 0 { fail EINVAL }
+    if len == 0 { return }
+    if !user_range(from, len) { fail ENOMEM }
+    let to = from + round_up(len, PAGE)
+    space_lock(space)
+    let at = from
+    let hole = false
+    let x = area_find(space, from)
+    while x != 0 && area_from(x) < to {
+        let a = area_read(x)
+        if a.from > at { hole = true }
+        // Shared memory without a file is only in the tables, so it has to stay.
+        if a.shared == 0 || a.file != 0 { pages_drop(space, larger(a.from, from), smaller(a.to, to)) }
+        at = a.to
+        x = area_next(x)
+    }
+    space_unlock(space)
+    if hole || at < to { fail ENOMEM }
 }
 
 /// A copy of `space` for a forked child. Both keep the same frames until one of them writes.
 pub fn space_fork(space: u64) -> u64 needs { Hw } fails { Errno } {
     let new = space_new()?
-    mutex_lock(space + S_MUTEX)
+    space_lock(space)
     let ok = fork_pages(space, new)
     // The parent must not write through what it remembers as writable.
     if elsewhere(space) { forget(space) } else { Hw.set_cr3(Hw.cr3()) }
-    mutex_unlock(space + S_MUTEX)
+    space_unlock(space)
     if !ok {
         space_drop(new)
         fail ENOMEM
@@ -517,19 +662,13 @@ pub fn space_fork(space: u64) -> u64 needs { Hw } fails { Errno } {
 fn fork_pages(space: u64, new: u64) -> bool needs { Hw } {
     Hw.w64(new + S_BRK, Hw.r64(space + S_BRK))
     Hw.w64(new + S_BRK_START, Hw.r64(space + S_BRK_START))
-    let n = Hw.r64(space + S_COUNT)
-    Hw.copy(new + S_AREAS, space + S_AREAS, n * AREA_SIZE)
-    Hw.w64(new + S_COUNT, n)
-    for i in 0..n {
-        let a = area_at(space, i)
-        if a.shared == 1 && a.prot != 0 {
-            // Nothing else ties the two together yet, so every page must exist now.
-            let va = a.from
-            while va < a.to {
-                if !fault(space, va, a.prot & PROT_WRITE != 0, false) { return false }
-                va += PAGE
-            }
-        }
+    let x = Hw.r64(space + S_FIRST)
+    while x != 0 {
+        let a = area_read(x)
+        let made = try { let _ = area_add(new, a)?; true } catch { Errno { .. } => false }
+        if !made { return false }
+        if a.file != 0 { file_keep(a.file) }
+        if a.shared == 1 && a.file == 0 && !fill(space, a) { return false }
         let at = next_touched(space, a.from, a.to)
         while at < a.to {
             let slot = page_slot(space, at, false)
@@ -542,11 +681,27 @@ fn fork_pages(space: u64, new: u64) -> bool needs { Hw } {
                     Hw.w64(slot, e)
                 }
                 frame_share(e & PTE_ADDR)
-                Hw.w64(to, e)
-                Hw.w64(new + S_PAGES, Hw.r64(new + S_PAGES) + 1)
+                page_enter(new, to, e)
             }
             at = next_touched(space, at + PAGE, a.to)
         }
+        x = area_next(x)
+    }
+    true
+}
+
+/// Shared memory without a file is tied together only by its frames, so before a fork every page must exist.
+fn fill(space: u64, a: Area) -> bool needs { Hw } {
+    let va = a.from
+    while va < a.to {
+        let slot = page_slot(space, va, true)
+        if slot == 0 { return false }
+        if Hw.r64(slot) == 0 {
+            let page = frame_try()
+            if page == 0 { return false }
+            page_enter(space, slot, page | page_flags(a.prot))
+        }
+        va += PAGE
     }
     true
 }
@@ -554,13 +709,57 @@ fn fork_pages(space: u64, new: u64) -> bool needs { Hw } {
 /// Where a user address in memory shared between processes is physically, bringing its page in first. 0 when the
 /// memory isn't shared. For futexes.
 pub fn space_place(space: u64, va: u64) -> u64 needs { Hw } fails { Errno } {
-    mutex_lock(space + S_MUTEX)
-    let i = area_find(space, va)
-    let known = i < Hw.r64(space + S_COUNT) && area_at(space, i).from <= va
-    let shared = known && area_at(space, i).shared == 1
-    let ok = known && (!shared || fault(space, va, false, false))
-    let e: u64 = if ok && shared { Hw.r64(page_slot(space, va, false)) } else { 0 }
-    mutex_unlock(space + S_MUTEX)
-    if !ok { fail EFAULT }
-    if shared { (e & PTE_ADDR) + va % PAGE } else { 0 }
+    while true {
+        space_lock(space)
+        let x = area_at(space, va)
+        let shared = x != 0 && area_read(x).shared == 1
+        let slot: u64 = if shared { page_slot(space, va, false) } else { 0 }
+        let e: u64 = if slot != 0 { Hw.r64(slot) } else { 0 }
+        space_unlock(space)
+        if x == 0 { fail EFAULT }
+        if !shared { return 0 }
+        if e & PTE_P != 0 { return (e & PTE_ADDR) + va % PAGE }
+        if space_fault(space, va, false, false) != .Served { fail EFAULT }
+    }
+    0
+}
+
+/// A file was cut to `size`: forget its pages past that.
+pub fn space_cut(space: u64, node: u64, size: u64) needs { Hw } {
+    let end = round_up(size, PAGE)
+    space_lock(space)
+    let x = Hw.r64(space + S_FIRST)
+    while x != 0 {
+        if area_shows(x, node) {
+            let a = area_read(x)
+            // Private copies go as well, as on Linux.
+            let keeps: u64 = if end > a.offset { end - a.offset } else { 0 }
+            if keeps < a.to - a.from { pages_drop(space, a.from + keeps, a.to) }
+        }
+        x = area_next(x)
+    }
+    // A fault that asked the file before the cut must ask again.
+    space_changed(space)
+    space_unlock(space)
+}
+
+/// Write the files behind `from..from + len` back, one after another and without the mutex.
+pub fn space_sync(space: u64, from: u64, len: u64) needs { Hw } fails { Errno } {
+    let to = from + round_up(len, PAGE)
+    let at = from
+    while at < to {
+        space_lock(space)
+        let x = area_find(space, at)
+        let a = if x == 0 { Area { from: USER_END, to: USER_END, prot: 0, shared: 0, file: 0, offset: 0, len: 0 } } else { area_read(x) }
+        let file: u64 = if a.from < to && a.shared == 1 { a.file } else { 0 }
+        if file != 0 { file_keep(file) }
+        space_unlock(space)
+        if a.from > at { fail ENOMEM }
+        if file != 0 {
+            let r = try { fs_sync_node(file_node(file), true)?; 0u64 }
+            file_drop(file)
+            let _ = unpack(r)?
+        }
+        at = a.to
+    }
 }

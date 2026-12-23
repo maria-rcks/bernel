@@ -65,7 +65,7 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             let ms = c & 0xffff_ffff
             poll(a, b, if ms >> 31 == 1 { NEVER } else { nanos() + ms * 1_000_000 })?
         }
-        9 => mmap(a, b, c, arg(frame, F_R10), arg(frame, F_R9))?,
+        9 => mmap(a, b, c, arg(frame, F_R10), arg(frame, F_R8), arg(frame, F_R9))?,
         10 => {
             space_protect(this_space(), a, b, c)?
             0
@@ -92,7 +92,9 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             thread_yield()
             0
         }
-        28 => 0,
+        25 => mremap(a, b, c, arg(frame, F_R10), arg(frame, F_R8))?,
+        26 => msync(a, b)?,
+        28 => madvise(a, b, c)?,
         32 => dup(a, 0, false)?,
         33 => dup_to(a, b, false)?,
         34 => {
@@ -125,6 +127,10 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         }
         98 => {
             zero_out(b, 144)?
+            0
+        }
+        99 => {
+            sysinfo(a)?
             0
         }
         100 => {
@@ -219,6 +225,16 @@ fn sigreturn(frame: u64) -> u64 needs { Hw } {
             0
         }
     }
+}
+
+/// Time since boot, and memory in bytes. No load averages yet.
+fn sysinfo(to: u64) needs { Hw } fails { Errno } {
+    zero_out(to, 112)?
+    put_user64(to, nanos() / 1_000_000_000)?
+    put_user64(to + 32, global(V_FRAMES_ALL) * PAGE)?
+    put_user64(to + 40, frames_free_now() * PAGE)?
+    put_user64(to + 80, objects_live(K_PROCESS) & 0xffff)?
+    put_user64(to + 104, 1)?
 }
 
 /// A 32-bit number with a sign, as programs pass process numbers.
@@ -438,16 +454,55 @@ const MAP_FIXED: u64 = 0x10
 const MAP_ANONYMOUS: u64 = 0x20
 const MAP_FIXED_NOREPLACE: u64 = 0x10_0000
 
-fn mmap(at: u64, len: u64, prot: u64, flags: u64, offset: u64) -> u64 needs { Hw } fails { Errno } {
-    let space = this_space()
+fn mmap(at: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> u64 needs { Hw } fails { Errno } {
     let sharing = flags & 15
-    if len == 0 || offset & (PAGE - 1) != 0 || (sharing != MAP_PRIVATE && sharing != MAP_SHARED) { fail EINVAL }
-    if flags & MAP_ANONYMOUS == 0 { fail EBADF }
-    let shared: u64 = if sharing == MAP_SHARED { 1 } else { 0 }
-    if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) == 0 { return space_mmap(space, 0, len, prot, shared, false, false)? }
+    if offset & (PAGE - 1) != 0 || len == 0 || (sharing != MAP_PRIVATE && sharing != MAP_SHARED && sharing != 3) { fail EINVAL }
+    if len > USER_END { fail ENOMEM }
+    let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0
+    if fixed && at & (PAGE - 1) != 0 { fail EINVAL }
+    if fixed && !user_range(at, round_up(len, PAGE)) { fail ENOMEM }
+    let keep = flags & MAP_FIXED_NOREPLACE != 0
+    let shared: u64 = if sharing == MAP_PRIVATE { 0 } else { 1 }
+    let a = Area { from: at, to: len, prot: prot & 7, shared, file: 0, offset: 0, len: 0 }
+    if flags & MAP_ANONYMOUS != 0 { return space_mmap(this_space(), a, fixed, keep)? }
+    if offset >= 1 << 62 { fail EOVERFLOW }
+    let f = fd_file(fd & 0xffff_ffff)?
+    let r = try {
+        let mode = file_flags(f) & 3
+        if mode == O_WRONLY || (shared == 1 && prot & PROT_WRITE != 0 && mode != O_RDWR) { fail EACCES }
+        let n = file_node(f)
+        if n == 0 || (node_kind(n) != S_IFREG && node_kind(n) != S_IFBLK) { fail ENODEV }
+        space_mmap(this_space(), Area { file: f, offset, ..a }, fixed, keep)?
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+fn mremap(at: u64, old: u64, new: u64, flags: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
+    if flags & 0xffff_ffff_ffff_fffc != 0 || (flags & 2 != 0 && flags & 1 == 0) { fail EINVAL }
+    if flags & 2 != 0 && to == 0 { fail EINVAL }
+    space_remap(this_space(), at, old, new, flags & 1 != 0, if flags & 2 != 0 { to } else { 0 })?
+}
+
+/// What programs wrote is in the page cache already, and `io/` writes that back with `fsync` and `sync`. So this only has
+/// to find the files.
+fn msync(at: u64, len: u64) -> u64 needs { Hw } fails { Errno } {
     if at & (PAGE - 1) != 0 { fail EINVAL }
     if !user_range(at, len) { fail ENOMEM }
-    space_mmap(space, at, len, prot, shared, true, flags & MAP_FIXED_NOREPLACE != 0)?
+    space_sync(this_space(), at, len)?
+    0
+}
+
+fn madvise(at: u64, len: u64, what: u64) -> u64 needs { Hw } fails { Errno } {
+    match what {
+        4 | 8 => {
+            space_forget(this_space(), at, len)?
+            0
+        }
+        // Advice about speed and size, all of it free to ignore.
+        0 | 1 | 2 | 3 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 => if at & (PAGE - 1) != 0 { fail EINVAL } else { 0 },
+        _ => fail EINVAL,
+    }
 }
 
 fn arch_prctl(what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {

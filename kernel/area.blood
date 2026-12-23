@@ -1,0 +1,326 @@
+/// The areas of an address space: which addresses a program may use, and what is behind them.
+///
+/// Each is an object, in a list by address and in a search tree. The tree is a treap: sorted by address, and by a random
+/// rank from top to bottom, which keeps it shallow without bookkeeping.
+namespace bernel
+
+const AR_FROM: u64 = 0
+const AR_TO: u64 = 8
+const AR_PROT: u64 = 16
+const AR_SHARED: u64 = 24
+const AR_FILE: u64 = 32
+const AR_OFFSET: u64 = 40
+const AR_LEN: u64 = 48
+const AR_NEXT: u64 = 56
+const AR_BEFORE: u64 = 64
+const AR_LEFT: u64 = 72
+const AR_RIGHT: u64 = 80
+const AR_RANK: u64 = 88
+// Its place among all areas of the same file, wherever they are: the file's node, the space, neighbours, and the last
+// round of [[maps_cut]] that saw it.
+const AR_NODE: u64 = 96
+const AR_SPACE: u64 = 104
+const AR_SAME_NEXT: u64 = 112
+const AR_SAME_BEFORE: u64 = 120
+const AR_ROUND: u64 = 128
+pub const AREA_SIZE: u64 = 144
+/// As many as Linux allows by default.
+pub const AREAS_MAX: u64 = 65530
+
+/// `from..to` with these rights. The first `len` bytes come from the open file `file`, from its byte `offset` on; the
+/// rest is zero. Without a file, `file` and `len` are 0. `shared` is 1 when others see what is written.
+@derive(Copy)
+pub struct Area { from: u64, to: u64, prot: u64, shared: u64, file: u64, offset: u64, len: u64 }
+
+pub fn area_read(x: u64) -> Area needs { Hw } {
+    Area {
+        from: Hw.r64(x + AR_FROM), to: Hw.r64(x + AR_TO), prot: Hw.r64(x + AR_PROT), shared: Hw.r64(x + AR_SHARED),
+        file: Hw.r64(x + AR_FILE), offset: Hw.r64(x + AR_OFFSET), len: Hw.r64(x + AR_LEN)
+    }
+}
+
+pub fn area_from(x: u64) -> u64 needs { Hw } { Hw.r64(x + AR_FROM) }
+
+pub fn area_to(x: u64) -> u64 needs { Hw } { Hw.r64(x + AR_TO) }
+
+pub fn area_next(x: u64) -> u64 needs { Hw } { Hw.r64(x + AR_NEXT) }
+
+pub fn area_before(x: u64) -> u64 needs { Hw } { Hw.r64(x + AR_BEFORE) }
+
+pub fn area_set_prot(x: u64, prot: u64) needs { Hw } { Hw.w64(x + AR_PROT, prot) }
+
+/// The first area that ends above `at`, or 0.
+pub fn area_find(space: u64, at: u64) -> u64 needs { Hw } {
+    let last = Hw.r64(space + S_LAST)
+    if last != 0 && Hw.r64(last + AR_FROM) <= at && at < Hw.r64(last + AR_TO) { return last }
+    let best: u64 = 0
+    let x = Hw.r64(space + S_ROOT)
+    while x != 0 {
+        if Hw.r64(x + AR_TO) > at {
+            best = x
+            x = Hw.r64(x + AR_LEFT)
+        } else { x = Hw.r64(x + AR_RIGHT) }
+    }
+    if best != 0 { Hw.w64(space + S_LAST, best) }
+    best
+}
+
+/// The area that `at` is in, or 0.
+pub fn area_at(space: u64, at: u64) -> u64 needs { Hw } {
+    let x = area_find(space, at)
+    if x != 0 && Hw.r64(x + AR_FROM) <= at { x } else { 0 }
+}
+
+/// Whether nothing is mapped in `from..to`.
+pub fn area_free(space: u64, from: u64, to: u64) -> bool needs { Hw } {
+    let x = area_find(space, from)
+    x == 0 || Hw.r64(x + AR_FROM) >= to
+}
+
+/// Add an area where there is none. It takes over the reference to the file.
+pub fn area_add(space: u64, a: Area) -> u64 needs { Hw } fails { Errno } {
+    if Hw.r64(space + S_COUNT) >= AREAS_MAX { fail ENOMEM }
+    let x = object_new(K_AREA)?
+    area_write(x, a)
+    Hw.w64(x + AR_RANK, random_rank(space))
+    let next = area_find(space, a.from)
+    let before: u64 = if next == 0 { Hw.r64(space + S_END) } else { Hw.r64(next + AR_BEFORE) }
+    Hw.w64(x + AR_NEXT, next)
+    Hw.w64(x + AR_BEFORE, before)
+    Hw.w64(if before == 0 { space + S_FIRST } else { before + AR_NEXT }, x)
+    Hw.w64(if next == 0 { space + S_END } else { next + AR_BEFORE }, x)
+    area_link(space, x)
+    Hw.w64(space + S_COUNT, Hw.r64(space + S_COUNT) + 1)
+    if a.file != 0 { map_note(space, x, file_node(a.file)) }
+    x
+}
+
+fn area_write(x: u64, a: Area) needs { Hw } {
+    Hw.w64(x + AR_FROM, a.from)
+    Hw.w64(x + AR_TO, a.to)
+    Hw.w64(x + AR_PROT, a.prot)
+    Hw.w64(x + AR_SHARED, a.shared)
+    Hw.w64(x + AR_FILE, a.file)
+    Hw.w64(x + AR_OFFSET, a.offset)
+    Hw.w64(x + AR_LEN, a.len)
+}
+
+/// Not secret, only uneven.
+@overflow(wrap)
+fn random_rank(space: u64) -> u64 needs { Hw } {
+    let n = Hw.r64(space + S_SEED) + 0x9e37_79b9_7f4a_7c15
+    Hw.w64(space + S_SEED, n)
+    mix(n ^ space)
+}
+
+fn area_link(space: u64, x: u64) needs { Hw } {
+    let key = Hw.r64(x + AR_FROM)
+    let rank = Hw.r64(x + AR_RANK)
+    let slot = space + S_ROOT
+    while Hw.r64(slot) != 0 && Hw.r64(Hw.r64(slot) + AR_RANK) >= rank {
+        slot = Hw.r64(slot) + (if key < Hw.r64(Hw.r64(slot) + AR_FROM) { AR_LEFT } else { AR_RIGHT })
+    }
+    // Everything below is split at the key between the two sides of the new one.
+    let t = Hw.r64(slot)
+    Hw.w64(slot, x)
+    let left = x + AR_LEFT
+    let right = x + AR_RIGHT
+    while t != 0 {
+        if Hw.r64(t + AR_FROM) < key {
+            Hw.w64(left, t)
+            left = t + AR_RIGHT
+            t = Hw.r64(left)
+        } else {
+            Hw.w64(right, t)
+            right = t + AR_LEFT
+            t = Hw.r64(right)
+        }
+    }
+    Hw.w64(left, 0)
+    Hw.w64(right, 0)
+}
+
+fn area_unlink(space: u64, x: u64) needs { Hw } {
+    let key = Hw.r64(x + AR_FROM)
+    let slot = space + S_ROOT
+    while Hw.r64(slot) != x {
+        if Hw.r64(slot) == 0 { panic("an area isn't in its tree") }
+        slot = Hw.r64(slot) + (if key < Hw.r64(Hw.r64(slot) + AR_FROM) { AR_LEFT } else { AR_RIGHT })
+    }
+    let a = Hw.r64(x + AR_LEFT)
+    let b = Hw.r64(x + AR_RIGHT)
+    while a != 0 && b != 0 {
+        if Hw.r64(a + AR_RANK) >= Hw.r64(b + AR_RANK) {
+            Hw.w64(slot, a)
+            slot = a + AR_RIGHT
+            a = Hw.r64(slot)
+        } else {
+            Hw.w64(slot, b)
+            slot = b + AR_LEFT
+            b = Hw.r64(slot)
+        }
+    }
+    Hw.w64(slot, if a != 0 { a } else { b })
+}
+
+/// Take an area out. It goes on a list in the space, because closing its file may need locks that others hold while
+/// they wait for the space: [[areas_gone]] and [[areas_bury]] do that later.
+pub fn area_remove(space: u64, x: u64) needs { Hw } {
+    let next = Hw.r64(x + AR_NEXT)
+    let before = Hw.r64(x + AR_BEFORE)
+    Hw.w64(if before == 0 { space + S_FIRST } else { before + AR_NEXT }, next)
+    Hw.w64(if next == 0 { space + S_END } else { next + AR_BEFORE }, before)
+    area_unlink(space, x)
+    map_forget(x)
+    Hw.w64(space + S_COUNT, Hw.r64(space + S_COUNT) - 1)
+    Hw.w64(space + S_LAST, 0)
+    Hw.w64(x + AR_NEXT, Hw.r64(space + S_GONE))
+    Hw.w64(space + S_GONE, x)
+}
+
+/// The removed areas, for the caller to bury once the space is unlocked.
+pub fn areas_gone(space: u64) -> u64 needs { Hw } {
+    let x = Hw.r64(space + S_GONE)
+    Hw.w64(space + S_GONE, 0)
+    x
+}
+
+pub fn areas_bury(first: u64) needs { Hw } {
+    let x = first
+    while x != 0 {
+        let next = Hw.r64(x + AR_NEXT)
+        if Hw.r64(x + AR_FILE) != 0 { file_drop(Hw.r64(x + AR_FILE)) }
+        object_free(K_AREA, x)
+        x = next
+    }
+}
+
+/// Make `at` a border between areas.
+pub fn area_split(space: u64, at: u64) needs { Hw } fails { Errno } {
+    let x = area_at(space, at)
+    if x == 0 || Hw.r64(x + AR_FROM) == at { return }
+    let a = area_read(x)
+    let head = at - a.from
+    let in_head: u64 = if a.len < head { a.len } else { head }
+    let file: u64 = if a.len > head { a.file } else { 0 }
+    // The head shrinks first, so the tail finds its place free.
+    Hw.w64(x + AR_TO, at)
+    let r = try area_add(space, Area { from: at, to: a.to, prot: a.prot, shared: a.shared, file, offset: if file == 0 { 0 } else { a.offset + head }, len: a.len - in_head })
+    if r is .Err(e) {
+        Hw.w64(x + AR_TO, a.to)
+        fail e
+    }
+    if file != 0 { file_keep(file) }
+    Hw.w64(x + AR_LEN, in_head)
+}
+
+/// Move the end of an area up. Nothing may be mapped there.
+pub fn area_grow(x: u64, to: u64) needs { Hw } {
+    // All of it was the file's, so all of it stays the file's.
+    if Hw.r64(x + AR_FILE) != 0 && Hw.r64(x + AR_LEN) == Hw.r64(x + AR_TO) - Hw.r64(x + AR_FROM) { Hw.w64(x + AR_LEN, to - Hw.r64(x + AR_FROM)) }
+    Hw.w64(x + AR_TO, to)
+}
+
+/// Join an area without a file with equal ones on both sides, so many small maps stay few areas.
+pub fn area_join(space: u64, x: u64) needs { Hw } {
+    let before = Hw.r64(x + AR_BEFORE)
+    let first = if before != 0 && area_alike(before, x) { before } else { x }
+    if first == before && before != 0 {
+        let to = Hw.r64(x + AR_TO)
+        area_remove(space, x)
+        Hw.w64(before + AR_TO, to)
+    }
+    let next = Hw.r64(first + AR_NEXT)
+    if next != 0 && area_alike(first, next) {
+        let to = Hw.r64(next + AR_TO)
+        area_remove(space, next)
+        Hw.w64(first + AR_TO, to)
+    }
+}
+
+fn area_alike(a: u64, b: u64) -> bool needs { Hw } {
+    Hw.r64(a + AR_TO) == Hw.r64(b + AR_FROM) && Hw.r64(a + AR_FILE) == 0 && Hw.r64(b + AR_FILE) == 0
+        && Hw.r64(a + AR_PROT) == Hw.r64(b + AR_PROT) && Hw.r64(a + AR_SHARED) == 0 && Hw.r64(b + AR_SHARED) == 0
+}
+
+// ---- who maps a file
+
+const FILE_LISTS: u64 = 64
+
+/// The lock and the first area for a node, 64 bytes each, in a frame.
+@inline
+@overflow(wrap)
+fn maps_of(node: u64) -> u64 needs { Hw } { global(V_MAPS) + mix(node) % FILE_LISTS * 64 }
+
+fn map_note(space: u64, x: u64, node: u64) needs { Hw } {
+    let b = maps_of(node)
+    let flags = lock(b)
+    let next = Hw.r64(b + 16)
+    Hw.w64(x + AR_NODE, node)
+    Hw.w64(x + AR_SPACE, space)
+    Hw.w64(x + AR_SAME_NEXT, next)
+    Hw.w64(x + AR_SAME_BEFORE, 0)
+    if next != 0 { Hw.w64(next + AR_SAME_BEFORE, x) }
+    Hw.w64(b + 16, x)
+    unlock(b, flags)
+}
+
+pub fn map_forget(x: u64) needs { Hw } {
+    let node = Hw.r64(x + AR_NODE)
+    if node == 0 { return }
+    let b = maps_of(node)
+    let flags = lock(b)
+    let next = Hw.r64(x + AR_SAME_NEXT)
+    let before = Hw.r64(x + AR_SAME_BEFORE)
+    Hw.w64(if before == 0 { b + 16 } else { before + AR_SAME_NEXT }, next)
+    if next != 0 { Hw.w64(next + AR_SAME_BEFORE, before) }
+    unlock(b, flags)
+    Hw.w64(x + AR_NODE, 0)
+}
+
+/// A file now ends at `size`: take the whole pages past that away from every program that maps it. The size must be
+/// set before, so that a fault that comes later finds the new end. The caller may hold the file's locks.
+pub fn maps_cut(node: u64, size: u64) needs { Hw } {
+    let b = maps_of(node)
+    if Hw.vr64(b + 16) == 0 { return }
+    let round = Hw.add64(Hw.at_k_vars() + V_MAPS_ROUND, 1) + 1
+    while true {
+        let flags = lock(b)
+        let x = Hw.r64(b + 16)
+        while x != 0 && (Hw.r64(x + AR_NODE) != node || Hw.r64(x + AR_ROUND) == round) { x = Hw.r64(x + AR_SAME_NEXT) }
+        let space: u64 = if x == 0 { 0 } else { Hw.r64(x + AR_SPACE) }
+        if x != 0 {
+            Hw.w64(x + AR_ROUND, round)
+            // Pinned, the space can't go away until this is done with it.
+            let _ = Hw.add64(space + S_PINS, 1)
+        }
+        unlock(b, flags)
+        if x == 0 { return }
+        space_cut(space, node, size)
+        let _ = Hw.add64(space + S_PINS, 0xffff_ffff_ffff_ffff)
+    }
+}
+
+/// The areas of one space that show a node, for [[space_cut]].
+pub fn area_shows(x: u64, node: u64) -> bool needs { Hw } { Hw.r64(x + AR_NODE) == node }
+
+/// Look at every link of the tree and the list. For the fuzzer.
+pub fn areas_check(space: u64) needs { Hw } {
+    let n: u64 = 0
+    let end: u64 = 0
+    let before: u64 = 0
+    let x = Hw.r64(space + S_FIRST)
+    while x != 0 {
+        if Hw.r64(x + AR_BEFORE) != before || Hw.r64(x + AR_FROM) < end || Hw.r64(x + AR_TO) <= Hw.r64(x + AR_FROM) { panic("areas out of order") }
+        for side in 0..2 {
+            let c = Hw.r64(x + (if side == 0 { AR_LEFT } else { AR_RIGHT }))
+            if c != 0 && (Hw.r64(c + AR_RANK) > Hw.r64(x + AR_RANK) || (Hw.r64(c + AR_FROM) < Hw.r64(x + AR_FROM)) != (side == 0)) { panic("the tree of areas is wrong") }
+        }
+        if area_find(space, Hw.r64(x + AR_FROM)) != x { panic("an area can't be found") }
+        end = Hw.r64(x + AR_TO)
+        before = x
+        n += 1
+        x = Hw.r64(x + AR_NEXT)
+    }
+    if Hw.r64(space + S_END) != before || Hw.r64(space + S_COUNT) != n { panic("areas miscounted") }
+}

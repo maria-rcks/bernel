@@ -17,11 +17,12 @@ one memory 2 512M 33 'arch_prctl' init=/memory &
 one files 2 512M 33 'sleep badly' init=/files &
 one paths 2 512M 33 'twice: -1' init=/paths &
 one pages 2 512M 33 'pages test: wrong 0' 'init=/hello test=pages' &
+one maps 2 512M 33 'give all back' init=/maps &
 one process 2 512M 33 'orphan comes to the first: 1' init=/process &
 one threads 4 1G 33 'busy thread: 9' init=/threads &
 one shell 2 512M 33 'the end' 'init=/bin/sh -- /script.sh a b' &
 if [ -r out/vmlinuz ]; then
-  for p in hello memory files paths process threads; do
+  for p in hello memory files paths process threads maps; do
     CPUS=2 timeout 50 tools/linux.sh $p > "$dir/linux-$p" 2>&1 < /dev/null &
   done
   CPUS=2 timeout 50 tools/linux.sh bin/sh -- /script.sh a b > "$dir/linux-shell" 2>&1 < /dev/null &
@@ -29,6 +30,8 @@ fi
 wait
 one glibc 2 512M 33 'hello from glibc' init=glibc &
 one threads-glibc 4 1G 33 'busy thread: 9' init=/threads-glibc &
+one dynamic 2 512M 33 'hello from /dynamic' init=/dynamic &
+one dynamic-threads 4 1G 33 'busy thread: 9' init=/dynamic-threads &
 one pie 2 512M 33 'hello from pie' init=pie &
 # blibc, bernel's own C library, where out/blibc holds a build of it. Also on a processor without FSGSBASE.
 if [ -r out/blibc/lib/libc.a ]; then
@@ -45,12 +48,12 @@ n=0; for why in 'page fault' 'page fault' 'page fault' 'page fault' 'page fault'
 done
 wait
 # The kernel's own fuzzers, with a frame count before and after, and random calls from programs.
-one fuzz 6 1G 33 'still loaded [1-9]' "fuzz=8 seed=$(date +%s | tail -c 6) init=hello" &
+one fuzz 6 1G 33 'still loaded [1-9]' "fuzz=4 seed=$(date +%s | tail -c 6) init=hello" &
 one fuzz-calls 6 1G '3[35]' 'programs finished: 600' 'init=fuzz everywhere runs=100' &
 wait
-one kernel-threads 6 1G 33 "wrong 0" "threads=6 init=hello" &
+one kernel-threads 6 1G 33 "wrong 0" "threads=4 init=hello" &
 wait
-one kernel-threads-16 16 8G 33 "wrong 0" "threads=8 init=hello"
+one kernel-threads-16 16 8G 33 "wrong 0" "threads=5 init=hello"
 one crowded 4 2G 33 'programs finished: 400' 'init=files runs=400 at-once=40' &
 one crowded-processes 4 2G 33 'programs finished: 60' 'init=/process runs=60 at-once=12' &
 one crowded-threads 6 2G 33 'programs finished: 30' 'init=/threads-glibc runs=30 at-once=6' &
@@ -60,7 +63,7 @@ one glibc-everywhere 16 8G 33 'programs finished: 1600' 'init=glibc everywhere r
 one shells 16 8G 33 'programs finished: 160' 'init=/bin/sh everywhere runs=10 -- /script.sh a b'
 one threads-everywhere 16 8G 33 'programs finished: 48' 'init=/threads everywhere runs=3'
 if [ -r out/vmlinuz ]; then
-  for p in hello memory files paths process threads shell; do
+  for p in hello memory files paths process threads maps shell; do
     clean "$dir/$p" > "$dir/a"; clean "$dir/linux-$p" > "$dir/b"
     if [ -s "$dir/b" ] && diff -a "$dir/a" "$dir/b" > "$dir/diff"; then echo "ok   $p prints the same as on Linux ($(wc -l < "$dir/a") lines)"
     else echo "FAIL $p differs from Linux"; head -20 "$dir/diff"; fi

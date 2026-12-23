@@ -45,6 +45,8 @@ pub extern service Hw {
     fn and64(at: u64, v: u64) -> u64 = "bn_and64";
     fn crc32c(crc: u64, v: u64) -> u64 = "bn_crc32c";
     fn crc32c8(crc: u64, v: u8) -> u64 = "bn_crc32c8";
+    fn vmmcall(what: u64, a: u64, b: u64) = "bn_vmmcall";
+    fn vmcall(what: u64, a: u64, b: u64) = "bn_vmcall";
     fn rdrand() -> u64 = "bn_rdrand";
     fn xsetbv(v: u64) = "bn_xsetbv";
     fn xsave(at: u64) = "bn_xsave";

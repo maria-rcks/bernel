@@ -10,8 +10,11 @@
 - queued spin locks, sleeping mutexes, wait queues, timed sleep
 - threads on every processor, with stealing and time slices for programs
 - descriptors, pipes, and read-only files from the archive the loader passes
+- files and memory together: `mmap` of files, private and shared, `mremap`, `madvise`, and pages that go away when a file is cut
+- up to 65,530 memory areas per program
+- locks that keep working when the host pauses processors (KVM)
 - a watchdog for stuck processors
-- static programs, fixed or position independent, built with musl, glibc or [blibc](https://github.com/maria-rcks/blibc), from that archive
+- programs, static or with glibc's loader and shared libraries, built with musl, glibc or [blibc](https://github.com/maria-rcks/blibc)
 - `fork` with copy-on-write, `vfork`, `execve` with scripts, threads, `wait4`, process groups and sessions
 - signals with handlers, masks, stops, alternate stacks and restarted calls; futexes; `poll`
 - areas, demand paging, `mmap`, `munmap`, `mprotect` and `brk` for anonymous memory, private or shared with children
@@ -20,7 +23,6 @@
 ## Not there yet
 
 - no writable files, no terminal and no input; paths lead only into the archive (see `io/`)
-- dynamic programs
 - timers that send signals (`alarm`, `setitimer`, `timer_create`), real-time signals that queue, robust futexes, priorities
 - `CLOCK_REALTIME` counts from boot
 - user and group ids are always 0
@@ -69,11 +71,10 @@ Read these with care. bernel does less per call: no accounting, no memory or pro
 ## Known gaps
 
 - No mitigations for processor bugs such as Spectre and Meltdown.
-- A lock's queue stops while the host has paused the processor that is next in it. Interrupts still arrive. KVM has a call to wake that processor, not used yet.
-- A space holds 82 areas, with one mutex for all of them. A process has 512 descriptors.
+- Forgetting page tables waits for every processor of a program, also one the host has paused.
+- A program's memory has one mutex for all its areas. A process has 512 descriptors.
 - One lock covers the whole family of processes: `fork`, exit, `wait4` and sending signals.
 - Shared anonymous memory is filled in whole at the first `fork`.
-- `execve` looks only in the archive, and copies a program's pages instead of sharing them.
 - Small objects and thread stacks keep the memory they once took.
 - Timed sleep ends at the next tick, so up to 4 ms late.
 - A frame freed to a list never becomes part of a larger block again.

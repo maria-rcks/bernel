@@ -19,6 +19,7 @@ fn region_add(from: u64, to: u64) needs { Hw } {
     Hw.w64(at + 8, end)
     set_global(V_REGIONS, n + 1)
     set_global(V_FRAMES_FREE, global(V_FRAMES_FREE) + (end - start) / PAGE)
+    set_global(V_FRAMES_ALL, global(V_FRAMES_ALL) + (end - start) / PAGE)
 }
 
 /// Keep the physical range `from..to` out of the allocator. Call it before [[frames_add]].
@@ -46,6 +47,13 @@ pub fn frames_add(from: u64, to: u64) needs { Hw } {
         }
     }
     region_add(low, to)
+}
+
+/// The frames nobody uses for anything.
+pub fn frames_free_now() -> u64 needs { Hw } {
+    let n = global(V_FRAMES_FREE)
+    for i in 0..global(V_CPUS) { n += Hw.r64(cpu_at(i) + C_FRAMES_LEN) }
+    n
 }
 
 /// Every free frame, also those on the processors' own lists, plus what small objects, spare stacks and the

@@ -80,6 +80,8 @@ pub fn main_thread() needs { Hw } {
     io_start()
     let seconds = option_number("threads=", 0)
     if seconds != 0 && !threads_check(seconds) { finish(false) }
+    let fuzz = option_number("fuzz=", 0)
+    if fuzz != 0 && !programs_fuzz(fuzz) { finish(false) }
     if global(V_ARCHIVE_LEN) == 0 { finish(true) }
     finish(programs_run())
 }

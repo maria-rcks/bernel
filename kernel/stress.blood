@@ -17,6 +17,7 @@ const ROLE_RECORD_OUT: u64 = 3
 const ROLE_RECORD_IN: u64 = 4
 const ROLE_LOCK: u64 = 5
 const ROLE_SLEEP: u64 = 6
+const ROLE_PROGRAMS: u64 = 7
 
 /// Set up the threads, wait for them, and look at what they counted.
 pub fn threads_check(seconds: u64) -> bool needs { Hw } {
@@ -77,6 +78,37 @@ pub fn threads_check(seconds: u64) -> bool needs { Hw } {
     right
 }
 
+/// Broken programs, on every processor at once, for as long as `fuzz=` says.
+pub fn programs_fuzz(seconds: u64) -> bool needs { Hw } {
+    let shared = DIRECT + frame()
+    Hw.w64(shared + TEST_END, seconds)
+    let n = global(V_ONLINE)
+    let ok = try { for _ in 0..n { test_start(shared, ROLE_PROGRAMS, 0)? }; true } catch { Errno { .. } => false }
+    if !ok { panic("the program fuzzer couldn't start") }
+    while Hw.load_acq64(shared + TEST_ENDED) < n {
+        sleep_prepare()
+        sleep_until(nanos() + 10_000_000)
+    }
+    let bad = Hw.r64(shared + TEST_BAD)
+    log_num("broken programs that still loaded ", Hw.r64(shared + TEST_COUNT), "")
+    frame_free(shared - DIRECT)
+    bad == 0
+}
+
+fn programs_test(own: u64, shared: u64) -> u64 needs { Hw } {
+    let r = try fuzz_programs(own, Hw.r64(shared + TEST_END))
+    match r {
+        .Ok(n) => {
+            let _ = Hw.add64(shared + TEST_COUNT, n)
+            0
+        }
+        .Err(e) => {
+            log_num("the program fuzzer stopped: error ", e.code, "")
+            1
+        }
+    }
+}
+
 /// A frame per thread: its role, file, the shared page, and room for data from byte 1024 on.
 fn test_start(shared: u64, role: u64, file: u64) needs { Hw } fails { Errno } {
     let own = DIRECT + frame()
@@ -97,6 +129,7 @@ pub fn thread_test(own: u64) needs { Hw } {
         ROLE_RECORD_OUT => record_out(own, file, shared),
         ROLE_RECORD_IN => record_in(own, file),
         ROLE_LOCK => lock_test(shared),
+        ROLE_PROGRAMS => programs_test(own, shared),
         _ => sleep_test(own, shared),
     }
     if file != 0 { file_drop(file) }

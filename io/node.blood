@@ -527,6 +527,7 @@ pub fn node_resize(n: u64, size: u64) needs { Hw } fails { Errno } {
         if placed { mutex_lock(n + N_WRITING) }
         Hw.store_rel64(n + N_SIZE, size)
         Hw.fence()
+        maps_cut(n, size)
         pages_cut(n, round_up(size, PAGE) / PAGE)
         if p != 0 {
             Hw.zero(page_data(p) + size % PAGE, PAGE - size % PAGE)

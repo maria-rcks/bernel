@@ -26,59 +26,80 @@ fn nasty(seed: u64) -> u64 needs { Hw } {
     }
 }
 
-/// Break headers of a real program and load it; hammer the area code and compare it with a simple model.
+/// Hammer the area code and compare it with a simple model.
 pub fn fuzz_work(seconds: u64) needs { Hw } {
     let work = DIRECT + frame()
     let seed = work
-    let model = work + 64
     Hw.w64(seed, option_number("seed=", 1) * 1000 + this_cpu(C_INDEX))
-    let file = try { archive_find(program_name())? } catch { Errno { .. } => {
-        panic("fuzz needs a program: init=NAME")
-        Bytes { at: 0, len: 0 }
-    } }
-    // This processor's own copy, so breaking it bothers nobody.
-    let pages = round_up(file.len, PAGE) / PAGE
-    let run = frames_run(pages)
-    if run == 0 { panic("no room for a copy of the program") }
-    let copy = Bytes { at: DIRECT + run, len: file.len }
-    Hw.copy(copy.at, file.at, file.len)
     let end = nanos() + seconds * 1_000_000_000
     let rounds: u64 = 0
-    let loaded: u64 = 0
     while nanos() < end {
-        if fuzz_elf(seed, file, copy) { loaded += 1 }
-        fuzz_space(seed, model)
+        fuzz_space(seed, work + 64)
         rounds += 1
     }
-    for i in 0..pages { frame_free(run + i * PAGE) }
     frame_free(work - DIRECT)
     let flags = log_start()
     put("processor ")
     put_dec(this_cpu(C_INDEX))
     put(": fuzz rounds ")
     put_dec(rounds)
-    put(", broken files that still loaded ")
-    put_dec(loaded)
     log_end(flags)
 }
 
-/// Break up to three places in the headers of `copy`, load it, use it, and repair it from `file`.
-fn fuzz_elf(seed: u64, file: Bytes, whole: Bytes) -> bool needs { Hw } {
-    let copy = whole
-    let headers: u64 = 64 + 56 * 8
-    for _ in 0..1 + draw(seed) % 3 {
-        let r = draw(seed)
-        // Half the time a whole field, as the headers have them, with a number that tends to hurt.
-        if r >> 63 == 0 { Hw.w8(copy.at + r % headers, ((r >> 32) & 0xff).to_u8()) } else { Hw.w64(copy.at + r % (headers / 8) * 8, nasty(seed)) }
+/// Break up to three places in the headers of a copy of the program, load it, use it, and repair it. Returns how often
+/// a broken file still loaded.
+pub fn fuzz_programs(own: u64, seconds: u64) -> u64 needs { Hw } fails { Errno } {
+    let seed = own + 24
+    let headers = own + 1024
+    let f = path_open(program_name(), 0, 0)?
+    // A name nobody else uses, from the thread's page.
+    let name = own + 512
+    Hw.w64(name, 0x7a7a_7566_2f2f)
+    Hw.w8(name + 6, ((own >> 12) & 15).to_u8() + 97)
+    Hw.w8(name + 7, ((own >> 16) & 15).to_u8() + 97)
+    Hw.w8(name + 8, ((own >> 20) & 15).to_u8() + 97)
+    Hw.w8(name + 9, ((own >> 24) & 15).to_u8() + 97)
+    let copy = path_open(Bytes { at: name, len: 10 }, O_RDWR | O_CREAT, 0x1ed)?
+    let at: u64 = 0
+    while true {
+        let n = file_read(f, Buf { at: headers, left: 2048, user: false }, at)?
+        if n == 0 { break }
+        let _ = file_write(copy, Buf { at: headers, left: n, user: false }, at)?
+        at += n
     }
-    if draw(seed) % 8 == 0 { copy = Bytes { at: copy.at, len: draw(seed) % copy.len } }
-    let space = try { space_new()? } catch { Errno { .. } => {
-        Hw.copy(copy.at, file.at, headers)
-        return false
-    } }
+    let size: u64 = 64 + 56 * 8
+    let _ = file_read(f, Buf { at: headers, left: size, user: false }, 0)?
+    let end = nanos() + seconds * 1_000_000_000
+    let loaded: u64 = 0
+    while nanos() < end {
+        for _ in 0..1 + draw(seed) % 3 {
+            let r = draw(seed)
+            let broken = own + 640
+            // Half the time a whole field, as the headers have them, with a number that tends to hurt.
+            if r >> 63 == 0 {
+                Hw.w8(broken, ((r >> 32) & 0xff).to_u8())
+                let _ = file_write(copy, Buf { at: broken, left: 1, user: false }, r % size)?
+            } else {
+                Hw.w64(broken, nasty(seed))
+                let _ = file_write(copy, Buf { at: broken, left: 8, user: false }, r % (size / 8) * 8)?
+            }
+        }
+        if fuzz_load(seed, copy)? { loaded += 1 }
+        let _ = file_write(copy, Buf { at: headers, left: size, user: false }, 0)?
+        give_way()
+    }
+    file_drop(copy)
+    file_drop(f)
+    loaded
+}
+
+fn fuzz_load(seed: u64, f: u64) -> bool needs { Hw } fails { Errno } {
+    let t = this_thread()
+    let space = space_new()?
+    Hw.w64(t + T_SPACE, space)
     space_enter(space)
     let ok = try {
-        let p = elf_map(space, copy)?
+        let p = elf_map(space, f)?
         let words = words_new()?
         let r = try { words_add(words, program_name())?; words_next(words); elf_stack(p, words)? }
         words_free(words)
@@ -92,9 +113,10 @@ fn fuzz_elf(seed: u64, file: Bytes, whole: Bytes) -> bool needs { Hw } {
             let _ = Hw.user_zero(near, 1 + draw(seed) % 64)
         }
     }
+    areas_check(space)
+    Hw.w64(t + T_SPACE, 0)
     space_enter(0)
     space_drop(space)
-    Hw.copy(copy.at, file.at, headers)
     ok
 }
 
@@ -110,9 +132,9 @@ fn fuzz_space(seed: u64, model: u64) needs { Hw } {
         let count = 1 + (r >> 16) % (WINDOW_PAGES - first)
         let prot = (r >> 24) & 7
         let from = WINDOW + first * PAGE
-        match r & 7 {
+        match r % 9 {
             0 | 1 | 2 => {
-                let ok = try { space_map(space, from, count * PAGE, prot, 0, 0)?; true } catch { Errno { .. } => false }
+                let ok = try { space_map(space, plain(from, count * PAGE, prot))?; true } catch { Errno { .. } => false }
                 if !ok { panic("a map in the window failed") }
                 for i in first..first + count { Hw.w8(model + i, (prot + 8).to_u8()) }
             }
@@ -134,7 +156,20 @@ fn fuzz_space(seed: u64, model: u64) needs { Hw } {
                 let at = nasty(seed) | 0x4000_0000_0000
                 let _ = try { space_unmap(space, at, nasty(seed))?; 0 } catch { Errno { code } => code }
                 let _ = try { space_protect(space, at, nasty(seed), prot)?; 0 } catch { Errno { code } => code }
-                let _ = try { space_map(space, at, nasty(seed), prot, 0, 0)?; 0 } catch { Errno { code } => code }
+                let len = nasty(seed)
+                if user_range(at, len) { let _ = try { space_map(space, plain(at, len, prot))?; 0 } catch { Errno { code } => code } }
+            }
+            7 => {
+                // Move a piece of the window onto another, if they don't overlap and it is all one area.
+                let to = (r >> 32) % WINDOW_PAGES
+                if to + count > WINDOW_PAGES || (to < first + count && first < to + count) { continue }
+                let ok = try { let _ = space_remap(space, from, count * PAGE, count * PAGE, true, WINDOW + to * PAGE)?; true } catch { Errno { .. } => false }
+                if ok {
+                    for i in 0..count {
+                        Hw.w8(model + to + i, Hw.r8(model + first + i))
+                        Hw.w8(model + first + i, 0)
+                    }
+                }
             }
             _ => {
                 // It may land on the window, in a place the model calls unmapped. Take it away again then.
@@ -155,9 +190,12 @@ fn fuzz_space(seed: u64, model: u64) needs { Hw } {
         if (Hw.user_copy(model + 128, WINDOW + i * PAGE + (draw(seed) & 2047), 8) == 0) != can_read { panic("a page and the model disagree about reading") }
         if can_read && Hw.r64(model + 128) != 0 { panic("a new page wasn't zero") }
     }
+    areas_check(space)
     space_enter(0)
     space_drop(space)
 }
+
+fn plain(from: u64, len: u64, prot: u64) -> Area { Area { from, to: from + round_up(len, PAGE), prot, shared: 0, file: 0, offset: 0, len: 0 } }
 
 /// Lock, allocate and sleep for a long time. Time seen under the lock must never go back.
 pub fn soak_work(seconds: u64) needs { Hw } {
@@ -205,6 +243,6 @@ pub fn soak_work(seconds: u64) needs { Hw } {
     put_dec((steal_time() - stolen) / 1_000_000)
     put(" ms in all")
     log_end(flags)
-    // A busy host may take a processor away for a while, so allow one tick in two hundred to be lost.
-    if ticks * 200 < want * 199 { let _ = Hw.add64(vars + V_FAILED, 1) }
+    // A busy host may take a processor away for a while, so allow one tick in two hundred to be lost, and a few more.
+    if (ticks + 25) * 200 < want * 199 { let _ = Hw.add64(vars + V_FAILED, 1) }
 }

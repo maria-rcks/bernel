@@ -6,54 +6,116 @@ const PT_INTERP: u32 = 3
 /// Where a position-independent program goes.
 const PIE_BASE: u64 = 0x5555_5555_0000
 const STACK_BYTES: u64 = 0x80_0000
+const HEADERS_MAX: u64 = 72
 
-/// Where to start, and what to tell the program about itself.
+/// Where to start, and what to tell the program about itself. With an interpreter, `start` is in that and `base` is
+/// where it went.
 @derive(Copy)
-pub struct Program { entry: u64, headers: u64, header_count: u64, stack: u64 }
+pub struct Program { start: u64, entry: u64, headers: u64, header_count: u64, base: u64, stack: u64 }
 
-/// Map `file` into `space` without running or touching anything in it. Trusts nothing in the file.
-pub fn elf_map(space: u64, file: Bytes) -> Program needs { Hw } fails { Errno } {
-    if file.len < 64 || Hw.r32(file.at) != 0x464c_457f || Hw.r32(file.at + 4) & 0xffff != 0x0102 { fail ENOEXEC }
-    let kind = Hw.r16(file.at + 16)
-    if (kind != 2 && kind != 3) || Hw.r16(file.at + 18) != 62 { fail ENOEXEC }
-    let table = Hw.r64(file.at + 32)
-    let count = Hw.r16(file.at + 56).to_u64()
-    if Hw.r16(file.at + 54) != 56 || count == 0 || count > 128 { fail ENOEXEC }
-    if table > file.len || file.len - table < count * 56 { fail ENOEXEC }
-    let base: u64 = if kind == 3 { PIE_BASE } else { 0 }
+/// What one file asks for.
+@derive(Copy)
+struct Image { entry: u64, headers: u64, header_count: u64, from: u64, to: u64, interpreter: u64, interpreter_len: u64 }
 
-    let headers: u64 = 0
-    let end: u64 = 0
-    let entry_offset = Hw.r64(file.at + 24)
-    if entry_offset >= USER_END { fail ENOEXEC }
+/// Map the open file `f` into `space` without running or touching anything there, and the interpreter it names, which
+/// loads its libraries. Trusts nothing in either file.
+pub fn elf_map(space: u64, f: u64) -> Program needs { Hw } fails { Errno } {
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let r = try elf_map_with(space, f, DIRECT + page)
+    frame_free(page)
+    match r { .Ok(p) => p, .Err(e) => fail e }
+}
+
+fn elf_map_with(space: u64, f: u64, room: u64) -> Program needs { Hw } fails { Errno } {
+    let main = elf_load(space, f, room, false)?
+    space_set_brk(space, main.to)
+    space_map(space, Area { from: USER_END - STACK_BYTES, to: USER_END, prot: PROT_READ | PROT_WRITE, shared: 0, file: 0, offset: 0, len: 0 })?
+    let p = Program { start: main.entry, entry: main.entry, headers: main.headers, header_count: main.header_count, base: 0, stack: USER_END }
+    if main.interpreter_len == 0 { return p }
+    // The name is a text in the file that ends in a zero.
+    if main.interpreter_len < 2 || main.interpreter_len > PAGE { fail ENOEXEC }
+    read_whole(f, room, main.interpreter_len, main.interpreter)?
+    if Hw.r8(room + main.interpreter_len - 1) != 0 { fail ENOEXEC }
+    let g = path_open(Bytes { at: room, len: main.interpreter_len - 1 }, 0, 0)?
+    let r = try {
+        file_runs(g)?
+        elf_load(space, g, room, true)?
+    }
+    file_drop(g)
+    match r {
+        .Ok(i) => Program { start: i.entry, base: i.from, ..p },
+        .Err(e) => fail e,
+    }
+}
+
+/// Whether the running process may run what is in an open file.
+pub fn file_runs(f: u64) needs { Hw } fails { Errno } {
+    let n = file_node(f)
+    if n == 0 || node_kind(n) != S_IFREG || !may(n, MAY_SEARCH) { fail EACCES }
+}
+
+/// Exactly `len` bytes at `at`, or it isn't a program.
+fn read_whole(f: u64, to: u64, len: u64, at: u64) needs { Hw } fails { Errno } {
+    if at >= 1 << 62 { fail ENOEXEC }
+    let done: u64 = 0
+    while done < len {
+        let n = file_read(f, Buf { at: to + done, left: len - done, user: false }, at + done)?
+        if n == 0 { fail ENOEXEC }
+        done += n
+    }
+}
+
+/// Map the segments of one file. An interpreter goes where there is room; `room` is a page to work in.
+fn elf_load(space: u64, f: u64, room: u64, second: bool) -> Image needs { Hw } fails { Errno } {
+    read_whole(f, room, 64, 0)?
+    if Hw.r32(room) != 0x464c_457f || Hw.r32(room + 4) & 0xffff != 0x0102 { fail ENOEXEC }
+    let kind = Hw.r16(room + 16)
+    if (kind != 2 && kind != 3) || Hw.r16(room + 18) != 62 { fail ENOEXEC }
+    let table = Hw.r64(room + 32)
+    let count = Hw.r16(room + 56).to_u64()
+    if Hw.r16(room + 54) != 56 || count == 0 || count > HEADERS_MAX { fail ENOEXEC }
+    let entry = Hw.r64(room + 24)
+    if entry >= USER_END { fail ENOEXEC }
+    read_whole(f, room, count * 56, table)?
+
+    // First the whole extent, so one place fits all of it.
+    let low = USER_END
+    let high: u64 = 0
+    let image = Image { entry, headers: 0, header_count: count, from: 0, to: 0, interpreter: 0, interpreter_len: 0 }
     for i in 0..count {
-        let h = file.at + table + i * 56
+        let h = room + i * 56
         let what = Hw.r32(h)
-        if what == PT_INTERP { fail ENOEXEC }
-        if what != PT_LOAD { continue }
+        if what == PT_INTERP && !second { image = Image { interpreter: Hw.r64(h + 8), interpreter_len: Hw.r64(h + 32), ..image } }
+        if what != PT_LOAD || Hw.r64(h + 40) == 0 { continue }
+        let at = Hw.r64(h + 16)
+        let size = Hw.r64(h + 40)
+        if !user_range(at, size) || at < high || Hw.r64(h + 32) > size { fail ENOEXEC }
+        // Offset and address must fall on the same place in a page, or the file can't be mapped.
+        if (Hw.r64(h + 8) ^ at) & (PAGE - 1) != 0 || Hw.r64(h + 8) >= 1 << 62 { fail ENOEXEC }
+        if low == USER_END { low = round_down(at, PAGE) }
+        high = round_up(at + size, PAGE)
+    }
+    if high == 0 { fail ENOEXEC }
+    let base: u64 = if kind == 2 { 0 } else { if second { space_room(space, high - low)? - low } else { PIE_BASE } }
+    if !user_range(base + low, high - low) { fail ENOEXEC }
+
+    for i in 0..count {
+        let h = room + i * 56
+        if Hw.r32(h) != PT_LOAD || Hw.r64(h + 40) == 0 { continue }
         let offset = Hw.r64(h + 8)
         let at = Hw.r64(h + 16)
         let in_file = Hw.r64(h + 32)
-        let in_memory = Hw.r64(h + 40)
-        if in_memory == 0 { continue }
-        if in_file > in_memory || offset > file.len || in_file > file.len - offset { fail ENOEXEC }
-        if !user_range(at, in_memory) || !user_range(at + base, in_memory) { fail ENOEXEC }
         let skew = at & (PAGE - 1)
-        if offset & (PAGE - 1) != skew { fail ENOEXEC }
-        let from = base + at - skew
-        let len = in_memory + skew
-        if from < end { fail ENOEXEC }
-        if !user_range(from, round_up(len, PAGE)) { fail ENOEXEC }
         let flags = Hw.r32(h + 4)
         let prot: u64 = (if flags & 4 != 0 { PROT_READ } else { 0 }) | (if flags & 2 != 0 { PROT_WRITE } else { 0 }) | (if flags & 1 != 0 { PROT_EXEC } else { 0 })
-        space_map(space, from, len, prot, file.at + offset - skew, in_file + skew)?
-        end = from + round_up(len, PAGE)
-        if table >= offset && table - offset < in_file { headers = base + at + (table - offset) }
+        space_map(space, Area {
+            from: base + at - skew, to: base + round_up(at + Hw.r64(h + 40), PAGE), prot, shared: 0,
+            file: if in_file == 0 { 0 } else { f }, offset: if in_file == 0 { 0 } else { offset - skew }, len: if in_file == 0 { 0 } else { in_file + skew }
+        })?
+        if table >= offset && table - offset < in_file { image = Image { headers: base + at + (table - offset), ..image } }
     }
-    if end == 0 { fail ENOEXEC }
-    space_set_brk(space, end)
-    space_map(space, USER_END - STACK_BYTES, STACK_BYTES, PROT_READ | PROT_WRITE, 0, 0)?
-    Program { entry: base + entry_offset, headers, header_count: count, stack: USER_END }
+    Image { entry: base + entry, from: base, to: base + high, ..image }
 }
 
 /// Fill the stack of a program just mapped into the running space, as the ABI describes: the count and pointers of the
@@ -75,7 +137,7 @@ pub fn elf_stack(p: Program, words: u64) -> u64 needs { Hw } fails { Errno } {
     at = put_pair(at, 4, 56)?
     at = put_pair(at, 5, p.header_count)?
     at = put_pair(at, 6, PAGE)?
-    at = put_pair(at, 7, 0)?
+    at = put_pair(at, 7, p.base)?
     at = put_pair(at, 8, 0)?
     at = put_pair(at, 9, p.entry)?
     at = put_pair(at, 11, 0)?
