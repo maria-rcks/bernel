@@ -311,8 +311,12 @@ fn slot_at(space: u64, va: u64, make: bool, stop: u64) -> u64 needs { Hw } {
                 frame_free(page)
                 e = was
             }
-            // Who sees the new entry before this is done faults once more, and finds it then.
-            if shift == 39 && Hw.r64(space + S_VISIBLE) != 0 { Hw.store_rel64(DIRECT + Hw.r64(space + S_VISIBLE) + ((va >> 39) & 511) * 8, e) }
+        }
+        // The table a program runs on needs the entry too, also when another fault has just made it and not come this far
+        // yet: without it this thread would fault again and again until that one does.
+        if shift == 39 && Hw.r64(space + S_VISIBLE) != 0 {
+            let shown = DIRECT + Hw.r64(space + S_VISIBLE) + ((va >> 39) & 511) * 8
+            if Hw.vr64(shown) & PTE_P == 0 { Hw.store_rel64(shown, e) }
         }
         if make && e & PTE_W == 0 {
             e = table_own(space, slot)
