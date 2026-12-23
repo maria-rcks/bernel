@@ -55,7 +55,8 @@ fn cpu_found(me: u64, apic: u64) needs { Hw } {
     set_global(V_CPUS, n + 1)
 }
 
-fn cpu_at(index: u64) -> u64 needs { Hw } { Hw.r64(Hw.at_k_vars() + V_CPU_TABLE + index * 8) }
+/// The block of processor `index`.
+pub fn cpu_at(index: u64) -> u64 needs { Hw } { Hw.r64(Hw.at_k_vars() + V_CPU_TABLE + index * 8) }
 
 /// Start the others, one after another. Returns how many processors run.
 pub fn cpus_start() -> u64 needs { Hw } {
@@ -106,16 +107,13 @@ pub fn ap_main(cpu: u64) needs { Hw } {
     idle()
 }
 
-/// Wait for the first processor to say what to do.
+/// Test when the first processor says so, then run threads for good.
 fn idle() needs { Hw } {
     let vars = Hw.at_k_vars()
     while Hw.load_acq64(vars + V_TEST_GO) == 0 { Hw.sti_hlt() }
     test_work()
-    if has_word("everywhere") {
-        while Hw.load_acq64(vars + V_PROGRAMS_GO) == 0 { Hw.sti_hlt() }
-        program_start()
-    }
-    while true { Hw.sti_hlt() }
+    while Hw.load_acq64(vars + V_PROGRAMS_GO) == 0 { Hw.pause() }
+    threads_serve()
 }
 
 pub const LOCK_ROUNDS: u64 = 20000

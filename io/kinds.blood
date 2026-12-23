@@ -1,0 +1,113 @@
+/// Every kind of file, and what each does. DESIGN.md and docs/interface.md say what an operation promises.
+///
+/// To add one: give it a number, and an arm in the functions here that it needs. The rest answers with an error.
+namespace bernel
+
+pub const KIND_CONSOLE: u64 = 1
+pub const KIND_PIPE: u64 = 2
+pub const KIND_ARCHIVE: u64 = 3
+
+/// Move bytes into `b` from `at` on. Returns how many, 0 at the end, or `EAGAIN` when there are none yet.
+pub fn kind_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {
+    match file_kind(f) {
+        KIND_CONSOLE => 0,
+        KIND_PIPE => pipe_read(file_data(f), mut b)?,
+        KIND_ARCHIVE => archive_read(f, mut b, at)?,
+        _ => fail EINVAL,
+    }
+}
+
+/// Take bytes from `b`. Returns how many, or `EAGAIN` when there is no room yet.
+pub fn kind_write(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {
+    match file_kind(f) {
+        KIND_CONSOLE => console_write(mut b)?,
+        KIND_PIPE => pipe_write(file_data(f), mut b)?,
+        _ => fail EINVAL,
+    }
+}
+
+/// The queue that wakes when an operation that failed with `EAGAIN` is worth trying again. A kind that never fails
+/// that way has none.
+pub fn kind_queue(f: u64, write: bool) -> u64 needs { Hw } {
+    match file_kind(f) {
+        KIND_PIPE => pipe_queue(file_data(f), write),
+        _ => {
+            panic("a file without a queue said EAGAIN")
+            0
+        }
+    }
+}
+
+/// Which of `IN`, `OUT`, `ERR` and `HUP` hold now.
+pub fn kind_poll(f: u64) -> u64 needs { Hw } {
+    match file_kind(f) {
+        KIND_PIPE => pipe_poll(file_data(f), file_flags(f) & O_WRONLY != 0),
+        _ => IN | OUT,
+    }
+}
+
+/// The last reference is gone. Free what is behind the file, not the file.
+pub fn kind_close(f: u64) needs { Hw } {
+    if file_kind(f) == KIND_PIPE { pipe_close(file_data(f), file_flags(f) & O_WRONLY != 0) }
+}
+
+/// Whether reading and writing move a position, and `lseek` works.
+pub fn kind_has_position(f: u64) -> bool needs { Hw } { file_kind(f) == KIND_ARCHIVE }
+
+pub fn kind_size(f: u64) -> u64 needs { Hw } { if file_kind(f) == KIND_ARCHIVE { archive_size(file_data(f)) } else { 0 } }
+
+// ---- the console, until there are terminals
+
+fn console_write(mut b: Buf) -> u64 needs { Hw } fails { Errno } {
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let done: u64 = 0
+    while b.left != 0 {
+        // A piece that runs into missing memory isn't written at all, as on a Linux terminal.
+        let n: u64 = if b.left < PAGE { b.left } else { PAGE }
+        let ok = try { buf_get(mut b, DIRECT + page, n)?; true } catch { Errno { .. } => false }
+        if !ok { break }
+        let flags = lock(Hw.at_k_vars() + V_LOG_LOCK)
+        for i in 0..n { put_byte(Hw.r8(DIRECT + page + i)) }
+        unlock(Hw.at_k_vars() + V_LOG_LOCK, flags)
+        done += n
+    }
+    frame_free(page)
+    if done == 0 && b.left != 0 { fail EFAULT }
+    done
+}
+
+// ---- files of the archive
+
+/// Open a file of the archive. Until there are file systems, this is what `open` does.
+pub fn archive_open(name: Bytes, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    let header = archive_header(name)?
+    if flags & 3 != 0 { fail EROFS }
+    file_new(KIND_ARCHIVE, header, flags)?
+}
+
+fn archive_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {
+    let file = archive_data(file_data(f))
+    if at >= file.len { return 0 }
+    let n: u64 = if b.left < file.len - at { b.left } else { file.len - at }
+    buf_put(mut b, file.at + at, n)?
+    n
+}
+
+// ---- where the kernel asks io/ for something
+
+/// The size of the object kinds of `io/`, from [[K_IO]] on.
+@inline
+pub fn io_object_size(kind: u64) -> u64 { 64 }
+
+/// Called once by the first thread, before any program.
+pub fn io_start() needs { Hw } {}
+
+/// A thread started with `what` from [[RUN_IO]] on.
+pub fn io_thread(what: u64, arg: u64) needs { Hw } {}
+
+/// An interrupt at `vector`, from [[VECTOR_IO]] on. Interrupts are off, and nothing here may sleep or allocate.
+pub fn io_interrupt(vector: u64) needs { Hw } {}
+
+/// A waiter that isn't a thread was woken. The queue is locked, so only note it and wake someone else.
+pub fn io_fired(who: u64, events: u64) needs { Hw } {}

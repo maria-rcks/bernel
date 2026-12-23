@@ -60,10 +60,30 @@ pub const V_FRAMES_BEFORE: u64 = 4632
 pub const V_TEST_TSC: u64 = 4640
 pub const V_TEST_BACK: u64 = 4648
 pub const V_DEFAULT_NAME: u64 = 4656
+/// Threads that exist, and the count `main` waits on to end.
+pub const V_THREADS: u64 = 4664
+/// Processors with nothing to run, one bit each.
+pub const V_IDLE: u64 = 4672
+/// Frames that hold small objects, and mapped stacks nobody uses.
+pub const V_OBJECT_FRAMES: u64 = 4704
+pub const V_STACK_LIST: u64 = 4712
+pub const V_STACK_COUNT: u64 = 4720
+pub const V_HAS_FSGSBASE: u64 = 4728
+pub const V_NEXT_ID: u64 = 4736
+/// One more than the processor the watchdog found stuck.
+pub const V_STUCK: u64 = 4744
+/// Processors that serve threads, and frames in the kernel's own page tables.
+pub const V_SERVING: u64 = 4752
+pub const V_TABLE_FRAMES: u64 = 4760
+/// Where `main` waits for programs to end.
+pub const V_DONE_QUEUE: u64 = 4800
+/// The shared list of each kind of object: a lock and a head, 32 bytes each.
+pub const V_OBJECTS: u64 = 5120
 /// Locks, a cache line each.
 pub const V_LOG_LOCK: u64 = 4096
 pub const V_FRAME_LOCK: u64 = 4160
 pub const V_TEST_LOCK: u64 = 4224
+pub const V_STACK_LOCK: u64 = 4288
 
 /// One processor's block. `%gs` points at it.
 pub const C_SELF: u64 = 0
@@ -78,8 +98,19 @@ pub const C_STACK: u64 = 48
 pub const C_USER_SP: u64 = 56
 /// The address space of the running program, or 0.
 pub const C_SPACE: u64 = 64
-/// A clean vector register state, to load before a program starts.
+/// A clean vector register state, to copy for a program that starts.
 pub const C_FPU: u64 = 72
+/// The running thread, and the one that runs when there is nothing else.
+pub const C_THREAD: u64 = 200
+pub const C_IDLE: u64 = 208
+/// Set when the running thread should give way on its way out of the kernel.
+pub const C_YIELD: u64 = 216
+/// A thread that ended here and whose memory the next one frees.
+pub const C_DEAD: u64 = 224
+/// Host steal time, as KVM reports it, and what it was at the last tick and during the latest one.
+pub const C_STEAL: u64 = 232
+pub const C_STEAL_SEEN: u64 = 240
+pub const C_STEAL_LATEST: u64 = 248
 pub const C_HAS_DEADLINE: u64 = 80
 /// Room for one word on its way to or from user memory.
 pub const C_WORD: u64 = 88
@@ -88,8 +119,6 @@ pub const C_NEXT_TICK: u64 = 96
 /// Ticks that came so late that the next was already due, and the latest one ever, in TSC ticks.
 pub const C_LOST: u64 = 112
 pub const C_LATEST: u64 = 120
-/// How often this processor has run the program.
-pub const C_RUNS: u64 = 104
 /// This processor's places in lock queues, each the next in line and whether to wait, and how many it uses now.
 pub const C_WAIT: u64 = 128
 pub const WAITS_MAX: u64 = 4
@@ -99,6 +128,16 @@ pub const C_TSS: u64 = 512
 pub const C_POINTER: u64 = 1024
 /// The registers a program starts with.
 pub const C_FIRST_FRAME: u64 = 1536
+/// For the watchdog: when a thread last gave way here, and the neighbour's ticks as last seen, and when they last moved.
+pub const C_GAVE_WAY: u64 = 1728
+pub const C_NEXT_TICKS: u64 = 1736
+pub const C_NEXT_MOVED: u64 = 1744
+/// Threads ready to run: a lock, first, last and count.
+pub const C_READY: u64 = 1792
+/// Threads that sleep until some time: a lock, first, and the soonest time.
+pub const C_SLEEPERS: u64 = 1856
+/// This processor's list of each kind of object: first, length, made, freed.
+pub const C_OBJECTS: u64 = 2048
 
 @inline
 pub fn global(at: u64) -> u64 needs { Hw } { Hw.r64(Hw.at_k_vars() + at) }

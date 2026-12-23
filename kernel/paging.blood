@@ -15,6 +15,7 @@ fn table_under(slot: u64) -> u64 needs { Hw } {
     let e = Hw.r64(slot)
     if e & PTE_P != 0 { return DIRECT + (e & PTE_ADDR) }
     let page = frame()
+    set_global(V_TABLE_FRAMES, global(V_TABLE_FRAMES) + 1)
     Hw.w64(slot, page | PTE_P | PTE_W)
     DIRECT + page
 }
@@ -92,6 +93,9 @@ pub fn paging_start(map_at: u64, entries: u64) needs { Hw } {
     map_image(Hw.at_k_rodata(), Hw.at_k_rodata_end(), PTE_NX)
     map_image(Hw.at_k_data(), Hw.at_k_end(), PTE_W | PTE_NX)
     map(pml4, 0, 0, PAGE_2M, PTE_W)
+    // Every program's tables share the kernel's half by copying its top level, so all of that must exist now.
+    let _ = table_under(DIRECT + pml4 + ((STACKS >> 39) & 511) * 8)
+    let _ = table_under(DIRECT + pml4 + ((DEVICES >> 39) & 511) * 8)
     Hw.set_cr3(pml4)
 }
 
@@ -109,4 +113,30 @@ pub fn stack_new(slot: u64) -> u64 needs { Hw } {
         at += PAGE
     }
     top
+}
+
+/// A stack for a thread, or 0. Slots after the processors' own.
+pub fn stack_take() -> u64 needs { Hw } {
+    let at = Hw.at_k_vars() + V_STACK_LOCK
+    let flags = lock(at)
+    let top = global(V_STACK_LIST)
+    if top != 0 {
+        set_global(V_STACK_LIST, Hw.r64(top - STACK_SIZE))
+    } else {
+        if global(V_FRAMES_FREE) > 64 {
+            top = stack_new(CPUS_MAX + global(V_STACK_COUNT))
+            set_global(V_STACK_COUNT, global(V_STACK_COUNT) + 1)
+        }
+    }
+    unlock(at, flags)
+    top
+}
+
+/// Keep a stack for the next thread. It stays mapped, so no other processor has to forget it.
+pub fn stack_give(top: u64) needs { Hw } {
+    let at = Hw.at_k_vars() + V_STACK_LOCK
+    let flags = lock(at)
+    Hw.w64(top - STACK_SIZE, global(V_STACK_LIST))
+    set_global(V_STACK_LIST, top)
+    unlock(at, flags)
 }

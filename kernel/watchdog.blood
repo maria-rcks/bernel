@@ -1,0 +1,25 @@
+/// Finds what should be impossible: a thread that keeps a processor for itself inside the kernel, and a processor that
+/// takes no more interrupts. Either stops the kernel and shows where it was.
+namespace bernel
+
+const STUCK_AFTER: u64 = 8_000_000_000
+
+/// Called from every tick, with the registers it interrupted.
+pub fn watchdog(frame: u64) needs { Hw } {
+    if this_cpu(C_THREAD) == 0 { return }
+    let now = nanos()
+    if Hw.r64(frame + F_CS) & 3 != 0 || this_cpu(C_THREAD) == this_cpu(C_IDLE) { set_this_cpu(C_GAVE_WAY, now) }
+    if now > this_cpu(C_GAVE_WAY) + STUCK_AFTER { die_at(frame, "a thread kept the processor for 8 seconds") }
+    let n = global(V_CPUS)
+    if n < 2 { return }
+    // A look at the neighbour. An NMI reaches it even when it has interrupts off.
+    let other = (this_cpu(C_INDEX) + 1) % n
+    let ticks = Hw.vr64(cpu_at(other) + C_TICKS)
+    if ticks != this_cpu(C_NEXT_TICKS) || this_cpu(C_NEXT_MOVED) == 0 {
+        set_this_cpu(C_NEXT_TICKS, ticks)
+        set_this_cpu(C_NEXT_MOVED, now)
+    }
+    if now > this_cpu(C_NEXT_MOVED) + STUCK_AFTER && Hw.cas64(Hw.at_k_vars() + V_STUCK, 0, other + 1) == 0 {
+        apic_send(Hw.r64(cpu_at(other) + C_APIC), 0x4400)
+    }
+}

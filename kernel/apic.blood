@@ -14,6 +14,10 @@ const MSR_APIC_BASE: u32 = 0x1b
 const MSR_DEADLINE: u32 = 0x6e0
 
 pub const VECTOR_TIMER: u64 = 32
+/// Ends the sleep of an idle processor, nothing else.
+pub const VECTOR_WAKE: u64 = 33
+/// From here to 239: devices.
+pub const VECTOR_IO: u64 = 48
 /// From here up: interrupts that need no answer.
 pub const VECTOR_IGNORED: u64 = 240
 pub const HZ: u64 = 250
@@ -132,6 +136,21 @@ pub fn clock_measure() needs { Hw } {
 
 fn has_deadline() -> bool needs { Hw } { this_cpu(C_HAS_DEADLINE) == 1 }
 
+/// Ask KVM to keep account of the time it takes this processor away, if it can.
+pub fn steal_start() needs { Hw } {
+    if (Hw.cpuid_cd(1, 0) >> 31) & 1 == 0 || Hw.cpuid_ab(0x4000_0000, 0) >> 32 != 0x4b4d_564b { return }
+    if (Hw.cpuid_ab(0x4000_0001, 0) >> 5) & 1 == 0 { return }
+    let page = frame()
+    Hw.wrmsr(0x4b56_4d03, page | 1)
+    set_this_cpu(C_STEAL, DIRECT + page)
+}
+
+/// Nanoseconds the host kept this processor from running since the start; 0 when it doesn't say.
+pub fn steal_time() -> u64 needs { Hw } {
+    let at = this_cpu(C_STEAL)
+    if at == 0 { 0 } else { Hw.vr64(at) }
+}
+
 /// Start this processor's timer at [[HZ]] interrupts a second.
 pub fn timer_start() needs { Hw } {
     if has_deadline() {
@@ -151,7 +170,12 @@ fn timer_next() needs { Hw } {
     let period = global(V_TSC_KHZ) * 1000 / HZ
     let now = Hw.rdtsc()
     let due = this_cpu(C_NEXT_TICK)
-    if now > due && now - due > this_cpu(C_LATEST) { set_this_cpu(C_LATEST, now - due) }
+    let stolen = steal_time()
+    if now > due && now - due > this_cpu(C_LATEST) {
+        set_this_cpu(C_LATEST, now - due)
+        set_this_cpu(C_STEAL_LATEST, stolen - this_cpu(C_STEAL_SEEN))
+    }
+    set_this_cpu(C_STEAL_SEEN, stolen)
     let next = due + period
     if next <= now {
         set_this_cpu(C_LOST, this_cpu(C_LOST) + (now - due) / period)
@@ -164,6 +188,7 @@ fn timer_next() needs { Hw } {
 pub fn timer_tick() needs { Hw } {
     set_this_cpu(C_TICKS, this_cpu(C_TICKS) + 1)
     if has_deadline() { timer_next() }
+    threads_tick()
     apic_done()
 }
 

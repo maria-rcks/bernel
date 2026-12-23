@@ -59,10 +59,25 @@ pub fn run() needs { Hw } {
     let ok = check()
     try_death()
     log(if ok { "boot ok" } else { "boot FAILED" })
-    if !ok || global(V_ARCHIVE_LEN) == 0 { finish(ok) }
-    set_global(V_FRAMES_BEFORE, frames_count())
+    if !ok { finish(false) }
+    let main = try { thread_new(RUN_MAIN, 0)? } catch { Errno { .. } => {
+        panic("no memory for the first thread")
+        0
+    } }
     Hw.store_rel64(Hw.at_k_vars() + V_PROGRAMS_GO, 1)
-    program_start()
+    // The list of ready threads works before this processor serves it.
+    thread_start(main)
+    threads_serve()
+}
+
+/// The first thread: starts devices, runs the thread tests if asked for, then programs.
+pub fn main_thread() needs { Hw } {
+    while Hw.load_acq64(Hw.at_k_vars() + V_SERVING) < global(V_ONLINE) { Hw.pause() }
+    io_start()
+    let seconds = option_number("threads=", 0)
+    if seconds != 0 && !threads_check(seconds) { finish(false) }
+    if global(V_ARCHIVE_LEN) == 0 { finish(true) }
+    finish(programs_run())
 }
 
 /// The end of a run: stop the machine and say whether all went well, or stay up with `stay`.
@@ -159,6 +174,7 @@ fn check() -> bool needs { Hw } {
     Hw.store_rel64(vars + V_TEST_GO, 1)
     test_work()
     while Hw.load_acq64(vars + V_TEST_DONE) < n * 2 { Hw.pause() }
+    set_global(V_TEST_DONE, 0)
     log_num("locked additions: ", Hw.r64(vars + V_TEST_SUM), "")
     if option_number("soak=", 0) == 0 && Hw.r64(vars + V_TEST_SUM) != n * LOCK_ROUNDS { ok = false }
     if global(V_TEST_BACK) != 0 {
@@ -216,7 +232,7 @@ extern service Entries {
     @c_symbol("bn_ap_main") fn ap_main() -> std.ffi.CFn<u64>;
     @c_symbol("bn_trap") fn trap() -> std.ffi.CFn<u64>;
     @c_symbol("bn_syscall") fn syscall() -> std.ffi.CFn<u64>;
-    @c_symbol("bn_next") fn next() -> std.ffi.CFn<u64>;
+    @c_symbol("bn_thread") fn thread() -> std.ffi.CFn<u64>;
     @c_symbol("bn_blood_trap") fn blood_trap() -> std.ffi.CFn<u64>;
 }
 
@@ -225,6 +241,6 @@ extern service Entries {
 @export("bn_library")
 pub fn library() -> u64 {
     provide { Entries } {
-        Entries.main().raw() ^ Entries.run().raw() ^ Entries.ap_main().raw() ^ Entries.trap().raw() ^ Entries.blood_trap().raw() ^ Entries.syscall().raw() ^ Entries.next().raw()
+        Entries.main().raw() ^ Entries.run().raw() ^ Entries.ap_main().raw() ^ Entries.trap().raw() ^ Entries.blood_trap().raw() ^ Entries.syscall().raw() ^ Entries.thread().raw()
     }
 }

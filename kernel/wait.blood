@@ -1,0 +1,130 @@
+/// Waiting for something: wait queues, and a mutex that sleeps.
+///
+/// A queue is 32 zeroed bytes inside the object waited for. A waiter is 48 bytes: every thread has one of its own
+/// ([[thread_waiter]]), and `epoll` and rings bring theirs. To wait without missing a wake-up, keep this order:
+///
+///     wait_add(queue, waiter, events)
+///     sleep_prepare()
+///     look again: is the wait over? then sleep_cancel(), else wait_sleep(waiter, time)
+///     wait_remove(waiter), and start over if there is more to wait for
+///
+/// A wake-up between the first step and the last makes the sleep return at once. Join anew for every sleep: a waiter
+/// that was picked once is skipped until it leaves the queue.
+namespace bernel
+
+pub const QUEUE_SIZE: u64 = 32
+const Q_FIRST: u64 = 16
+const Q_LAST: u64 = 24
+
+pub const WAITER_SIZE: u64 = 48
+const W_AFTER: u64 = 0
+const W_BEFORE: u64 = 8
+const W_QUEUE: u64 = 16
+const W_EVENTS: u64 = 24
+const W_FIRED: u64 = 32
+/// The thread to wake. Bit 0 set means it is something of `io/` instead, which [[io_fired]] knows.
+const W_WHO: u64 = 40
+
+/// What can be waited for, with the values `poll` uses.
+pub const IN: u64 = 1
+pub const OUT: u64 = 4
+pub const ERR: u64 = 8
+pub const HUP: u64 = 16
+pub const RDHUP: u64 = 0x2000
+/// Of the waiters with this, a wake-up picks as many as it was told. Those without it all wake.
+pub const EXCLUSIVE: u64 = 0x1000_0000
+pub const EVERYONE: u64 = 0xffff_ffff
+
+/// Put `waiter` in `queue` for any of `events`. Errors and hang-ups always count.
+pub fn wait_add(queue: u64, waiter: u64, events: u64, who: u64) needs { Hw } {
+    let flags = lock_irq(queue)
+    let last = Hw.r64(queue + Q_LAST)
+    Hw.w64(waiter + W_AFTER, 0)
+    Hw.w64(waiter + W_BEFORE, last)
+    Hw.w64(waiter + W_QUEUE, queue)
+    Hw.w64(waiter + W_EVENTS, events | ERR | HUP)
+    Hw.w64(waiter + W_FIRED, 0)
+    Hw.w64(waiter + W_WHO, who)
+    Hw.w64(if last == 0 { queue + Q_FIRST } else { last + W_AFTER }, waiter)
+    Hw.w64(queue + Q_LAST, waiter)
+    unlock(queue, flags)
+}
+
+/// Take `waiter` out again. Returns the events it was woken for. Who was picked by an exclusive wake-up and then
+/// doesn't use it, say because of a signal, must pass it on with [[wake]].
+pub fn wait_remove(waiter: u64) -> u64 needs { Hw } {
+    let queue = Hw.r64(waiter + W_QUEUE)
+    let flags = lock_irq(queue)
+    let before = Hw.r64(waiter + W_BEFORE)
+    let after = Hw.r64(waiter + W_AFTER)
+    Hw.w64(if before == 0 { queue + Q_FIRST } else { before + W_AFTER }, after)
+    Hw.w64(if after == 0 { queue + Q_LAST } else { after + W_BEFORE }, before)
+    let fired = Hw.r64(waiter + W_FIRED)
+    unlock(queue, flags)
+    fired
+}
+
+/// Sleep until `waiter` is picked or [[nanos]] reaches `time`. Not at all if it was picked already, maybe before
+/// [[sleep_prepare]]: later wake-ups skip it, so nobody else would end that sleep.
+pub fn wait_sleep(waiter: u64, time: u64) needs { Hw } {
+    if Hw.vr64(waiter + W_FIRED) != 0 { sleep_cancel() } else { sleep_until(time) }
+}
+
+/// `events` happened: wake every waiter for one of them, but at most `most` of the exclusive ones. An interrupt
+/// handler may call this.
+pub fn wake(queue: u64, events: u64, most: u64) needs { Hw } {
+    // Seeing no waiter without the lock is safe: who joins now looks at the condition after joining. The fence keeps
+    // the caller's change of that condition before this look.
+    Hw.fence()
+    if Hw.vr64(queue + Q_FIRST) == 0 { return }
+    let flags = lock_irq(queue)
+    let left = most
+    let w = Hw.r64(queue + Q_FIRST)
+    while w != 0 {
+        let next = Hw.r64(w + W_AFTER)
+        let want = Hw.r64(w + W_EVENTS)
+        let fired = Hw.r64(w + W_FIRED)
+        // One that is already on its way doesn't use up a wake-up.
+        if want & events != 0 && !(want & EXCLUSIVE != 0 && (fired != 0 || left == 0)) {
+            Hw.w64(w + W_FIRED, fired | (want & events))
+            if want & EXCLUSIVE != 0 { left -= 1 }
+            let who = Hw.r64(w + W_WHO)
+            if who & 1 == 0 { thread_wake(who) } else { io_fired(who, events) }
+        }
+        w = next
+    }
+    unlock(queue, flags)
+}
+
+// ---- a mutex: 48 zeroed bytes, a word and a queue
+
+pub const MUTEX_SIZE: u64 = 48
+const M_QUEUE: u64 = 16
+
+/// Take a lock that may be held while sleeping. Not for interrupt handlers, nor with a spin lock held.
+pub fn mutex_lock(at: u64) needs { Hw } {
+    if Hw.cas32(at, 0, 1) != 0 { mutex_wait(at) }
+}
+
+@inline(never)
+fn mutex_wait(at: u64) needs { Hw } {
+    let me = this_cpu(C_THREAD)
+    // Not the waiter a file operation uses: that one may be in a queue already.
+    let waiter = me + T_MUTEX_WAITER
+    // Joining again each time clears the mark of having been picked. With a stale one, the next wake-up would skip
+    // this thread for good.
+    while true {
+        wait_add(at + M_QUEUE, waiter, IN | EXCLUSIVE, me)
+        sleep_prepare()
+        // 2 says someone waits, so the holder must wake.
+        let got = Hw.swap32(at, 2) == 0
+        if got { sleep_cancel() } else { wait_sleep(waiter, NEVER) }
+        let _ = wait_remove(waiter)
+        if got { return }
+    }
+}
+
+/// The object with the mutex must outlive this call, not just the time the mutex is held.
+pub fn mutex_unlock(at: u64) needs { Hw } {
+    if Hw.swap32(at, 0) == 2 { wake(at + M_QUEUE, IN, 1) }
+}

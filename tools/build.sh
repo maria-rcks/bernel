@@ -27,7 +27,7 @@ llvm-link $units out/hw.ll -S -o out/linked.ll 2> out/link.log || { cat out/link
 sed -i -e '/^attributes #/{s/ "frame-pointer"="[a-z-]*"//;s/ { / { noredzone "frame-pointer"="all" /}' \
   -e 's/^target triple = .*/target triple = "x86_64-unknown-none-elf"/' out/linked.ll
 opt -passes='internalize,default<O2>' -mcpu="$CPU" \
-  -internalize-public-api-list=bn_main,bn_run,bn_ap_main,bn_trap,bn_syscall,bn_next,bn_blood_trap out/linked.ll -S -o out/kernel.ll
+  -internalize-public-api-list=bn_main,bn_run,bn_ap_main,bn_trap,bn_syscall,bn_thread,bn_blood_trap out/linked.ll -S -o out/kernel.ll
 llc -O2 -mcpu="$CPU" -mattr=-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,-x87,+soft-float \
   -code-model=kernel -relocation-model=static -function-sections out/kernel.ll -o out/kernel.s
 if grep -nE '%fs:|@TPOFF' out/kernel.s | head -5 | grep .; then echo 'error: the code uses thread-local storage'; exit 1; fi

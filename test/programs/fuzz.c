@@ -9,7 +9,7 @@ static unsigned long draw(void) {
     n = (n ^ (n >> 27)) * 0x94d049bb133111ebul;
     return n ^ (n >> 31);
 }
-static char room[8192];
+static char room[1 << 17];
 static unsigned long pick(void) {
     unsigned long r = draw(), v = r >> 8;
     switch (r & 15) {
@@ -23,7 +23,8 @@ static unsigned long pick(void) {
     case 7: return 0x20000000 + (v & 0xff) * 4096;
     case 8: return 0x20000000 + (v & 0xfffff);
     case 9: return (v & 0xff) * 4096;
-    case 10: return (unsigned long)&r + (v & 0xffff);
+    // Not this stack: a call that writes there would change the loop counter.
+    case 10: return (unsigned long)room + (v & 0xffff);
     case 11: return draw();
     default: return v & 0x3f;
     }
@@ -37,10 +38,13 @@ int main(void) {
         long n = draw() % 340;
         // Not the ones that end this program, stop the machine or fill the console.
         if (n == SYS_exit || n == SYS_exit_group || n == SYS_reboot) continue;
+        // Nor those that may rightly wait forever.
+        if (n == SYS_nanosleep || n == SYS_clock_nanosleep || n == SYS_pipe) continue;
         unsigned long a = pick(), b = pick(), c = pick();
         // Mostly leave this program's own memory alone, or it dies on the first few calls.
         if ((n == SYS_munmap || n == SYS_mprotect || n == SYS_mmap) && a - 0x20000000 > 0x1000000 && draw() & 63) a = 0x20000000 + (a & 0xfffff);
         if (n == SYS_write || n == SYS_writev) a = 77;
+        if (n == SYS_pipe2) b |= 04000;
         if (n == SYS_mmap && (draw() & 3)) syscall(n, a, b, c, 0x22 | (draw() & 0x10), -1, 0);
         else syscall(n, a, b, c, pick(), pick(), pick());
     }

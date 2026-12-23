@@ -18,8 +18,18 @@ fn hex8(at: u64) -> u64 needs { Hw } {
     n
 }
 
-/// The file called `name`, with or without a slash in front.
-pub fn archive_find(path: Bytes) -> Bytes needs { Hw } fails { Errno } {
+/// The bytes of the file whose header is at `h`, which [[archive_header]] has checked.
+pub fn archive_data(h: u64) -> Bytes needs { Hw } {
+    let base = global(V_ARCHIVE)
+    Bytes { at: base + round_up(h - base + HEADER + hex8(h + 94), 4), len: hex8(h + 54) }
+}
+
+pub fn archive_size(h: u64) -> u64 needs { Hw } { hex8(h + 54) }
+
+pub fn archive_find(name: Bytes) -> Bytes needs { Hw } fails { Errno } { archive_data(archive_header(name)?) }
+
+/// The header of the file called `name`, with or without a slash in front.
+pub fn archive_header(path: Bytes) -> u64 needs { Hw } fails { Errno } {
     let slash: u64 = if path.len > 0 && Hw.r8(path.at) == 47 { 1 } else { 0 }
     let name = Bytes { at: path.at + slash, len: path.len - slash }
     let base = global(V_ARCHIVE)
@@ -35,7 +45,7 @@ pub fn archive_find(path: Bytes) -> Bytes needs { Hw } fails { Errno } {
         if name_len == name.len + 1 {
             let i: u64 = 0
             while i < name.len && Hw.r8(h + HEADER + i) == Hw.r8(name.at + i) { i += 1 }
-            if i == name.len { return Bytes { at: base + data, len } }
+            if i == name.len { return h }
         }
         at = round_up(data + len, 4)
     }

@@ -1,0 +1,45 @@
+/// Linux error numbers. A function that can refuse says `fails { Errno }`; the system call returns the number negated.
+namespace bernel
+
+@derive(Copy)
+pub struct Errno { code: u64 }
+
+pub const EPERM: Errno = Errno { code: 1 }
+pub const ENOENT: Errno = Errno { code: 2 }
+pub const ESRCH: Errno = Errno { code: 3 }
+pub const EINTR: Errno = Errno { code: 4 }
+pub const EIO: Errno = Errno { code: 5 }
+pub const ENXIO: Errno = Errno { code: 6 }
+pub const E2BIG: Errno = Errno { code: 7 }
+pub const ENOEXEC: Errno = Errno { code: 8 }
+pub const EBADF: Errno = Errno { code: 9 }
+pub const ECHILD: Errno = Errno { code: 10 }
+pub const EAGAIN: Errno = Errno { code: 11 }
+pub const ENOMEM: Errno = Errno { code: 12 }
+pub const EACCES: Errno = Errno { code: 13 }
+pub const EFAULT: Errno = Errno { code: 14 }
+pub const EBUSY: Errno = Errno { code: 16 }
+pub const EEXIST: Errno = Errno { code: 17 }
+pub const EXDEV: Errno = Errno { code: 18 }
+pub const ENODEV: Errno = Errno { code: 19 }
+pub const ENOTDIR: Errno = Errno { code: 20 }
+pub const EISDIR: Errno = Errno { code: 21 }
+pub const EINVAL: Errno = Errno { code: 22 }
+pub const ENFILE: Errno = Errno { code: 23 }
+pub const EMFILE: Errno = Errno { code: 24 }
+pub const ENOTTY: Errno = Errno { code: 25 }
+pub const EFBIG: Errno = Errno { code: 27 }
+pub const ENOSPC: Errno = Errno { code: 28 }
+pub const ESPIPE: Errno = Errno { code: 29 }
+pub const EROFS: Errno = Errno { code: 30 }
+pub const EMLINK: Errno = Errno { code: 31 }
+pub const EPIPE: Errno = Errno { code: 32 }
+pub const ERANGE: Errno = Errno { code: 34 }
+pub const EDEADLK: Errno = Errno { code: 35 }
+pub const ENAMETOOLONG: Errno = Errno { code: 36 }
+pub const ENOSYS: Errno = Errno { code: 38 }
+pub const ENOTEMPTY: Errno = Errno { code: 39 }
+pub const ELOOP: Errno = Errno { code: 40 }
+pub const EOVERFLOW: Errno = Errno { code: 75 }
+pub const ENOTSUP: Errno = Errno { code: 95 }
+pub const ETIMEDOUT: Errno = Errno { code: 110 }

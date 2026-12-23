@@ -1,0 +1,10 @@
+/// The system calls that belong to files, devices and the network.
+namespace bernel
+
+/// Called for every number `kernel/syscall.blood` doesn't know. The arguments are at `F_RDI`, `F_RSI`, `F_RDX`, `F_R10`,
+/// `F_R8` and `F_R9` of the frame.
+pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
+    match nr {
+        _ => fail ENOSYS,
+    }
+}

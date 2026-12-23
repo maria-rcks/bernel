@@ -1,0 +1,199 @@
+/// `threads=SECONDS`: pipes, mutexes and timed sleep between many kernel threads, with every byte checked.
+namespace bernel
+
+const TEST_MUTEX: u64 = 0
+const TEST_COUNT: u64 = 48
+const TEST_ENDED: u64 = 56
+const TEST_WANT: u64 = 64
+const TEST_END: u64 = 72
+const TEST_BYTES: u64 = 80
+const TEST_BAD: u64 = 88
+const TEST_LOCKS: u64 = 96
+const TEST_LATE: u64 = 104
+/// What a test thread does and with which file.
+const ROLE_STREAM_OUT: u64 = 1
+const ROLE_STREAM_IN: u64 = 2
+const ROLE_RECORD_OUT: u64 = 3
+const ROLE_RECORD_IN: u64 = 4
+const ROLE_LOCK: u64 = 5
+const ROLE_SLEEP: u64 = 6
+
+/// Set up the threads, wait for them, and look at what they counted.
+pub fn threads_check(seconds: u64) -> bool needs { Hw } {
+    let n = global(V_ONLINE)
+    let before = frames_count()
+    let shared = DIRECT + frame()
+    Hw.w64(shared + TEST_END, nanos() + seconds * 1_000_000_000)
+    let ok = try {
+        for _ in 0..n * 2 {
+            let (r, w) = pipe_new(0)?
+            test_start(shared, ROLE_STREAM_OUT, w)?
+            test_start(shared, ROLE_STREAM_IN, r)?
+        }
+        // One pipe with many at both ends.
+        let (r, w) = pipe_new(0)?
+        for i in 0..n {
+            if i != 0 {
+                file_keep(r)
+                file_keep(w)
+            }
+            test_start(shared, ROLE_RECORD_OUT, w)?
+            test_start(shared, ROLE_RECORD_IN, r)?
+        }
+        for _ in 0..n * 2 { test_start(shared, ROLE_LOCK, 0)? }
+        for _ in 0..n { test_start(shared, ROLE_SLEEP, 0)? }
+        true
+    } catch { Errno { .. } => false }
+    if !ok { panic("the thread test couldn't start") }
+    while Hw.load_acq64(shared + TEST_ENDED) < Hw.r64(shared + TEST_WANT) {
+        sleep_prepare()
+        sleep_until(nanos() + 10_000_000)
+        if nanos() > Hw.r64(shared + TEST_END) + 20_000_000_000 {
+            log_num("threads still not done: ", Hw.r64(shared + TEST_WANT) - Hw.load_acq64(shared + TEST_ENDED), "")
+            panic("a thread was never woken")
+        }
+    }
+    while global(V_THREADS) > 1 { thread_yield() }
+    let flags = log_start()
+    put("threads ")
+    put_dec(Hw.r64(shared + TEST_WANT))
+    put(", through pipes ")
+    put_dec(Hw.r64(shared + TEST_BYTES) >> 20)
+    put(" MiB, mutex ")
+    put_dec(Hw.r64(shared + TEST_LOCKS))
+    put(", latest wake-up by us ")
+    put_dec(Hw.r64(shared + TEST_LATE) / 1000)
+    put(", wrong ")
+    put_dec(Hw.r64(shared + TEST_BAD))
+    log_end(flags)
+    let right = Hw.r64(shared + TEST_BAD) == 0 && Hw.r64(shared + TEST_COUNT) == Hw.r64(shared + TEST_LOCKS)
+    frame_free(shared - DIRECT)
+    if frames_count() != before || objects_live(K_FILE) + objects_live(K_PIPE) != 0 {
+        log_num("frames before ", before, "")
+        log_num("frames after  ", frames_count(), "")
+        log_num("files and pipes left ", objects_live(K_FILE) + objects_live(K_PIPE), "")
+        return false
+    }
+    right
+}
+
+/// A frame per thread: its role, file, the shared page, and room for data from byte 1024 on.
+fn test_start(shared: u64, role: u64, file: u64) needs { Hw } fails { Errno } {
+    let own = DIRECT + frame()
+    Hw.w64(own, role)
+    Hw.w64(own + 8, file)
+    Hw.w64(own + 16, shared)
+    Hw.w64(own + 24, own ^ nanos())
+    Hw.w64(own + 32, Hw.add64(shared + TEST_WANT, 1))
+    thread_start(thread_new(RUN_TEST, own)?)
+}
+
+pub fn thread_test(own: u64) needs { Hw } {
+    let shared = Hw.r64(own + 16)
+    let file = Hw.r64(own + 8)
+    let bad = match Hw.r64(own) {
+        ROLE_STREAM_OUT => stream_out(own, file, shared),
+        ROLE_STREAM_IN => stream_in(own, file, shared),
+        ROLE_RECORD_OUT => record_out(own, file, shared),
+        ROLE_RECORD_IN => record_in(own, file),
+        ROLE_LOCK => lock_test(shared),
+        _ => sleep_test(own, shared),
+    }
+    if file != 0 { file_drop(file) }
+    frame_free(own - DIRECT)
+    if bad != 0 { let _ = Hw.add64(shared + TEST_BAD, bad) }
+    let _ = Hw.add64(shared + TEST_ENDED, 1)
+}
+
+/// What byte `n` of every stream is.
+@inline
+@overflow(wrap)
+fn stream_byte(n: u64) -> u8 { ((n * 0x9e37_79b9_7f4a_7c15) >> 56).to_u8() }
+
+const ROOM: u64 = 3000
+
+fn stream_out(own: u64, f: u64, shared: u64) -> u64 needs { Hw } {
+    let n: u64 = 0
+    let data = own + 1024
+    while nanos() < Hw.r64(shared + TEST_END) {
+        let len = 1 + draw(own + 24) % ROOM
+        for i in 0..len { Hw.w8(data + i, stream_byte(n + i)) }
+        let sent = try { file_write(f, Buf { at: data, left: len, user: false }, HERE)? } catch { Errno { .. } => 0 }
+        if sent != len { return 1 }
+        n += len
+    }
+    let _ = Hw.add64(shared + TEST_BYTES, n)
+    0
+}
+
+fn stream_in(own: u64, f: u64, shared: u64) -> u64 needs { Hw } {
+    let n: u64 = 0
+    let bad: u64 = 0
+    let data = own + 1024
+    while true {
+        let got = try { file_read(f, Buf { at: data, left: 1 + draw(own + 24) % ROOM, user: false }, HERE)? } catch { Errno { .. } => return bad + 1 }
+        if got == 0 { return bad }
+        for i in 0..got { if Hw.r8(data + i) != stream_byte(n + i) { bad += 1 } }
+        n += got
+    }
+    bad
+}
+
+const RECORD: u64 = 64
+
+/// Records of eight equal words. Nobody's may be torn or mixed with another's.
+fn record_out(own: u64, f: u64, shared: u64) -> u64 needs { Hw } {
+    let data = own + 1024
+    while nanos() < Hw.r64(shared + TEST_END) {
+        let word = draw(own + 24)
+        for i in 0..8 { Hw.w64(data + i * 8, word) }
+        let sent = try { file_write(f, Buf { at: data, left: RECORD, user: false }, HERE)? } catch { Errno { .. } => 0 }
+        if sent != RECORD { return 1 }
+    }
+    0
+}
+
+fn record_in(own: u64, f: u64) -> u64 needs { Hw } {
+    let bad: u64 = 0
+    let data = own + 1024
+    while true {
+        let got = try { file_read(f, Buf { at: data, left: RECORD, user: false }, HERE)? } catch { Errno { .. } => return bad + 1 }
+        if got == 0 { return bad }
+        if got != RECORD { return bad + 1 }
+        for i in 1..8 { if Hw.r64(data + i * 8) != Hw.r64(data) { bad += 1 } }
+    }
+    bad
+}
+
+fn lock_test(shared: u64) -> u64 needs { Hw } {
+    let n: u64 = 0
+    while nanos() < Hw.r64(shared + TEST_END) {
+        mutex_lock(shared + TEST_MUTEX)
+        let seen = Hw.r64(shared + TEST_COUNT)
+        // Now and then sleep with it held, so others queue up.
+        if n % 256 == 0 { thread_yield() }
+        Hw.w64(shared + TEST_COUNT, seen + 1)
+        mutex_unlock(shared + TEST_MUTEX)
+        n += 1
+    }
+    let _ = Hw.add64(shared + TEST_LOCKS, n)
+    0
+}
+
+fn sleep_test(own: u64, shared: u64) -> u64 needs { Hw } {
+    while nanos() < Hw.r64(shared + TEST_END) {
+        let want = nanos() + 1_000_000 + draw(own + 24) % 20_000_000
+        while nanos() < want {
+            sleep_prepare()
+            sleep_until(want)
+        }
+        let late = nanos() - want
+        let seen = Hw.r64(shared + TEST_LATE)
+        while late > seen {
+            let was = Hw.cas64(shared + TEST_LATE, seen, late)
+            if was == seen { break }
+            seen = was
+        }
+    }
+    0
+}

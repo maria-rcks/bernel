@@ -182,11 +182,23 @@ pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> bool needs {
     true
 }
 
-/// The next address in `va..to` whose last-level table exists, at a page border. Skips what was never touched.
+/// The next address in `va..to` whose last-level table exists, at a page border. A missing table higher up is skipped
+/// in one step, so a huge range that was hardly touched is quick to go through.
 fn next_touched(space: u64, va: u64, to: u64) -> u64 needs { Hw } {
     let at = va
-    while at < to && page_slot(space, at, false) == 0 { at = round_down(at, PAGE_2M) + PAGE_2M }
-    at
+    while at < to {
+        let table = Hw.r64(space + S_PML4)
+        let shift: u64 = 39
+        while shift > 12 {
+            let e = Hw.r64(DIRECT + table + ((at >> shift) & 511) * 8)
+            if e & PTE_P == 0 { break }
+            table = e & PTE_ADDR
+            shift -= 9
+        }
+        if shift == 12 { return at }
+        at = round_down(at, 1 << shift) + (1 << shift)
+    }
+    to
 }
 
 fn pages_drop(space: u64, from: u64, to: u64) needs { Hw } {

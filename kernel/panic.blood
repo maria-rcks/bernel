@@ -5,6 +5,7 @@ namespace bernel
 pub const F_RBP: u64 = 32
 pub const F_R10: u64 = 56
 pub const F_R9: u64 = 64
+pub const F_R8: u64 = 72
 pub const F_RAX: u64 = 80
 pub const F_RDX: u64 = 96
 pub const F_RSI: u64 = 104
@@ -21,14 +22,27 @@ pub const FRAME_SIZE: u64 = 176
 @c_fn("bn_trap", signal_safe: true)
 pub fn trap(frame: u64) needs { Hw } {
     let vector = Hw.r64(frame + F_VECTOR)
-    if vector == VECTOR_TIMER { timer_tick(); return }
-    if vector >= VECTOR_IGNORED { return }
+    if vector >= 32 {
+        if vector == VECTOR_TIMER {
+            timer_tick()
+            watchdog(frame)
+        } else {
+            if vector >= VECTOR_IO && vector < VECTOR_IGNORED { io_interrupt(vector) }
+            if vector < VECTOR_IGNORED { apic_done() }
+        }
+        if Hw.r64(frame + F_CS) & 3 != 0 { before_user() }
+        return
+    }
     if vector == 2 && Hw.vr64(Hw.at_k_vars() + V_PANIC) != 0 {
         while true { Hw.cli(); Hw.hlt() }
     }
+    if vector == 2 && global(V_STUCK) == this_cpu(C_INDEX) + 1 { die_at(frame, "this processor took no interrupts for 8 seconds") }
     let from_user = Hw.r64(frame + F_CS) & 3 != 0
-    if vector == 14 && page_fault(frame, from_user) { return }
-    if from_user && vector < 32 && vector != 2 && vector != 8 && vector != 18 {
+    if vector == 14 && page_fault(frame, from_user) {
+        if from_user { before_user() }
+        return
+    }
+    if from_user && vector != 2 && vector != 8 && vector != 18 {
         program_kill(trap_name(vector), match vector { 0 | 16 | 19 => 8, 1 | 3 => 5, 6 => 4, 17 => 7, _ => 11 }, frame)
     }
     if vector == 3 {
@@ -128,6 +142,19 @@ fn put_site(site: u64) needs { Hw } {
 fn site_text(site: u64, field: u64) -> u64 needs { Hw } {
     let w = Hw.r32(site + field).to_u64()
     site + (w ^ 0x8000_0000) - 0x8000_0000
+}
+
+/// Stop the machine for something found in an interrupt, and show what it interrupted.
+pub fn die_at(frame: u64, why: str) needs { Hw } {
+    die_start()
+    put(why)
+    put("\n")
+    put_registers(frame)
+    put("  at ")
+    put_place(Hw.r64(frame + F_RIP))
+    put("\n")
+    backtrace(Hw.r64(frame + F_RBP))
+    die_end()
 }
 
 /// Stop the machine with a message.

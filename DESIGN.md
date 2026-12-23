@@ -25,8 +25,10 @@ A PVH loader (`qemu -kernel`) enters `arch/boot.S` in 32-bit mode. That sets up 
 
 ## Running things
 
-- A processor runs one program from start to end. *(planned)* One run queue per processor, stealing when idle. Threads sleep on wait queues inside the object they wait for.
-- `SYSCALL` enters on the program's kernel stack and builds the same frame as a trap, so signals will need one way to change it. The kernel uses no vector registers, so a system call doesn't save the program's.
+- Each processor has its own list of ready threads and takes from another's when it is empty. The kernel isn't preempted: a thread gives way when it sleeps, when it leaves the kernel after its time is up, or when a long loop asks.
+- Threads sleep on wait queues inside the object they wait for. A file operation never waits for another program; it says `EAGAIN`, and one place does the waiting for blocking calls, `poll` and rings alike. [docs/interface.md](docs/interface.md) has the rules.
+- What to run or call is a number and a `match`, never a function pointer.
+- `SYSCALL` enters on the thread's kernel stack and builds the same frame as a trap, so signals will need one way to change it. The kernel uses no vector registers, so a system call doesn't save the program's.
 - Locks hand over in order, and each waiter spins on a word of its own.
 
 *(planned)*
@@ -35,9 +37,24 @@ A PVH loader (`qemu -kernel`) enters `arch/boot.S` in 32-bit mode. That sets up 
 - No lock covers a whole subsystem on a path a benchmark can reach. Every lock has a rank, checked in test builds.
 - `io_uring` is a first-class way in: the plain calls and the ring reach the same functions.
 
+## Processor bugs *(planned)*
+
+None of this exists yet. The places do: `after_entry` and `before_exit` in `arch/boot.S`, and `switch_to`. As with SMAP, each is written as no-ops that boot replaces on processors that need it, so others pay nothing.
+
+| Where | What | Against |
+|---|---|---|
+| `after_entry` | a barrier after `swapgs`; clearing or untraining branch history on processors that need it | Spectre v1 on entry, branch history injection, Retbleed, SRSO |
+| every index or size from a program | force it to 0 past the limit, without a branch, after the check | Spectre v1 |
+| the whole kernel | no indirect calls by design; no jump tables from the compiler either | Spectre v2 |
+| `switch_to`, between processes | a branch prediction barrier and a filled return stack | Spectre v2 between programs |
+| `before_exit` | clear the processor's buffers | MDS and its relatives |
+| a second set of entry points, chosen at boot | run programs on tables without the kernel | Meltdown, on Intel processors that have it |
+
+The return instruction stays the hard part: Retbleed and SRSO need work at every entry on the AMD processors these tests run on. The Linux column in every comparison shows both with and without its defenses.
+
 ## Failure
 
-Blood's checks (range, overflow, division) stay on in the kernel. One that fails stops all processors and prints the source line and the callers. Code that handles user input returns an error instead of relying on them.
+Blood's checks (range, overflow, division) stay on in the kernel. One that fails stops all processors and prints the source line and the callers. A watchdog does the same for a processor that is stuck, even with interrupts off. Code that handles user input returns an error instead of relying on them.
 
 ## Layout for two owners
 
@@ -45,6 +62,6 @@ Blood's checks (range, overflow, division) stay on in the kernel. One that fails
 |---|---|---|
 | `arch/`, `tools/` | shared | assembly, linker script, build |
 | `kernel/` | first | boot, memory, processes, scheduling, signals, futexes |
-| `io/` *(planned)* | second | devices, page cache, file systems, sockets, terminals |
+| `io/` | second | file kinds, devices, page cache, file systems, sockets, terminals |
 
-They meet at three interfaces: the file object (read, write, poll, map, ioctl), the wait queue, and the frame allocator.
+They meet at the file object, the wait queue and the frame allocator: [docs/interface.md](docs/interface.md).

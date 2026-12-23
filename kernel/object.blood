@@ -1,0 +1,119 @@
+/// Memory for small kernel objects, one list per kind and processor.
+///
+/// An object is named by its address. A kind has a fixed size of 16 to 2048 bytes. The second word of a free object
+/// holds a mark, so writing to one after freeing it, or freeing it twice, stops the kernel at the next use.
+namespace bernel
+
+pub const K_THREAD: u64 = 0
+pub const K_PROCESS: u64 = 1
+pub const K_FILE: u64 = 2
+pub const K_PIPE: u64 = 3
+/// Kinds from here on belong to `io/`.
+pub const K_IO: u64 = 32
+pub const KINDS: u64 = 64
+
+/// The size of each kind, a multiple of 16.
+@inline
+fn object_size(kind: u64) -> u64 {
+    match kind {
+        K_THREAD => 512,
+        K_PROCESS => 512,
+        K_FILE => 128,
+        K_PIPE => 288,
+        _ => io_object_size(kind),
+    }
+}
+
+const O_BATCH: u64 = 16
+const O_KEEP: u64 = 64
+
+@inline
+@overflow(wrap)
+fn mark(at: u64) -> u64 { at ^ 0xdead_0b1e_c700_0000 }
+
+/// A zeroed object.
+pub fn object_new(kind: u64) -> u64 needs { Hw } fails { Errno } {
+    let flags = Hw.irq_save()
+    let list = Hw.cpu() + C_OBJECTS + kind * 32
+    if Hw.r64(list) == 0 { object_refill(kind, list) }
+    let at = Hw.r64(list)
+    if at != 0 {
+        if Hw.r64(at + 8) != mark(at) { panic("a free object was written to") }
+        Hw.w64(list, Hw.r64(at))
+        Hw.w64(list + 8, Hw.r64(list + 8) - 1)
+        Hw.w64(list + 16, Hw.r64(list + 16) + 1)
+    }
+    Hw.irq_restore(flags)
+    if at == 0 { fail ENOMEM }
+    Hw.zero(at, object_size(kind))
+    at
+}
+
+pub fn object_free(kind: u64, at: u64) needs { Hw } {
+    let flags = Hw.irq_save()
+    if Hw.r64(at + 8) == mark(at) { panic("an object was freed twice") }
+    let list = Hw.cpu() + C_OBJECTS + kind * 32
+    Hw.w64(at, Hw.r64(list))
+    Hw.w64(at + 8, mark(at))
+    Hw.w64(list, at)
+    let n = Hw.r64(list + 8) + 1
+    Hw.w64(list + 8, n)
+    Hw.w64(list + 24, Hw.r64(list + 24) + 1)
+    if n > O_KEEP { object_give_back(kind, list) }
+    Hw.irq_restore(flags)
+}
+
+@inline(never)
+fn object_refill(kind: u64, list: u64) needs { Hw } {
+    let shared = Hw.at_k_vars() + V_OBJECTS + kind * 32
+    let flags = lock(shared)
+    let got: u64 = 0
+    while got < O_BATCH && Hw.r64(shared + 16) != 0 {
+        let at = Hw.r64(shared + 16)
+        Hw.w64(shared + 16, Hw.r64(at))
+        Hw.w64(at, Hw.r64(list))
+        Hw.w64(list, at)
+        got += 1
+    }
+    unlock(shared, flags)
+    if got == 0 {
+        let f = frame_try()
+        if f == 0 { return }
+        let _ = Hw.add64(Hw.at_k_vars() + V_OBJECT_FRAMES, 1)
+        let size = object_size(kind)
+        got = PAGE / size
+        for i in 0..got {
+            let at = DIRECT + f + i * size
+            Hw.w64(at, Hw.r64(list))
+            Hw.w64(at + 8, mark(at))
+            Hw.w64(list, at)
+        }
+    }
+    Hw.w64(list + 8, Hw.r64(list + 8) + got)
+}
+
+@inline(never)
+fn object_give_back(kind: u64, list: u64) needs { Hw } {
+    let shared = Hw.at_k_vars() + V_OBJECTS + kind * 32
+    let flags = lock(shared)
+    for _ in 0..O_BATCH * 2 {
+        let at = Hw.r64(list)
+        Hw.w64(list, Hw.r64(at))
+        Hw.w64(at, Hw.r64(shared + 16))
+        Hw.w64(shared + 16, at)
+    }
+    unlock(shared, flags)
+    Hw.w64(list + 8, Hw.r64(list + 8) - O_BATCH * 2)
+}
+
+/// How many objects of a kind are in use. Exact only when nobody makes or frees one.
+pub fn objects_live(kind: u64) -> u64 needs { Hw } {
+    let made: u64 = 0
+    let freed: u64 = 0
+    for i in 0..global(V_CPUS) {
+        let list = Hw.r64(Hw.at_k_vars() + V_CPU_TABLE + i * 8) + C_OBJECTS + kind * 32
+        made += Hw.r64(list + 16)
+        freed += Hw.r64(list + 24)
+    }
+    made - freed
+}

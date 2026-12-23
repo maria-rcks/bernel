@@ -70,7 +70,10 @@ pub fn cpu_start(cpu: u64) needs { Hw } {
     let has_c = Hw.cpuid_cd(7, 0)
     if (Hw.cpuid_cd(1, 0) >> 26) & 1 == 0 { panic("this processor has no XSAVE") }
     let cr4 = Hw.cr4() | 0x4_0680
-    if has & 1 != 0 { cr4 = cr4 | 0x1_0000 }
+    if has & 1 != 0 {
+        cr4 = cr4 | 0x1_0000
+        set_global(V_HAS_FSGSBASE, 1)
+    }
     if (has >> 7) & 1 != 0 { cr4 = cr4 | 0x10_0000 }
     if (has >> 20) & 1 != 0 { cr4 = cr4 | 0x20_0000 }
     if (has_c >> 2) & 1 != 0 { cr4 = cr4 | 0x800 }
@@ -83,6 +86,7 @@ pub fn cpu_start(cpu: u64) needs { Hw } {
     Hw.w32(clean + 24, 0x1f80)
     Hw.w64(cpu + C_FPU, clean)
     Hw.w64(cpu + C_HAS_DEADLINE, (Hw.cpuid_cd(1, 0) >> 24) & 1)
+    steal_start()
 }
 
 /// Write `stac` and `clac` over the no-ops that stand for them. Runs while the kernel's text can still be written.

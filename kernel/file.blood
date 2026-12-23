@@ -1,0 +1,160 @@
+/// An open file: what a descriptor names, whatever is behind it.
+///
+/// The kinds are in one place, [[io/kinds.blood]]. An operation there never sleeps for another program: it fails with
+/// `EAGAIN`, and [[file_read]] and [[file_write]] do the waiting for every kind. `poll`, `epoll` and rings use the same
+/// operations and wait their own way.
+namespace bernel
+
+const O_COUNT: u64 = 0
+pub const O_KIND: u64 = 24
+/// `O_NONBLOCK` and the rest, as `open` takes them.
+pub const O_FLAGS: u64 = 32
+const O_POSITION: u64 = 40
+/// The kind's own object or number.
+pub const O_DATA: u64 = 48
+const O_LOCK: u64 = 64
+
+pub const O_WRONLY: u64 = 1
+pub const O_RDWR: u64 = 2
+pub const O_APPEND: u64 = 0x400
+pub const O_NONBLOCK: u64 = 0x800
+pub const O_CLOEXEC: u64 = 0x8_0000
+
+/// For `at`: this kind has no position, or use the file's own.
+pub const HERE: u64 = 0xffff_ffff_ffff_ffff
+
+/// Bytes to fill or to take, in user or kernel memory. It moves forward as it is used.
+@derive(Copy)
+pub struct Buf { at: u64, left: u64, user: bool }
+
+pub fn buf_user(at: u64, len: u64) -> Buf fails { Errno } {
+    if !user_range(at, len) { fail EFAULT }
+    Buf { at, left: len, user: true }
+}
+
+/// Copy `n` bytes from the kernel's `from` into the buffer. `n` is at most `left`.
+pub fn buf_put(mut b: Buf, from: u64, n: u64) needs { Hw } fails { Errno } {
+    if n > b.left { panic("more put in a buffer than fits") }
+    if b.user { copy_out(b.at, from, n)? } else { Hw.copy(b.at, from, n) }
+    b.at += n
+    b.left -= n
+}
+
+/// Copy `n` bytes out of the buffer to the kernel's `to`.
+pub fn buf_get(mut b: Buf, to: u64, n: u64) needs { Hw } fails { Errno } {
+    if n > b.left { panic("more taken from a buffer than it has") }
+    if b.user { copy_in(to, b.at, n)? } else { Hw.copy(to, b.at, n) }
+    b.at += n
+    b.left -= n
+}
+
+pub fn unpack(r: Result<u64, Errno>) -> u64 fails { Errno } {
+    match r { .Ok(n) => n, .Err(e) => fail e }
+}
+
+// ---- open files
+
+/// A file with one reference.
+pub fn file_new(kind: u64, data: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = object_new(K_FILE)?
+    Hw.w64(f + O_COUNT, 1)
+    Hw.w64(f + O_KIND, kind)
+    Hw.w64(f + O_DATA, data)
+    Hw.w64(f + O_FLAGS, flags)
+    f
+}
+
+pub fn file_keep(f: u64) needs { Hw } { let _ = Hw.add64(f + O_COUNT, 1) }
+
+/// Give up a reference. The last one closes the file.
+pub fn file_drop(f: u64) needs { Hw } {
+    if Hw.add64(f + O_COUNT, 0xffff_ffff_ffff_ffff) != 1 { return }
+    kind_close(f)
+    object_free(K_FILE, f)
+}
+
+@inline
+pub fn file_kind(f: u64) -> u64 needs { Hw } { Hw.r64(f + O_KIND) }
+
+@inline
+pub fn file_data(f: u64) -> u64 needs { Hw } { Hw.r64(f + O_DATA) }
+
+@inline
+pub fn file_flags(f: u64) -> u64 needs { Hw } { Hw.vr64(f + O_FLAGS) }
+
+/// Read up to the buffer's length at `at`, or [[HERE]]. Waits for the first byte unless the file is `O_NONBLOCK`.
+/// 0 is the end.
+pub fn file_read(f: u64, b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {
+    if file_flags(f) & 3 == O_WRONLY { fail EBADF }
+    if at == HERE && kind_has_position(f) {
+        mutex_lock(f + O_LOCK)
+        let from = Hw.r64(f + O_POSITION)
+        let r = try file_move(f, b, from, false)
+        if r is .Ok(n) { Hw.w64(f + O_POSITION, from + n) }
+        mutex_unlock(f + O_LOCK)
+        return unpack(r)?
+    }
+    file_move(f, b, at, false)?
+}
+
+/// Write the whole buffer, waiting as often as it takes unless the file is `O_NONBLOCK`. Less than the whole only
+/// when something stopped it after the first byte.
+pub fn file_write(f: u64, b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {
+    if file_flags(f) & 3 == 0 { fail EBADF }
+    if at == HERE && kind_has_position(f) {
+        mutex_lock(f + O_LOCK)
+        let from: u64 = if file_flags(f) & O_APPEND != 0 { kind_size(f) } else { Hw.r64(f + O_POSITION) }
+        let r = try file_move(f, b, from, true)
+        if r is .Ok(n) { Hw.w64(f + O_POSITION, from + n) }
+        mutex_unlock(f + O_LOCK)
+        return unpack(r)?
+    }
+    file_move(f, b, at, true)?
+}
+
+/// One try of the kind's operation.
+@inline
+fn file_try(f: u64, mut b: Buf, at: u64, write: bool) -> Result<u64, Errno> needs { Hw } {
+    if write { try kind_write(f, mut b, at) } else { try kind_read(f, mut b, at) }
+}
+
+fn file_move(f: u64, whole: Buf, at: u64, write: bool) -> u64 needs { Hw } fails { Errno } {
+    let b = whole
+    let done: u64 = 0
+    while true {
+        let place: u64 = if at == HERE { HERE } else { at + done }
+        let r = file_try(f, mut b, place, write)
+        if r is .Err(e) && e.code == EAGAIN.code && file_flags(f) & O_NONBLOCK == 0 {
+            let queue = kind_queue(f, write)
+            let events: u64 = if write { OUT } else { IN }
+            wait_add(queue, thread_waiter(), events | EXCLUSIVE, this_thread())
+            sleep_prepare()
+            r = file_try(f, mut b, place, write)
+            let stopped = signal_waits()
+            if r is .Err(e) && e.code == EAGAIN.code && !stopped { wait_sleep(thread_waiter(), NEVER) } else { sleep_cancel() }
+            let fired = wait_remove(thread_waiter())
+            if r is .Err(e) && e.code == EAGAIN.code {
+                if !stopped {
+                    give_way()
+                    continue
+                }
+                // Picked, but leaving: someone else may have use for it.
+                if fired != 0 { wake(queue, events, 1) }
+                if done != 0 { return done }
+                fail EINTR
+            }
+        }
+        match r {
+            .Ok(n) => {
+                done += n
+                if !write || b.left == 0 || n == 0 { return done }
+                give_way()
+            }
+            .Err(e) => {
+                if done != 0 { return done }
+                fail e
+            }
+        }
+    }
+    done
+}

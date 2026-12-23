@@ -48,11 +48,12 @@ pub fn frames_add(from: u64, to: u64) needs { Hw } {
     region_add(low, to)
 }
 
-/// Every free frame, also those on the processors' own lists. Exact only when nobody allocates.
+/// Every free frame, also those on the processors' own lists, plus what small objects, spare stacks and the
+/// kernel's page tables keep for good. Exact only when nobody allocates.
 pub fn frames_count() -> u64 needs { Hw } {
     let n = global(V_FRAMES_FREE)
     for i in 0..global(V_CPUS) { n += Hw.r64(Hw.r64(Hw.at_k_vars() + V_CPU_TABLE + i * 8) + C_FRAMES_LEN) }
-    n
+    n + global(V_TABLE_FRAMES) + global(V_OBJECT_FRAMES) + global(V_STACK_COUNT) * STACK_SIZE / PAGE
 }
 
 /// `len` bytes of never used memory, aligned to `align`. Physical address, not zeroed; 0 when there is none.

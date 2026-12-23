@@ -1,0 +1,67 @@
+# The interface between processes and files
+
+For whoever writes `io/`: devices, file systems, sockets, terminals. `kernel/` is boot, memory, processes, scheduling, signals and pipes. Both are one Blood package, `bernel`, and may call every `pub fn` of the other, but only what is on this page is kept stable.
+
+## An open file
+
+`kernel/file.blood`. A file is its address. `file_new(kind, data, flags)` makes one with a single reference, `file_keep` and `file_drop` count, and the last drop calls `kind_close`. `data` is yours: the address of your own object, or a number.
+
+A kind is a number in `io/kinds.blood` with an arm in each function there it needs:
+
+| Function | Promise |
+|---|---|
+| `kind_read(f, mut b, at)` | fills `b` with `buf_put`, returns how many bytes; 0 is the end |
+| `kind_write(f, mut b, at)` | takes from `b` with `buf_get`, returns how many bytes |
+| `kind_queue(f, write)` | the wait queue to watch after `EAGAIN` |
+| `kind_poll(f)` | which of `IN`, `OUT`, `ERR`, `HUP` hold now |
+| `kind_has_position`, `kind_size` | for files with a place to read from; others get `at == HERE` |
+| `kind_close(f)` | free `data`, not the file |
+
+**An operation never waits for another program or the network.** If there is nothing to read or no room, it fails with `EAGAIN` and changes nothing. `file_read` and `file_write` do the waiting, so blocking calls, `poll`, `epoll` and `io_uring` share one path. Waiting for a disk or a mutex inside an operation is fine.
+
+`Buf` may be user or kernel memory. Use only `buf_put`, `buf_get` and `b.left`; it will become a list of pieces. Both can fault, sleep and fail with `EFAULT`, so never call them with a spin lock held.
+
+A `match`, not a function pointer, picks the kind: the compiler checks it, and the kernel makes no indirect calls.
+
+## Waiting
+
+`kernel/wait.blood`. A queue is `QUEUE_SIZE` zeroed bytes in the object waited for. Waiting is always these steps, in this order:
+
+    wait_add(queue, thread_waiter(), IN | EXCLUSIVE, this_thread())
+    sleep_prepare()
+    look again: is the wait over?  yes: sleep_cancel()  no: wait_sleep(thread_waiter(), time)
+    wait_remove(thread_waiter()), and from the top if there is more to wait for
+
+The other side changes the condition first and then calls `wake(queue, events, most)`. It may do so in an interrupt. An `EXCLUSIVE` waiter that was picked but leaves without using it must `wake` the next. Wake only after an operation that moved something: a waiter that found nothing is in the queue itself.
+
+`mutex_lock` is for anything that may sleep while holding it. The object must outlive `mutex_unlock`, not just the time it is held: count its users separately.
+
+## Locks and interrupts
+
+- `lock` for spin locks no interrupt handler takes, `lock_irq` for those one does. Never sleep, fault or allocate with one held.
+- Take them in this order: yours, then a wait queue, then the scheduler's. The log's comes last.
+- Interrupts at vectors `VECTOR_IO` to 239 arrive in `io_interrupt`, which may only note things and `wake`.
+- The kernel isn't preempted. A loop that can run for a millisecond calls `give_way()`. After 8 seconds the watchdog stops the kernel and says where.
+
+## Memory
+
+- `object_new(kind)` and `object_free` for objects up to 2048 bytes, zeroed. Your kinds run from `K_IO` to `KINDS`; say their size in `io_object_size`.
+- `frame_try()` for a zeroed 4 KiB frame, `frame_free` to return it. It is at `DIRECT + frame`. `frames_run(n)` for frames in a row, meant for device rings at start.
+- User memory only through `Buf` or `kernel/user.blood`. Keep raw reads and writes in small functions named after the field.
+- A size or offset from a program can be any number, and an overflow stops the kernel: check before adding.
+
+## Where the kernel calls you
+
+`io_start` (first thread, before any program), `io_thread` (threads you start with `thread_new(RUN_IO + n, arg)` and `thread_start`), `io_interrupt`, `io_fired`, `io_object_size`.
+
+## Who does what
+
+`io/` takes `openat` and everything with a path, `lseek`, `stat`, directories, mounts, `ioctl`, terminals, `poll`, `epoll`, sockets, and later `io_uring`. Its system calls go in `io/calls.blood` as `io_call(frame, nr)`, which `kernel/syscall.blood` asks for every number it doesn't know. `kernel/` keeps descriptors (`fd_file`, `fd_new`, `fd_swap`), `mmap` and `execve`.
+
+**Not settled yet**, so ask before relying on it:
+
+- `kind_page(f, index)`, a frame of a file for `mmap`, shared with the page cache. It needs frames with a count, which come with copy-on-write.
+- the process's root, working directory, `umask` and user, which `fork` copies.
+- `signal_waits()` says no until signals exist. Terminals will get `group_signal(group, signal)`.
+
+`test/programs.sh` must pass, and `threads=SECONDS` on the command line stresses all of this.

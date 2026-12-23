@@ -5,23 +5,6 @@ namespace bernel
 /// One past the highest address a program may use.
 pub const USER_END: u64 = 0x7fff_ffff_f000
 
-/// A Linux error number.
-@derive(Copy)
-pub struct Errno { code: u64 }
-
-pub const EPERM: Errno = Errno { code: 1 }
-pub const ENOENT: Errno = Errno { code: 2 }
-pub const E2BIG: Errno = Errno { code: 7 }
-pub const ENOEXEC: Errno = Errno { code: 8 }
-pub const EBADF: Errno = Errno { code: 9 }
-pub const ENOMEM: Errno = Errno { code: 12 }
-pub const EFAULT: Errno = Errno { code: 14 }
-pub const EEXIST: Errno = Errno { code: 17 }
-pub const EINVAL: Errno = Errno { code: 22 }
-pub const ENOTTY: Errno = Errno { code: 25 }
-pub const ENAMETOOLONG: Errno = Errno { code: 36 }
-pub const ENOSYS: Errno = Errno { code: 38 }
-
 @inline
 pub fn user_range(at: u64, len: u64) -> bool { len <= USER_END && at <= USER_END - len }
 

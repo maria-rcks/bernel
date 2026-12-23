@@ -161,6 +161,7 @@ pub fn soak_work(seconds: u64) needs { Hw } {
     let vars = Hw.at_k_vars()
     let end = nanos() + seconds * 1_000_000_000
     let first_tick = this_cpu(C_TICKS)
+    let stolen = steal_time()
     let start = nanos()
     // `alone` leaves out the lock everyone wants, to tell its effect from the machine's.
     let alone = has_word("alone")
@@ -190,6 +191,11 @@ pub fn soak_work(seconds: u64) needs { Hw } {
     put_dec(this_cpu(C_LOST))
     put(", latest by us ")
     put_dec(this_cpu(C_LATEST) * 1000 / global(V_TSC_KHZ))
+    put(" of which the host took ")
+    put_dec(this_cpu(C_STEAL_LATEST) / 1000)
+    put(", host took ")
+    put_dec((steal_time() - stolen) / 1_000_000)
+    put(" ms in all")
     log_end(flags)
     // A busy host may take a processor away for a while, so allow one tick in two hundred to be lost.
     if ticks * 200 < want * 199 { let _ = Hw.add64(vars + V_FAILED, 1) }

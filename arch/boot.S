@@ -186,6 +186,14 @@ k_vectors:                          // 256 entries, 16 bytes each
     smap_site 0x0f, 0x01, 0xca      // clac
     .endm
 
+// Where defenses against processor bugs go; DESIGN.md says which. Empty until they exist.
+// after_entry: on the kernel's stack, all registers saved, before the first return or branch that could be misled.
+    .macro after_entry
+    .endm
+// before_exit: registers still hold the kernel's values, interrupts are off, nothing secret is loaded after it.
+    .macro before_exit
+    .endm
+
     .macro push_registers
     pushq %rdi
     pushq %rsi
@@ -227,6 +235,7 @@ trap_entry:
     jz 1f
     swapgs
 1:  push_registers
+    after_entry
     cld
     user_close
     movq %rsp, %rdi
@@ -236,6 +245,7 @@ trap_entry:
     call bn_trap
     movq %rbx, %rsp
 trap_leave:
+    before_exit
     pop_registers
     testb $3, 24(%rsp)
     jz 1f
@@ -292,6 +302,7 @@ k_syscall:
     pushq %rax
     pushq $256
     push_registers
+    after_entry
     movq %rsp, %rdi
     movq %rsp, %rbx
     xorl %ebp, %ebp
@@ -306,6 +317,7 @@ k_syscall:
     jnz trap_leave
     cmpq $256, 120(%rsp)
     jne trap_leave
+    before_exit
     pop_registers
     movq 16(%rsp), %rcx
     movq 32(%rsp), %r11
@@ -319,6 +331,38 @@ bn_user_enter:
     cli
     movq %rdi, %rsp
     jmp trap_leave
+
+// bn_thread_switch(save, next, off): put this thread aside and go on with another. `save` is where its stack pointer
+// goes, `next` is the other's. Once this stack is no longer in use, the word at `off` becomes 0, and any processor
+// may run the thread.
+    .globl bn_thread_switch, k_thread_start
+    .balign 16
+bn_thread_switch:
+    pushq %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, (%rdi)
+    movq %rsi, %rsp
+    movl $0, (%rdx)
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    popq %rbp
+    ret
+// A new thread's first return comes here, with what it runs in %rbx and %r12.
+k_thread_start:
+    movq %rbx, %rdi
+    movq %r12, %rsi
+    xorl %ebp, %ebp
+    pushq $0
+    pushq $0
+    call bn_thread
+    ud2
 
 // bn_stack_switch(top, entry, arg): go on in entry(arg) on another stack, for good.
     .globl bn_stack_switch

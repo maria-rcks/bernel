@@ -34,9 +34,18 @@ pub extern service Hw {
     fn user_copy(to: u64, from: u64, len: u64) -> u64 = "bn_user_copy";
     fn user_zero(to: u64, len: u64) -> u64 = "bn_user_zero";
     fn user_enter(frame: u64) = "bn_user_enter";
+    fn thread_switch(save: u64, next: u64, off: u64) = "bn_thread_switch";
     fn stack_switch(top: u64, entry: u64, arg: u64) = "bn_stack_switch";
+    fn fence() = "bn_fence";
+    fn or64(at: u64, v: u64) -> u64 = "bn_or64";
+    fn and64(at: u64, v: u64) -> u64 = "bn_and64";
     fn rdrand() -> u64 = "bn_rdrand";
     fn xsetbv(v: u64) = "bn_xsetbv";
+    fn xsave(at: u64) = "bn_xsave";
+    fn rdfsbase() -> u64 = "bn_rdfsbase";
+    fn wrfsbase(v: u64) = "bn_wrfsbase";
+    fn user_gs() -> u64 = "bn_user_gs";
+    fn set_user_gs(v: u64) = "bn_set_user_gs";
     fn xrstor(at: u64) = "bn_xrstor";
     fn run_at(at: u64) = "bn_run_at";
     fn pause() = "bn_pause";
@@ -91,5 +100,5 @@ pub extern service Hw {
     fn at_k_user_copy_fix() -> u64 = "bn_at_k_user_copy_fix";
     fn at_k_smap_sites() -> u64 = "bn_at_k_smap_sites";
     fn at_k_smap_sites_end() -> u64 = "bn_at_k_smap_sites_end";
-    fn at_bn_next() -> u64 = "bn_at_bn_next";
+    fn at_k_thread_start() -> u64 = "bn_at_k_thread_start";
 }

@@ -6,7 +6,7 @@
 ///
 /// Holding a lock keeps interrupts off; waiting for one doesn't. A host may pause the processor that is next, and
 /// all behind it would miss their timers. So an interrupt handler must never take a lock that is also taken with
-/// interrupts on: it could wait behind the code it interrupted. A handler may wait for another lock, which is why a
+/// interrupts on: it could wait behind the code it interrupted. Such a lock is always taken with [[lock_irq]]. A handler may wait for another lock, which is why a
 /// processor has a few places to queue with.
 namespace bernel
 
@@ -22,6 +22,14 @@ pub fn lock(at: u64) -> u64 needs { Hw } {
     flags
 }
 
+/// The same for a lock that interrupt handlers take too: interrupts stay off while waiting.
+@inline
+pub fn lock_irq(at: u64) -> u64 needs { Hw } {
+    let flags = Hw.irq_save()
+    if Hw.vr64(at + L_TAIL) != 0 || Hw.cas32(at, 0, 1) != 0 { lock_queue(at, 0) }
+    flags
+}
+
 @inline(never)
 fn lock_queue(at: u64, flags: u64) needs { Hw } {
     let depth = this_cpu(C_WAITS)
@@ -32,7 +40,7 @@ fn lock_queue(at: u64, flags: u64) needs { Hw } {
     Hw.w64(me + W_WAIT, 1)
     let before = Hw.swap64(at + L_TAIL, me)
     if before != 0 { Hw.store_rel64(before + W_NEXT, me) }
-    Hw.irq_restore(flags)
+    if flags & 0x200 != 0 { Hw.sti() }
     if before != 0 {
         while Hw.load_acq64(me + W_WAIT) != 0 { Hw.pause() }
     }

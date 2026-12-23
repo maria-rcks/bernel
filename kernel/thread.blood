@@ -1,0 +1,383 @@
+/// Threads, and which one runs where.
+///
+/// Each processor has a list of threads ready to run and takes from another's when its own is empty. The kernel itself
+/// isn't interrupted for another thread: a thread gives way when it sleeps, when it leaves the kernel after its time
+/// is up, or in [[give_way]], which long loops call.
+namespace bernel
+
+const T_STATE: u64 = 0
+/// Not 0 while a processor still uses the thread's stack.
+const T_BUSY: u64 = 4
+const T_SP: u64 = 16
+const T_NEXT: u64 = 24
+const T_CPU: u64 = 32
+pub const T_ID: u64 = 40
+/// The top of its kernel stack.
+const T_STACK: u64 = 48
+pub const T_SPACE: u64 = 56
+pub const T_PROCESS: u64 = 64
+const T_FS: u64 = 72
+const T_GS: u64 = 80
+/// The frame its vector registers are kept in; 0 for a thread that never leaves the kernel.
+pub const T_FPU: u64 = 88
+/// When to wake it, and its neighbours in the list of sleepers of processor `T_SLEEP_CPU`.
+const T_WAKE_AT: u64 = 96
+const T_SLEEP_NEXT: u64 = 104
+const T_SLEEP_BEFORE: u64 = 112
+const T_SLEEP_CPU: u64 = 120
+const T_WAITER: u64 = 128
+pub const T_MUTEX_WAITER: u64 = 192
+
+/// Runs, or is ready to.
+const RUNNING: u32 = 0
+/// Is about to sleep but still runs.
+const DROWSY: u32 = 1
+const ASLEEP: u32 = 2
+const ENDED: u32 = 3
+
+/// A time that doesn't come.
+pub const NEVER: u64 = 0xffff_ffff_ffff_ffff
+
+/// What a new thread runs. A number and not a function, so the kernel makes no indirect calls.
+pub const RUN_MAIN: u64 = 1
+pub const RUN_PROGRAM: u64 = 2
+pub const RUN_TEST: u64 = 3
+/// From here on, [[io_thread]] decides.
+pub const RUN_IO: u64 = 16
+
+pub fn this_thread() -> u64 needs { Hw } { this_cpu(C_THREAD) }
+
+/// The running thread's own waiter, for one queue at a time.
+pub fn thread_waiter() -> u64 needs { Hw } { this_cpu(C_THREAD) + T_WAITER }
+
+/// Start a thread that calls [[thread_run]] with `what` and `arg`.
+pub fn thread_new(what: u64, arg: u64) -> u64 needs { Hw } fails { Errno } {
+    let t = object_new(K_THREAD)?
+    let stack = stack_take()
+    if stack == 0 {
+        object_free(K_THREAD, t)
+        fail ENOMEM
+    }
+    Hw.w64(t + T_STACK, stack)
+    Hw.w64(t + T_ID, Hw.add64(Hw.at_k_vars() + V_NEXT_ID, 1) + 1)
+    // What bn_thread_switch takes off the stack: r15 r14 r13 r12 rbx rbp, and where to go on.
+    let sp = stack - 64
+    Hw.zero(sp, 64)
+    Hw.w64(sp + 24, arg)
+    Hw.w64(sp + 32, what)
+    Hw.w64(sp + 48, Hw.at_k_thread_start())
+    Hw.w64(t + T_SP, sp)
+    let _ = Hw.add64(Hw.at_k_vars() + V_THREADS, 1)
+    t
+}
+
+/// Let a new thread run.
+pub fn thread_start(t: u64) needs { Hw } {
+    Hw.w64(t + T_CPU, this_cpu(C_INDEX))
+    ready_add(t)
+}
+
+@c_fn("bn_thread", signal_safe: true)
+pub fn thread_first(what: u64, arg: u64) needs { Hw } {
+    after_switch()
+    Hw.sti()
+    thread_run(what, arg)
+    thread_end()
+}
+
+fn thread_run(what: u64, arg: u64) needs { Hw } {
+    match what {
+        RUN_MAIN => main_thread(),
+        RUN_PROGRAM => program_run(arg),
+        RUN_TEST => thread_test(arg),
+        _ => io_thread(what, arg),
+    }
+}
+
+/// End the running thread. Doesn't return. The next thread on this processor frees it.
+pub fn thread_end() needs { Hw } {
+    Hw.cli()
+    let t = this_cpu(C_THREAD)
+    Hw.store_rel32(t + T_STATE, ENDED)
+    set_this_cpu(C_DEAD, t)
+    schedule(false)
+    panic("an ended thread went on")
+}
+
+// ---- sleeping and waking
+
+/// Say that this thread will sleep, before the last look at what it waits for.
+pub fn sleep_prepare() needs { Hw } { let _ = Hw.swap32(this_cpu(C_THREAD) + T_STATE, DROWSY) }
+
+/// The last look said there is no need to.
+pub fn sleep_cancel() needs { Hw } { Hw.store_rel32(this_cpu(C_THREAD) + T_STATE, RUNNING) }
+
+/// Sleep until someone wakes this thread or [[nanos]] reaches `time`. Returns at once when it was woken since
+/// [[sleep_prepare]]. It may also return early: always look again.
+pub fn sleep_until(time: u64) needs { Hw } {
+    let t = this_cpu(C_THREAD)
+    if time != NEVER {
+        if time <= nanos() {
+            sleep_cancel()
+            return
+        }
+        sleeper_add(t, time)
+    }
+    let flags = Hw.irq_save()
+    if Hw.cas32(t + T_STATE, DROWSY, ASLEEP) == DROWSY { schedule(false) }
+    Hw.irq_restore(flags)
+    if time != NEVER { sleeper_remove(t) }
+}
+
+/// Wake a thread that sleeps or is about to. An interrupt handler may call this.
+pub fn thread_wake(t: u64) needs { Hw } {
+    let was = Hw.cas32(t + T_STATE, DROWSY, RUNNING)
+    if was == ASLEEP && Hw.cas32(t + T_STATE, ASLEEP, RUNNING) == ASLEEP { ready_add(t) }
+}
+
+fn sleeper_add(t: u64, time: u64) needs { Hw } {
+    let list = Hw.cpu() + C_SLEEPERS
+    let flags = lock_irq(list)
+    let first = Hw.r64(list + 16)
+    Hw.w64(t + T_WAKE_AT, time)
+    Hw.w64(t + T_SLEEP_NEXT, first)
+    Hw.w64(t + T_SLEEP_BEFORE, 0)
+    Hw.w64(t + T_SLEEP_CPU, list)
+    if first != 0 { Hw.w64(first + T_SLEEP_BEFORE, t) }
+    Hw.w64(list + 16, t)
+    if first == 0 || time < Hw.r64(list + 24) { Hw.w64(list + 24, time) }
+    unlock(list, flags)
+}
+
+fn sleeper_remove(t: u64) needs { Hw } {
+    let list = Hw.r64(t + T_SLEEP_CPU)
+    let flags = lock_irq(list)
+    let before = Hw.r64(t + T_SLEEP_BEFORE)
+    let next = Hw.r64(t + T_SLEEP_NEXT)
+    Hw.w64(if before == 0 { list + 16 } else { before + T_SLEEP_NEXT }, next)
+    if next != 0 { Hw.w64(next + T_SLEEP_BEFORE, before) }
+    unlock(list, flags)
+}
+
+/// Wake those whose time has come. Called from this processor's tick.
+fn sleepers_wake() needs { Hw } {
+    let list = Hw.cpu() + C_SLEEPERS
+    if Hw.vr64(list + 16) == 0 { return }
+    let now = nanos()
+    if Hw.vr64(list + 24) > now { return }
+    let flags = lock_irq(list)
+    let soonest = NEVER
+    let t = Hw.r64(list + 16)
+    while t != 0 {
+        let at = Hw.r64(t + T_WAKE_AT)
+        if at <= now { thread_wake(t) } else { if at < soonest { soonest = at } }
+        t = Hw.r64(t + T_SLEEP_NEXT)
+    }
+    Hw.w64(list + 24, soonest)
+    unlock(list, flags)
+}
+
+// ---- who runs
+
+fn ready_put(cpu: u64, t: u64) needs { Hw } {
+    let list = cpu + C_READY
+    let flags = lock_irq(list)
+    Hw.w64(t + T_NEXT, 0)
+    let last = Hw.r64(list + 24)
+    Hw.w64(if last == 0 { list + 16 } else { last + T_NEXT }, t)
+    Hw.w64(list + 24, t)
+    Hw.w64(list + 32, Hw.r64(list + 32) + 1)
+    unlock(list, flags)
+}
+
+fn ready_take(cpu: u64) -> u64 needs { Hw } {
+    let list = cpu + C_READY
+    if Hw.vr64(list + 32) == 0 { return 0 }
+    let flags = lock_irq(list)
+    let t = Hw.r64(list + 16)
+    if t != 0 {
+        let next = Hw.r64(t + T_NEXT)
+        Hw.w64(list + 16, next)
+        if next == 0 { Hw.w64(list + 24, 0) }
+        Hw.w64(list + 32, Hw.r64(list + 32) - 1)
+    }
+    unlock(list, flags)
+    t
+}
+
+/// Make a thread ready where it last ran, or on a processor that has nothing to do.
+fn ready_add(t: u64) needs { Hw } {
+    let home = Hw.r64(t + T_CPU)
+    let to = home
+    if !is_idle(home) {
+        let other = idle_find()
+        if other < CPUS_MAX { to = other }
+    }
+    let cpu = cpu_at(to)
+    ready_put(cpu, t)
+    if to == this_cpu(C_INDEX) { return }
+    // The bit is set before that processor looks at its list for the last time, so one of the two is seen.
+    if is_idle(to) { apic_send(Hw.r64(cpu + C_APIC), VECTOR_WAKE) }
+}
+
+fn is_idle(index: u64) -> bool needs { Hw } {
+    (Hw.vr64(Hw.at_k_vars() + V_IDLE + index / 64 * 8) >> (index % 64)) & 1 == 1
+}
+
+fn idle_find() -> u64 needs { Hw } {
+    for word in 0..4 {
+        let bits = Hw.vr64(Hw.at_k_vars() + V_IDLE + word * 8)
+        if bits != 0 { return word * 64 + lowest(bits) }
+    }
+    CPUS_MAX
+}
+
+/// The number of the lowest set bit.
+fn lowest(bits: u64) -> u64 {
+    let n: u64 = 0
+    let b = bits
+    if b & 0xffff_ffff == 0 { n += 32; b = b >> 32 }
+    if b & 0xffff == 0 { n += 16; b = b >> 16 }
+    if b & 0xff == 0 { n += 8; b = b >> 8 }
+    while b & 1 == 0 { n += 1; b = b >> 1 }
+    n
+}
+
+fn next_thread() -> u64 needs { Hw } {
+    let t = ready_take(Hw.cpu())
+    if t != 0 { return t }
+    let me = this_cpu(C_INDEX)
+    let n = global(V_CPUS)
+    for i in 1..n {
+        let other = ready_take(cpu_at((me + i) % n))
+        if other != 0 { return other }
+    }
+    0
+}
+
+/// Run something else. `ready` says this thread wants to go on, and not that it sleeps or ended. Its state can't tell:
+/// whoever wakes it may have changed that and put it in a list already. Interrupts must be off, and no spin lock held.
+fn schedule(ready: bool) needs { Hw } {
+    let old = this_cpu(C_THREAD)
+    let idle = this_cpu(C_IDLE)
+    set_this_cpu(C_YIELD, 0)
+    set_this_cpu(C_GAVE_WAY, nanos())
+    if this_cpu(C_WAITS) != 0 { panic("a thread gave way while it waited for a spin lock") }
+    let new = next_thread()
+    let goes_on = ready && old != idle
+    if new == 0 {
+        if goes_on || old == idle { return }
+        new = idle
+    }
+    // Woken again before it got away.
+    if new == old { return }
+    if goes_on { ready_put(Hw.cpu(), old) }
+    // The other processor may still be on its way off that stack.
+    while Hw.load_acq32(new + T_BUSY) != 0 { Hw.pause() }
+    switch_to(old, new)
+}
+
+fn switch_to(old: u64, new: u64) needs { Hw } {
+    let cpu = Hw.cpu()
+    if Hw.r64(old + T_FPU) != 0 {
+        Hw.xsave(DIRECT + Hw.r64(old + T_FPU))
+        Hw.w64(old + T_FS, user_fs())
+        Hw.w64(old + T_GS, user_gs())
+    }
+    Hw.w32(new + T_BUSY, 1)
+    Hw.w64(new + T_CPU, Hw.r64(cpu + C_INDEX))
+    Hw.w64(cpu + C_THREAD, new)
+    Hw.w64(cpu + C_STACK, Hw.r64(new + T_STACK))
+    Hw.w64(cpu + C_TSS + 4, Hw.r64(new + T_STACK))
+    if Hw.r64(new + T_SPACE) != Hw.r64(cpu + C_SPACE) { space_enter(Hw.r64(new + T_SPACE)) }
+    if Hw.r64(new + T_FPU) != 0 {
+        Hw.xrstor(DIRECT + Hw.r64(new + T_FPU))
+        set_user_fs(Hw.r64(new + T_FS))
+        set_user_gs(Hw.r64(new + T_GS))
+    }
+    Hw.thread_switch(old + T_SP, Hw.r64(new + T_SP), old + T_BUSY)
+    after_switch()
+}
+
+/// The first thing a thread does when it gets the processor.
+fn after_switch() needs { Hw } {
+    let dead = this_cpu(C_DEAD)
+    if dead == 0 { return }
+    set_this_cpu(C_DEAD, 0)
+    if Hw.r64(dead + T_FPU) != 0 { frame_free(Hw.r64(dead + T_FPU)) }
+    stack_give(Hw.r64(dead + T_STACK))
+    object_free(K_THREAD, dead)
+    let _ = Hw.add64(Hw.at_k_vars() + V_THREADS, 0xffff_ffff_ffff_ffff)
+}
+
+/// Let others run if this thread's time is up. For long loops in the kernel.
+pub fn give_way() needs { Hw } {
+    if this_cpu(C_YIELD) == 0 { return }
+    let flags = Hw.irq_save()
+    schedule(true)
+    Hw.irq_restore(flags)
+}
+
+/// `sched_yield`: go behind every other ready thread.
+pub fn thread_yield() needs { Hw } {
+    let flags = Hw.irq_save()
+    schedule(true)
+    Hw.irq_restore(flags)
+}
+
+/// The end of a system call or a trap from user mode. Leaves interrupts off, so nothing is missed after the look.
+pub fn before_user() needs { Hw } {
+    Hw.cli()
+    while this_cpu(C_YIELD) != 0 { schedule(true) }
+}
+
+/// What the tick does for threads.
+pub fn threads_tick() needs { Hw } {
+    if this_cpu(C_THREAD) == 0 { return }
+    sleepers_wake()
+    if Hw.vr64(Hw.cpu() + C_READY + 32) != 0 { set_this_cpu(C_YIELD, 1) }
+}
+
+/// Make what runs now this processor's idle thread, and serve threads for good.
+pub fn threads_serve() needs { Hw } {
+    Hw.cli()
+    let idle = try { object_new(K_THREAD)? } catch { Errno { .. } => {
+        panic("no memory for the idle thread")
+        0
+    } }
+    Hw.w64(idle + T_STACK, this_cpu(C_STACK))
+    Hw.w64(idle + T_CPU, this_cpu(C_INDEX))
+    Hw.w32(idle + T_BUSY, 1)
+    set_this_cpu(C_IDLE, idle)
+    set_this_cpu(C_THREAD, idle)
+    let _ = Hw.add64(Hw.at_k_vars() + V_SERVING, 1)
+    let index = this_cpu(C_INDEX)
+    let word = Hw.at_k_vars() + V_IDLE + index / 64 * 8
+    let bit: u64 = 1 << (index % 64)
+    while true {
+        Hw.cli()
+        schedule(true)
+        let _ = Hw.or64(word, bit)
+        // Look once more: who added a thread before seeing the bit doesn't send an interrupt.
+        if anything_ready() { let _ = Hw.and64(word, bit ^ 0xffff_ffff_ffff_ffff) } else {
+            Hw.sti_hlt()
+            Hw.cli()
+            let _ = Hw.and64(word, bit ^ 0xffff_ffff_ffff_ffff)
+        }
+    }
+}
+
+fn anything_ready() -> bool needs { Hw } {
+    for i in 0..global(V_CPUS) { if Hw.vr64(cpu_at(i) + C_READY + 32) != 0 { return true } }
+    false
+}
+
+// ---- the bases of %fs and %gs, which belong to the program
+
+fn user_fs() -> u64 needs { Hw } { if global(V_HAS_FSGSBASE) == 1 { Hw.rdfsbase() } else { Hw.rdmsr(MSR_FS_BASE) } }
+
+pub fn set_user_fs(v: u64) needs { Hw } { if global(V_HAS_FSGSBASE) == 1 { Hw.wrfsbase(v) } else { Hw.wrmsr(MSR_FS_BASE, v) } }
+
+fn user_gs() -> u64 needs { Hw } { if global(V_HAS_FSGSBASE) == 1 { Hw.user_gs() } else { Hw.rdmsr(MSR_KERNEL_GS_BASE) } }
+
+pub fn set_user_gs(v: u64) needs { Hw } { if global(V_HAS_FSGSBASE) == 1 { Hw.set_user_gs(v) } else { Hw.wrmsr(MSR_KERNEL_GS_BASE, v) } }

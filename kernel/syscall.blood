@@ -8,6 +8,7 @@ const ENOSYS_RESULT: u64 = 0xffff_ffff_ffff_ffda
 pub fn syscall(frame: u64) needs { Hw } {
     let result = try { serve(frame, Hw.r64(frame + F_ERROR))? } catch { Errno { code } => negative(code) }
     Hw.w64(frame + F_RAX, result)
+    before_user()
 }
 
 @inline
@@ -22,23 +23,41 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
     let b = arg(frame, F_RSI)
     let c = arg(frame, F_RDX)
     match nr {
-        1 => write(a, b, c)?,
-        5 => fail EBADF,
+        0 => read(a, b, c, HERE)?,
+        1 => write(a, b, c, HERE)?,
+        2 => open(a, b)?,
+        3 => {
+            let f = fd_swap(a, 0, false)?
+            if f == 0 { fail EBADF }
+            file_drop(f)
+            0
+        }
+        5 => fail ENOSYS,
+        8 => fail ESPIPE,
         9 => mmap(a, b, c, arg(frame, F_R10), arg(frame, F_R9))?,
         10 => {
-            space_protect(this_cpu(C_SPACE), a, b, c)?
+            space_protect(this_space(), a, b, c)?
             0
         }
         11 => {
-            space_unmap(this_cpu(C_SPACE), a, b)?
+            space_unmap(this_space(), a, b)?
             0
         }
-        12 => space_brk(this_cpu(C_SPACE), a),
+        12 => space_brk(this_space(), a),
         13 | 14 => 0,
         16 => ioctl(a)?,
+        17 => read(a, b, c, arg(frame, F_R10))?,
+        18 => write(a, b, c, arg(frame, F_R10))?,
         20 => writev(a, b, c)?,
-        24 => 0,
+        22 => pipe(a, 0)?,
+        24 => {
+            thread_yield()
+            0
+        }
         28 => 0,
+        32 => dup(a, 0, false)?,
+        33 => dup_to(a, b, false)?,
+        35 => sleep(a)?,
         39 | 186 => 1,
         110 => 0,
         60 | 231 => {
@@ -56,33 +75,44 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         }
         218 => 1,
         228 => clock_gettime(a, b)?,
+        257 => open(b, c)?,
         262 => fail EBADF,
         273 => 0,
+        292 => {
+            if a == b || c & (O_CLOEXEC ^ 0xffff_ffff_ffff_ffff) != 0 { fail EINVAL }
+            dup_to(a, b, c != 0)?
+        }
+        293 => pipe(a, b)?,
         302 => prlimit(b, c, arg(frame, F_R10))?,
         318 => getrandom(a, b)?,
-        _ => fail ENOSYS,
+        _ => io_call(frame, nr)?,
     }
 }
 
-/// Text to the console. Files come with the file layer.
-fn write(fd: u64, from: u64, len: u64) -> u64 needs { Hw } fails { Errno } {
-    if fd != 1 && fd != 2 { fail EBADF }
-    let max: u64 = if len > 0x7fff_f000 { 0x7fff_f000 } else { len }
-    let page = frame_try()
-    if page == 0 { fail ENOMEM }
-    let done: u64 = 0
-    while done < max {
-        let n: u64 = if max - done < PAGE { max - done } else { PAGE }
-        let ok = try { copy_in(DIRECT + page, from + done, n)?; true } catch { Errno { .. } => false }
-        if !ok { break }
-        let flags = lock(Hw.at_k_vars() + V_LOG_LOCK)
-        for i in 0..n { put_byte(Hw.r8(DIRECT + page + i)) }
-        unlock(Hw.at_k_vars() + V_LOG_LOCK, flags)
-        done += n
+const LONGEST: u64 = 0x7fff_f000
+
+fn read(fd: u64, to: u64, len: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let r = try move_user(f, to, len, at, false)
+    file_drop(f)
+    unpack(r)?
+}
+
+fn write(fd: u64, from: u64, len: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let r = try move_user(f, from, len, at, true)
+    file_drop(f)
+    unpack(r)?
+}
+
+fn move_user(f: u64, at: u64, len: u64, place: u64, write: bool) -> u64 needs { Hw } fails { Errno } {
+    if place != HERE {
+        if place >= 1 << 63 { fail EINVAL }
+        if !kind_has_position(f) { fail ESPIPE }
     }
-    frame_free(page)
-    if done == 0 && max != 0 { fail EFAULT }
-    done
+    // A buffer that reaches out of a program's memory is refused whole, one with a hole only from there on.
+    let b = buf_user(at, if len > LONGEST { LONGEST } else { len })?
+    if write { file_write(f, b, place)? } else { file_read(f, b, place)? }
 }
 
 fn writev(fd: u64, list: u64, count: u64) -> u64 needs { Hw } fails { Errno } {
@@ -93,14 +123,99 @@ fn writev(fd: u64, list: u64, count: u64) -> u64 needs { Hw } fails { Errno } {
         let at = get_user64(list + i * 16)?
         let len = get_user64(list + i * 16 + 8)?
         if len == 0 { continue }
-        if !user_range(at, len) { if done > 0 { return done } else { fail EFAULT } }
-        done += write(fd, at, len)?
+        let r = try write(fd, at, len, HERE)
+        match r {
+            .Ok(n) => {
+                done += n
+                if n < len { return done }
+            }
+            .Err(e) => if done > 0 { return done } else { fail e }
+        }
     }
     done
 }
 
-fn ioctl(fd: u64) -> u64 fails { Errno } {
-    if fd > 2 { fail EBADF }
+/// The path at `at`, copied to a frame of its own. The caller frees `at - at % PAGE - DIRECT`.
+fn path_in(at: u64) -> Bytes needs { Hw } fails { Errno } {
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let to = DIRECT + page
+    let len: u64 = 0
+    let r = try {
+        while len < PAGE {
+            // Up to the end of the user's page, so a path that ends before a hole works.
+            let room = PAGE - (at % PAGE + len) % PAGE
+            let n: u64 = if PAGE - len < room { PAGE - len } else { room }
+            if !user_range(at, len + n) { fail EFAULT }
+            copy_in(to + len, at + len, n)?
+            for i in len..len + n { if Hw.r8(to + i) == 0 { return Bytes { at: to, len: i } } }
+            len += n
+        }
+        ENAMETOOLONG
+    } catch { e => e }
+    frame_free(page)
+    fail r
+}
+
+fn open(path: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    let name = path_in(path)?
+    let r = try archive_open(name, flags)
+    frame_free(name.at - DIRECT)
+    fd_new(unpack(r)?, 0, flags & O_CLOEXEC != 0)?
+}
+
+fn dup(fd: u64, from: u64, cloexec: bool) -> u64 needs { Hw } fails { Errno } { fd_new(fd_file(fd)?, from, cloexec)? }
+
+fn dup_to(fd: u64, to: u64, cloexec: bool) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    if fd == to {
+        file_drop(f)
+        return to
+    }
+    let was = try fd_swap(to, f, cloexec)
+    match was {
+        .Ok(old) => if old != 0 { file_drop(old) }
+        .Err(e) => {
+            file_drop(f)
+            fail e
+        }
+    }
+    to
+}
+
+fn pipe(to: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if flags & ((O_CLOEXEC | O_NONBLOCK) ^ 0xffff_ffff_ffff_ffff) != 0 { fail EINVAL }
+    let (r, w) = pipe_new(flags)?
+    let cloexec = flags & O_CLOEXEC != 0
+    let a = try fd_new(r, 0, cloexec)
+    let b = try fd_new(w, 0, cloexec)
+    if a is .Ok(x) && b is .Ok(y) {
+        let told = try { put_user64(to, x | (y << 32))?; true } catch { Errno { .. } => false }
+        if told { return 0 }
+    }
+    if a is .Ok(x) { file_drop(fd_swap(x, 0, false)?) }
+    if b is .Ok(y) { file_drop(fd_swap(y, 0, false)?) }
+    if a is .Ok(_) && b is .Ok(_) { fail EFAULT }
+    fail EMFILE
+}
+
+fn sleep(at: u64) -> u64 needs { Hw } fails { Errno } {
+    let seconds = get_user64(at)?
+    if !user_range(at, 16) { fail EFAULT }
+    let part = get_user64(at + 8)?
+    if seconds >= 1 << 63 || part >= 1_000_000_000 { fail EINVAL }
+    // A program that sleeps for longer than a century won't notice.
+    let long: u64 = if seconds > 4_000_000_000 { 4_000_000_000 } else { seconds }
+    let end = nanos() + long * 1_000_000_000 + part
+    while nanos() < end {
+        sleep_prepare()
+        sleep_until(end)
+    }
+    0
+}
+
+fn ioctl(fd: u64) -> u64 needs { Hw } fails { Errno } {
+    file_drop(fd_file(fd)?)
     fail ENOTTY
 }
 
@@ -111,7 +226,7 @@ const MAP_ANONYMOUS: u64 = 0x20
 const MAP_FIXED_NOREPLACE: u64 = 0x10_0000
 
 fn mmap(at: u64, len: u64, prot: u64, flags: u64, offset: u64) -> u64 needs { Hw } fails { Errno } {
-    let space = this_cpu(C_SPACE)
+    let space = this_space()
     let sharing = flags & 15
     if len == 0 || offset & (PAGE - 1) != 0 || (sharing != MAP_PRIVATE && sharing != MAP_SHARED) { fail EINVAL }
     if flags & MAP_ANONYMOUS == 0 { fail EBADF }
@@ -126,7 +241,7 @@ fn mmap(at: u64, len: u64, prot: u64, flags: u64, offset: u64) -> u64 needs { Hw
 fn arch_prctl(what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
     if what == 0x1002 {
         if at >= USER_END { fail EPERM }
-        Hw.wrmsr(MSR_FS_BASE, at)
+        set_user_fs(at)
         return 0
     }
     if what == 0x1003 {
@@ -162,8 +277,8 @@ fn prlimit(what: u64, new: u64, old: u64) -> u64 needs { Hw } fails { Errno } {
     if new != 0 { fail EPERM }
     if old != 0 {
         if !user_range(old, 16) { fail EFAULT }
-        put_user64(old, if what == 3 { 0x80_0000 } else { if what == 7 { 1024 } else { 0xffff_ffff_ffff_ffff } })?
-        put_user64(old + 8, if what == 7 { 4096 } else { 0xffff_ffff_ffff_ffff })?
+        put_user64(old, if what == 3 { 0x80_0000 } else { if what == 7 { FILES_MAX } else { 0xffff_ffff_ffff_ffff } })?
+        put_user64(old + 8, if what == 7 { FILES_MAX } else { 0xffff_ffff_ffff_ffff })?
     }
     0
 }
