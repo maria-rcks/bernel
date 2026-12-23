@@ -90,7 +90,8 @@ fn text_same(a: u64, b: u64, len: u64) -> bool needs { Hw } {
     true
 }
 
-/// The cached name `t` in directory `parent`, or 0. No lock and no reference: it may be leaving the cache.
+/// The cached name `t` in directory `parent`, or 0. No reference: it may be leaving the cache. Without the chain's lock
+/// a miss means nothing, see [[name_look]].
 fn name_find(parent: u64, t: Bytes, hash: u64) -> u64 needs { Hw } {
     let nm = Hw.load_acq64(chain_of(hash) + 16)
     while nm != 0 {
@@ -338,10 +339,16 @@ fn name_fs(nm: u64) -> u64 needs { Hw } { Hw.r64(Hw.r64(Hw.r64(nm + NM_PARENT) +
 pub fn name_look(parent: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
     if t.len > NAME_MOST { fail ENAMETOOLONG }
     let hash = text_hash(parent, t)
+    let chain = chain_of(hash)
     while true {
+        // With the chain locked, or a rename in some other directory could lead this from one chain into another, past
+        // the name. Here a miss is believed: it would make a second name for a file that has one, or call it missing.
+        let flags = lock(chain)
         let nm = name_find(parent, t, hash)
+        let kept = nm != 0 && name_try_keep(nm)
+        unlock(chain, flags)
+        if kept { return nm }
         if nm == 0 { break }
-        if name_try_keep(nm) { return nm }
         thread_yield()
     }
     let dir = Hw.r64(parent + NM_NODE)
