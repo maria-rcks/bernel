@@ -152,7 +152,7 @@ Read these with care. bernel does less per call: no accounting, no memory or pro
 - Forgetting page tables waits for every processor of a program, also one the host has paused.
 - Changing a program's memory map takes the whole map alone; only page faults share it. A process has 512 descriptors.
 - One lock covers the whole family of processes: `fork`, exit, `wait4` and sending signals.
-- Shared anonymous memory is filled in whole at the first `fork`.
+- Shared anonymous memory is filled in whole at the first `fork`: 2.6 GiB of it take 6 to 7 seconds in a VM. Others run meanwhile.
 - Small objects and thread stacks keep the memory they once took.
 - On a processor without a deadline timer, timed sleep ends at the next tick, so up to 4 ms late.
 - `timer_create` isn't there yet. Every change of what an `epoll` watches takes one lock for the whole system.
