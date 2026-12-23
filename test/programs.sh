@@ -49,7 +49,7 @@ done
 wait
 # The kernel's own fuzzers, with a frame count before and after, and random calls from programs.
 one fuzz 6 1G 33 'still loaded [1-9]' "fuzz=4 seed=$(date +%s | tail -c 6) init=hello" &
-one fuzz-calls 6 1G '3[35]' 'programs finished: 600' 'init=fuzz everywhere runs=100' &
+one fuzz-calls 6 2G '3[35]' 'programs finished: 600' 'init=fuzz everywhere runs=100' &
 wait
 one kernel-threads 6 1G 33 "wrong 0" "threads=4 init=hello" &
 wait
