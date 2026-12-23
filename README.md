@@ -11,10 +11,10 @@ It boots in a virtual machine, or [from a USB stick](docs/metal.md) on a PC with
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
-  <img src="docs/numbers-light.svg" alt="Start the machine: gVisor 55 ms, bernel 60 ms, Unikraft 175 ms, small Linux 318 ms, Asterinas 523 ms, Ubuntu 928 ms. Start a program: bernel 35 µs, small Linux 45 µs, Ubuntu 65 µs, Asterinas 135 µs, gVisor 403 µs. Fork a process: bernel 23 µs, small Linux 36 µs, Ubuntu 63 µs, Asterinas 108 µs, gVisor 227 µs. Start and join a thread: bernel 11 µs, small Linux 25 µs, Ubuntu 32 µs, gVisor 54 µs, Asterinas 76 µs, Unikraft 220 µs. Page fault: bernel 399 ns, small Linux 586 ns, Ubuntu 640 ns, gVisor 1.6 µs, Unikraft 1.7 µs, Asterinas 2.9 µs. One byte through a pipe: bernel 152 ns, Ubuntu 200 ns, small Linux 206 ns, Asterinas 441 ns, Unikraft 1.6 µs, gVisor 1.7 µs." width="760">
+  <img src="docs/numbers-light.svg" alt="Start the machine: gVisor 47 ms, bernel 57 ms, Unikraft 172 ms, small Linux 302 ms, Asterinas 506 ms, Ubuntu 872 ms. Start a program: bernel 36 µs, small Linux 42 µs, Ubuntu 61 µs, Asterinas 109 µs, gVisor 401 µs. Fork a process: bernel 24 µs, small Linux 33 µs, Ubuntu 58 µs, Asterinas 94 µs, gVisor 226 µs. Start and join a thread: bernel 11 µs, small Linux 22 µs, Ubuntu 30 µs, gVisor 51 µs, Asterinas 65 µs, Unikraft 223 µs. Page fault: bernel 391 ns, small Linux 518 ns, Ubuntu 619 ns, Unikraft 1.5 µs, gVisor 1.5 µs, Asterinas 2.7 µs. One byte through a pipe: bernel 157 ns, small Linux 188 ns, Ubuntu 194 ns, Asterinas 414 ns, Unikraft 1.4 µs, gVisor 1.6 µs." width="760">
 </picture>
 
-Of 18 rows bernel is fastest in 11 and level in 7. In three of those another one has the better middle: gVisor starts sooner, and Asterinas is ahead with 64 KiB through a pipe and with unmapping a page. bernel leaves out much that Linux does, most defenses against processor bugs among it, and gVisor runs with one layer of virtualization less than all others. [All rows, the versions, what was left out and how to repeat it](docs/numbers.md).
+Of 18 rows bernel is fastest in 13 and level in 5. In two of those another one has the better middle: gVisor starts sooner, and the small Linux is a nanosecond ahead with `getppid`. bernel leaves out much that Linux does, most defenses against processor bugs among it, and gVisor runs with one layer of virtualization less than all others. [All rows, the versions, what was left out and how to repeat it](docs/numbers.md).
 
 ## License
 
