@@ -10,6 +10,7 @@ cd "$(dirname "$0")/.."
 for t in blood clang ld.lld llvm-ar llvm-nm llvm-link opt llc; do
   command -v $t > /dev/null || { echo "error: $t is not installed"; exit 1; }
 done
+tools/places.sh
 rm -rf out/bc out/bernel; mkdir -p out/bc
 CPU=${BERNEL_CPU:-x86-64-v2}
 
