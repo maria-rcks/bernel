@@ -1,5 +1,5 @@
-/// The ext4 file system: its superblock, groups and inodes. The format is that of the ext4 wiki's "Disk Layout" and of
-/// FreeBSD's BSD-licensed headers; what e2fsck accepts decides where those are silent.
+/// The ext4 file system: its superblock, groups and inodes. Field offsets and checksums follow FreeBSD's BSD-licensed
+/// headers in sys/fs/ext2fs; what e2fsck and Linux accept decides the rest. DESIGN.md says what was read.
 ///
 /// Supported is what `mke2fs` makes today: 4 KiB blocks, extents, 64-bit block numbers, flexible groups, checksums,
 /// indexed directories and a journal in the file system. Anything else that would change how the disk is read is

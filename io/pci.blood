@@ -1,6 +1,6 @@
 /// PCI devices: finding them, mapping their registers, and interrupts sent as messages (MSI-X).
 ///
-/// From the PCI Local Bus 3.0 and PCI Express specifications. Configuration space goes through ports 0xcf8 and 0xcfc.
+/// Configuration space goes through ports 0xcf8 and 0xcfc.
 /// Only the first thread uses this, before any program, so there is no lock.
 namespace bernel
 

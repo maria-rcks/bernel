@@ -1,4 +1,4 @@
-/// Virtio 1.x devices on PCI, and their split rings. From the OASIS specification, version 1.2.
+/// Virtio 1.x devices on PCI, and their split rings, with the layouts of Linux's interface headers.
 ///
 /// Every message is one indirect descriptor: its pieces are in a table the caller owns, so a ring of 256 holds 256
 /// messages of any length. A device without that feature isn't used.

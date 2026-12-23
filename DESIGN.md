@@ -37,6 +37,18 @@ A PVH loader (`qemu -kernel`) enters `arch/boot.S` in 32-bit mode. That sets up 
 - No lock covers a whole subsystem on a path a benchmark can reach. Every lock has a rank, checked in test builds.
 - `io_uring` is a first-class way in: the plain calls and the ring reach the same functions.
 
+## Files
+
+**ext4**, because Debian's images use it, `e2fsck` and Linux can check every disk we write, and its format is documented well enough to write without looking at Linux. It is read and written in full except for its rarest features.
+
+- **Pages.** Every file is a tree of pages, found without a lock. A page nobody uses is marked dead before it goes, so a finder that comes late looks again. Memory that a lock-free reader may still see is freed only after every processor has given way (`retire`).
+- **Names** are cached, also those that don't exist. A cached path is walked without a lock and without writing to shared memory. Every rename changes a count, and a walk that saw it change starts over. A walk that has to sleep takes references first.
+- **Writing.** A write only touches pages and promises itself room. Later the data goes to free blocks, and only when it is there do the blocks and the new size enter the file. So the journal never refers to data that isn't on the disk, and no old bytes of other files can show up after a power cut.
+- **The journal** saves all changes of a while as one transaction: copy the touched blocks, write the copies, flush, write the commit block, flush. Only copies are ever written to their real places, and later. Blocks that were freed are used again only when the transaction that freed them is safe.
+- **What a disk says is never trusted**, whatever its checksum: every number is checked where it is used, and a contradiction makes the file system read-only.
+
+Sources: opened while writing this were Linux's interface headers for virtio, the man pages' structures as the C library's headers have them, and FreeBSD's `sys/fs/ext2fs` (BSD): its headers, checksum and hash files. The directory hash is a translation of the last, with its notices kept. PCI, virtio's behavior, ext4's extents and index, and the journal's format were written from general knowledge of those published formats, without a document at hand, and settled by what QEMU, `e2fsck` and Linux accept. No source of Linux, e2fsprogs or other copyleft code was opened.
+
 ## Processor bugs *(planned)*
 
 None of this exists yet. The places do: `after_entry` and `before_exit` in `arch/boot.S`, and `switch_to`. As with SMAP, each is written as no-ops that boot replaces on processors that need it, so others pay nothing.

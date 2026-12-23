@@ -18,13 +18,16 @@
 - `fork` with copy-on-write, `vfork`, `execve` with scripts, threads, `wait4`, process groups and sessions
 - signals with handlers, masks, stops, alternate stacks and restarted calls; futexes; `poll`
 - areas, demand paging, `mmap`, `munmap`, `mprotect` and `brk` for anonymous memory, private or shared with children
-- about 85 system calls
+- about 125 system calls
+- ext4 on virtio disks, read and written, with its journal: what `mke2fs` makes today, 4 KiB blocks only. Either system can recover the other's disk
+- a page cache for all files, `tmpfs`, `/dev` with the simple devices, mounts, hard and symbolic links, and paths walked without a lock
 
 ## Not there yet
 
-- no writable files, no terminal and no input; paths lead only into the archive (see `io/`)
+- no terminal and no input, no `/proc` or `/sys`, no `epoll`, no sockets and no network
+- of files: `fallocate`, extended attributes, file locks, `inotify`, FIFOs, remounting and bind mounts
 - timers that send signals (`alarm`, `setitimer`, `timer_create`), real-time signals that queue, robust futexes, priorities
-- `CLOCK_REALTIME` counts from boot
+- `CLOCK_REALTIME` counts from boot, but files get the real time
 - user and group ids are always 0
 
 ## Checked
@@ -34,6 +37,9 @@
 | `test/boot.sh` | boots 15 machines, with 1 to 16 processors and up to 8 GiB; eight die on purpose, two of them by running a data page |
 | `test/programs.sh` | programs that work, programs that must be stopped for breaking a memory rule, both fuzzers, crowds of processes and threads on up to 16 processors, and output compared with Linux for six programs, one of them a shell script |
 | `test/bench.sh`, `bench/boot.py` | times against Linux in the same machine |
+| `test/crash.py` | cuts the power at every write of a run, see below. Needs root for loop mounts |
+| `init=/disk -- stress 8 16 1`, with `DISK=` an ext4 image | 16 processes write, cut, rename and delete for 8 seconds, every byte compared, also after mounting again |
+| `test/fsbench.sh` | what programs do with files, against Linux with ext4, XFS and `tmpfs`: [docs/climb-files.md](docs/climb-files.md) |
 | `tools/run.sh threads=60 init=hello` | pipes, mutexes and timed sleep between many kernel threads, every byte checked |
 | `tools/run.sh soak=300` with 16 processors | five minutes of contended locks, frames and timers; compares the clocks of the processors |
 | `tools/run.sh fuzz=60 init=hello` | breaks program headers and hammers the memory calls against a model |
@@ -43,6 +49,10 @@ Every run counts frames, files, pipes and processes before and after, so a leak 
 The longest run so far, on 16 processors with 8 GiB: 150 seconds of contended locks and frames, 150 seconds of 144 kernel threads (1 TiB through pipes and 247 million mutex handovers, every byte and count right), then 192 programs with threads, with everything given back.
 
 Not checked: real hardware, other loaders (Firecracker, Cloud Hypervisor), more than 16 processors.
+
+**Power cuts.** QEMU logs every write and flush of a run whose steps each end in `fsync`, while another process keeps the journal busy. For every write, `test/crash.py` builds the disk that a cut there would leave, and with `--torn` also ones where only some of the writes since the last flush arrived. `e2fsck` must have nothing to repair beyond replaying the journal and finishing deleted files, and Linux must read every synced byte. 4,892 cuts from five runs, 1,052 of them recovered by bernel itself: nothing lost, nothing damaged. The test is known to notice mistakes: it fails when a flush is left out, when `fsync` returns early, when a file gets its blocks before their data, when freed blocks are used too soon, and when the journal forgets what was freed.
+
+**Many at once.** 27 processes on three machines did 115,600 steps on ext4 with every byte checked. `e2fsck` found nothing, and Linux read the same files.
 
 ## Boot time against Linux
 
@@ -95,6 +105,12 @@ Nanoseconds each, the same static program in the same virtual machine (2 process
 Read these with care. bernel does less per call: no accounting, no memory or process limits, no security modules, no tracing, and no mitigations for processor bugs. It also finds programs in memory and not in a file system. Some of the lead will go as those arrive. Mitigations cost Linux nothing visible here: the differences between its two columns are within the noise. An earlier table came from another machine and can't be compared with this one. Programs normally read the clock without a system call on Linux, and bernel can't do that yet.
 
 ## Known gaps
+
+- ext4 refuses blocks of 1 and 2 KiB, encryption, inline data and the bitmap clusters of `bigalloc`. Files without extents (from ext2 and ext3) and disks with an unfinished orphan file can only be read.
+- An indexed directory that grows while a program lists it may show a name twice or not at all.
+- Damaged disks are checked for at every step, but not fuzzed yet.
+- One rename at a time in the whole system.
+- A page of a file has no limit per program: a full `tmpfs` can use up all memory.
 
 - No mitigations for processor bugs such as Spectre and Meltdown.
 - Forgetting page tables waits for every processor of a program, also one the host has paused.
