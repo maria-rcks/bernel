@@ -108,6 +108,7 @@ fn page_fault(frame: u64, va: u64, from_user: bool) -> Fault needs { Hw } {
     let space = this_cpu(C_SPACE)
     let error = Hw.r64(frame + F_ERROR)
     let why: Fault = if space == 0 { .NoArea } else { space_fault(space, va, error & 2 != 0, error & 16 != 0) }
+    while why == .Crowded { why = if group_makes_room() { space_fault(space, va, error & 2 != 0, error & 16 != 0) } else { .NoMemory } }
     if why != .Served && copying {
         Hw.w64(frame + F_RIP, Hw.at_k_user_copy_fix())
         return .Served

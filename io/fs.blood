@@ -40,10 +40,12 @@ pub const V_DEVICE_FILES: u64 = V_IO + 456
 /// Not a kind of its own, only a name for `mount`.
 pub const FS_DEVICES: u64 = 100
 pub const FS_PTYS: u64 = 101
+pub const FS_GROUPS: u64 = 102
+pub const FS_SYS: u64 = 103
 
 /// A mount of this file system is gone, and all of it is written back. After the last one, let go of it.
 pub fn fs_end(fs: u64) needs { Hw } {
-    if Hw.add64(fs + FS_MOUNTS, NONE) != 1 || fs == global(V_DEVICE_FILES) || fs == global(V_PTY_FILES) || fs == global(V_PROC_FILES) { return }
+    if Hw.add64(fs + FS_MOUNTS, NONE) != 1 || fs == global(V_DEVICE_FILES) || fs == global(V_PTY_FILES) || Hw.r64(fs + FS_KIND) == FS_PROC { return }
     // Out of the list first, so nobody writes it back meanwhile.
     mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
     fs_list_remove(fs)
@@ -112,7 +114,7 @@ pub fn fs_make(dir: u64, t: Bytes, mode: u64, device: u64, target: Bytes) -> u64
     match kind_of(dir) {
         FS_MEMORY => memory_make(dir, mode, device, target)?,
         FS_EXT4 => ext4_make(dir, t, mode, device, target)?,
-        FS_PROC => fail ENOENT,
+        FS_PROC => cg_make(dir, t, mode)?,
         _ => fail EPERM,
     }
 }
@@ -130,6 +132,7 @@ pub fn fs_link(dir: u64, t: Bytes, n: u64) needs { Hw } fails { Errno } {
 pub fn fs_unlink(dir: u64, t: Bytes, n: u64) needs { Hw } fails { Errno } {
     match kind_of(dir) {
         FS_MEMORY => memory_unlink(dir, n)?,
+        FS_PROC => cg_unlink(dir, n)?,
         FS_EXT4 => ext4_unlink(dir, t, n)?,
         _ => fail EPERM,
     }
@@ -221,13 +224,15 @@ pub fn fs_sync(fs: u64) needs { Hw } fails { Errno } { if Hw.r64(fs + FS_KIND) =
 // ---- nodes
 
 /// Mode, owner or times were set by a program.
-pub fn fs_attributes(n: u64) needs { Hw } fails { Errno } { node_changed(n) }
+pub fn fs_attributes(n: u64) needs { Hw } fails { Errno } {
+    if kind_of(n) == FS_PROC { cg_attributes(n) } else { node_changed(n) }
+}
 
 /// The last user of a node leaves. If it has no name left, free what it has on the disk.
 pub fn fs_node_end(n: u64) needs { Hw } { if kind_of(n) == FS_EXT4 { ext4_node_end(n) } }
 
 /// Free what the file system hung on a node.
-pub fn fs_node_free(n: u64) needs { Hw } {}
+pub fn fs_node_free(n: u64) needs { Hw } { if kind_of(n) == FS_PROC { cg_node_free(n) } }
 
 pub fn node_links(n: u64, change: u64) needs { Hw } {
     let _ = Hw.add64(n + N_LINKS, change)
@@ -241,7 +246,7 @@ pub struct Room { magic: u64, blocks: u64, free: u64, usable: u64, files: u64, f
 pub fn fs_room(fs: u64) -> Room needs { Hw } {
     match Hw.r64(fs + FS_KIND) {
         FS_EXT4 => ext4_room(fs),
-        FS_PROC => Room { magic: 0x9fa0, blocks: 0, free: 0, usable: 0, files: 0, free_files: 0 },
+        FS_PROC => Room { magic: if fs == global(V_GROUP_FILES) { 0x6367_7270 } else { if fs == global(V_SYS_FILES) { 0x6265_6572 } else { 0x9fa0 } }, blocks: 0, free: 0, usable: 0, files: 0, free_files: 0 },
         _ => {
             let most = global(V_MEMORY_MOST)
             let free = most - smaller(tally_about(TALLY_MEMORY), most)

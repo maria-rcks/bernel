@@ -23,6 +23,8 @@ A PVH loader (`qemu -kernel`) enters `arch/boot.S` in 32-bit mode. That sets up 
 - **Address spaces.** Areas say what may be where; pages come on first touch. The areas are in a tree under one mutex, which is never held while a file is asked for a page. A file knows who maps it. *(planned)* A lock per area, so page faults in different areas of one process run in parallel.
 - **User memory.** Copies check the range, open SMAP for the copy only, and turn a fault that can't be served into `EFAULT`. A page without rights isn't present at all, so the kernel can't read it for the program either.
 
+- **Control groups.** The table that counts a frame's owners also says which group pays for it, so a page that several processes share is paid once, by whoever got it first, and given back to the right group by whoever frees it last. A processor pays for 32 pages at a time. The top group pays for nothing, so a program outside of any other group costs what it did without them. Who is in which group changes under the family lock, and `cgroup.kill` and `fork` take the same lock, so nobody is born past it.
+
 ## Running things
 
 - Each processor has its own list of ready threads and takes from another's when it is empty. The kernel isn't preempted: a thread gives way when it sleeps, when it leaves the kernel after its time is up, or when a long loop asks.

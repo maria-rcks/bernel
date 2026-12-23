@@ -411,7 +411,7 @@ fn page_flags(prot: u64) -> u64 {
 
 /// What came of a page fault.
 @derive(Copy, Eq)
-pub enum Fault { Served, NoArea, NoRight, NoPage, NoMemory }
+pub enum Fault { Served, NoArea, NoRight, NoPage, NoMemory, Crowded }
 
 /// Serve a page fault at `va`. Every step ends in one compare and swap, so of two faults at the same page one wins, and
 /// the other finds its work done.
@@ -441,12 +441,13 @@ pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> Fault needs 
         let from_file = a.file != 0 && off < a.len
         if e & PTE_P != 0 && (!write || e & PTE_W != 0) { break }
         if e & PTE_P != 0 && !(from_file && a.shared == 1) {
-            if !copy_on_write(space, va, slot, e, a.prot) { r = .NoMemory }
+            r = copy_on_write(space, va, slot, e, a.prot)
             break
         }
         if !from_file {
             let page = frame_try()
-            if page == 0 { r = .NoMemory } else { page_offer(space, slot, page | page_flags(a.prot)) }
+            r = page_paid(page)
+            if r == .Served { page_offer(space, slot, page | page_flags(a.prot)) }
             break
         }
         // Ask the file without sharing the space, and look afterwards whether everything is still as it was.
@@ -495,7 +496,8 @@ pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> Fault needs 
                 }
                 // Its own copy, because it writes, or because only a part is the file's and the rest must be zero.
                 let page = if whole { frame_unclean() } else { frame_try() }
-                if page == 0 { r = .NoMemory } else {
+                r = page_paid(page)
+                if r == .Served {
                     Hw.copy(DIRECT + page, DIRECT + frame, if whole { PAGE } else { a.len - off })
                     page_offer(space, now, page | page_flags(a.prot))
                 }
@@ -508,6 +510,14 @@ pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> Fault needs 
     r
 }
 
+/// Have the program's control group pay for a new page. If it can't, the page goes back.
+fn page_paid(page: u64) -> Fault needs { Hw } {
+    if page == 0 { return .NoMemory }
+    if group_pays(page) { return .Served }
+    frame_free(page)
+    .Crowded
+}
+
 /// Put a page where there is none. If another fault was faster, its page stays and this one goes.
 fn page_offer(space: u64, slot: u64, e: u64) needs { Hw } { if Hw.cas64(slot, 0, e) == 0 { pages_count(space, 1) } else { frame_free(e & PTE_ADDR) } }
 
@@ -517,27 +527,28 @@ fn page_enter(space: u64, slot: u64, e: u64) needs { Hw } {
 }
 
 /// The first write to a page someone else may have too: take it over when nobody does, else make a copy.
-fn copy_on_write(space: u64, va: u64, slot: u64, e: u64, prot: u64) -> bool needs { Hw } {
+fn copy_on_write(space: u64, va: u64, slot: u64, e: u64, prot: u64) -> Fault needs { Hw } {
     let old = e & PTE_ADDR
     if frame_mine(old) {
         // Others at most remember it as read-only, and come here to find it writable. Nobody can share it anew
         // meanwhile: a fork has the space alone.
         let _ = Hw.cas64(slot, e, old | page_flags(prot))
         tlb_page(va)
-        return true
+        return .Served
     }
     let page = frame_unclean()
-    if page == 0 { return false }
+    let paid = page_paid(page)
+    if paid != .Served { return paid }
     Hw.copy(DIRECT + page, DIRECT + old, PAGE)
     if Hw.cas64(slot, e, page | page_flags(prot)) != e {
         // Another thread copied it first.
         frame_free(page)
-        return true
+        return .Served
     }
     // Threads elsewhere must not go on reading the old page.
     forget_pages(space, va, 1)
     frame_free(old)
-    true
+    .Served
 }
 
 /// The next address in `va..to` whose last-level table exists, at a page border. A missing table higher up is skipped
@@ -1008,7 +1019,7 @@ fn fill(space: u64, a: Area) -> bool needs { Hw } {
         if slot == 0 { return false }
         if Hw.r64(slot) == 0 {
             let page = frame_try()
-            if page == 0 { return false }
+            if page_paid(page) != .Served { return false }
             page_enter(space, slot, page | page_flags(a.prot))
         }
         va += PAGE

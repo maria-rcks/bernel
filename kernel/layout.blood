@@ -51,6 +51,12 @@ pub const V_REGION_TABLE: u64 = 512
 pub const REGIONS_MAX: u64 = 48
 /// Where each piece began.
 pub const V_REGION_FIRST: u64 = 1280
+/// The control group of everything, and the number of the newest one, see [[kernel/group.blood]].
+pub const V_GROUP_TOP: u64 = 1664
+pub const V_GROUP_SERIAL: u64 = 1672
+/// The file systems `cgroup2` and `sysfs`, one each for all mounts.
+pub const V_GROUP_FILES: u64 = 1680
+pub const V_SYS_FILES: u64 = 1688
 /// The address of each processor's block.
 pub const V_CPU_TABLE: u64 = 2048
 pub const CPUS_MAX: u64 = 256
@@ -208,6 +214,9 @@ pub const C_INTERRUPT: u64 = 1944
 /// When a thread was last left to this processor by one expected to sleep, and when to look whether that came true, or 0.
 pub const C_LEFT: u64 = 1952
 pub const C_LOOK: u64 = 1960
+/// The control group this processor paid for in advance, and for how many pages.
+pub const C_PAYER: u64 = 1968
+pub const C_PAID: u64 = 1976
 /// Threads that sleep until some time: a lock, first, and the soonest time.
 pub const C_SLEEPERS: u64 = 1856
 /// 1984 to 2047 and, among the globals, 7168 to 8191 belong to `io/`.

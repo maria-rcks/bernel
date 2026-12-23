@@ -75,6 +75,7 @@ pub fn kind_queue(f: u64, write: bool) -> u64 needs { Hw } {
         // Of the process that asks, because it reads its own signals.
         KIND_SIGNALS => Hw.r64(this_process() + R_SIGNAL_QUEUE),
         KIND_SOCKET => socket_queue(f, write),
+        KIND_PROC => proc_queue(f),
         _ => {
             panic("a file without a queue said EAGAIN")
             0
@@ -86,6 +87,7 @@ pub fn kind_queue(f: u64, write: bool) -> u64 needs { Hw } {
 pub fn kind_waits(f: u64) -> bool needs { Hw } {
     match file_kind(f) {
         KIND_PIPE | KIND_FIFO | KIND_TERMINAL | KIND_PTY | KIND_EPOLL | KIND_EVENT | KIND_TIMER | KIND_SIGNALS | KIND_SOCKET => true,
+        KIND_PROC => proc_waits(f),
         _ => false,
     }
 }
@@ -120,6 +122,7 @@ pub fn kind_poll(f: u64) -> u64 needs { Hw } {
         KIND_TIMER => timer_poll(file_data(f)),
         KIND_SIGNALS => signals_poll(file_data(f)),
         KIND_SOCKET => socket_poll(f),
+        KIND_PROC => proc_poll(f),
         _ => IN | OUT,
     }
 }
@@ -227,6 +230,7 @@ fn archive_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno }
 @inline
 pub fn io_object_size(kind: u64) -> u64 {
     match kind {
+        K_GROUP => GROUP_SIZE,
         K_VIRTIO => 128,
         K_RING => 192,
         K_DISK => 2048,

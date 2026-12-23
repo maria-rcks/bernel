@@ -31,6 +31,10 @@ const E_SYS_KERNEL: u64 = 8
 const E_SYS_RANDOM: u64 = 9
 const E_SYS_FS: u64 = 10
 const E_SYS_VM: u64 = 11
+// Of `sysfs`, which is another file system of this kind.
+const E_SYSFS: u64 = 12
+const E_SYSFS_FS: u64 = 13
+const E_SYSFS_CGROUP: u64 = 14
 // Links.
 const E_SELF: u64 = 20
 const E_THREAD_SELF: u64 = 21
@@ -128,6 +132,8 @@ fn proc_entry_name(what: u64) -> str {
         E_SYS => "sys",
         E_UPTIME => "uptime",
         E_VERSION => "version",
+        E_SYSFS_FS => "fs",
+        E_SYSFS_CGROUP => "cgroup",
         E_P_CGROUP => "cgroup",
         E_P_CMDLINE => "cmdline",
         E_P_COMM => "comm",
@@ -261,6 +267,8 @@ fn sys_entry(what: u64, i: u64) -> u64 {
         352 => proc_entry(E_S_MAP_COUNT, FILE),
         353 => proc_entry(E_S_ONE, FILE),
         354 => proc_entry(E_S_ZERO, FILE),
+        384 => proc_entry(E_SYSFS_FS, DIR),
+        416 => proc_entry(E_SYSFS_CGROUP, DIR),
         _ => 0,
     }
 }
@@ -272,7 +280,7 @@ fn entry_of(dir: u64, i: u64) -> u64 {
         E_PROCESS => process_entry(i),
         // A thread has no threads of its own.
         E_THREAD => if i == 23 { 0 } else { process_entry(i) },
-        E_SYS | E_SYS_KERNEL | E_SYS_RANDOM | E_SYS_FS | E_SYS_VM => sys_entry(dir, i),
+        E_SYS | E_SYS_KERNEL | E_SYS_RANDOM | E_SYS_FS | E_SYS_VM | E_SYSFS | E_SYSFS_FS => sys_entry(dir, i),
         _ => 0,
     }
 }
@@ -292,6 +300,10 @@ pub fn proc_start() needs { Hw } fails { Errno } {
     let nm = name_new(0, Bytes { at: fs, len: 0 }, root)?
     Hw.w64(fs + FS_ROOT, nm)
     set_global(V_PROC_FILES, fs)
+    let sys = fs_new(FS_PROC)?
+    Hw.w64(sys + FS_ROOT, name_new(0, Bytes { at: sys, len: 0 }, proc_node(sys, E_SYSFS, DIR, 0, 0, 0)?)?)
+    set_global(V_SYS_FILES, sys)
+    cg_start()?
 }
 
 fn proc_node(fs: u64, what: u64, mode: u64, pid: u64, serial: u64, extra: u64) -> u64 needs { Hw } fails { Errno } {
@@ -331,6 +343,7 @@ pub fn proc_name_good(nm: u64) -> bool needs { Hw } {
     let n = Hw.vr64(nm + NM_NODE)
     // Something may have begun to exist since.
     if n == 0 { return false }
+    if proc_what(n) >= E_G_FOLDER { return cg_name_good(n) }
     let pid = Hw.r64(n + N_PID)
     if pid == 0 { return true }
     let r = process_find(pid)
@@ -364,6 +377,7 @@ fn number_in(t: Bytes) -> u64 needs { Hw } {
 pub fn proc_lookup(dir: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
     let fs = Hw.r64(dir + N_FS)
     let what = proc_what(dir)
+    if what == E_G_FOLDER { return cg_lookup(dir, t)? }
     let pid = Hw.r64(dir + N_PID)
     let serial = Hw.r64(dir + N_SERIAL)
     if pid != 0 {
@@ -443,6 +457,7 @@ fn file_of(pid: u64, serial: u64, fd: u64) -> u64 needs { Hw } {
 /// Names of a directory from place `at` on. The fixed ones come first, then numbers.
 pub fn proc_names(dir: u64, mut at: u64, mut l: Listing) needs { Hw } fails { Errno } {
     let what = proc_what(dir)
+    if what == E_G_FOLDER { return cg_names(dir, mut at, mut l)? }
     let base = Hw.r64(dir + N_NUMBER) & (0xff ^ NONE)
     let word = this_thread() + T_WORD
     let count: u64 = 0
@@ -675,6 +690,7 @@ pub fn proc_open(at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errn
         fail e
     } }
     Hw.w64(file_data(f) + OP_TEXT, x)
+    cg_seen(x, n)
     f
 }
 
@@ -707,6 +723,7 @@ pub fn proc_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno 
     let r = try {
         if at == 0 || Hw.r64(x + TX_MADE) == 0 {
             text_clear(x)
+            cg_seen(x, n)
             proc_text(x, n)?
             Hw.w64(x + TX_MADE, 1)
             if Hw.r64(x + TX_FULL) != 0 { fail ENOMEM }
@@ -825,6 +842,7 @@ fn say_line(x: u64, v: u64) needs { Hw } {
 // ---- what is in each
 
 fn proc_text(x: u64, n: u64) needs { Hw } fails { Errno } {
+    if proc_what(n) >= E_G_FOLDER { return cg_text(x, n)? }
     if Hw.r64(n + N_PID) != 0 {
         process_text(x, n)?
         return
@@ -836,7 +854,7 @@ fn proc_text(x: u64, n: u64) needs { Hw } fails { Errno } {
         }
         E_CPUINFO => cpuinfo_text(x),
         E_DEVICES => say(x, "Character devices:\n  1 mem\n  4 ttyS\n  5 /dev/tty\n  5 /dev/console\n  5 /dev/ptmx\n136 pts\n\nBlock devices:\n254 virtblk\n"),
-        E_FILESYSTEMS => say(x, "nodev\ttmpfs\nnodev\tproc\nnodev\tdevtmpfs\nnodev\tdevpts\n\text4\n"),
+        E_FILESYSTEMS => say(x, "nodev\ttmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tcgroup2\nnodev\tdevtmpfs\nnodev\tdevpts\n\text4\n"),
         E_LOADAVG => {
             for i in 0..3 {
                 say_dec(x, load_of(i) / 100)
@@ -1166,7 +1184,7 @@ fn process_text(x: u64, n: u64) needs { Hw } fails { Errno } {
     let space = Hw.r64(r + R_SPACE)
     let done = try {
         match what {
-            E_P_CGROUP => say(x, "0::/\n"),
+            E_P_CGROUP => cg_line(x, Hw.r64(n + N_PID), Hw.r64(n + N_SERIAL)),
             E_P_CMDLINE => memory_text(x, space, Hw.r64(r + R_WORDS), Hw.r64(r + R_WORDS + 8)),
             E_P_ENVIRON => memory_text(x, space, Hw.r64(r + R_WORDS + 16), Hw.r64(r + R_WORDS + 24)),
             E_P_COMM => {
@@ -1460,8 +1478,8 @@ pub fn mount_number(m: u64) -> u64 { (m >> 7) & 0xff_ffff }
 /// Says the kind of a file system. The text goes straight to its use: one that is kept in a name first would count as
 /// owned, and Blood would free it through a heap the kernel doesn't have.
 fn say_kind(x: u64, fs: u64) needs { Hw } {
-    let kind: u64 = if fs == global(V_DEVICE_FILES) { FS_DEVICES } else { if fs == global(V_PTY_FILES) { FS_PTYS } else { Hw.r64(fs + FS_KIND) } }
-    say(x, match kind { FS_DEVICES => "devtmpfs", FS_PTYS => "devpts", FS_EXT4 => "ext4", FS_PROC => "proc", _ => "tmpfs" })
+    let kind: u64 = if fs == global(V_DEVICE_FILES) { FS_DEVICES } else { if fs == global(V_PTY_FILES) { FS_PTYS } else { if fs == global(V_GROUP_FILES) { FS_GROUPS } else { if fs == global(V_SYS_FILES) { FS_SYS } else { Hw.r64(fs + FS_KIND) } } } }
+    say(x, match kind { FS_DEVICES => "devtmpfs", FS_PTYS => "devpts", FS_EXT4 => "ext4", FS_PROC => "proc", FS_GROUPS => "cgroup2", FS_SYS => "sysfs", _ => "tmpfs" })
 }
 
 fn fs_source(x: u64, fs: u64) needs { Hw } {
@@ -1593,6 +1611,7 @@ pub fn proc_write(f: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
 
 fn proc_set(n: u64, t: Bytes) needs { Hw } fails { Errno } {
     let what = proc_what(n)
+    if what >= E_G_FOLDER { return cg_set(n, t)? }
     if what == E_S_HOSTNAME || what == E_S_DOMAINNAME {
         if t.len > 64 { fail EINVAL }
         let to = global(V_HOST_NAMES) + (if what == E_S_HOSTNAME { 0 } else { 64 })

@@ -454,6 +454,8 @@ fn kind_named(name: Bytes) -> u64 needs { Hw } {
     if bytes_are(name, "devtmpfs") { return FS_DEVICES }
     if bytes_are(name, "devpts") { return FS_PTYS }
     if bytes_are(name, "proc") { return FS_PROC }
+    if bytes_are(name, "cgroup2") { return FS_GROUPS }
+    if bytes_are(name, "sysfs") { return FS_SYS }
     0
 }
 
@@ -479,6 +481,8 @@ fn mount_source(source: u64, kind: u64, read_only: bool, data: u64, directory: b
         // There is one `/dev`, and one `/dev/pts`, wherever they are mounted.
         FS_PTYS => global(V_PTY_FILES),
         FS_PROC => global(V_PROC_FILES),
+        FS_GROUPS => global(V_GROUP_FILES),
+        FS_SYS => global(V_SYS_FILES),
         _ => global(V_DEVICE_FILES),
     }
 }

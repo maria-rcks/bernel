@@ -27,6 +27,8 @@ const W_WHO: u64 = 40
 
 /// What can be waited for, with the values `poll` uses.
 pub const IN: u64 = 1
+/// Something unusual, such as a change of a control group.
+pub const PRI: u64 = 2
 pub const OUT: u64 = 4
 pub const ERR: u64 = 8
 pub const HUP: u64 = 16

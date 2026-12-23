@@ -1,0 +1,574 @@
+/// `cgroup2`: the control groups of [[kernel/group.blood]] as folders and files, and the little there is of `/sys`.
+///
+/// It is part of the file system kind of `/proc`, whose texts and rules for names that come and go it shares. Nodes from
+/// [[E_G_FOLDER]] on are these. Each holds its group.
+namespace bernel
+
+/// The number of a folder of a group. Its files have the numbers after it.
+pub const E_G_FOLDER: u64 = 128
+const E_G_TYPE: u64 = 129
+const E_G_PROCS: u64 = 130
+const E_G_THREADS: u64 = 131
+const E_G_CONTROLLERS: u64 = 132
+const E_G_SUBTREE: u64 = 133
+const E_G_EVENTS: u64 = 134
+const E_G_KILL: u64 = 135
+const E_G_STAT: u64 = 136
+const E_G_DEPTH: u64 = 137
+const E_G_DESCENDANTS: u64 = 138
+const E_G_CPU: u64 = 139
+const E_G_M_CURRENT: u64 = 140
+const E_G_M_EVENTS: u64 = 141
+const E_G_M_HIGH: u64 = 142
+const E_G_M_LOW: u64 = 143
+const E_G_M_MAX: u64 = 144
+const E_G_M_MIN: u64 = 145
+const E_G_M_PEAK: u64 = 146
+const E_G_M_STAT: u64 = 147
+const E_G_M_SWAP: u64 = 148
+const E_G_M_SWAP_MAX: u64 = 149
+const E_G_T_CURRENT: u64 = 150
+const E_G_T_EVENTS: u64 = 151
+const E_G_T_MAX: u64 = 152
+const E_G_T_PEAK: u64 = 153
+const E_G_LAST: u64 = 153
+
+/// The group of a node.
+const N_CGROUP: u64 = N_OWN + 16
+/// Places in a folder from here on are its groups, by their serial numbers.
+const GROUPS_FROM: u64 = 64
+
+const CG_READ: u64 = 0x8000 | 0x124
+const CG_BOTH: u64 = 0x8000 | 0x1a4
+const CG_WRITE: u64 = 0x8000 | 0x80
+const CG_FOLDER: u64 = 0x4000 | 0x1ed
+
+fn cg_name(what: u64) -> str {
+    match what {
+        E_G_TYPE => "cgroup.type",
+        E_G_PROCS => "cgroup.procs",
+        E_G_THREADS => "cgroup.threads",
+        E_G_CONTROLLERS => "cgroup.controllers",
+        E_G_SUBTREE => "cgroup.subtree_control",
+        E_G_EVENTS => "cgroup.events",
+        E_G_KILL => "cgroup.kill",
+        E_G_STAT => "cgroup.stat",
+        E_G_DEPTH => "cgroup.max.depth",
+        E_G_DESCENDANTS => "cgroup.max.descendants",
+        E_G_CPU => "cpu.stat",
+        E_G_M_CURRENT => "memory.current",
+        E_G_M_EVENTS => "memory.events",
+        E_G_M_HIGH => "memory.high",
+        E_G_M_LOW => "memory.low",
+        E_G_M_MAX => "memory.max",
+        E_G_M_MIN => "memory.min",
+        E_G_M_PEAK => "memory.peak",
+        E_G_M_STAT => "memory.stat",
+        E_G_M_SWAP => "memory.swap.current",
+        E_G_M_SWAP_MAX => "memory.swap.max",
+        E_G_T_CURRENT => "pids.current",
+        E_G_T_EVENTS => "pids.events",
+        E_G_T_MAX => "pids.max",
+        _ => "pids.peak",
+    }
+}
+
+fn cg_mode(what: u64) -> u64 {
+    match what {
+        E_G_FOLDER => CG_FOLDER,
+        E_G_KILL => CG_WRITE,
+        E_G_TYPE | E_G_PROCS | E_G_THREADS | E_G_SUBTREE | E_G_DEPTH | E_G_DESCENDANTS | E_G_M_HIGH | E_G_M_LOW | E_G_M_MAX | E_G_M_MIN | E_G_M_SWAP_MAX | E_G_T_MAX => CG_BOTH,
+        _ => CG_READ,
+    }
+}
+
+/// Whether group `g` has that file. The top has no limits, and the others have those of what is handed down to them.
+fn cg_has(g: u64, what: u64) -> bool needs { Hw } {
+    let parent = Hw.r64(g + G_PARENT)
+    match what {
+        E_G_PROCS | E_G_THREADS | E_G_CONTROLLERS | E_G_SUBTREE | E_G_STAT | E_G_DEPTH | E_G_DESCENDANTS | E_G_CPU => true,
+        E_G_TYPE | E_G_EVENTS | E_G_KILL => parent != 0,
+        E_G_M_STAT => parent == 0 || Hw.vr64(parent + G_CONTROL) & CONTROL_MEMORY != 0,
+        E_G_T_CURRENT | E_G_T_EVENTS | E_G_T_MAX | E_G_T_PEAK => parent != 0 && Hw.vr64(parent + G_CONTROL) & CONTROL_TASKS != 0,
+        _ => parent != 0 && Hw.vr64(parent + G_CONTROL) & CONTROL_MEMORY != 0,
+    }
+}
+
+pub fn cg_start() needs { Hw } fails { Errno } {
+    let fs = fs_new(FS_PROC)?
+    let root = cg_node(fs, group_top(), E_G_FOLDER)?
+    Hw.w64(fs + FS_ROOT, name_new(0, Bytes { at: fs, len: 0 }, root)?)
+    set_global(V_GROUP_FILES, fs)
+}
+
+/// The node of a file or, with [[E_G_FOLDER]], the folder of a group.
+fn cg_node(fs: u64, g: u64, what: u64) -> u64 needs { Hw } fails { Errno } {
+    let fresh = false
+    let n = node_get(fs, (Hw.r64(g + G_SERIAL) << 32) | what, mut fresh)?
+    if fresh {
+        let now = wall_nanos()
+        let mode = cg_mode(what)
+        group_keep(g)
+        Hw.w64(n + N_CGROUP, g)
+        Hw.w64(n + N_MODE, mode)
+        Hw.w64(n + N_LINKS, 1)
+        for at in [N_ACCESSED, N_MODIFIED, N_CHANGED, N_BORN] { Hw.w64(n + at, now) }
+        let own = cg_owner_at(g, what)
+        if own != 0 {
+            Hw.w64(n + N_UID, Hw.r64(own) & 0xffff_ffff)
+            Hw.w64(n + N_GID, Hw.r64(own) >> 32)
+        }
+        if what == E_G_FOLDER {
+            let links: u64 = 2
+            let flags = family_lock()
+            let c = Hw.r64(g + G_CHILD)
+            while c != 0 {
+                links += 1
+                c = Hw.r64(c + G_NEXT)
+            }
+            family_unlock(flags)
+            Hw.w64(n + N_LINKS, links)
+            let _ = node_set(n, NODE_LIVE)
+        }
+        node_loaded(n, true)
+    }
+    n
+}
+
+/// Where the owner of a folder is kept, and of the files that are given to a user who may divide a group. The others
+/// are root's again when nobody looked at them for a while.
+fn cg_owner_at(g: u64, what: u64) -> u64 {
+    match what {
+        E_G_FOLDER => g + G_OWNERS,
+        E_G_PROCS => g + G_OWNERS + 8,
+        E_G_SUBTREE => g + G_OWNERS + 16,
+        E_G_THREADS => g + G_OWNERS + 24,
+        _ => 0,
+    }
+}
+
+/// A program gave the node another owner.
+pub fn cg_attributes(n: u64) needs { Hw } {
+    if proc_what(n) < E_G_FOLDER { return }
+    let own = cg_owner_at(Hw.r64(n + N_CGROUP), proc_what(n))
+    if own != 0 { Hw.w64(own, (Hw.r64(n + N_UID) & 0xffff_ffff) | (Hw.r64(n + N_GID) << 32)) }
+}
+
+/// Nobody uses the node any more.
+pub fn cg_node_free(n: u64) needs { Hw } { if proc_what(n) >= E_G_FOLDER && Hw.r64(n + N_CGROUP) != 0 { group_drop(Hw.r64(n + N_CGROUP)) } }
+
+/// Whether a cached name still stands for something: controllers come and go, and their files with them.
+fn cg_name_good(n: u64) -> bool needs { Hw } {
+    let g = Hw.r64(n + N_CGROUP)
+    Hw.vr64(g + G_DYING) == 0 && (proc_what(n) == E_G_FOLDER || cg_has(g, proc_what(n)))
+}
+
+fn cg_lookup(dir: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
+    let g = Hw.r64(dir + N_CGROUP)
+    let fs = Hw.r64(dir + N_FS)
+    if Hw.vr64(g + G_DYING) != 0 { return 0 }
+    for what in E_G_FOLDER + 1..E_G_LAST + 1 { if bytes_are(t, cg_name(what)) { return if cg_has(g, what) { cg_node(fs, g, what)? } else { 0 } } }
+    let c = group_find(g, t)
+    if c == 0 { return 0 }
+    let n = try cg_node(fs, c, E_G_FOLDER)
+    group_drop(c)
+    unpack(n)?
+}
+
+fn cg_names(dir: u64, mut at: u64, mut l: Listing) needs { Hw } fails { Errno } {
+    let g = Hw.r64(dir + N_CGROUP)
+    let base = Hw.r64(dir + N_NUMBER) & (0xff ^ NONE)
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    // Places 0 and 1 are "." and "..".
+    while at < 2 + E_G_LAST - E_G_FOLDER {
+        let what = E_G_FOLDER + at - 1
+        if cg_has(g, what) && !listing_add(mut l, base | what, S_IFREG, at + 1, text_add(Bytes { at: DIRECT + page, len: 0 }, cg_name(what))) {
+            frame_free(page)
+            return
+        }
+        at += 1
+    }
+    at = larger(at, GROUPS_FROM)
+    while true {
+        let flags = family_lock()
+        // They are in the order of their serial numbers.
+        let c = Hw.r64(g + G_CHILD)
+        while c != 0 && Hw.r64(c + G_SERIAL) < at - GROUPS_FROM { c = Hw.r64(c + G_NEXT) }
+        let serial: u64 = if c == 0 { 0 } else { Hw.r64(c + G_SERIAL) }
+        let len: u64 = if c == 0 { 0 } else { Hw.r64(c + G_NAME_LEN) }
+        if c != 0 { Hw.copy(DIRECT + page, c + G_NAME, len) }
+        family_unlock(flags)
+        if c == 0 || !listing_add(mut l, (serial << 32) | E_G_FOLDER, S_IFDIR, GROUPS_FROM + serial + 1, Bytes { at: DIRECT + page, len }) { break }
+        at = GROUPS_FROM + serial + 1
+    }
+    frame_free(page)
+}
+
+/// `mkdir`, the only way to make something here.
+pub fn cg_make(dir: u64, t: Bytes, mode: u64) -> u64 needs { Hw } fails { Errno } {
+    if proc_what(dir) != E_G_FOLDER { fail ENOENT }
+    if mode & S_IFMT == S_IFREG { fail EACCES }
+    if mode & S_IFMT != S_IFDIR { fail EPERM }
+    for i in 0..t.len { if Hw.r8(t.at + i) == 10 { fail EINVAL } }
+    let g = group_new(Hw.r64(dir + N_CGROUP), t)?
+    let own = my_uid() | (my_gid() << 32)
+    for i in 0..4 { Hw.w64(g + G_OWNERS + i * 8, own) }
+    let n = try cg_node(Hw.r64(dir + N_FS), g, E_G_FOLDER)
+    if n is .Err(_) { let _ = try { group_remove(g)?; true } catch { Errno { .. } => false } } else { node_links(dir, 1) }
+    group_drop(g)
+    unpack(n)?
+}
+
+/// `rmdir`, which works although there are files in it.
+pub fn cg_unlink(dir: u64, n: u64) needs { Hw } fails { Errno } {
+    if proc_what(n) != E_G_FOLDER { fail EPERM }
+    group_remove(Hw.r64(n + N_CGROUP))?
+    node_links(dir, NONE)
+    Hw.w64(n + N_LINKS, 0)
+}
+
+/// The group whose folder is open as `fd`, with a reference, for `clone3`.
+pub fn group_of(fd: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let n = file_node(f)
+    let g: u64 = if n != 0 && kind_of(n) == FS_PROC && proc_what(n) == E_G_FOLDER { Hw.r64(n + N_CGROUP) } else { 0 }
+    let gone = g != 0 && Hw.vr64(g + G_DYING) != 0
+    let may = g != 0 && cg_may_move(this_process(), g)
+    if g != 0 { group_keep(g) }
+    file_drop(f)
+    if g == 0 { fail EBADF }
+    if gone || !may {
+        group_drop(g)
+        if gone { fail ENOENT }
+        fail EACCES
+    }
+    g
+}
+
+/// Whether the running program may move `r` to `g`: root may, and whoever owns the `cgroup.procs` of the nearest group
+/// above both. So a user who was given a part of the tree can move processes within it, but none into it.
+fn cg_may_move(r: u64, g: u64) -> bool needs { Hw } {
+    if my_uid() == 0 { return true }
+    let flags = family_lock()
+    let at = g
+    while !group_within(Hw.r64(r + R_CGROUP), at) { at = Hw.r64(at + G_PARENT) }
+    let owner = Hw.r64(at + G_OWNERS + 8) & 0xffff_ffff
+    let there = Hw.r64(g + G_OWNERS + 8) & 0xffff_ffff
+    family_unlock(flags)
+    owner == my_uid() && there == my_uid()
+}
+
+// ---- reading
+
+/// The line of `/proc/PID/cgroup`.
+fn cg_line(x: u64, pid: u64, serial: u64) needs { Hw } {
+    let flags = family_lock()
+    let r = process_known(pid, serial)
+    let g: u64 = if r == 0 { 0 } else { Hw.r64(r + R_CGROUP) }
+    if g != 0 { group_keep(g) }
+    family_unlock(flags)
+    if g == 0 { return }
+    say(x, "0::")
+    // A group holds all above it, and none of them changes its name.
+    let depth: u64 = 0
+    let at = Hw.r64(g + G_PARENT)
+    while at != 0 {
+        depth += 1
+        at = Hw.r64(at + G_PARENT)
+    }
+    if depth == 0 { out(x, '/') }
+    while depth != 0 {
+        depth -= 1
+        at = g
+        for _ in 0..depth { at = Hw.r64(at + G_PARENT) }
+        out(x, '/')
+        say_bytes(x, Bytes { at: at + G_NAME, len: Hw.r64(at + G_NAME_LEN) })
+    }
+    if Hw.vr64(g + G_DYING) != 0 { say(x, " (deleted)") }
+    out(x, 10)
+    group_drop(g)
+}
+
+fn say_limit(x: u64, v: u64, unit: u64) needs { Hw } { if v == NO_LIMIT { say(x, "max\n") } else { say_line(x, v * unit) } }
+
+fn say_pair(x: u64, name: str, v: u64) needs { Hw } {
+    say(x, name)
+    say_line(x, v)
+}
+
+fn say_controllers(x: u64, bits: u64) needs { Hw } {
+    if bits == 0 { return }
+    if bits & CONTROL_MEMORY != 0 { say(x, "memory") }
+    if bits == CONTROL_MEMORY | CONTROL_TASKS { out(x, 32) }
+    if bits & CONTROL_TASKS != 0 { say(x, "pids") }
+    out(x, 10)
+}
+
+/// What is there to be handed down by `g`.
+fn cg_controllers(g: u64) -> u64 needs { Hw } {
+    let parent = Hw.r64(g + G_PARENT)
+    if parent == 0 { CONTROL_MEMORY | CONTROL_TASKS } else { Hw.vr64(parent + G_CONTROL) }
+}
+
+fn cg_text(x: u64, n: u64) needs { Hw } fails { Errno } {
+    let g = Hw.r64(n + N_CGROUP)
+    if Hw.vr64(g + G_DYING) != 0 { fail ENODEV }
+    match proc_what(n) {
+        E_G_TYPE => say(x, "domain\n"),
+        E_G_PROCS => cg_members(x, g, false),
+        E_G_THREADS => cg_members(x, g, true),
+        E_G_CONTROLLERS => say_controllers(x, cg_controllers(g)),
+        E_G_SUBTREE => say_controllers(x, Hw.vr64(g + G_CONTROL)),
+        E_G_EVENTS => {
+            say(x, if Hw.vr64(g + G_BUSY) != 0 { "populated 1\n" } else { "populated 0\n" })
+            say(x, "frozen 0\n")
+        }
+        E_G_STAT => {
+            say_pair(x, "nr_descendants ", cg_below(g))
+            say(x, "nr_dying_descendants 0\n")
+        }
+        E_G_DEPTH | E_G_DESCENDANTS => say(x, "max\n"),
+        E_G_CPU => {
+            let (user, kernel) = cg_ticks(g)
+            say_pair(x, "usage_usec ", (user + kernel) * (1_000_000 / HZ))
+            say_pair(x, "user_usec ", user * (1_000_000 / HZ))
+            say_pair(x, "system_usec ", kernel * (1_000_000 / HZ))
+        }
+        E_G_M_CURRENT => say_line(x, Hw.vr64(g + G_PAGES) * PAGE),
+        E_G_M_PEAK => say_line(x, Hw.vr64(g + G_PAGES_TOP) * PAGE),
+        E_G_M_MAX => say_limit(x, Hw.vr64(g + G_PAGES_MAX), PAGE),
+        E_G_M_HIGH => say_limit(x, Hw.vr64(g + G_HIGH), PAGE),
+        E_G_M_SWAP_MAX => say_limit(x, Hw.vr64(g + G_SWAP), PAGE),
+        E_G_M_LOW => say_limit(x, Hw.vr64(g + G_LOW), PAGE),
+        E_G_M_MIN => say_limit(x, Hw.vr64(g + G_MIN), PAGE),
+        E_G_M_SWAP => say(x, "0\n"),
+        E_G_M_EVENTS => {
+            say(x, "low 0\nhigh 0\n")
+            say_pair(x, "max ", Hw.vr64(g + G_PAGES_HIT))
+            say_pair(x, "oom ", Hw.vr64(g + G_CROWDED))
+            say_pair(x, "oom_kill ", Hw.vr64(g + G_KILLED))
+            say(x, "oom_group_kill 0\n")
+        }
+        // Only what programs have to themselves is counted so far.
+        E_G_M_STAT => {
+            say_pair(x, "anon ", Hw.vr64(g + G_PAGES) * PAGE)
+            say(x, "file 0\nkernel 0\n")
+        }
+        E_G_T_CURRENT => say_line(x, Hw.vr64(g + G_TASKS)),
+        E_G_T_PEAK => say_line(x, Hw.vr64(g + G_TASKS_TOP)),
+        E_G_T_MAX => say_limit(x, Hw.vr64(g + G_TASKS_MAX), 1),
+        E_G_T_EVENTS => say_pair(x, "max ", Hw.vr64(g + G_TASKS_REFUSED)),
+        _ => fail EINVAL,
+    }
+}
+
+/// Numbers of the processes in it that haven't ended, or of their threads, the lowest first.
+fn cg_members(x: u64, g: u64, threads: bool) needs { Hw } {
+    let i: u64 = 0
+    while i < IDS_MAX {
+        let end = i + 256
+        let found: u64 = 0
+        let flags = family_lock()
+        while i < end && found == 0 {
+            let r = if threads { thread_process(i) } else { process_find(i) }
+            if r != 0 && Hw.r64(r + R_CGROUP) == g && Hw.r64(r + R_THREAD_COUNT) != 0 { found = i }
+            i += 1
+        }
+        family_unlock(flags)
+        if found != 0 { say_line(x, found) }
+        give_way()
+    }
+}
+
+/// The group after `c` in the tree below `g`, or 0. With the family locked.
+fn cg_after(c: u64, g: u64) -> u64 needs { Hw } {
+    if Hw.r64(c + G_CHILD) != 0 { return Hw.r64(c + G_CHILD) }
+    let at = c
+    while at != g {
+        if Hw.r64(at + G_NEXT) != 0 { return Hw.r64(at + G_NEXT) }
+        at = Hw.r64(at + G_PARENT)
+    }
+    0
+}
+
+fn cg_below(g: u64) -> u64 needs { Hw } {
+    let n: u64 = 0
+    let flags = family_lock()
+    let c = cg_after(g, g)
+    while c != 0 {
+        n += 1
+        c = cg_after(c, g)
+    }
+    family_unlock(flags)
+    n
+}
+
+/// Ticks of all threads there ever were in it and below, with a program and in the kernel.
+fn cg_ticks(g: u64) -> (u64, u64) needs { Hw } {
+    let flags = family_lock()
+    let user = Hw.r64(g + G_USER)
+    let kernel = Hw.r64(g + G_KERNEL)
+    let r = process_first()
+    while r != 0 {
+        if group_within(Hw.r64(r + R_CGROUP), g) {
+            let t = Hw.r64(r + R_THREAD)
+            while t != 0 {
+                user += Hw.vr64(t + T_USER)
+                kernel += Hw.vr64(t + T_KERNEL)
+                t = Hw.r64(t + T_SIBLING_NEXT)
+            }
+        }
+        r = process_after(r)
+    }
+    family_unlock(flags)
+    (user, kernel)
+}
+
+// ---- writing
+
+fn cg_set(n: u64, t: Bytes) needs { Hw } fails { Errno } {
+    let g = Hw.r64(n + N_CGROUP)
+    if Hw.vr64(g + G_DYING) != 0 { fail ENODEV }
+    if t.len == 0 { return }
+    match proc_what(n) {
+        E_G_PROCS => cg_move(g, t)?,
+        E_G_THREADS => fail ENOTSUP,
+        E_G_SUBTREE => cg_hand_down(g, t)?,
+        E_G_KILL => {
+            let v = number_in(t)
+            if v == NONE { fail EINVAL }
+            if v != 1 { fail ERANGE }
+            group_kill(g)
+        }
+        E_G_T_MAX => {
+            let v = amount_in(t)?
+            Hw.vw64(g + G_TASKS_MAX, v)
+        }
+        E_G_M_MAX => {
+            let v = pages_in(t)?
+            Hw.vw64(g + G_PAGES_MAX, v)
+            group_squeeze(g)
+        }
+        // These are kept for who reads them, and do nothing yet.
+        E_G_M_HIGH => Hw.vw64(g + G_HIGH, pages_in(t)?),
+        E_G_M_SWAP_MAX => Hw.vw64(g + G_SWAP, pages_in(t)?),
+        E_G_M_LOW => Hw.vw64(g + G_LOW, pages_in(t)?),
+        E_G_M_MIN => Hw.vw64(g + G_MIN, pages_in(t)?),
+        _ => fail EINVAL,
+    }
+}
+
+fn pages_in(t: Bytes) -> u64 needs { Hw } fails { Errno } {
+    let v = amount_in(t)?
+    if v == NO_LIMIT { v } else { v / PAGE }
+}
+
+/// `max`, or a number, maybe with K, M, G or T behind it.
+fn amount_in(t: Bytes) -> u64 needs { Hw } fails { Errno } {
+    if bytes_are(t, "max") { return NO_LIMIT }
+    let v: u64 = 0
+    for i in 0..t.len {
+        let c = Hw.r8(t.at + i)
+        if c >= 48 && c <= 57 && v < 1 << 58 {
+            v = v * 10 + (c - 48).to_u64()
+            continue
+        }
+        let by: u64 = match c | 32 { 'k' => 10, 'm' => 20, 'g' => 30, 't' => 40, _ => 0 }
+        if i == 0 || i + 1 != t.len || by == 0 || v >= 1 << (62 - by) { fail EINVAL }
+        return v << by
+    }
+    v
+}
+
+/// Move the process with the number in `t`, 0 for the one that writes. A thread's number stands for its process.
+fn cg_move(g: u64, t: Bytes) needs { Hw } fails { Errno } {
+    let id = number_in(t)
+    if id == NONE { fail EINVAL }
+    let me = this_process()
+    let flags = family_lock()
+    let r = if id == 0 { me } else { if id < IDS_MAX { thread_process(id) } else { 0 } }
+    let alive = r != 0 && Hw.r64(r + R_THREAD_COUNT) != 0
+    let e: Result<u64, Errno> = if !alive { .Err(ESRCH) } else { .Ok(0) }
+    family_unlock(flags)
+    let _ = unpack(e)?
+    // It may have ended since. Then its object belongs to another one at worst, which root could move as well.
+    if !cg_may_move(r, g) { fail EACCES }
+    flags = family_lock()
+    let done = try {
+        if id != 0 && thread_process(id) != r { fail ESRCH }
+        group_move(r, g)?
+        0u64
+    }
+    family_unlock(flags)
+    let _ = unpack(done)?
+}
+
+/// Words like `+memory` and `-pids`. All of them hold, or none.
+fn cg_hand_down(g: u64, t: Bytes) needs { Hw } fails { Errno } {
+    let more: u64 = 0
+    let less: u64 = 0
+    let i: u64 = 0
+    while i < t.len {
+        while i < t.len && Hw.r8(t.at + i) == 32 { i += 1 }
+        let from = i
+        while i < t.len && Hw.r8(t.at + i) != 32 { i += 1 }
+        if i == from { break }
+        let sign = Hw.r8(t.at + from)
+        if sign != '+' && sign != '-' { fail EINVAL }
+        let what = controller_named(Bytes { at: t.at + from + 1, len: i - from - 1 })?
+        if sign == '+' {
+            more = more | what
+            less = less & (what ^ NONE)
+        } else {
+            less = less | what
+            more = more & (what ^ NONE)
+        }
+    }
+    if more & (cg_controllers(g) ^ NONE) != 0 { fail ENOENT }
+    let flags = family_lock()
+    let busy = more & CONTROL_MEMORY != 0 && Hw.r64(g + G_PARENT) != 0 && Hw.r64(g + G_OWN) != 0
+    let c = Hw.r64(g + G_CHILD)
+    while c != 0 {
+        if Hw.r64(c + G_CONTROL) & less != 0 { busy = true }
+        c = Hw.r64(c + G_NEXT)
+    }
+    if !busy {
+        Hw.vw64(g + G_CONTROL, (Hw.r64(g + G_CONTROL) | more) & (less ^ NONE))
+        // Limits go with their controller.
+        c = Hw.r64(g + G_CHILD)
+        while c != 0 {
+            if less & CONTROL_MEMORY != 0 { group_unlimited(c) }
+            if less & CONTROL_TASKS != 0 { Hw.vw64(c + G_TASKS_MAX, NO_LIMIT) }
+            c = Hw.r64(c + G_NEXT)
+        }
+    }
+    family_unlock(flags)
+    if busy { fail EBUSY }
+}
+
+/// Those this kernel hasn't got are names all the same.
+fn controller_named(t: Bytes) -> u64 needs { Hw } fails { Errno } {
+    if bytes_are(t, "memory") { return CONTROL_MEMORY }
+    if bytes_are(t, "pids") { return CONTROL_TASKS }
+    if bytes_are(t, "cpu") || bytes_are(t, "cpuset") || bytes_are(t, "io") || bytes_are(t, "hugetlb") || bytes_are(t, "rdma") || bytes_are(t, "misc") || bytes_are(t, "perf_event") { fail ENOENT }
+    fail EINVAL
+}
+
+// ---- waiting for `cgroup.events`
+
+/// What the reader of an open file saw last, in the object of its text.
+const TX_SEEN: u64 = 80
+
+fn cg_seen(x: u64, n: u64) needs { Hw } { if proc_what(n) == E_G_EVENTS { Hw.vw64(x + TX_SEEN, Hw.vr64(Hw.r64(n + N_CGROUP) + G_TOLD)) } }
+
+pub fn proc_poll(f: u64) -> u64 needs { Hw } {
+    let n = file_node(f)
+    if proc_what(n) != E_G_EVENTS { return IN | OUT }
+    let seen = Hw.vr64(Hw.r64(file_data(f) + OP_TEXT) + TX_SEEN)
+    if Hw.vr64(Hw.r64(n + N_CGROUP) + G_TOLD) == seen { IN | OUT } else { IN | OUT | PRI | ERR }
+}
+
+pub fn proc_waits(f: u64) -> bool needs { Hw } { proc_what(file_node(f)) == E_G_EVENTS }
+
+pub fn proc_queue(f: u64) -> u64 needs { Hw } { Hw.r64(file_node(f) + N_CGROUP) + G_QUEUE }

@@ -80,7 +80,7 @@ fn frontier_take(len: u64, align: u64) -> u64 needs { Hw } {
             Hw.w64(at, next + len)
             // Whoever gets a frame for the first time is its only owner. Clearing this for all memory at boot would touch
             // a part of it that nobody may ever need.
-            if global(V_SHARES) != 0 { Hw.zero(share_at(next), len / PAGE * 4) }
+            if global(V_SHARES) != 0 { Hw.zero(share_at(next), len / PAGE * 8) }
             return next
         }
         if len == PAGE { set_global(V_REGION, i + 1) }
@@ -171,7 +171,7 @@ pub fn shares_start() needs { Hw } {
         if end > top { top = end }
     }
     let frames = top / PAGE
-    let bytes = round_up(frames * 4, PAGE)
+    let bytes = round_up(frames * 8, PAGE)
     let at = frames_run(bytes / PAGE)
     if at == 0 { panic("no room to count frame owners") }
     set_global(V_SHARES, DIRECT + at)
@@ -180,12 +180,27 @@ pub fn shares_start() needs { Hw } {
     for i in 0..global(V_REGIONS) {
         let r = Hw.at_k_vars() + V_REGION_TABLE + i * 16
         let first = Hw.r64(Hw.at_k_vars() + V_REGION_FIRST + i * 8)
-        if Hw.r64(r) > first { Hw.zero(share_at(first), (Hw.r64(r) - first) / PAGE * 4) }
+        if Hw.r64(r) > first { Hw.zero(share_at(first), (Hw.r64(r) - first) / PAGE * 8) }
     }
 }
 
+/// How many owners a frame has beyond the first, 4 bytes, and which control group pays for it, 4 bytes: its address
+/// among all memory in units of 256 bytes, or 0.
 @inline
-fn share_at(frame: u64) -> u64 needs { Hw } { global(V_SHARES) + frame / PAGE * 4 }
+fn share_at(frame: u64) -> u64 needs { Hw } { global(V_SHARES) + frame / PAGE * 8 }
+
+/// Control group `g` pays for a new frame until it is free again.
+pub fn payer_note(frame: u64, g: u64) needs { Hw } { Hw.w32(share_at(frame) + 4, ((g - DIRECT) >> 8).to_u32()) }
+
+/// The last owner of a frame leaves. Interrupts are off.
+@inline
+fn frame_ends(at: u64) needs { Hw } {
+    let payer = Hw.r32(at + 4)
+    if payer != 0 {
+        Hw.w32(at + 4, 0)
+        group_paid_back(DIRECT + (payer.to_u64() << 8))
+    }
+}
 
 /// One more owner. Only an owner may do this.
 pub fn frame_share(frame: u64) needs { Hw } { let _ = Hw.add32(share_at(frame), 1) }
@@ -205,6 +220,11 @@ pub fn frame_free(frame: u64) needs { Hw } {
     if Hw.load_acq32(at) != 0 && Hw.add32(at, 0xffff_ffff) != 0 { return }
     // The last of several owners took the count below 0.
     Hw.w32(at, 0)
+    if Hw.r32(at + 4) != 0 {
+        let flags = Hw.irq_save()
+        frame_ends(at)
+        Hw.irq_restore(flags)
+    }
     frame_release(frame)
 }
 
@@ -220,6 +240,7 @@ pub fn frames_free(list: u64, n: u64) needs { Hw } {
             let at = share_at(frame)
             if Hw.load_acq32(at) == 0 || Hw.add32(at, 0xffff_ffff) == 0 {
                 Hw.w32(at, 0)
+                frame_ends(at)
                 frame_put(Hw.cpu(), frame)
             }
             i += 1

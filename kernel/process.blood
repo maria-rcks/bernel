@@ -182,6 +182,7 @@ pub fn processes_start() needs { Hw } {
     set_global(V_MAPS, DIRECT + frame())
     set_global(V_HOST_NAMES, DIRECT + frame())
     figures_start()
+    groups_start()
 }
 
 /// Give a thread, and its process if it is the first one, a number. With the family locked; 0 when all are taken.
@@ -308,8 +309,9 @@ fn process_empty(r: u64) needs { Hw } {
     if Hw.r64(r + R_GROUPS) != 0 { frame_free(Hw.r64(r + R_GROUPS) - DIRECT) }
 }
 
-/// Put a thread, and a new process, into the family. Fails when there is no number left.
-fn family_join(t: u64, r: u64, maker: u64, sibling: bool) needs { Hw } fails { Errno } {
+/// Put a thread, and a new process, into the family. Fails when there is no number left. `into` is the control group of
+/// a new process, or 0 for that of its maker.
+fn family_join(t: u64, r: u64, maker: u64, sibling: bool, into: u64) needs { Hw } fails { Errno } {
     let first = Hw.r64(r + R_THREAD_COUNT) == 0
     let flags = family_lock()
     // A sibling has its maker's parent. The first process has none to give.
@@ -328,7 +330,13 @@ fn family_join(t: u64, r: u64, maker: u64, sibling: bool) needs { Hw } fails { E
         family_unlock(flags)
         fail RESTART
     }
-    let id = id_new(t, if first { r } else { 0 })
+    let g = if !first { Hw.r64(r + R_CGROUP) } else { if into != 0 { into } else { if maker == 0 { group_top() } else { Hw.r64(maker + R_CGROUP) } } }
+    let takes = try { if first && into != 0 { group_takes(into)? }; 0u64 }
+    if takes is .Err(e) {
+        family_unlock(flags)
+        fail e
+    }
+    let id = if group_has_room(g) { id_new(t, if first { r } else { 0 }) } else { 0 }
     if id == 0 {
         family_unlock(flags)
         fail EAGAIN
@@ -340,6 +348,7 @@ fn family_join(t: u64, r: u64, maker: u64, sibling: bool) needs { Hw } fails { E
     if next != 0 { Hw.w64(next + T_SIBLING_BEFORE, t) }
     Hw.w64(r + R_THREAD, t)
     Hw.w64(r + R_THREAD_COUNT, Hw.r64(r + R_THREAD_COUNT) + 1)
+    if first { group_enter(r, g) } else { group_thread_begins(r) }
     if first {
         Hw.w64(r + R_ID, id)
         let made = global(V_FIGURES) + FG_MADE
@@ -386,13 +395,15 @@ const CLONE_CHILD_SETTID: u64 = 0x100_0000
 const CLONE_PARENT: u64 = 0x8000
 /// Only for `clone3`: the child begins without the maker's signal handlers.
 const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000
+/// Be born in another control group than the maker's. Only in the list of [[process_clone_list]].
+const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000
 /// These ask for what is so anyway, or is about debuggers and System V semaphores, which don't exist: DETACHED, SYSVSEM,
 /// PTRACE, UNTRACED, IO.
 const CLONE_NOTHING: u64 = 0x40_0000 | 0x4_0000 | 0x2000 | 0x80_0000 | 0x8000_0000
 const CLONE_KNOWN: u64 = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_VFORK | CLONE_PARENT | CLONE_THREAD | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID | CLONE_CLEAR_SIGHAND | CLONE_NOTHING
 
 /// `fork`, `vfork`, `clone` and `pthread_create`: a new thread that returns 0 from this same system call.
-pub fn process_clone(frame: u64, flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64, exit_signal: u64) -> u64 needs { Hw } fails { Errno } {
+pub fn process_clone(frame: u64, flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64, exit_signal: u64, into: u64) -> u64 needs { Hw } fails { Errno } {
     // Whoever asks for something this kernel can't do must hear of it.
     if flags & (CLONE_KNOWN ^ ALL_ONES) != 0 || exit_signal > 64 { fail EINVAL }
     if flags & (CLONE_CLEAR_SIGHAND | CLONE_SIGHAND) == CLONE_CLEAR_SIGHAND | CLONE_SIGHAND { fail EINVAL }
@@ -457,7 +468,7 @@ pub fn process_clone(frame: u64, flags: u64, stack: u64, parent_tid: u64, child_
         Hw.w64(r + R_EXIT_SIGNAL, if sibling { Hw.r64(mine + R_EXIT_SIGNAL) } else { exit_signal })
         if flags & CLONE_CLEAR_SIGHAND != 0 { signals_reset(r) }
     }
-    let joined = try { family_join(t, r, if is_thread { 0 } else { mine }, !is_thread && sibling)?; 0u64 }
+    let joined = try { family_join(t, r, if is_thread { 0 } else { mine }, !is_thread && sibling, into)?; 0u64 }
     if joined is .Err(e) {
         if !is_thread {
             process_empty(r)
@@ -555,6 +566,7 @@ pub fn thread_exit(status: u64) needs { Hw } {
     Hw.w64(r + R_KERNEL, Hw.r64(r + R_KERNEL) + Hw.r64(t + T_KERNEL))
     let left = Hw.r64(r + R_THREAD_COUNT) - 1
     Hw.w64(r + R_THREAD_COUNT, left)
+    group_thread_ends(r, left == 0, Hw.r64(t + T_USER), Hw.r64(t + T_KERNEL))
     if left == 0 && Hw.r64(r + R_ENDING) == 0 {
         Hw.w64(r + R_STATUS, status)
         Hw.w64(r + R_ENDING, 1)
@@ -633,6 +645,7 @@ fn process_forget(r: u64) needs { Hw } {
     if all_next != 0 { Hw.w64(all_next + R_ALL_BEFORE, all_before) }
     Hw.w64(global(V_IDS) + Hw.r64(r + R_ID) * 16 + 8, 0)
     signals_let_go(Hw.r64(r + R_SIGNAL_QUEUE))
+    group_drop(Hw.r64(r + R_CGROUP))
     object_free(K_LIMITS, Hw.r64(r + R_LIMITS))
     object_free(K_PROCESS, r)
 }
@@ -807,6 +820,7 @@ pub fn process_clone_list(frame: u64, at: u64, size: u64) -> u64 needs { Hw } fa
     let page = frame_try()
     if page == 0 { fail ENOMEM }
     let l = DIRECT + page
+    let into: u64 = 0
     let r = try {
         copy_in(l, at, size)?
         // What isn't known must not be asked for.
@@ -821,8 +835,13 @@ pub fn process_clone_list(frame: u64, at: u64, size: u64) -> u64 needs { Hw } fa
         if (stack == 0) != (stack_size == 0) || (stack != 0 && !user_range(stack, stack_size)) { fail EINVAL }
         // Nobody can choose the child's number.
         if Hw.r64(l + 64) != 0 || Hw.r64(l + 72) != 0 { fail EINVAL }
-        process_clone(frame, flags, stack + stack_size, Hw.r64(l + 24), Hw.r64(l + 16), Hw.r64(l + 56), sig)?
+        if flags & CLONE_INTO_CGROUP != 0 {
+            if size < 88 || flags & CLONE_THREAD != 0 { fail EINVAL }
+            into = group_of(Hw.r64(l + 80))?
+        }
+        process_clone(frame, flags & (CLONE_INTO_CGROUP ^ ALL_ONES), stack + stack_size, Hw.r64(l + 24), Hw.r64(l + 16), Hw.r64(l + 56), sig, into)?
     }
+    if into != 0 { group_drop(into) }
     frame_free(page)
     unpack(r)?
 }
@@ -1182,7 +1201,7 @@ fn program_empty(t: u64) needs { Hw } fails { Errno } {
     // The kernel starts so few that a number is always free.
     if made is .Ok(r) {
         Hw.w64(r + R_FIRST, 1)
-        family_join(t, r, 0, false)?
+        family_join(t, r, 0, false, 0)?
     }
 }
 

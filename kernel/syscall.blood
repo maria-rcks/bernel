@@ -125,9 +125,9 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             0
         }
         39 => Hw.r64(this_process() + R_ID),
-        56 => process_clone(frame, a & 0xffff_ff00, b, c, arg(frame, F_R10), arg(frame, F_R8), a & 0xff)?,
-        57 => process_clone(frame, 0, 0, 0, 0, 0, SIGCHLD)?,
-        58 => process_clone(frame, 0x4100, 0, 0, 0, 0, SIGCHLD)?,
+        56 => process_clone(frame, a & 0xffff_ff00, b, c, arg(frame, F_R10), arg(frame, F_R8), a & 0xff, 0)?,
+        57 => process_clone(frame, 0, 0, 0, 0, 0, SIGCHLD, 0)?,
+        58 => process_clone(frame, 0x4100, 0, 0, 0, 0, SIGCHLD, 0)?,
         59 => {
             process_exec(a, b, c)?
             0

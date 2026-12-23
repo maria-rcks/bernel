@@ -64,6 +64,8 @@ const T_SOON: u64 = 456
 const T_DOUBT: u64 = 464
 /// When it last woke one.
 const T_WOKE_LAST: u64 = 472
+/// The control group whose limit kept it from a page.
+pub const T_CROWDED: u64 = 480
 
 /// Runs, or is ready to.
 const RUNNING: u32 = 0

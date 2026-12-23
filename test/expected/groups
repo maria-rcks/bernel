@@ -1,0 +1,170 @@
+sysfs: 0 
+kind 62656572
+a folder for it: 0 
+cgroup2: 0 
+kind 63677270
+at first: 0::/
+the top has: cgroup.controllers cgroup.procs cgroup.stat cgroup.subtree_control cgroup.threads memory.stat
+memory 1, pids 1
+mkdir: 0 
+a new one has: cgroup.controllers cgroup.events cgroup.kill cgroup.procs cgroup.stat cgroup.subtree_control cgroup.threads cgroup.type
+/a/cgroup.controllers:
+/a/cgroup.procs:
+/a/cgroup.events:
+populated 0
+frozen 0
+/a/cgroup.type:
+domain
+again: -1 File exists
+a name of a file: -1 File exists
+a file: -1 Permission denied
+in a missing one: -1 No such file or directory
+a link: -1 Operation not permitted
+unlink a file: -1 Operation not permitted
+mode 40755, links 2
+mode 100644, size 0
+mode 100444
+mode 100200
+/cgroup.subtree_control:
++memory +pids > /cgroup.subtree_control: 0 
+/cgroup.subtree_control:
+memory pids
+/a/cgroup.controllers:
+memory pids
+now it has: cgroup.controllers cgroup.events cgroup.kill cgroup.procs cgroup.stat cgroup.subtree_control cgroup.threads cgroup.type memory.current memory.events memory.high memory.max memory.peak memory.stat pids.current pids.events pids.max pids.peak
++nonsense > /cgroup.subtree_control: -1 Invalid argument
+memory > /cgroup.subtree_control: -1 Invalid argument
++rdma > /a/cgroup.subtree_control: -1 No such file or directory
+/a/memory.max:
+max
+/a/pids.max:
+max
+/a/pids.current:
+0
+/a/memory.high:
+max
+/a/memory.events:
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+/a/pids.events:
+max 0
+move: 0 
+it is there 1, not above 1
+/a/cgroup.events:
+populated 1
+frozen 0
+/a/pids.current:
+1
+says 0::/a
+rmdir with somebody: -1 Resource busy
+99999 > /a/cgroup.procs: -1 No such process
+x > /a/cgroup.procs: -1 Invalid argument
+-1 > /a/cgroup.procs: -1 Invalid argument
+ > /a/cgroup.procs: 0 
+0 > /a/cgroup.kill: -1 Result not representable
+x > /a/cgroup.kill: -1 Invalid argument
+1 > /a/cgroup.events: -1 Invalid argument
+/a/cgroup.kill:
+(Invalid argument)
+mkdir below: 0 
+rmdir above: -1 Resource busy
++memory > /a/cgroup.subtree_control: -1 Resource busy
++pids > /a/cgroup.subtree_control: 0 
+/a/cgroup.subtree_control:
+pids
+1 > /a/cgroup.kill: 0 
+ended 1009
+/a/cgroup.events:
+populated 0
+frozen 0
++memory > /a/cgroup.subtree_control: 0 
+-pids > /cgroup.subtree_control: -1 Resource busy
+/a/b/cgroup.controllers:
+memory pids
+into one that hands down memory: -1 Resource busy
+into its child: 0 
+/a/cgroup.events:
+populated 1
+frozen 0
+above has 0 of its own
+/a/pids.current:
+1
+quiet 0
+quiet 0
+told 1 a, epoll 1 a
+populated 0
+, then quiet 0
+born in: 0::/a/b
+ended 7
+by a path only: 8 
+no such file: -1 Bad file descriptor
+another folder: -1 Bad file descriptor
+a file of it: -1 Bad file descriptor
+one that hands down memory: -1 Resource busy
+many 31, 31
+1 > /a/cgroup.kill: 0 
+ended 1009
+empty 1
+5 > /a/b/pids.max: 0 
+/a/b/pids.max:
+5
+x > /a/b/pids.max: -1 Invalid argument
+-1 > /a/b/pids.max: -1 Invalid argument
+had room for 4, then Resource temporarily unavailable
+ended 1009, refused 1
+max > /a/b/pids.max: 0 
+2 > /a/pids.max: 0 
+the limit above holds, first: 0 
+second: -1 Resource temporarily unavailable
+max > /a/pids.max: 0 
+16M > /a/b/memory.max: 0 
+/a/b/memory.max:
+16777216
+20000000 > /a/b/memory.max: 0 
+/a/b/memory.max:
+19996672
+x > /a/b/memory.max: -1 Invalid argument
+8 MiB: 1
+above: 1
+too much: ended 1009, killed 1
+given back 1
+40M > /a/b/memory.max: 0 
+the large one 1009
+max > /a/b/memory.max: 0 
+time used 1
+got away: 0
+rmdir: 0 
+the inner one in use by a controller: 0 
+and now: cgroup.controllers cgroup.events cgroup.kill cgroup.procs cgroup.stat cgroup.subtree_control cgroup.threads cgroup.type
+rmdir: 0 
+read an open file of it: -1 No such device
+write: -1 No such device
+born there: -1 No such file or directory
+mkdir there: -1 No such file or directory
+gone: -1 No such file or directory
+the same name: 0 
+rmdir: 0 
+/a/cgroup.stat:
+nr_descendants 0
+rmdir: 0 
+the top: -1 Resource busy
+the top has: cgroup.controllers cgroup.procs cgroup.stat cgroup.subtree_control cgroup.threads memory.stat
+rmdir after a zombie: 0 
+says 0::/z (deleted)
+owner 1000
+its mkdir: 0 
+within: 0 
+from outside: -1 Permission denied
+the top: -1 Permission denied
+limits: -1 Permission denied
+rmdir: 0 
+rmdir: 0 
+rmdir: 0 
+two at once: 0 
+seen there: 0 
+and gone: -1 No such file or directory
+umount: 0 
+done
