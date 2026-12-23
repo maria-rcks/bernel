@@ -76,3 +76,29 @@ pub fn disk_test_thread(own: u64) needs { Hw } {
     let _ = Hw.add64(shared + X_ENDED, 1)
 }
 
+
+/// `test=pages`: a file's page as `mmap` will get it.
+pub fn pages_test() needs { Hw } {
+    let bad: u64 = 0
+    let r: Result<u64, Errno> = try {
+        let name = program_name()
+        let f = path_open(name, 0, 0)?
+        let a = kind_page(f, 0)?
+        let b = kind_page(f, 0)?
+        // An ELF file, the same frame twice, and shares that are ours to give up.
+        if a != b || Hw.r32(DIRECT + a) != 0x464c_457f || frame_mine(a) { bad += 1 }
+        frame_free(b)
+        frame_free(a)
+        if !frame_mine(a) || Hw.r32(DIRECT + a) != 0x464c_457f { bad += 1 }
+        let last = (kind_size(f) - 1) / PAGE
+        let c = kind_page(f, last)?
+        frame_free(c)
+        let past = try { kind_page(f, last + 1)? } catch { Errno { code } => code }
+        if past != ENXIO.code { bad += 1 }
+        file_drop(f)
+        0
+    }
+    if r is .Err(_) { bad += 1 }
+    log_num("pages test: wrong ", bad, "")
+    if bad != 0 { finish(false) }
+}

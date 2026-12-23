@@ -4,7 +4,7 @@
 /// time, which marks it dead first, so [[page_keep]] fails and the finder looks again.
 namespace bernel
 
-// ---- a page: 64 bytes
+// ---- a page: 80 bytes
 
 pub const PG_FLAGS: u64 = 0
 pub const PG_FRAME: u64 = 8
@@ -16,6 +16,10 @@ const PG_BEFORE: u64 = 40
 const PG_COUNT: u64 = 48
 /// The processor whose list it is in, plus 1.
 const PG_LIST: u64 = 56
+/// For a block of a file system's own records: its part in the running transaction, and in the latest one that is
+/// committed but not yet written home. See [[io/journal.blood]].
+pub const PG_RUNNING: u64 = 64
+pub const PG_COMMITTED: u64 = 72
 
 /// The bytes are the file's.
 pub const PAGE_READY: u64 = 1
@@ -34,6 +38,10 @@ pub const PAGE_PROMISED: u64 = 256
 const PAGE_USED: u64 = 64
 /// Reading this one is the sign to read further ahead.
 pub const PAGE_AHEAD: u64 = 128
+/// Its checksum was right when it was read.
+pub const PAGE_CHECKED: u64 = 512
+/// A program may write to it through a mapping, without telling.
+pub const PAGE_SHARED: u64 = 1024
 const PAGE_DEAD: u64 = 0x8000_0000_0000_0000
 
 /// Page numbers end here, so byte offsets fit a signed number.
@@ -374,7 +382,8 @@ pub fn pages_trim(want: u64) -> u64 needs { Hw } {
             let gone = false
             if p != 0 {
                 let state = page_flags_now(p)
-                if state & (PAGE_USED | PAGE_LOCKED | PAGE_DIRTY | PAGE_WRITING) == 0 && Hw.cas64(p + PG_COUNT, 0, PAGE_DEAD) == 0 {
+                // One that programs have mapped stays too: a second copy would go its own way.
+                if state & (PAGE_USED | PAGE_LOCKED | PAGE_DIRTY | PAGE_WRITING) == 0 && frame_mine(Hw.r64(p + PG_FRAME)) && Hw.cas64(p + PG_COUNT, 0, PAGE_DEAD) == 0 {
                     page_unlink(list, p)
                     gone = true
                 } else {

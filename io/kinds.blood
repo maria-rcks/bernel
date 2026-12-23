@@ -88,6 +88,32 @@ pub fn kind_size(f: u64) -> u64 needs { Hw } {
     }
 }
 
+/// The frame of page `index` of a file, for `mmap`, with a share for the caller. Fails with `ENXIO` past the end.
+pub fn kind_page(f: u64, index: u64) -> u64 needs { Hw } fails { Errno } {
+    if file_kind(f) != KIND_FILE { fail ENODEV }
+    let p = page_ready(file_node(f), index, 1, 0)?
+    if p == 0 { fail ENXIO }
+    let frame = Hw.r64(p + PG_FRAME)
+    frame_share(frame)
+    page_drop(p)
+    frame
+}
+
+/// A program is about to write to that page through a shared mapping.
+pub fn kind_page_written(f: u64, index: u64) needs { Hw } fails { Errno } {
+    let n = file_node(f)
+    let p = page_ready(n, index, 1, 0)?
+    if p == 0 { fail ENXIO }
+    let r: Result<u64, Errno> = try { page_place(n, index, p)?; 0 }
+    if r is .Ok(_) {
+        let _ = page_set(p, PAGE_SHARED)
+        page_dirty(p)
+        node_changed(n)
+    }
+    page_drop(p)
+    let _ = unpack(r)?
+}
+
 /// Zeros or random bytes, without end.
 fn made_read(mut b: Buf, random: bool) -> u64 needs { Hw } fails { Errno } {
     let page = frame_try()
@@ -154,6 +180,7 @@ pub fn io_object_size(kind: u64) -> u64 {
         K_RING => 192,
         K_DISK => 2048,
         K_REQUEST => 2048,
+        K_PAGE => 80,
         K_TREE => 544,
         K_NODE => 640,
         K_NAME => 144,
@@ -177,6 +204,7 @@ pub fn io_start() needs { Hw } {
     pci_scan(0)
     devices_enter()
     if has_word("test=disk") { disk_test() }
+    if has_word("test=pages") { pages_test() }
 }
 
 /// Before the machine stops: everything on the disks.

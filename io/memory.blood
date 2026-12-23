@@ -282,6 +282,13 @@ pub fn taken_send(t: Taken, i: u64, k: u64, disk: u64, block: u64, batch: u64) n
 pub fn taken_done(t: Taken) needs { Hw } {
     for i in 0..t.count {
         let p = taken_page(t, i)
+        if page_flags_now(p) & PAGE_SHARED != 0 {
+            // Written through a mapping, it stays dirty for as long as the mapping may exist.
+            if frame_mine(Hw.r64(p + PG_FRAME)) { let _ = Hw.and64(p + PG_FLAGS, PAGE_SHARED ^ NONE) } else {
+                page_dirty(p)
+                node_list(Hw.r64(p + PG_NODE))
+            }
+        }
         page_clear(p, PAGE_WRITING)
         page_drop(p)
     }

@@ -28,6 +28,8 @@ pub const K_OPEN: u64 = 43
 pub const K_PLACE: u64 = 44
 pub const K_FS: u64 = 45
 pub const K_PAIR: u64 = 46
+pub const K_LOGGED: u64 = 47
+pub const K_TRANSACTION: u64 = 48
 
 /// Set up before any device.
 pub fn state_start() needs { Hw } {
@@ -71,9 +73,19 @@ fn processors_start() needs { Hw } {
 
 // ---- frames that belong to files
 
-/// A zeroed frame for file data or a file system, counted. 0 when there is none.
+/// A zeroed frame for file data or a file system, counted. 0 when there is none, also after dropping pages of files
+/// and waiting a little.
 pub fn io_frame_new() -> u64 needs { Hw } {
     let f = frame_try()
+    let tries: u64 = 0
+    while f == 0 && tries < 50 {
+        if pages_trim(32) == 0 {
+            sleep_prepare()
+            sleep_until(nanos() + 1_000_000)
+        }
+        f = frame_try()
+        tries += 1
+    }
     if f != 0 { let _ = Hw.add64(mine() + L_FRAMES, 1) }
     f
 }

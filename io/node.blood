@@ -179,8 +179,8 @@ pub fn node_drop(n: u64) needs { Hw } {
         node_drop(n)
         return
     }
-    if node_flags(n) & NODE_BAD == 0 { fs_node_end(n) }
     pages_cut(n, 0)
+    if node_flags(n) & NODE_BAD == 0 { fs_node_end(n) }
     // Last, so a new file with this number finds nothing left of the old one.
     flags = lock(chain)
     let at = chain + 16
