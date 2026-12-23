@@ -147,6 +147,10 @@ pub const C_STEAL: u64 = 232
 pub const C_STEAL_SEEN: u64 = 240
 pub const C_STEAL_LATEST: u64 = 248
 pub const C_HAS_DEADLINE: u64 = 80
+/// 1 once it has its interrupt table.
+pub const C_LIVE: u64 = 1048
+/// Its number in the firmware's tables, which another may turn out to have.
+pub const C_FOUND: u64 = 1040
 /// Room for one word on its way to or from user memory.
 pub const C_WORD: u64 = 88
 /// When the timer fires next, in TSC ticks.

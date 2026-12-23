@@ -49,70 +49,90 @@ fn cpu_found(me: u64, apic: u64) needs { Hw } {
     let n = global(V_CPUS)
     if apic == me || n >= CPUS_MAX { return }
     // Firmware may list one processor in both the old and the new form.
-    for i in 1..n { if Hw.r64(cpu_at(i) + C_APIC) == apic { return } }
-    let cpu = cpu_new(n, apic, frame())
-    Hw.w64(cpu + C_STACK, stack_new(n))
+    for i in 1..n { if Hw.r64(cpu_at(i) + C_FOUND) == apic { return } }
+    let cpu = cpu_new(n, apic, frame_for_good())
+    Hw.w64(cpu + C_FOUND, apic)
+    // A page to begin on. It makes its real stack itself, at the same time as the others make theirs.
+    let first = frames_run(1)
+    if first == 0 { panic("no memory for a processor's stack") }
+    let _ = Hw.add64(Hw.at_k_vars() + V_TABLE_FRAMES, 1)
+    Hw.w64(cpu + C_STACK, DIRECT + first + PAGE)
     set_global(V_CPUS, n + 1)
 }
 
 /// The block of processor `index`.
 pub fn cpu_at(index: u64) -> u64 needs { Hw } { Hw.r64(Hw.at_k_vars() + V_CPU_TABLE + index * 8) }
 
-/// Start the others, one after another. Returns how many processors run.
-pub fn cpus_start() -> u64 needs { Hw } {
+/// Start all the others at once, and don't wait: each joins when it is ready.
+pub fn cpus_start() needs { Hw } {
     let n = global(V_CPUS)
-    set_global(V_ONLINE, 1)
-    if n > 1 {
-        let to = DIRECT + TRAMPOLINE
-        let args = to + (Hw.at_k_tramp_args() - Hw.at_k_tramp())
-        Hw.copy(to, Hw.at_k_tramp(), Hw.at_k_tramp_end() - Hw.at_k_tramp())
-        for i in 0..3 {
-            let word = to + Hw.r32(args + 32 + i * 4).to_u64()
-            Hw.w32(word, Hw.r32(word) + TRAMPOLINE.to_u32())
-        }
-        Hw.w64(args, global(V_PML4))
-        Hw.w64(args + 24, Hw.at_k_ap_entry())
-        for i in 1..n { apic_send(Hw.r64(cpu_at(i) + C_APIC), 0x4500) }
-        wait_micros(10000)
-        for i in 1..n { cpu_wake(cpu_at(i), args) }
+    let _ = Hw.add64(Hw.at_k_vars() + V_ONLINE, 1)
+    if n < 2 { return }
+    let to = DIRECT + TRAMPOLINE
+    let args = to + (Hw.at_k_tramp_args() - Hw.at_k_tramp())
+    Hw.copy(to, Hw.at_k_tramp(), Hw.at_k_tramp_end() - Hw.at_k_tramp())
+    for i in 0..3 {
+        let word = to + Hw.r32(args + 32 + i * 4).to_u64()
+        Hw.w32(word, Hw.r32(word) + TRAMPOLINE.to_u32())
     }
-    drop_identity()
-    Hw.load_acq64(Hw.at_k_vars() + V_ONLINE)
+    Hw.w64(args, identity_new())
+    Hw.w64(args + 8, 1)
+    Hw.w64(args + 16, Hw.at_k_vars() + V_CPU_TABLE)
+    Hw.w64(args + 24, Hw.at_k_ap_entry())
+    Hw.fence()
+    for i in 1..n { apic_send(Hw.r64(cpu_at(i) + C_FOUND), 0x4500) }
+    // Real processors want time between the two, and may miss the first start. KVM's need neither.
+    let real = !on_kvm()
+    if real { wait_micros(10000) }
+    for i in 1..n { apic_send(Hw.r64(cpu_at(i) + C_FOUND), 0x4600 | (TRAMPOLINE >> 12)) }
+    if real {
+        wait_micros(200)
+        for i in 1..n { apic_send(Hw.r64(cpu_at(i) + C_FOUND), 0x4600 | (TRAMPOLINE >> 12)) }
+    }
 }
 
-fn cpu_wake(cpu: u64, args: u64) needs { Hw } {
-    let online = Hw.at_k_vars() + V_ONLINE
-    let before = Hw.load_acq64(online)
-    Hw.w64(args + 8, Hw.r64(cpu + C_STACK))
-    Hw.w64(args + 16, cpu)
-    // A second start is for hardware that missed the first.
-    for _ in 0..2 {
-        apic_send(Hw.r64(cpu + C_APIC), 0x4600 | (TRAMPOLINE >> 12))
-        let end = micros() + 100000
-        while micros() < end {
-            if Hw.load_acq64(online) != before { return }
-            Hw.pause()
+/// Wait until every processor is there, for tests that want all of them. Says so if one doesn't come.
+pub fn cpus_wait(which: u64) -> bool needs { Hw } {
+    let end = nanos() + 2_000_000_000
+    while Hw.load_acq64(Hw.at_k_vars() + which) < global(V_CPUS) {
+        if nanos() > end {
+            log_num("processors that didn't start: ", global(V_CPUS) - global(which), "")
+            return false
         }
+        Hw.pause()
     }
-    log_num("processor ", Hw.r64(cpu + C_INDEX), " did not start")
+    true
 }
 
 @c_fn("bn_ap_main", signal_safe: true)
 pub fn ap_main(cpu: u64) needs { Hw } {
+    Hw.set_cr3(global(V_PML4))
     cpu_adopt(cpu)
+    // Who came with which ticket is chance, so each says itself who it is, and before it can wait for any lock: a wake-up
+    // is sent to this number.
+    Hw.w64(cpu + C_APIC, apic_id_early())
     cpu_start(cpu)
     apic_start()
-    timer_start()
-    Hw.add64(Hw.at_k_vars() + V_ONLINE, 1)
-    idle()
+    let index = Hw.r64(cpu + C_INDEX)
+    let at = Hw.at_k_vars() + V_STACK_LOCK
+    let flags = lock(at)
+    let stack = stack_new(index)
+    unlock(at, flags)
+    Hw.w64(cpu + C_STACK, stack)
+    Hw.stack_switch(stack, Hw.at_bn_ap_run(), 0)
 }
 
-/// Test when the first processor says so, then run threads for good.
-fn idle() needs { Hw } {
+/// The rest, on the real stack.
+@c_fn("bn_ap_run", signal_safe: true)
+pub fn ap_run(unused: u64) needs { Hw } {
+    timer_start()
     let vars = Hw.at_k_vars()
-    while Hw.load_acq64(vars + V_TEST_GO) == 0 { Hw.sti_hlt() }
-    if Hw.load_acq64(vars + V_TEST_GO) != SKIP { test_work() }
-    while Hw.load_acq64(vars + V_PROGRAMS_GO) == 0 { Hw.pause() }
+    let _ = Hw.add64(vars + V_ONLINE, 1)
+    if Hw.load_acq64(vars + V_TEST_GO) != SKIP {
+        while Hw.load_acq64(vars + V_TEST_GO) == 0 { Hw.sti_hlt() }
+        test_work()
+        while Hw.load_acq64(vars + V_PROGRAMS_GO) == 0 { Hw.sti_hlt() }
+    }
     threads_serve()
 }
 

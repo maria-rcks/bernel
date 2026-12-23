@@ -150,6 +150,12 @@ pub fn frame_share(frame: u64) needs { Hw } { let _ = Hw.add32(share_at(frame), 
 /// Whether the caller is the only owner.
 pub fn frame_mine(frame: u64) -> bool needs { Hw } { Hw.load_acq32(share_at(frame)) == 0 }
 
+/// One zeroed frame that the kernel never gives back, so the count of [[frames_count]] stays right.
+pub fn frame_for_good() -> u64 needs { Hw } {
+    let _ = Hw.add64(Hw.at_k_vars() + V_TABLE_FRAMES, 1)
+    frame()
+}
+
 /// Give up a frame. It is free once its last owner did.
 pub fn frame_free(frame: u64) needs { Hw } {
     let at = share_at(frame)

@@ -287,7 +287,7 @@ fn time_in(at: u64) -> u64 needs { Hw } fails { Errno } {
 /// Every processor there is, as a set of bits.
 fn affinity(size: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
     if size < 32 || size & 7 != 0 { fail EINVAL }
-    let n = global(V_ONLINE)
+    let n = global(V_CPUS)
     for word in 0..4 {
         let from = word * 64
         put_user64(to + from / 8, if n <= from { 0 } else { if n - from >= 64 { 0xffff_ffff_ffff_ffff } else { (1 << (n - from)) - 1 } })?

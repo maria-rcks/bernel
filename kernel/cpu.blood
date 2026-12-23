@@ -42,7 +42,7 @@ pub fn cpu_start(cpu: u64) needs { Hw } {
     Hw.w64(gdt + 48, 103 | ((tss & 0xff_ffff) << 16) | (0x89 << 40) | (((tss >> 24) & 0xff) << 56))
     Hw.w64(gdt + 56, tss >> 32)
     for i in 0..4 {
-        let stack = DIRECT + frame()
+        let stack = DIRECT + frame_for_good()
         Hw.w64(stack + PAGE - 8, cpu)
         Hw.w64(tss + 36 + i * 8, stack + PAGE - 16)
     }
@@ -59,6 +59,9 @@ pub fn cpu_start(cpu: u64) needs { Hw } {
     Hw.w16(pointer, 4095)
     Hw.w64(pointer + 2, global(V_IDT))
     Hw.lidt(pointer)
+    Hw.store_rel64(cpu + C_LIVE, 1)
+    // Whoever comes too late for a panic's call to stop stops here.
+    if global(V_PANIC) != 0 { while true { Hw.hlt() } }
 
     // System calls: where they enter, the segments they use, and the flags they clear.
     Hw.wrmsr(0xc000_0080, Hw.rdmsr(0xc000_0080) | 1)
@@ -86,7 +89,7 @@ pub fn cpu_start(cpu: u64) needs { Hw } {
     set_global(V_FPU_PARTS, parts)
     set_global(V_FEATURES, Hw.cpuid_cd(1, 0) >> 32)
     set_global(V_HAS_RDRAND, (Hw.cpuid_cd(1, 0) >> 30) & 1)
-    let clean = DIRECT + frame()
+    let clean = DIRECT + frame_for_good()
     Hw.w32(clean + 24, 0x1f80)
     Hw.w64(cpu + C_FPU, clean)
     Hw.w64(cpu + C_HAS_DEADLINE, (Hw.cpuid_cd(1, 0) >> 24) & 1)

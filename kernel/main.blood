@@ -61,7 +61,8 @@ pub fn run() needs { Hw } {
     mark(MARK_FOUND)
     timer_start()
     Hw.sti()
-    note_num("processors running: ", cpus_start(), "")
+    if !has_word("selftest") && option_number("soak=", 0) == 0 && option_number("fuzz=", 0) == 0 { set_global(V_TEST_GO, SKIP) }
+    cpus_start()
     mark(MARK_PROCESSORS)
     if global(V_QUIET) == 0 { Hw.breakpoint() }
     let ok = check()
@@ -85,10 +86,11 @@ pub fn main_thread() needs { Hw } {
     processes_start()
     set_global(V_TRACE, if has_word("trace") { 1 } else { 0 })
     set_global(V_FPU_SIZE, Hw.cpuid_ab(13, 0) >> 32)
-    while Hw.load_acq64(Hw.at_k_vars() + V_SERVING) < global(V_ONLINE) { Hw.pause() }
     io_start()
     mark(MARK_FILES)
     let seconds = option_number("threads=", 0)
+    // Programs may start while processors are still coming. Tests want all of them.
+    if (seconds != 0 || option_number("fuzz=", 0) != 0 || has_word("everywhere")) && !cpus_wait(V_SERVING) { finish(false) }
     if seconds != 0 && !threads_check(seconds) { finish(false) }
     let fuzz = option_number("fuzz=", 0)
     if fuzz != 0 && !programs_fuzz(fuzz) { finish(false) }
@@ -179,12 +181,9 @@ fn put_map(map_at: u64, entries: u64) needs { Hw } {
     put(" MiB\n")
 }
 
-/// The other processors wait for this before they serve threads, so it always runs, but most of it only when asked:
-/// `selftest`, `soak=` or `fuzz=`.
+/// With `selftest`, `soak=` or `fuzz=`, all processors test before they serve threads.
 fn check() -> bool needs { Hw } {
-    if has_word("selftest") || option_number("soak=", 0) != 0 || option_number("fuzz=", 0) != 0 { return self_test() }
-    Hw.store_rel64(Hw.at_k_vars() + V_TEST_GO, SKIP)
-    global(V_ONLINE) == global(V_CPUS)
+    if global(V_TEST_GO) == SKIP { true } else { self_test() }
 }
 
 /// The value of `V_TEST_GO` that says there is no test.
@@ -193,8 +192,10 @@ pub const SKIP: u64 = 2
 /// Timers fire on every processor, locks exclude, and no frame is given out twice.
 fn self_test() -> bool needs { Hw } {
     let vars = Hw.at_k_vars()
+    let ok = cpus_wait(V_ONLINE)
     let n = global(V_ONLINE)
-    let ok = n == global(V_CPUS)
+    note_num("processors running: ", n, "")
+    if !ok { return false }
     let before = this_cpu(C_TICKS)
     let start = micros()
     while this_cpu(C_TICKS) < before + 25 { Hw.sti_hlt() }
@@ -260,6 +261,7 @@ extern service Entries {
     @c_symbol("bn_main") fn main() -> std.ffi.CFn<u64>;
     @c_symbol("bn_run") fn run() -> std.ffi.CFn<u64>;
     @c_symbol("bn_ap_main") fn ap_main() -> std.ffi.CFn<u64>;
+    @c_symbol("bn_ap_run") fn ap_run() -> std.ffi.CFn<u64>;
     @c_symbol("bn_trap") fn trap() -> std.ffi.CFn<u64>;
     @c_symbol("bn_syscall") fn syscall() -> std.ffi.CFn<u64>;
     @c_symbol("bn_thread") fn thread() -> std.ffi.CFn<u64>;
@@ -271,6 +273,6 @@ extern service Entries {
 @export("bn_library")
 pub fn library() -> u64 {
     provide { Entries } {
-        Entries.main().raw() ^ Entries.run().raw() ^ Entries.ap_main().raw() ^ Entries.trap().raw() ^ Entries.blood_trap().raw() ^ Entries.syscall().raw() ^ Entries.thread().raw()
+        Entries.main().raw() ^ Entries.run().raw() ^ Entries.ap_main().raw() ^ Entries.ap_run().raw() ^ Entries.trap().raw() ^ Entries.blood_trap().raw() ^ Entries.syscall().raw() ^ Entries.thread().raw()
     }
 }

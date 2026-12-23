@@ -16,6 +16,7 @@ pub fn watchdog(frame: u64) needs { Hw } {
     if n < 2 { return }
     // A look at the neighbour. An NMI reaches it even when it has interrupts off.
     let other = (this_cpu(C_INDEX) + 1) % n
+    if Hw.vr64(cpu_at(other) + C_THREAD) == 0 { return }
     let ticks = Hw.vr64(cpu_at(other) + C_TICKS)
     if ticks != this_cpu(C_NEXT_TICKS) || this_cpu(C_NEXT_MOVED) == 0 {
         set_this_cpu(C_NEXT_TICKS, ticks)

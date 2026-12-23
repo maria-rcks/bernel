@@ -115,12 +115,21 @@ tramp32:
     ljmpl *(tramp_far64 - k_tramp)(%ebx)
     .code64
 tramp64:
-    movq (k_tramp_args - k_tramp + 8)(%rbx), %rsp
-    movq (k_tramp_args - k_tramp + 16)(%rbx), %rdi
+    // All come through here at once. A ticket says which processor's block, and with it which stack, is whose.
+    movl $1, %eax
+    lock xaddl %eax, (k_tramp_args - k_tramp + 8)(%rbx)
+    movq (k_tramp_args - k_tramp + 16)(%rbx), %rdx
+    movq (%rdx,%rax,8), %rdi
+    testq %rdi, %rdi
+    jz 3f
+    movq 48(%rdi), %rsp             // C_STACK
     movq (k_tramp_args - k_tramp + 24)(%rbx), %rax
     xorl %ebp, %ebp
     pushq $0
     jmpq *%rax
+3:  cli                             // more processors than the tables named
+    hlt
+    jmp 3b
     .balign 8
 tramp_gdt:
     .quad 0, 0x00af9a000000ffff, 0x00cf92000000ffff, 0x00cf9a000000ffff
@@ -136,7 +145,7 @@ tramp_far64:
     .long tramp64 - k_tramp
     .long 8
     .balign 8
-k_tramp_args:                       // page table, stack, argument, entry
+k_tramp_args:                       // page table, next ticket, table of blocks, entry
     .quad 0, 0, 0, 0
     .globl k_tramp_fix
 k_tramp_fix:                        // offsets of the words to relocate

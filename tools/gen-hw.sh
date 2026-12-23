@@ -84,7 +84,7 @@ echo 'breakpoint||||void|call void asm sideeffect "int3", "~{memory}"();;ret voi
 # Addresses the linker script and arch/boot.S define.
 for s in $SYMBOLS; do echo "at_$s||u64||i64|ret i64 ptrtoint (ptr @$s to i64)"; done
 }
-SYMBOLS='k_text k_text_end k_rodata k_rodata_end k_data k_end k_vars k_boot_stack_top k_boot_pml4 k_vectors k_syms k_tramp k_tramp_end k_tramp_args k_ap_entry k_syscall k_user_copy k_user_copy_end k_user_copy_fix k_smap_sites k_smap_sites_end k_thread_start'
+SYMBOLS='k_text k_text_end k_rodata k_rodata_end k_data k_end k_vars k_boot_stack_top k_boot_pml4 k_vectors k_syms k_tramp k_tramp_end k_tramp_args k_ap_entry k_syscall k_user_copy k_user_copy_end k_user_copy_fix k_smap_sites k_smap_sites_end k_thread_start bn_ap_run'
 
 # LLVM ignores a clobber it doesn't know, and then keeps a comparison across an instruction that destroys it.
 # The flags are called ~{flags} here, not ~{cc} as in C.
@@ -98,7 +98,8 @@ ir)
   echo 'target triple = "x86_64-unknown-none-elf"'
   echo 'declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)'
   echo 'declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)'
-  for s in $SYMBOLS; do echo "@$s = external hidden global i8"; done
+  for s in $SYMBOLS; do [ $s = bn_ap_run ] || echo "@$s = external hidden global i8"; done
+  echo 'declare void @bn_ap_run(i64)'
   table | awk -F'|' '{ body=$0; for(i=1;i<=5;i++) sub(/^[^|]*\|/,"",body); gsub(/;;/,"\n  ",body)
     if (body == "") printf "declare %s @bn_%s(%s) nounwind\n", $5, $1, $4
     else printf "define %s @bn_%s(%s) alwaysinline nounwind {\n  %s\n}\n", $5, $1, $4, body }'

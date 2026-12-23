@@ -14,8 +14,7 @@ pub const PTE_ADDR: u64 = 0x000f_ffff_ffff_f000
 fn table_under(slot: u64) -> u64 needs { Hw } {
     let e = Hw.r64(slot)
     if e & PTE_P != 0 { return DIRECT + (e & PTE_ADDR) }
-    let page = frame()
-    set_global(V_TABLE_FRAMES, global(V_TABLE_FRAMES) + 1)
+    let page = frame_for_good()
     Hw.w64(slot, page | PTE_P | PTE_W)
     DIRECT + page
 }
@@ -76,8 +75,7 @@ fn map_image(from: u64, to: u64, flags: u64) needs { Hw } {
     map(global(V_PML4), from, from - KBASE, round_up(to, PAGE_2M) - from, flags | PTE_G)
 }
 
-/// Build the tables from the usable ranges and switch to them. The first 2 MiB stay visible at their own
-/// address until [[drop_identity]], for the other processors' first instructions.
+/// Build the tables from the usable ranges and switch to them.
 pub fn paging_start(map_at: u64, entries: u64) needs { Hw } {
     let pml4 = frame()
     set_global(V_PML4, pml4)
@@ -92,16 +90,20 @@ pub fn paging_start(map_at: u64, entries: u64) needs { Hw } {
     map_image(Hw.at_k_text(), Hw.at_k_text_end(), 0)
     map_image(Hw.at_k_rodata(), Hw.at_k_rodata_end(), PTE_NX)
     map_image(Hw.at_k_data(), Hw.at_k_end(), PTE_W | PTE_NX)
-    map(pml4, 0, 0, PAGE_2M, PTE_W)
     // Every program's tables share the kernel's half by copying its top level, so all of that must exist now.
     let _ = table_under(DIRECT + pml4 + ((STACKS >> 39) & 511) * 8)
     let _ = table_under(DIRECT + pml4 + ((DEVICES >> 39) & 511) * 8)
     Hw.set_cr3(pml4)
 }
 
-pub fn drop_identity() needs { Hw } {
-    Hw.w64(DIRECT + global(V_PML4), 0)
-    Hw.set_cr3(global(V_PML4))
+/// Tables for the other processors' first instructions: the kernel's half, and the first 2 MiB at their own address.
+/// The kernel itself never sees those. Real mode needs them below 4 GiB, where the first frames come from.
+pub fn identity_new() -> u64 needs { Hw } {
+    let pml4 = frame_for_good()
+    if pml4 >= 1 << 32 { panic("no memory below 4 GiB to start processors") }
+    Hw.copy(DIRECT + pml4 + 2048, DIRECT + global(V_PML4) + 2048, 2048)
+    map(pml4, 0, 0, PAGE_2M, PTE_W)
+    pml4
 }
 
 /// A new kernel stack for `slot`: its top. The gap below it is never mapped.

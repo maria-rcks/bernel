@@ -70,6 +70,13 @@ pub fn apic_id() -> u64 needs { Hw } {
     if global(V_X2APIC) == 1 { Hw.rdmsr(0x802) } else { apic_read(0x802) >> 24 }
 }
 
+/// The same from the processor's own description, which needs no interrupt controller.
+pub fn apic_id_early() -> u64 needs { Hw } {
+    // The long form is there when the leaf describes anything at all.
+    if Hw.cpuid_ab(0, 0) & 0xffff_ffff >= 11 && Hw.cpuid_ab(11, 0) >> 32 != 0 { return Hw.cpuid_cd(11, 0) >> 32 }
+    Hw.cpuid_ab(1, 0) >> 56
+}
+
 @inline
 pub fn apic_done() needs { Hw } { apic_write(R_EOI, 0) }
 
@@ -84,8 +91,13 @@ pub fn apic_send(to: u64, command: u64) needs { Hw } {
     while Hw.vr32(register(R_COMMAND)) & 0x1000 != 0 { Hw.pause() }
 }
 
-/// Send an NMI to every processor but this one.
-pub fn apic_stop_others() needs { Hw } { apic_write(R_COMMAND, 0xc4400) }
+/// Send an NMI to every other processor that can take one. One that is still starting would reset the machine.
+pub fn apic_stop_others() needs { Hw } {
+    for i in 0..global(V_CPUS) {
+        let cpu = cpu_at(i)
+        if i != this_cpu(C_INDEX) && Hw.vr64(cpu + C_LIVE) == 1 { apic_send(Hw.r64(cpu + C_APIC), 0x4400) }
+    }
+}
 
 /// Wait 10 ms on the old timer chip, the one clock whose rate is always known.
 /// Returns how far the TSC and the APIC timer moved.
@@ -148,7 +160,7 @@ fn has_deadline() -> bool needs { Hw } { this_cpu(C_HAS_DEADLINE) == 1 }
 pub fn steal_start() needs { Hw } {
     if !on_kvm() { return }
     if (Hw.cpuid_ab(0x4000_0001, 0) >> 5) & 1 == 0 { return }
-    let page = frame()
+    let page = frame_for_good()
     Hw.wrmsr(0x4b56_4d03, page | 1)
     set_this_cpu(C_STEAL, DIRECT + page)
 }
