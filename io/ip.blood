@@ -1,0 +1,675 @@
+/// Between packets as the kernel keeps them and bytes on a wire: Ethernet, ARP, IPv4, IPv6, ICMP, and the headers of TCP and
+/// UDP.
+///
+/// **This file is the only one that reads a header.** Everything in it comes from strangers. Every length is checked
+/// against what is there before anything behind it is read, and what comes out of [[frame_in]] is a packet whose numbers
+/// lie within its bytes.
+namespace bernel
+
+pub const IPPROTO_ICMP: u64 = 1
+pub const ETHERNET: u64 = 14
+/// The longest header we write: Ethernet, IPv6, and TCP with all its options.
+pub const HEADER_MOST: u64 = 14 + 40 + 60
+
+const TYPE_IP4: u64 = 0x0800
+const TYPE_ARP: u64 = 0x0806
+const TYPE_IP6: u64 = 0x86dd
+const EVERY_CARD: u64 = 0xffff_ffff_ffff
+
+// ---- checksums: sums of 16-bit words, carried around. They come out the same in either byte order
+
+/// Add bytes to a sum. `odd` says that they begin at an odd place of what is summed.
+fn sum_add(sum: u64, from: u64, count: u64, odd: bool) -> u64 needs { Hw } {
+    let part: u64 = 0
+    let at = from
+    let left = count
+    while left >= 32 {
+        part += Hw.r32(at).to_u64() + Hw.r32(at + 4).to_u64() + Hw.r32(at + 8).to_u64() + Hw.r32(at + 12).to_u64() + Hw.r32(at + 16).to_u64() + Hw.r32(at + 20).to_u64() + Hw.r32(at + 24).to_u64() + Hw.r32(at + 28).to_u64()
+        at += 32
+        left -= 32
+    }
+    while left >= 2 {
+        part += Hw.r16(at).to_u64()
+        at += 2
+        left -= 2
+    }
+    if left != 0 { part += Hw.r8(at).to_u64() }
+    let n = sum_fold(part)
+    sum + (if odd { turn16(n) } else { n })
+}
+
+fn sum_fold(sum: u64) -> u64 {
+    let n = sum
+    while n >> 16 != 0 { n = (n & 0xffff) + (n >> 16) }
+    n
+}
+
+/// Add `count` bytes of a chunk, which begin at an even place of what is summed.
+fn sum_chunk(sum: u64, c: u64, from: u64, count: u64) -> u64 needs { Hw } {
+    let all = sum
+    let off = from
+    while off < from + count {
+        let n: u64 = 0
+        let at = chunk_at(c, off, mut n)
+        n = smaller(n, from + count - off)
+        all = sum_add(all, at, n, (off - from) & 1 == 1)
+        off += n
+    }
+    all
+}
+
+/// The part of a checksum that covers addresses, protocol and length.
+fn sum_ends(from: Addr, to: Addr, protocol: u64, len: u64) -> u64 {
+    let n = sum_words(from) + sum_words(to)
+    n + turn16(protocol) + turn16(len & 0xffff) + turn16(len >> 16)
+}
+
+fn sum_words(a: Addr) -> u64 {
+    // The bytes before an IPv4 address aren't sent, so they don't count.
+    if is_four(a) { return (a.lo >> 32 & 0xffff) + (a.lo >> 48) }
+    (a.hi & 0xffff) + (a.hi >> 16 & 0xffff) + (a.hi >> 32 & 0xffff) + (a.hi >> 48) + (a.lo & 0xffff) + (a.lo >> 16 & 0xffff) + (a.lo >> 32 & 0xffff) + (a.lo >> 48)
+}
+
+fn put_turned(at: u64, v: u64) needs { Hw } { put16(at, turn16(v)) }
+
+fn put_card(at: u64, mac: u64) needs { Hw } {
+    put32(at, mac)
+    put16(at + 4, mac >> 32)
+}
+
+fn card_of(at: u64) -> u64 needs { Hw } { le32(at) | (le16(at + 4) << 32) }
+
+// ---- out
+
+/// Write the headers of a packet at `h`, for a card with the address `mac`. Returns how long they are. With `sums` the
+/// checksum over the bytes is finished here; without, only the addresses' part is in it and the card does the rest.
+pub fn headers_put(h: u64, l: u64, mac: u64, p: u64, sums: bool) -> u64 needs { Hw } {
+    let from = addr_at(p + P_FROM)
+    let to = addr_at(p + P_TO)
+    let four = is_four(to)
+    let protocol = Hw.r64(p + P_PROTOCOL)
+    let len = Hw.r64(p + P_LEN)
+    put_card(h, mac)
+    put_card(h + 6, Hw.r64(l + LK_ADDRESS))
+    put_turned(h + 12, if four { TYPE_IP4 } else { TYPE_IP6 })
+    let ip = h + ETHERNET
+    let up = ip + (if four { 20 } else { 40 })
+    let head = match protocol { IPPROTO_TCP => tcp_head_put(up, p), IPPROTO_UDP => 8, _ => 0 }
+    let ttl = Hw.r64(p + P_TTL)
+    if four {
+        Hw.w8(ip, 0x45)
+        Hw.w8(ip + 1, (ttl >> 8 & 0xff).to_u8())
+        put_turned(ip + 2, 20 + head + len)
+        put16(ip + 4, 0)
+        // Nobody on the way may cut it.
+        put16(ip + 6, 0x40)
+        Hw.w8(ip + 8, (ttl & 0xff).to_u8())
+        Hw.w8(ip + 9, protocol.to_u8())
+        put16(ip + 10, 0)
+        put32(ip + 12, from.lo >> 32)
+        put32(ip + 16, to.lo >> 32)
+        put16(ip + 10, sum_fold(sum_add(0, ip, 20, false)) ^ 0xffff)
+    } else {
+        put32(ip, 0x60 | (ttl >> 12 & 0xf) | ((ttl >> 8 & 0xf) << 12))
+        put_turned(ip + 4, head + len)
+        Hw.w8(ip + 6, protocol.to_u8())
+        Hw.w8(ip + 7, (ttl & 0xff).to_u8())
+        Hw.w64(ip + 8, from.hi)
+        Hw.w64(ip + 16, from.lo)
+        Hw.w64(ip + 24, to.hi)
+        Hw.w64(ip + 32, to.lo)
+    }
+    if protocol == IPPROTO_UDP {
+        put_turned(up, Hw.r64(p + P_FROM_PORT))
+        put_turned(up + 2, Hw.r64(p + P_TO_PORT))
+        put_turned(up + 4, 8 + len)
+        put16(up + 6, 0)
+    }
+    if head != 0 {
+        let sum = sum_ends(from, to, protocol, head + len)
+        let at = up + (if protocol == IPPROTO_TCP { 16 } else { 6 })
+        if sums {
+            sum = sum_add(sum, up, head, false)
+            if len != 0 { sum = sum_chunk(sum, Hw.r64(p + P_CHUNK), Hw.r64(p + P_OFF), len) }
+            let n = sum_fold(sum) ^ 0xffff
+            put16(at, if n == 0 && protocol == IPPROTO_UDP { 0xffff } else { n })
+        } else { put16(at, sum_fold(sum)) }
+    }
+    up + head - h
+}
+
+/// The header of TCP, without its checksum. Returns how long it is.
+fn tcp_head_put(at: u64, p: u64) -> u64 needs { Hw } {
+    let flags = Hw.r64(p + P_FLAGS)
+    let shift = Hw.r64(p + P_SHIFT)
+    let len: u64 = 20
+    if flags & SYN != 0 {
+        // The longest segment, and if both sides know them, ranges behind holes and larger windows.
+        Hw.w8(at + 20, 2)
+        Hw.w8(at + 21, 4)
+        put_turned(at + 22, Hw.r64(p + P_MSS))
+        put32(at + 24, if Hw.r64(p + P_SACKS_KNOWN) != 0 { 0x0204_0101 } else { 0x0101_0101 })
+        put32(at + 28, if shift != NONE { 0x0003_0301 | (shift << 24) } else { 0x0101_0101 })
+        len = 32
+    } else {
+        let n = if Hw.r64(p + P_SACKS_KNOWN) != 0 { smaller(Hw.r64(p + P_SACKS), SACKS_MOST) } else { 0 }
+        if n != 0 {
+            put32(at + 20, 0x0005_0101 | ((2 + n * 8) << 24))
+            for i in 0..n {
+                let w = Hw.r64(p + P_SACK + i * 8)
+                put_be32(at + 24 + i * 8, w & 0xffff_ffff)
+                put_be32(at + 28 + i * 8, w >> 32)
+            }
+            len = 24 + n * 8
+        }
+    }
+    put_turned(at, Hw.r64(p + P_FROM_PORT))
+    put_turned(at + 2, Hw.r64(p + P_TO_PORT))
+    put_be32(at + 4, Hw.r64(p + P_SEQ))
+    put_be32(at + 8, Hw.r64(p + P_ACK))
+    Hw.w8(at + 12, (len / 4 << 4).to_u8())
+    Hw.w8(at + 13, (flags & 0x3f).to_u8())
+    // The first packets' windows aren't scaled.
+    let window = Hw.r64(p + P_WINDOW)
+    put_turned(at + 14, smaller(if flags & SYN != 0 || shift == NONE { window } else { window >> shift }, 0xffff))
+    put16(at + 16, 0)
+    put16(at + 18, 0)
+    len
+}
+
+/// Send a packet to another machine: find the way and the card there, or ask who has that address first. It takes the
+/// packet. No lock may be held.
+pub fn ip_out(p: u64) needs { Hw } {
+    let to = addr_at(p + P_TO)
+    if Hw.r64(p + P_TTL) == 0 { Hw.w64(p + P_TTL, 64) }
+    if Hw.r64(p + P_PROTOCOL) == 0 { Hw.w64(p + P_PROTOCOL, IPPROTO_TCP) }
+    let way = try { way_to(to)? } catch { Errno { .. } => {
+        packet_free(p)
+        return
+    } }
+    let l = way.link
+    if addr_everyone(l, to) {
+        link_send(l, EVERY_CARD, p)
+        return
+    }
+    if !is_four(to) {
+        // Neighbors of IPv6 can't be asked for yet.
+        let _ = Hw.add64(l + LK_OUT_LOST, 1)
+        packet_free(p)
+        return
+    }
+    let mac = neighbor_look(l, way.next)
+    if mac != 0 { link_send(l, mac, p) } else { neighbor_wait(l, way.next, way.from, p) }
+}
+
+/// Hand a packet to the link's card. It takes the packet.
+fn link_send(l: u64, mac: u64, p: u64) needs { Hw } {
+    let _ = Hw.add64(l + LK_OUT, 1)
+    let _ = Hw.add64(l + LK_OUT_BYTES, Hw.r64(p + P_LEN))
+    match Hw.r64(l + LK_KIND) {
+        LINK_VIRTIO => netcard_send(l, mac, p),
+        LINK_METAL => {
+            // One frame with everything in it.
+            let f = frame_unclean()
+            let len = Hw.r64(p + P_LEN)
+            let sent = false
+            if f != 0 {
+                let n = headers_put(DIRECT + f, l, mac, p, true)
+                if n + len <= CARD_MOST {
+                    chunk_copy(Hw.r64(p + P_CHUNK), Hw.r64(p + P_OFF), len, DIRECT + f + n)
+                    sent = card_send(Hw.r64(l + LK_CARD), f, larger(n + len, 60))
+                }
+                if !sent { frame_free(f) }
+            }
+            if !sent { let _ = Hw.add64(l + LK_OUT_LOST, 1) }
+            packet_free(p)
+        }
+        _ => packet_free(p),
+    }
+}
+
+/// Send `n` bytes that are a whole frame but for their Ethernet header's addresses: `kind` is its type. For ARP.
+fn raw_send(l: u64, mac: u64, kind: u64, body: u64, n: u64) needs { Hw } {
+    let f = frame_try()
+    if f == 0 { return }
+    let h = DIRECT + f
+    put_card(h, mac)
+    put_card(h + 6, Hw.r64(l + LK_ADDRESS))
+    put_turned(h + 12, kind)
+    Hw.copy(h + ETHERNET, body, n)
+    let len = larger(ETHERNET + n, 60)
+    let sent = match Hw.r64(l + LK_KIND) {
+        LINK_VIRTIO => netcard_send_frame(l, f, len),
+        LINK_METAL => card_send(Hw.r64(l + LK_CARD), f, len),
+        _ => false,
+    }
+    if !sent { frame_free(f) }
+}
+
+// ---- neighbors: which card has an address. 1,024 places of 64 bytes in sets of 8, found by the address. Readers take no lock
+
+const NB_LINK: u64 = 16
+const NB_CARD: u64 = 24
+const NB_STATE: u64 = 32
+/// When the card was last heard to have it, and when we last asked.
+const NB_HEARD: u64 = 40
+const NB_ASKED: u64 = 48
+/// Packets that wait for the answer, at most a few.
+const NB_WAITING: u64 = 56
+const NB_ASKING: u64 = 1
+const NB_KNOWN: u64 = 2
+const NEIGHBOR_SETS: u64 = 128
+const NEIGHBOR_FRESH: u64 = 60_000_000_000
+const NEIGHBOR_AGAIN: u64 = 1_000_000_000
+const WAITING_MOST: u64 = 16
+
+fn neighbor_set(a: Addr) -> u64 needs { Hw } { neighbors() + mix(global(V_SECRET) ^ a.hi ^ a.lo) % NEIGHBOR_SETS * 512 }
+
+/// The card that has an address on a link, or 0. When it was last heard of long ago, ask again meanwhile.
+fn neighbor_look(l: u64, a: Addr) -> u64 needs { Hw } {
+    let set = neighbor_set(a)
+    for i in 0..8 {
+        let e = set + i * 64
+        if Hw.load_acq64(e + NB_STATE) != NB_KNOWN || Hw.r64(e + NB_LINK) != l || !addr_same(addr_at(e), a) { continue }
+        let mac = Hw.vr64(e + NB_CARD)
+        // Was it still about that address?
+        Hw.fence()
+        if Hw.vr64(e + NB_STATE) != NB_KNOWN || !addr_same(addr_at(e), a) { return 0 }
+        let now = nanos()
+        if now - smaller(Hw.vr64(e + NB_HEARD), now) > NEIGHBOR_FRESH && now - smaller(Hw.vr64(e + NB_ASKED), now) > NEIGHBOR_AGAIN {
+            Hw.vw64(e + NB_ASKED, now)
+            let own = link_address(l, true)
+            if own != 0 { arp_send(l, mac, 1, addr_at(own), 0, a) }
+        }
+        return mac
+    }
+    0
+}
+
+/// Keep a packet until we know who has the address, and ask. The oldest entry of the set makes room.
+fn neighbor_wait(l: u64, a: Addr, from: Addr, p: u64) needs { Hw } {
+    let set = neighbor_set(a)
+    let now = nanos()
+    let ask = false
+    let gone: u64 = 0
+    let again = false
+    let flags = lock(neighbors_lock())
+    let e: u64 = 0
+    let oldest = set
+    for i in 0..8 {
+        let x = set + i * 64
+        if Hw.r64(x + NB_STATE) != 0 && Hw.r64(x + NB_LINK) == l && addr_same(addr_at(x), a) { e = x }
+        if larger(Hw.r64(x + NB_HEARD), Hw.r64(x + NB_ASKED)) < larger(Hw.r64(oldest + NB_HEARD), Hw.r64(oldest + NB_ASKED)) { oldest = x }
+    }
+    if e == 0 {
+        e = oldest
+        gone = Hw.r64(e + NB_WAITING)
+        Hw.store_rel64(e + NB_STATE, 0)
+        Hw.fence()
+        addr_put(e, a)
+        Hw.w64(e + NB_LINK, l)
+        Hw.w64(e + NB_CARD, 0)
+        Hw.w64(e + NB_HEARD, 0)
+        Hw.w64(e + NB_ASKED, 0)
+        Hw.w64(e + NB_WAITING, 0)
+        Hw.store_rel64(e + NB_STATE, NB_ASKING)
+    }
+    if Hw.r64(e + NB_STATE) == NB_KNOWN { again = true } else {
+        if now - smaller(Hw.r64(e + NB_ASKED), now) > NEIGHBOR_AGAIN || Hw.r64(e + NB_ASKED) == 0 {
+            Hw.w64(e + NB_ASKED, now)
+            ask = true
+        }
+        // In the order they came, and not without end: beyond that the newest is lost.
+        let link = e + NB_WAITING
+        let n: u64 = 0
+        while Hw.r64(link) != 0 {
+            link = Hw.r64(link) + P_NEXT
+            n += 1
+        }
+        if n < WAITING_MOST {
+            Hw.w64(p + P_NEXT, 0)
+            Hw.w64(link, p)
+        } else {
+            Hw.w64(p + P_NEXT, gone)
+            gone = p
+        }
+    }
+    unlock(neighbors_lock(), flags)
+    if again { link_send(l, neighbor_look(l, a), p) }
+    packets_free(gone)
+    if ask { arp_send(l, EVERY_CARD, 1, from, 0, a) }
+}
+
+fn packets_free(list: u64) needs { Hw } {
+    let p = list
+    while p != 0 {
+        let next = Hw.r64(p + P_NEXT)
+        packet_free(p)
+        p = next
+    }
+}
+
+/// A card said that it has an address. Only for those we asked for or know, unless `new`.
+fn neighbor_heard(l: u64, a: Addr, mac: u64, new: bool) needs { Hw } {
+    let set = neighbor_set(a)
+    let list: u64 = 0
+    let flags = lock(neighbors_lock())
+    let e: u64 = 0
+    let empty: u64 = 0
+    for i in 0..8 {
+        let x = set + i * 64
+        if Hw.r64(x + NB_STATE) == 0 { empty = x } else { if Hw.r64(x + NB_LINK) == l && addr_same(addr_at(x), a) { e = x } }
+    }
+    if e == 0 && new && empty != 0 {
+        e = empty
+        addr_put(e, a)
+        Hw.w64(e + NB_LINK, l)
+        Hw.w64(e + NB_WAITING, 0)
+        Hw.w64(e + NB_ASKED, 0)
+    }
+    if e != 0 {
+        Hw.vw64(e + NB_CARD, mac)
+        Hw.vw64(e + NB_HEARD, nanos())
+        list = Hw.r64(e + NB_WAITING)
+        Hw.w64(e + NB_WAITING, 0)
+        Hw.store_rel64(e + NB_STATE, NB_KNOWN)
+    }
+    unlock(neighbors_lock(), flags)
+    while list != 0 {
+        let next = Hw.r64(list + P_NEXT)
+        link_send(l, mac, list)
+        list = next
+    }
+}
+
+/// Everything that still waits for an answer, at the end of a run.
+pub fn neighbors_settle() needs { Hw } {
+    for i in 0..NEIGHBOR_SETS * 8 {
+        let e = neighbors() + i * 64
+        let flags = lock(neighbors_lock())
+        let list = Hw.r64(e + NB_WAITING)
+        Hw.w64(e + NB_WAITING, 0)
+        unlock(neighbors_lock(), flags)
+        packets_free(list)
+    }
+}
+
+/// `op` 1 asks who has `about`, 2 says that we have `own`.
+fn arp_send(l: u64, mac: u64, op: u64, own: Addr, its_card: u64, about: Addr) needs { Hw } {
+    let f = frame_try()
+    if f == 0 { return }
+    let b = DIRECT + f
+    // Ethernet, IPv4, and how long their addresses are.
+    put32(b, 0x0008_0100)
+    put16(b + 4, 0x0406)
+    put_turned(b + 6, op)
+    put_card(b + 8, Hw.r64(l + LK_ADDRESS))
+    put32(b + 14, own.lo >> 32)
+    put_card(b + 18, its_card)
+    put32(b + 24, about.lo >> 32)
+    raw_send(l, mac, TYPE_ARP, b, 28)
+    frame_free(f)
+}
+
+fn arp_in(l: u64, b: u64, len: u64) needs { Hw } {
+    if len < 28 || le32(b) != 0x0008_0100 || le16(b + 4) != 0x0406 { return }
+    let op = turn16(le16(b + 6))
+    let its_card = card_of(b + 8)
+    let its = addr4(le32(b + 14))
+    let about = addr4(le32(b + 24))
+    // Nobody speaks for a group, or for this machine.
+    if its_card & 1 != 0 || is_any(its) || is_multi(its) || addr_ours(its) || is_loop(its) { return }
+    let ours = addr_ours(about) && !is_loop(about)
+    // Who asks us will talk to us. Others only change what we know already.
+    neighbor_heard(l, its, its_card, op == 1 && ours)
+    if op == 1 && ours { arp_send(l, its_card, 2, about, its_card, its) }
+}
+
+// ---- in
+
+/// A frame from a card: `len` bytes of a chunk from `off` on, of which the first ones lie in a row. `checked` says that the
+/// card found the checksums right. It takes the caller's share of the chunk.
+pub fn frame_in(l: u64, c: u64, off: u64, len: u64, checked: bool) needs { Hw } {
+    if global(V_NET_ROUGH) == 2 { frame_damaged(l, c, off, len) }
+    frame_read(l, c, off, len, checked)
+}
+
+/// To test with, see `net=hostile`: a copy with some bytes of its headers changed, or cut short, and said to be right.
+fn frame_damaged(l: u64, c: u64, off: u64, len: u64) needs { Hw } {
+    let n = smaller(len, if random64() % 4 == 0 { random64() % (len + 1) } else { len })
+    let k = try { chunk_new(larger(n, 1))? } catch { Errno { .. } => 0 }
+    if k == 0 { return }
+    let at: u64 = 0
+    while at < n {
+        let row: u64 = 0
+        let to = chunk_at(k, at, mut row)
+        row = smaller(row, n - at)
+        chunk_copy(c, off + at, row, to)
+        at += row
+    }
+    Hw.w64(k + CH_LEN, n)
+    let row: u64 = 0
+    let h = chunk_at(k, 0, mut row)
+    row = smaller(row, n)
+    for i in 0..1 + random64() % 4 {
+        let r = random64()
+        // Mostly behind the Ethernet header, which only has three things to get wrong.
+        let place = if r % 8 == 0 { r >> 8 & 15 } else { 14 + (r >> 8) % 66 }
+        if place < row { Hw.w8(h + place, (r >> 32 & 0xff).to_u8()) }
+    }
+    if row >= 34 && random64() % 2 == 0 {
+        put16(h + 24, 0)
+        put16(h + 24, sum_fold(sum_add(0, h + 14, 20, false)) ^ 0xffff)
+    }
+    frame_read(l, k, 0, n, true)
+}
+
+fn frame_read(l: u64, c: u64, off: u64, len: u64, checked: bool) needs { Hw } {
+    let row: u64 = 0
+    let h = chunk_at(c, off, mut row)
+    row = smaller(row, len)
+    let _ = Hw.add64(l + LK_IN, 1)
+    let _ = Hw.add64(l + LK_IN_BYTES, len)
+    let taken = false
+    if row >= ETHERNET && link_is_up(l) {
+        let to = card_of(h)
+        // For us, for everyone, or for a group.
+        if to == Hw.r64(l + LK_ADDRESS) || to & 1 != 0 {
+            match turn16(le16(h + 12)) {
+                TYPE_ARP => arp_in(l, h + ETHERNET, row - ETHERNET),
+                TYPE_IP4 => taken = ip4_in(l, c, off + ETHERNET, h + ETHERNET, row - ETHERNET, len - ETHERNET, checked, to & 1 != 0),
+                TYPE_IP6 => taken = ip6_in(l, c, off + ETHERNET, h + ETHERNET, row - ETHERNET, len - ETHERNET, checked),
+                _ => {}
+            }
+        }
+    }
+    if !taken { let _ = Hw.add64(l + LK_IN_LOST, 1) }
+    chunk_drop(c)
+}
+
+/// What the header of IP says about the rest: `len` bytes at `at`, of which `row` in a row, from chunk place `off` on.
+@derive(Copy)
+struct Rest { from: Addr, to: Addr, protocol: u64, at: u64, row: u64, off: u64, len: u64, ttl: u64, checked: bool, everyone: bool }
+
+fn ip4_in(l: u64, c: u64, off: u64, h: u64, row: u64, len: u64, checked: bool, group: bool) -> bool needs { Hw } {
+    if row < 20 || Hw.r8(h) >> 4 != 4 { return false }
+    let head = (Hw.r8(h).to_u64() & 0xf) * 4
+    let whole = turn16(le16(h + 2))
+    if head < 20 || head > row || whole < head || whole > len { return false }
+    if sum_fold(sum_add(0, h, head, false)) != 0xffff { return false }
+    // A piece of a longer packet: they aren't put together yet.
+    if turn16(le16(h + 6)) & 0x3fff != 0 { return false }
+    let from = addr4(le32(h + 12))
+    let to = addr4(le32(h + 16))
+    // Nobody out there can be this machine, everyone, or nobody. Only who asks for an address has none.
+    if is_loop(from) || is_multi(from) || from.lo == 0xffff_ffff_ffff_0000 || is_loop(to) || addr_ours(from) { return false }
+    let everyone = addr_everyone(l, to)
+    if !everyone && !is_multi(to) && !addr_ours(to) { return false }
+    if group && !everyone && !is_multi(to) { return false }
+    if is_any(from) && !everyone { return false }
+    rest_in(l, c, Rest { from, to, protocol: Hw.r8(h + 9).to_u64(), at: h + head, row: smaller(row, whole) - head, off: off + head, len: whole - head, ttl: Hw.r8(h + 8).to_u64() | (Hw.r8(h + 1).to_u64() << 8), checked, everyone: everyone || is_multi(to) }, h, head)
+}
+
+fn ip6_in(l: u64, c: u64, off: u64, h: u64, row: u64, len: u64, checked: bool) -> bool needs { Hw } {
+    if row < 40 || Hw.r8(h) >> 4 != 6 { return false }
+    let whole = turn16(le16(h + 4))
+    if whole > len - 40 { return false }
+    let from = addr_at(h + 8)
+    let to = addr_at(h + 24)
+    // An IPv4 address in IPv6 clothes would get past the checks for either.
+    if is_four(from) || is_four(to) || is_loop(from) || is_loop(to) || is_multi(from) || addr_ours(from) || !addr_ours(to) { return false }
+    rest_in(l, c, Rest { from, to, protocol: Hw.r8(h + 6).to_u64(), at: h + 40, row: smaller(row - 40, whole), off: off + 40, len: whole, ttl: Hw.r8(h + 7).to_u64(), checked, everyone: false }, h, 40)
+}
+
+/// Behind the header of IP, which begins at `h` and is `head` long.
+fn rest_in(l: u64, c: u64, r: Rest, h: u64, head: u64) -> bool needs { Hw } {
+    match r.protocol {
+        IPPROTO_TCP => if r.everyone { false } else { tcp_in(c, r) },
+        IPPROTO_UDP => udp_in(l, c, r, h, head),
+        IPPROTO_ICMP => is_four(r.to) && icmp_in(c, r),
+        _ => false,
+    }
+}
+
+fn sum_is_right(c: u64, r: Rest, len: u64) -> bool needs { Hw } { r.checked || sum_fold(sum_chunk(sum_ends(r.from, r.to, r.protocol, len), c, r.off, len)) == 0xffff }
+
+fn tcp_in(c: u64, r: Rest) -> bool needs { Hw } {
+    if r.row < 20 { return false }
+    let head = (Hw.r8(r.at + 12) >> 4).to_u64() * 4
+    if head < 20 || head > r.row || !sum_is_right(c, r, r.len) { return false }
+    let flags = Hw.r8(r.at + 13).to_u64() & 0x3f
+    let p = packet_new(Peer { addr: r.from, port: turn16(le16(r.at)), given: true }, Peer { addr: r.to, port: turn16(le16(r.at + 2)), given: true }, flags)
+    if p == 0 { return false }
+    Hw.w64(p + P_PROTOCOL, IPPROTO_TCP)
+    Hw.w64(p + P_SEQ, be32(r.at + 4))
+    Hw.w64(p + P_ACK, be32(r.at + 8))
+    Hw.w64(p + P_WINDOW, turn16(le16(r.at + 14)))
+    // The first packets' windows aren't scaled.
+    Hw.w64(p + P_SCALED, if flags & SYN != 0 { 1 } else { 0 })
+    tcp_options_in(p, r.at + 20, head - 20, flags & SYN != 0)
+    if r.len > head { packet_load(p, c, r.off + head, r.len - head) }
+    tcp_packet(p)
+    true
+}
+
+/// The options behind the header, as far as they are known and make sense.
+fn tcp_options_in(p: u64, at: u64, len: u64, first: bool) needs { Hw } {
+    let i: u64 = 0
+    while i < len {
+        let kind = Hw.r8(at + i).to_u64()
+        if kind == 0 { return }
+        if kind == 1 { i += 1; continue }
+        if i + 2 > len { return }
+        let n = Hw.r8(at + i + 1).to_u64()
+        if n < 2 || i + n > len { return }
+        match kind {
+            2 => if first && n == 4 { Hw.w64(p + P_MSS, turn16(le16(at + i + 2))) },
+            3 => if first && n == 3 { Hw.w64(p + P_SHIFT, smaller(Hw.r8(at + i + 2).to_u64(), 14)) },
+            4 => if first && n == 2 { Hw.w64(p + P_SACKS_KNOWN, 1) },
+            5 => if !first && n >= 10 && (n - 2) % 8 == 0 {
+                let ranges = smaller((n - 2) / 8, SACKS_MOST)
+                for k in 0..ranges { Hw.w64(p + P_SACK + k * 8, be32(at + i + 2 + k * 8) | (be32(at + i + 6 + k * 8) << 32)) }
+                Hw.w64(p + P_SACKS, ranges)
+            },
+            _ => {}
+        }
+        i += n
+    }
+}
+
+fn udp_in(l: u64, c: u64, r: Rest, h: u64, head: u64) -> bool needs { Hw } {
+    if r.row < 8 { return false }
+    let len = turn16(le16(r.at + 4))
+    if len < 8 || len > r.len { return false }
+    // Over IPv4 it may come without a checksum.
+    let given = le16(r.at + 6) != 0
+    if !given && !is_four(r.to) || given && !sum_is_right(c, r, len) { return false }
+    let from = Peer { addr: r.from, port: turn16(le16(r.at)), given: true }
+    let to = Peer { addr: r.to, port: turn16(le16(r.at + 2)), given: true }
+    let m = udp_message(c, r.off + 8, len - 8, from, to, r.ttl)
+    if m == 0 { return false }
+    if !udp_deliver(m, to, from) {
+        // Nobody has that port. Say so, but not to a crowd.
+        if is_four(r.to) && !r.everyone { icmp_refuse(r.to, r.from, h, head) }
+        return false
+    }
+    true
+}
+
+// ---- ICMP: answering when asked, and hearing that a datagram found nobody
+
+fn icmp_in(c: u64, r: Rest) -> bool needs { Hw } {
+    if r.row < 8 || r.everyone { return false }
+    if sum_fold(sum_chunk(0, c, r.off, r.len)) != 0xffff { return false }
+    let kind = Hw.r8(r.at)
+    if kind == 8 {
+        // An echo: the same bytes back, with another kind, so the checksum changes by as much.
+        if r.len > 0x1_0000 - 20 { return false }
+        let a = try { chunk_new(r.len)? } catch { Errno { .. } => 0 }
+        if a == 0 { return false }
+        let off: u64 = 0
+        while off < r.len {
+            let n: u64 = 0
+            let to = chunk_at(a, off, mut n)
+            n = smaller(n, r.len - off)
+            chunk_copy(c, r.off + off, n, to)
+            off += n
+        }
+        Hw.w64(a + CH_LEN, r.len)
+        let n: u64 = 0
+        let first = chunk_at(a, 0, mut n)
+        Hw.w8(first, 0)
+        put16(first + 2, sum_fold(le16(first + 2) + 8))
+        icmp_send(r.to, r.from, a, r.len)
+        return true
+    }
+    // 3 and 3: nobody has the port we sent to. The packet it is about begins behind 8 bytes.
+    if kind == 3 && Hw.r8(r.at + 1) == 3 && r.row >= 8 + 20 + 8 {
+        let ip = r.at + 8
+        let head = (Hw.r8(ip).to_u64() & 0xf) * 4
+        if head >= 20 && 8 + head + 8 <= r.row && Hw.r8(ip + 9).to_u64() == IPPROTO_UDP {
+            let up = ip + head
+            udp_refused(Peer { addr: addr4(le32(ip + 12)), port: turn16(le16(up)), given: true }, Peer { addr: addr4(le32(ip + 16)), port: turn16(le16(up + 2)), given: true })
+            return true
+        }
+    }
+    false
+}
+
+/// It takes the caller's share of the chunk.
+fn icmp_send(from: Addr, to: Addr, c: u64, len: u64) needs { Hw } {
+    let p = packet_new(Peer { addr: from, port: 0, given: true }, Peer { addr: to, port: 0, given: true }, 0)
+    if p != 0 {
+        Hw.w64(p + P_PROTOCOL, IPPROTO_ICMP)
+        packet_load(p, c, 0, len)
+        ip_out(p)
+    }
+    chunk_drop(c)
+}
+
+/// How many answers of this kind may go out in a second, so nobody can use this machine to flood another.
+const REFUSALS_MOST: u64 = 1000
+
+fn icmp_refuse(from: Addr, to: Addr, h: u64, head: u64) needs { Hw } {
+    let second = nanos() / 1_000_000_000
+    let count = mine() + L_REFUSED
+    if Hw.r64(count) != second {
+        Hw.w64(count, second)
+        Hw.w64(count + 8, 0)
+    }
+    if Hw.r64(count + 8) >= REFUSALS_MOST / global(V_CPUS) + 1 { return }
+    Hw.w64(count + 8, Hw.r64(count + 8) + 1)
+    let c = try { chunk_new(8 + 60 + 8)? } catch { Errno { .. } => 0 }
+    if c == 0 { return }
+    let n: u64 = 0
+    let at = chunk_at(c, 0, mut n)
+    // Its header and the first 8 bytes behind it, so they know which packet it was.
+    let len = 8 + head + 8
+    Hw.w64(at, 0x0303)
+    Hw.copy(at + 8, h, head + 8)
+    put16(at + 2, sum_fold(sum_add(0, at, len, false)) ^ 0xffff)
+    Hw.w64(c + CH_LEN, len)
+    icmp_send(from, to, c, len)
+}
+
+const L_REFUSED: u64 = 392

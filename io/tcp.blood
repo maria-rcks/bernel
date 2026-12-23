@@ -102,6 +102,13 @@ const TC_ALIVE_COUNT: u64 = 1136
 const TC_ALIVE_TRIES: u64 = 1144
 const TC_HEARD: u64 = 1152
 const TC_MSS_ASKED: u64 = 1160
+/// The longest packet to hand to a card that cuts it into segments, and the shift of our own windows, or [[NONE]] when the
+/// other side doesn't know them. 1 when both know about ranges.
+const TC_LONGEST: u64 = 1168
+const TC_OWN_SHIFT: u64 = 1176
+const TC_RANGES: u64 = 1184
+/// Our windows are told in steps of 256 bytes, so 65,535 of them reach further than any room.
+const OWN_SHIFT: u64 = 8
 pub const TC_SIZE: u64 = 1216
 
 /// In [[TC_OPTIONS]]: small pieces go at once; wait for whole segments; no program has it any more; it is in the table;
@@ -687,6 +694,10 @@ fn tcp_packet_new(t: u64, flags: u64, at: u64) -> u64 needs { Hw } {
     }
     Hw.w64(t + TC_TOLD, told)
     Hw.w64(p + P_WINDOW, told - next)
+    Hw.w64(p + P_SHIFT, Hw.r64(t + TC_OWN_SHIFT))
+    Hw.w64(p + P_SACKS_KNOWN, Hw.r64(t + TC_RANGES))
+    Hw.w64(p + P_TTL, Hw.r64(t + I_TTL) | (Hw.r64(t + I_TOS) << 8))
+    Hw.w64(p + P_CUT, Hw.r64(t + TC_MSS))
     if Hw.r64(t + TC_LATE) != 0 { tcp_tell_late(t, p) }
     p
 }
@@ -703,7 +714,6 @@ fn tcp_first(t: u64, flags: u64, begin: bool) needs { Hw } {
     let p = tcp_packet_new(t, flags, Hw.r64(t + TC_FIRST_OPEN))
     if p != 0 {
         Hw.w64(p + P_MSS, tcp_mss_of(t))
-        Hw.w64(p + P_SHIFT, 0)
     }
     if begin {
         let now = nanos()
@@ -715,8 +725,11 @@ fn tcp_first(t: u64, flags: u64, begin: bool) needs { Hw } {
 }
 
 fn tcp_mss_of(t: u64) -> u64 needs { Hw } {
+    let to = addr_at(t + I_THERE)
+    // What the card takes, without the headers of IP and TCP.
+    let most = if is_loop(to) { MSS_LOOP } else { smaller(addr_mtu(to) - (if is_four(to) { 40 } else { 60 }), MSS_LOOP) }
     let asked = Hw.r64(t + TC_MSS_ASKED)
-    if asked != 0 { smaller(asked, MSS_LOOP) } else { MSS_LOOP }
+    if asked != 0 { smaller(asked, most) } else { most }
 }
 
 /// Bytes between two positions that the other side has beyond a hole.
@@ -769,6 +782,8 @@ fn tcp_out(t: u64, push: bool) needs { Hw } {
         let underway = tcp_underway(t)
         let most = Hw.r64(t + TC_UNDERWAY_MOST)
         if underway != 0 && underway + smaller(n, mss) > most { return }
+        // Several segments go to the card at once, but no more than may be under way.
+        if n > mss { n = smaller(n, larger((larger(most, underway) - underway) / mss, 1) * mss) }
         if n < mss {
             if n != written - at {
                 // Little room at the other side. Wait for more, unless there is nothing else that would wake us.
@@ -788,7 +803,7 @@ fn tcp_out(t: u64, push: bool) needs { Hw } {
 /// Send `n` bytes at a position, or as many as one packet and one chunk allow. False when there was no memory.
 fn tcp_send_at(t: u64, at: u64, n: u64, flags: u64) -> bool needs { Hw } {
     let again = at < Hw.r64(t + TC_NEXT_OUT)
-    let len = smaller(n, Hw.r64(t + TC_MSS))
+    let len = smaller(n, Hw.r64(t + TC_LONGEST))
     let c: u64 = 0
     let off: u64 = 0
     if len != 0 {
@@ -956,6 +971,9 @@ fn tcp_begin(t: u64, here: Peer, there: Peer) needs { Hw } {
     Hw.w64(t + TC_AGAIN_END, 0)
     Hw.w64(t + TC_RECOVER, first)
     Hw.w64(t + TC_MSS, MSS_LEAST)
+    Hw.w64(t + TC_LONGEST, MSS_LEAST)
+    Hw.w64(t + TC_OWN_SHIFT, OWN_SHIFT)
+    Hw.w64(t + TC_RANGES, 1)
     Hw.w64(t + TC_SLOW_FROM, NONE)
     Hw.w64(t + TC_TRIES, 0)
     Hw.w64(t + TC_SAME, 0)
@@ -974,6 +992,11 @@ fn tcp_hears(t: u64, p: u64) needs { Hw } {
     Hw.w64(t + TC_UNDERWAY_MOST, 10 * mss)
     let shift = Hw.r64(p + P_SHIFT)
     Hw.w64(t + TC_SHIFT, if shift == NONE { 0 } else { smaller(shift, 14) })
+    if shift == NONE { Hw.w64(t + TC_OWN_SHIFT, NONE) }
+    if Hw.r64(p + P_SACKS_KNOWN) == 0 { Hw.w64(t + TC_RANGES, 0) }
+    // As many whole segments as fit into what a card cuts.
+    let to = addr_at(t + I_THERE)
+    Hw.w64(t + TC_LONGEST, if !is_loop(to) && addr_cuts(to) { larger((MSS_LOOP - 100) / mss, 1) * mss } else { mss })
     Hw.w64(t + TC_EDGE, Hw.r64(t + TC_FIRST_OPEN) + 1 + Hw.r64(p + P_WINDOW))
     Hw.w64(t + TC_HEARD, nanos())
 }

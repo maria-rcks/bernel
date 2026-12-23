@@ -255,6 +255,7 @@ pub fn io_start() needs { Hw } {
     names_start()
     unix_start()
     inet_start()
+    links_start()
     tcp_start()
     looks_start()
     packets_start()
@@ -271,7 +272,7 @@ pub fn io_start() needs { Hw } {
         false
     } }
     if !root { panic("there is no root file system") }
-    let writer = try { thread_start(thread_new(RUN_WRITER, 0)?); thread_start(thread_new(RUN_LOOKS, 0)?); true } catch { Errno { .. } => false }
+    let writer = try { thread_start(thread_new(RUN_WRITER, 0)?); thread_start(thread_new(RUN_LOOKS, 0)?); netcards_start()?; true } catch { Errno { .. } => false }
     if !writer { panic("no memory for the thread that writes back") }
     metal_start()
     if has_word("test=card") { cards_test() }
@@ -284,6 +285,8 @@ pub fn io_start() needs { Hw } {
 pub fn io_settle() needs { Hw } {
     flying_look()
     tcp_settle()
+    neighbors_settle()
+    netcards_settle()
     mounts_end()
 }
 
@@ -300,6 +303,7 @@ pub fn io_thread(what: u64, arg: u64) needs { Hw } {
         RUN_DISK_TEST => disk_test_thread(arg),
         RUN_WRITER => writer_run(),
         RUN_LOOKS => looks_run(),
+        RUN_NETCARD => netcard_run(arg),
         RUN_TERMINAL => terminal_run(),
         RUN_USB => usb_run(),
         RUN_TIMERS => timers_run(),
@@ -314,7 +318,7 @@ pub fn io_interrupt(vector: u64) needs { Hw } {
         0 => {}
         OWNER_SERIAL => serial_interrupt(),
         OWNER_KEYS => keys_interrupt(),
-        _ => if metal_owns(g) { metal_interrupt(g) } else { disk_interrupt(g) },
+        _ => if metal_owns(g) { metal_interrupt(g) } else { if ring_card(g) != 0 { netcard_interrupt(ring_card(g)) } else { disk_interrupt(g) } },
     }
 }
 

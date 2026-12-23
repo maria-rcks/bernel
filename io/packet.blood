@@ -50,7 +50,7 @@ pub fn chunk_drop(c: u64) needs { Hw } {
 }
 
 /// Where byte `off` is, and in `n` how many follow it in a row. The caller knows that `off` lies within the room.
-fn chunk_at(c: u64, off: u64, mut n: u64) -> u64 needs { Hw } {
+pub fn chunk_at(c: u64, off: u64, mut n: u64) -> u64 needs { Hw } {
     if Hw.r64(c + CH_FRAMES) == 0 {
         n = CH_OWN - off
         return c + CH_DATA + off
@@ -81,6 +81,46 @@ pub fn chunk_give(c: u64, from: u64, n: u64, mut v: Pieces) needs { Hw } fails {
         pieces_put(mut v, at, k)?
         off += k
     }
+}
+
+/// Copy `n` bytes from `from` on to `to`.
+pub fn chunk_copy(c: u64, from: u64, n: u64, to: u64) needs { Hw } {
+    let off = from
+    while off < from + n {
+        let k: u64 = 0
+        let at = chunk_at(c, off, mut k)
+        k = smaller(k, from + n - off)
+        Hw.copy(to + (off - from), at, k)
+        off += k
+    }
+}
+
+/// As many frames as a chunk can name.
+pub const CHUNK_FRAMES: u64 = 48
+
+/// One without any room, for frames that come filled.
+pub fn chunk_empty() -> u64 needs { Hw } {
+    let c = try { object_new(K_CHUNK)? } catch { Errno { .. } => 0 }
+    if c != 0 { Hw.w64(c + CH_USERS, 1) }
+    c
+}
+
+/// Give it a frame. The caller knows that there are fewer than [[CHUNK_FRAMES]].
+pub fn chunk_append(c: u64, f: u64) needs { Hw } {
+    let n = Hw.r64(c + CH_FRAMES)
+    Hw.w64(c + CH_DATA + n * 8, f)
+    Hw.w64(c + CH_FRAMES, n + 1)
+    Hw.w64(c + CH_ROOM, (n + 1) * PAGE)
+}
+
+/// One of a single frame with `len` bytes, or 0.
+pub fn chunk_of(f: u64, len: u64) -> u64 needs { Hw } {
+    let c = chunk_empty()
+    if c != 0 {
+        chunk_append(c, f)
+        Hw.w64(c + CH_LEN, len)
+    }
+    c
 }
 
 /// Put the bytes of a small chunk behind those of another, if they fit.
@@ -124,6 +164,12 @@ pub const P_SHIFT: u64 = 128
 pub const P_SACKS: u64 = 136
 pub const P_SACK: u64 = 144
 pub const SACKS_MOST: u64 = 4
+/// Which protocol, or 0 for TCP; how far it may go, with its class above that, or 0 for the usual; whether both sides know
+/// about ranges; and how long a segment is when the card is to cut it.
+pub const P_PROTOCOL: u64 = 176
+pub const P_TTL: u64 = 184
+pub const P_SACKS_KNOWN: u64 = 192
+pub const P_CUT: u64 = 200
 
 /// As in the header.
 pub const FIN: u64 = 1
@@ -200,7 +246,8 @@ pub fn net_run() needs { Hw } {
         let next = Hw.r64(p + P_NEXT)
         Hw.w64(w, next)
         if next == 0 { Hw.w64(w + 8, 0) }
-        tcp_packet(p)
+        // Within the machine it is there already.
+        if addr_ours(addr_at(p + P_TO)) { tcp_packet(p) } else { ip_out(p) }
     }
     Hw.w64(w + 16, 0)
 }
@@ -208,7 +255,7 @@ pub fn net_run() needs { Hw } {
 // ---- a bad line, to test with: `net=rough` loses, doubles and delays packets on purpose, `net=hostile` also sends an
 // altered copy of each
 
-const V_NET_ROUGH: u64 = V_IO + 672
+pub const V_NET_ROUGH: u64 = V_IO + 672
 /// One packet that has to wait until others passed it.
 const V_NET_HELD: u64 = V_IO + 680
 
@@ -218,7 +265,8 @@ pub fn packets_start() needs { Hw } { if has_word("net=rough") { set_global(V_NE
 fn rough(p: u64) -> bool needs { Hw } {
     let r = random64()
     if global(V_NET_ROUGH) == 2 {
-        hostile(p)
+        // What goes to another machine is ours. There, what comes back is damaged, see [[frame_in]].
+        if addr_ours(addr_at(p + P_TO)) { hostile(p) }
         return false
     }
     if r % 100 < 4 {

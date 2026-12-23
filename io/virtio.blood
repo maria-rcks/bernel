@@ -104,6 +104,8 @@ const G_INDEX: u64 = 96
 const G_BROKEN: u64 = 104
 /// Who waits for a free number.
 const G_ROOM: u64 = 128
+/// The network card it belongs to, or 0 for a disk's.
+const G_CARD: u64 = 160
 
 const RING_MAX: u64 = 256
 
@@ -199,6 +201,29 @@ fn ring_try(g: u64, table: u64, count: u64, word: u64) -> bool needs { Hw } fail
 
 /// The word of one message the device is done with, or 0. Meant for its interrupt.
 pub fn ring_take(g: u64) -> u64 needs { Hw } {
+    let len: u64 = 0
+    ring_take_len(g, mut len)
+}
+
+pub fn ring_belongs(g: u64, card: u64) needs { Hw } { Hw.w64(g + G_CARD, card) }
+pub fn ring_card(g: u64) -> u64 needs { Hw } { Hw.r64(g + G_CARD) }
+pub fn ring_size(g: u64) -> u64 needs { Hw } { Hw.r64(g + G_SIZE) }
+
+/// Whether the device still has something of ours.
+pub fn ring_busy(g: u64) -> bool needs { Hw } { Hw.vr64(g + G_FREE_COUNT) != Hw.r64(g + G_SIZE) }
+
+/// Whether the device is done with something.
+pub fn ring_has(g: u64) -> bool needs { Hw } { Hw.vr16(Hw.r64(g + G_DONE) + 2).to_u64() != Hw.vr64(g + G_DONE_SEEN) & 0xffff }
+
+/// Whether the device should interrupt when it is done with something. It may do so a little longer after a no.
+pub fn ring_loud(g: u64, on: bool) needs { Hw } {
+    Hw.vw16(Hw.r64(g + G_OFFERED), if on { 0 } else { 1 })
+    // Seen before the caller looks once more.
+    Hw.fence()
+}
+
+/// The same, and how many bytes the device wrote.
+pub fn ring_take_len(g: u64, mut len: u64) -> u64 needs { Hw } {
     let flags = lock_irq(g + G_LOCK)
     let seen = Hw.r64(g + G_DONE_SEEN)
     let done = Hw.r64(g + G_DONE)
@@ -208,6 +233,7 @@ pub fn ring_take(g: u64) -> u64 needs { Hw } {
         Hw.fence()
         let size = Hw.r64(g + G_SIZE)
         let id = Hw.vr32(done + 4 + seen % size * 8).to_u64()
+        len = Hw.vr32(done + 8 + seen % size * 8).to_u64()
         if id < size { word = Hw.r64(Hw.r64(g + G_WORDS) + id * 8) }
         if word == 0 { Hw.w64(g + G_BROKEN, 1) } else {
             Hw.w64(Hw.r64(g + G_WORDS) + id * 8, 0)

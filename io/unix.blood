@@ -488,11 +488,17 @@ fn other_held(s: u64) -> u64 needs { Hw } {
 
 /// Room for `len` bytes, with the sender's credentials.
 pub fn message_new(a: Ask, len: u64) -> u64 needs { Hw } fails { Errno } {
-    let m = object_new(K_MESSAGE)?
-    Hw.w64(m + MS_LEN, len)
+    let m = message_make(len)?
     Hw.w64(m + MS_PID, a.pid)
     Hw.w64(m + MS_UID, a.uid)
     Hw.w64(m + MS_GID, a.gid)
+    m
+}
+
+/// The same from nobody.
+pub fn message_make(len: u64) -> u64 needs { Hw } fails { Errno } {
+    let m = object_new(K_MESSAGE)?
+    Hw.w64(m + MS_LEN, len)
     if len > MS_OWN {
         Hw.w64(m + MS_IN_FRAMES, 1)
         for i in 0..blocks_for(len, PAGE) {
@@ -517,7 +523,7 @@ pub fn message_free(m: u64) needs { Hw } {
 }
 
 /// Where byte `off` of a message is, and in `n` how many follow it in a row.
-fn message_at(m: u64, off: u64, mut n: u64) -> u64 needs { Hw } {
+pub fn message_at(m: u64, off: u64, mut n: u64) -> u64 needs { Hw } {
     let left = Hw.r64(m + MS_LEN) - off
     if Hw.r64(m + MS_IN_FRAMES) == 0 {
         n = left

@@ -35,12 +35,13 @@
 - a page cache for all files, `tmpfs`, `/dev` with the simple devices, hard and symbolic links, and paths walked without a lock
 - a root on a disk (`root=/dev/vda`, writable with `rw`), `chroot`, `pivot_root`, bind mounts, moving, remounting and lazy unmounting, as Linux 7 does them
 - Unix sockets: streams, datagrams and sequenced packets, names in the file system and abstract ones, passing descriptors and credentials, time limits. Sockets that only hold each other in messages are found and freed
-- UDP and TCP over IPv4 and IPv6 within the machine: ports, `SO_REUSEPORT`, lost packets sent again with selective acknowledgment, half-closed connections, keepalive, time limits. No network card yet
+- UDP and TCP over IPv4 and IPv6 within the machine: ports, `SO_REUSEPORT`, lost packets sent again with selective acknowledgment, half-closed connections, keepalive, time limits
+- virtio network cards, with ARP, IPv4, answers to `ping`, UDP and TCP to other machines, and addresses and routes by the old calls (`ifconfig`, `route`)
 - `readv`, `writev` and their four relatives; up to 4 KiB is written in one go, so lines of two programs don't mix
 
 ## Not there yet
 
-- no `/sys`, and no network beyond the machine itself: [docs/network.md](docs/network.md) has the plan
+- no `/sys`, no IPv6 over a card, no `ip` and no DHCP: [docs/network.md](docs/network.md) has the plan
 - of files: `fallocate`, extended attributes, file locks, `inotify`, and FIFOs; `nosuid`, `nodev` and `noexec` are accepted but do nothing yet
 - `timer_create`, real-time signals that queue, priorities, `waitid`, namespaces and control groups
 
@@ -58,6 +59,7 @@
 | `test/exchange.sh` | passes one disk back and forth between Linux and bernel, five kinds of ext4; each changes a good part of some 30,000 names and prints what it leaves, and the other must find the same |
 | `init=/inet net=rough -- rough` | TCP over a line that loses 4% of the packets, doubles 4% and delays 10%, every byte checked |
 | `init=/inet net=hostile -- hostile` | the same with an altered copy next to every packet: connections may break, the kernel may not |
+| `test/wire.sh` | bernel and Linux on one cable, in every combination: datagrams, streams both ways, short connections, every byte checked. With `hostile`, bernel damages every frame it gets and must survive that |
 | `test/netbench.sh` | sockets against Linux: [docs/climb-net.md](docs/climb-net.md) |
 | `test/fsbench.sh` | what programs do with files, against Linux with ext4, XFS and `tmpfs`: [docs/climb-files.md](docs/climb-files.md) |
 | `tools/run.sh threads=60 init=hello` | pipes, mutexes and timed sleep between many kernel threads, every byte checked |
@@ -138,6 +140,7 @@ Read these with care. bernel does less per call: no accounting, no memory or pro
 - An indexed directory that grows while a program lists it may show a name twice or not at all.
 - One lock covers all descriptors that wait in messages, and while the search for lost sockets runs, none can be sent or received. It gets at most one part in 32 of the time.
 - TCP has no timestamps, congestion control only as in RFC 5681, and no urgent data. A flood of half-open connections is only limited, without cookies.
+- Over a card: one pair of queues and one thread, IPv4 only, and no datagrams longer than a packet, in or out. With Intel's cards it is untested.
 - The options for multicast, for the largest packet on a path, and for errors of a UDP socket are missing or do nothing.
 - A socket has no `SO_PEERPIDFD`, `SO_ATTACH_FILTER` or out-of-band bytes.
 - Renames of folders, and from one folder to another, happen one at a time in the whole system.
@@ -149,7 +152,7 @@ Read these with care. bernel does less per call: no accounting, no memory or pro
 - Forgetting page tables waits for every processor of a program, also one the host has paused.
 - Changing a program's memory map takes the whole map alone; only page faults share it. A process has 512 descriptors.
 - One lock covers the whole family of processes: `fork`, exit, `wait4` and sending signals.
-- Shared anonymous memory is filled in whole at the first `fork`: 2.6 GiB of it take 6 to 7 seconds in a VM. Others run meanwhile.
+- Shared anonymous memory is filled in whole at the first `fork`.
 - Small objects and thread stacks keep the memory they once took.
 - On a processor without a deadline timer, timed sleep ends at the next tick, so up to 4 ms late.
 - `timer_create` isn't there yet. Every change of what an `epoll` watches takes one lock for the whole system.

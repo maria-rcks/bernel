@@ -57,6 +57,7 @@ fn device_found(dev: u64, vendor: u64, device: u64) needs { Hw } {
     let ok = try {
         // The modern numbers are 0x1040 and the kind; the old ones, for devices that speak both, say it elsewhere.
         if device == 0x1042 || device == 0x1001 { disk_start(dev)? }
+        if device == 0x1041 || device == 0x1000 { netcard_start(dev)? }
         true
     } catch { Errno { code } => {
         log_num("a virtio device doesn't work: error ", code, "")

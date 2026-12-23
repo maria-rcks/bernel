@@ -1,0 +1,95 @@
+// Two machines on one cable: each end is bernel or Linux, and either may serve. test/wire.sh runs it.
+//   wire serve|ask|bother OWN-ADDRESS OTHER-ADDRESS [seconds of bulk, in tenths]
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <net/if.h>
+#include <net/route.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+static const char *own, *other; static char buf[1 << 18];
+static void say(const char *what, long r) { if (r < 0) printf("%s: %ld %s\n", what, r, strerror(errno)); else printf("%s: %ld \n", what, r); }
+static struct sockaddr_in at(const char *a, int port) { struct sockaddr_in s = {AF_INET, htons(port)}; inet_pton(AF_INET, a, &s.sin_addr); return s; }
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static unsigned char pat(unsigned long i, int k) { return i * 7 + i / 251 + k; }
+static void up(const char *card, const char *address) {
+    int s = socket(AF_INET, SOCK_DGRAM, 0); struct ifreq r = {0}; strcpy(r.ifr_name, card);
+    if (address) { *(struct sockaddr_in *)&r.ifr_addr = at(address, 0); if (ioctl(s, SIOCSIFADDR, &r)) say("address", -1); *(struct sockaddr_in *)&r.ifr_netmask = at("255.255.255.0", 0); if (ioctl(s, SIOCSIFNETMASK, &r)) say("mask", -1); }
+    ioctl(s, SIOCGIFFLAGS, &r), r.ifr_flags |= IFF_UP; if (ioctl(s, SIOCSIFFLAGS, &r)) say("up", -1); close(s);
+}
+static int joins(int port) { int s = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in a = at(other, port); if (connect(s, (void *)&a, sizeof a)) { close(s); return -1; } return s; }
+static int listens(int port) { int s = socket(AF_INET, SOCK_STREAM, 0), one = 1; struct sockaddr_in a = at("0.0.0.0", port); setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, 4); if (bind(s, (void *)&a, sizeof a) || listen(s, 64)) say("listen", -1); return s; }
+static int full(int s, void *p, long n) { char *b = p; while (n) { long z = read(s, b, n); if (z <= 0) return -1; b += z, n -= z; } return 0; }
+// `n` bytes of a pattern out, and as many of another in, both at once
+static int both(int s, unsigned long n, int out_is, int in_is, unsigned seed) {
+    unsigned long out = 0, in = 0; char *b = malloc(1 << 17); srand(seed), fcntl(s, F_SETFL, O_NONBLOCK);
+    while (out < n || in < n) {
+        struct pollfd p = {s, (in < n ? POLLIN : 0) | (out < n ? POLLOUT : 0)}; if (poll(&p, 1, 30000) <= 0) { printf("stuck: out %lu in %lu of %lu\n", out, in, n); return 1; }
+        if (p.revents & POLLOUT && out < n) { unsigned long k = 1 + rand() % (rand() % 3 ? 3000 : 100000); if (k > n - out) k = n - out; for (unsigned long i = 0; i < k; i++) b[i] = pat(out + i, out_is); long z = write(s, b, k); if (z > 0) out += z; else if (errno != EAGAIN) { say("write", -1); return 1; } }
+        if (p.revents & (POLLIN | POLLHUP | POLLERR) && in < n) { long z = read(s, b, 1 << 17); if (z > 0) { for (long i = 0; i < z; i++) if ((unsigned char)b[i] != pat(in + i, in_is)) { printf("wrong byte at %lu\n", in + i); return 1; } in += z; } else if (z == 0 || errno != EAGAIN) { say("read", z); return 1; } }
+    }
+    fcntl(s, F_SETFL, 0), free(b); return 0;
+}
+
+static void serve(void) {
+    // datagrams come back turned around
+    int echo = fork(); if (!echo) { int s = socket(AF_INET, SOCK_DGRAM, 0); struct sockaddr_in a = at("0.0.0.0", 7000), from; socklen_t n; bind(s, (void *)&a, sizeof a); for (;;) { n = sizeof from; long z = recvfrom(s, buf, sizeof buf, 0, (void *)&from, &n); for (long i = 0; i < z / 2; i++) { char c = buf[i]; buf[i] = buf[z - 1 - i], buf[z - 1 - i] = c; } sendto(s, buf, z, 0, (void *)&from, n); } }
+    // port 7001: both directions at once; 7002: a byte back; 7003: bytes in; 7004: bytes out
+    int l[4]; for (int i = 0; i < 4; i++) l[i] = listens(7001 + i);
+    int stop = listens(7009); signal(SIGCHLD, SIG_IGN);
+    puts("serves");
+    for (;;) {
+        struct pollfd p[5]; for (int i = 0; i < 4; i++) p[i] = (struct pollfd){l[i], POLLIN}; p[4] = (struct pollfd){stop, POLLIN}; poll(p, 5, -1);
+        if (p[4].revents) { close(accept(stop, 0, 0)); break; }
+        for (int i = 0; i < 4; i++) if (p[i].revents) { int s = accept(l[i], 0, 0), one = 1; if (s < 0) { say("accept", -1); continue; } if (!fork()) {
+            setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, 4); unsigned h[2]; char c;
+            if (i == 0) { if (full(s, h, 8) || both(s, h[0], h[1] + 1, h[1], h[1])) puts("WRONG: a stream at the server"); }
+            if (i == 1) while (read(s, &c, 1) == 1) if (write(s, &c, 1) != 1) break;
+            if (i == 2) while (read(s, buf, sizeof buf) > 0);
+            if (i == 3) { signal(SIGPIPE, SIG_IGN); while (write(s, buf, 1 << 17) > 0); }
+            _exit(0); } close(s); }
+    }
+    kill(echo, 9), puts("served");
+}
+// for a kernel that damages what it gets: as many tries as fit, whatever comes of them
+static void bother(void) {
+    signal(SIGPIPE, SIG_IGN); double t = now(); for (int i = 0; i < 6; i++) if (!fork()) { struct timeval tv = {0, 200000}; for (int k = 0; now() - t < 12; k++) { alarm(4); if (!fork()) { alarm(3); int s = i == 5 ? socket(AF_INET, SOCK_DGRAM, 0) : joins(7001 + i % 4); struct sockaddr_in a = at(other, 7000); setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); if (i == 5) for (int j = 0; j < 300; j++) sendto(s, buf, rand() % 1472, 0, (void *)&a, sizeof a), recv(s, buf, 1500, MSG_DONTWAIT); else { unsigned h[2] = {200000, 5}; write(s, h, 8), both(s, h[0], 5, 6, k); } _exit(0); } wait(0); } _exit(0); }
+    while (wait(0) > 0); puts("wire: still here");
+}
+static void ask(double seconds) {
+    int s = socket(AF_INET, SOCK_DGRAM, 0), x, bad = 0; struct sockaddr_in a = at(other, 7000); struct timeval tv = {1, 0}; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    int tries = 0; do sendto(s, "hello", 5, 0, (void *)&a, sizeof a); while (recv(s, buf, 99, 0) != 5 && ++tries < 30); if (tries == 30) { puts("WRONG: nobody there"); return; } usleep(100000); while (recv(s, buf, sizeof buf, MSG_DONTWAIT) > 0);
+    connect(s, (void *)&a, sizeof a); int lost = 0, wrong = 0; static char sent[1500];
+    for (int i = 0; i < 1472; i += 1 + i / 40) { for (int k = 0; k < i; k++) sent[k] = pat(k, i); if (send(s, sent, i, 0) != i) wrong++; long z = recv(s, buf, sizeof buf, 0); if (z < 0) { lost++; continue; } if (z != i) wrong++; for (long k = 0; k < z; k++) if (buf[k] != sent[z - 1 - k]) { wrong++; break; } }
+    printf("datagrams, wrong: %d\n", wrong); if (lost) printf("(lost %d)\n", lost); close(s);
+    // nobody has that port
+    s = socket(AF_INET, SOCK_DGRAM, 0), a = at(other, 7999), connect(s, (void *)&a, sizeof a), setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv), send(s, "x", 1, 0), say("nobody there", recv(s, buf, 9, 0)), close(s), say("nobody listens", joins(7999));
+    s = joins(7001); struct sockaddr_in me; socklen_t n = sizeof me; getsockname(s, (void *)&me, &n), printf("from %s\n", inet_ntoa(me.sin_addr)); unsigned h[2] = {seconds > 0 ? 20000000 : 1000000, 5}; write(s, h, 8), printf("a stream both ways, wrong: %d\n", both(s, h[0], 5, 6, 1)), close(s);
+    for (int i = 0; i < 8; i++) if (!fork()) { unsigned g[2] = {h[0] / 8, 10 + i * 2}; int c = joins(7001); if (c < 0) say("join", -1), _exit(1); write(c, g, 8); _exit(both(c, g[0], g[1], g[1] + 1, i)); } while (wait(&x) > 0) bad += !!x; printf("eight of them, wrong: %d\n", bad);
+    bad = 0; for (int i = 0; i < 4; i++) if (!fork()) { int w = 0; for (int k = 0; k < 50; k++) { char c = k, d; int t = joins(7002); if (t < 0 || write(t, &c, 1) != 1 || read(t, &d, 1) != 1 || c != d) w++; close(t); } _exit(w); } while (wait(&x) > 0) bad += WEXITSTATUS(x); printf("short ones, wrong: %d\n", bad);
+    if (seconds > 0) {
+        int one = 1; char c = 1; s = joins(7002), setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, 4); long k = 0; double t = now(); do { write(s, &c, 1); if (read(s, &c, 1) != 1) break; k++; } while (now() - t < seconds); printf("row there and back %.0f ns\n", (now() - t) / k * 1e9), close(s);
+        long all = 0, z; signal(SIGPIPE, SIG_IGN), s = joins(7003), t = now(); while (now() - t < seconds && (z = write(s, buf, 1 << 17)) > 0) all += z; printf("row out %.0f MB/s\n", all / (now() - t) / 1e6), close(s);
+        all = 0, s = joins(7004), t = now(); while (now() - t < seconds && (z = read(s, buf, sizeof buf)) > 0) all += z; printf("row in %.0f MB/s\n", all / (now() - t) / 1e6), close(s);
+    }
+    close(joins(7009)), puts("wire done");
+}
+int main(int argc, char **argv) {
+    setvbuf(stdout, 0, _IOLBF, 0); if (argc < 4) return 2; own = argv[2], other = argv[3];
+    if (strcmp(own, "-")) up("lo", 0), up("eth0", own);
+    if (!strcmp(argv[1], "serve")) serve(); else if (!strcmp(argv[1], "bother")) bother(); else ask(argc > 4 ? atoi(argv[4]) / 10.0 : 0);
+    tcdrain(1); return 0;
+}

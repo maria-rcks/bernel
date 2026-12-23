@@ -36,6 +36,7 @@ pub fn udp_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
     if to.addr.lo == 0xffff_ffff_ffff_0000 && Hw.vr64(s + S_OPTIONS) & OPTION_BROADCAST == 0 { fail EACCES }
     if Hw.vr64(s + I_PORT) == 0 { udp_name(s)? }
     from.port = Hw.vr64(s + I_PORT)
+    if !addr_ours(to.addr) { return udp_out(mut a, to, from)? }
     let m = message_new(a, n)?
     let r: Result<u64, Errno> = try { message_fill(m, mut a.v)?; 0 }
     if r is .Err(e) {
@@ -52,6 +53,56 @@ pub fn udp_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
         wake(s + S_READERS, IN | ERR, EVERYONE)
     }
     n
+}
+
+/// Send a datagram to another machine.
+fn udp_out(mut a: Ask, to: Peer, from: Peer) -> u64 needs { Hw } fails { Errno } {
+    let n = a.v.left
+    // Longer ones would have to go in pieces.
+    if n + (if is_four(to.addr) { 28 } else { 48 }) > addr_mtu(to.addr) { fail EMSGSIZE }
+    let c = chunk_new(n)?
+    let r: Result<u64, Errno> = try { chunk_fill(c, 0, n, mut a.v)?; 0 }
+    if r is .Err(e) {
+        chunk_drop(c)
+        fail e
+    }
+    Hw.w64(c + CH_LEN, n)
+    let p = packet_new(from, to, 0)
+    if p != 0 {
+        Hw.w64(p + P_PROTOCOL, IPPROTO_UDP)
+        Hw.w64(p + P_TTL, Hw.r64(a.s + I_TTL) | (Hw.r64(a.s + I_TOS) << 8))
+        packet_load(p, c, 0, n)
+        ip_out(p)
+    }
+    chunk_drop(c)
+    if p == 0 { fail ENOMEM }
+    n
+}
+
+/// A datagram from a card, as a message to hang into a queue. 0 when there is no memory.
+pub fn udp_message(c: u64, off: u64, len: u64, from: Peer, to: Peer, ttl: u64) -> u64 needs { Hw } {
+    let m = try { message_make(len)? } catch { Errno { .. } => 0 }
+    if m == 0 { return 0 }
+    let done: u64 = 0
+    while done < len {
+        let n: u64 = 0
+        let at = message_at(m, done, mut n)
+        chunk_copy(c, off + done, n, at)
+        done += n
+    }
+    addr_put(m + MS_FROM_ADDR, from.addr)
+    Hw.w64(m + MS_FROM_PORT, from.port)
+    addr_put(m + MS_TO_ADDR, to.addr)
+    Hw.w64(m + MS_TTL, ttl)
+    m
+}
+
+/// Another machine says that nobody has the port we sent to.
+pub fn udp_refused(from: Peer, to: Peer) needs { Hw } {
+    let s = port_look(SOCK_DGRAM, from, to)
+    if s == 0 || !flag(s, F_JOINED) { return }
+    Hw.vw64(s + S_ERROR, ECONNREFUSED.code)
+    wake(s + S_READERS, IN | ERR, EVERYONE)
 }
 
 /// Any free port for one who sends without having asked for one.

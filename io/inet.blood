@@ -62,21 +62,12 @@ pub fn is_four(a: Addr) -> bool { a.hi == 0 && a.lo & 0xffff_ffff == FOUR }
 pub fn is_any(a: Addr) -> bool { a.hi == 0 && (a.lo == 0 || a.lo == FOUR) }
 pub fn addr_same(a: Addr, b: Addr) -> bool { a.hi == b.hi && a.lo == b.lo }
 pub fn is_loop(a: Addr) -> bool { if is_four(a) { (a.lo >> 32) & 0xff == 127 } else { addr_same(a, LOOP6) } }
-fn is_multi(a: Addr) -> bool { if is_four(a) { (a.lo >> 32) & 0xf0 == 0xe0 } else { a.hi & 0xff == 0xff } }
+pub fn is_multi(a: Addr) -> bool { if is_four(a) { (a.lo >> 32) & 0xf0 == 0xe0 } else { a.hi & 0xff == 0xff } }
 pub fn addr_at(at: u64) -> Addr needs { Hw } { Addr { hi: Hw.vr64(at), lo: Hw.vr64(at + 8) } }
 
 pub fn addr_put(at: u64, a: Addr) needs { Hw } {
     Hw.vw64(at, a.hi)
     Hw.vw64(at + 8, a.lo)
-}
-
-/// Whether this machine has that address.
-pub fn addr_ours(a: Addr) -> bool { is_loop(a) }
-
-/// Where a packet to `to` leaves from, if the socket has no address of its own.
-pub fn addr_from(to: Addr) -> Addr fails { Errno } {
-    if is_loop(to) { return if is_four(to) { LOOP4 } else { LOOP6 } }
-    fail ENETUNREACH
 }
 
 /// Nowhere in particular means here.
@@ -460,61 +451,4 @@ pub fn inet_option(s: u64, level: u64, what: u64) -> u64 needs { Hw } fails { Er
     if (level == 0 && what == 1) || (level == IPV6_LEVEL && what == 67) { return Hw.r64(s + I_TOS) }
     if (level == 0 && what == 10) || (level == IPV6_LEVEL && what == 23) { return 1 }
     fail ENOPROTOOPT
-}
-
-// ---- cards, as the old calls ask for them: `struct ifreq` is a name of 16 bytes and 24 more. Only `lo` so far
-
-pub fn interface_ioctl(what: u64, at: u64) needs { Hw } fails { Errno } {
-    if what == 0x8912 {
-        // SIOCGIFCONF: a list of name and address, as long as there is room.
-        let room = get_user32(at)?.to_u64()
-        let to = get_user64(at + 8)?
-        if to != 0 && room < 1 << 31 && room >= 40 {
-            put_user64(to, 0x6f6c)?
-            put_user64(to + 8, 0)?
-            put_user64(to + 16, AF_INET | (0x0100_007f << 32))?
-            put_user64(to + 24, 0)?
-            put_user64(to + 32, 0)?
-        }
-        put_user32(at, if to == 0 || room >= 40 { 40 } else { 0 })?
-        return
-    }
-    if what == 0x8910 {
-        if get_user32(at + 16)? != 1 { fail ENODEV }
-        put_user64(at, 0x6f6c)?
-        put_user64(at + 8, 0)?
-        return
-    }
-    if get_user64(at)? & 0xff_ffff != 0x6f6c { fail ENODEV }
-    match what {
-        // Up, loopback, running.
-        0x8913 => {
-            let _ = user_put16(at + 16, 0x49)?
-        }
-        // Up is all it can be.
-        0x8914 => if my_uid() != 0 { fail EPERM },
-        0x8915 => interface_address(at, 0x0100_007f)?,
-        0x8917 | 0x8919 => interface_address(at, 0)?,
-        0x891b => interface_address(at, 0xff)?,
-        0x891d => put_user32(at + 16, 0)?,
-        0x8921 => put_user32(at + 16, 65536)?,
-        0x8927 => {
-            put_user64(at + 16, 772)?
-            put_user64(at + 24, 0)?
-        }
-        0x8933 => put_user32(at + 16, 1)?,
-        0x8942 => put_user32(at + 16, 1000)?,
-        _ => fail EINVAL,
-    }
-}
-
-fn interface_address(at: u64, a: u64) needs { Hw } fails { Errno } {
-    put_user64(at + 16, AF_INET | (a << 32))?
-    put_user64(at + 24, 0)?
-}
-
-/// Two bytes; the two after them stay.
-fn user_put16(at: u64, v: u64) -> u64 needs { Hw } fails { Errno } {
-    put_user32(at, ((get_user32(at)?.to_u64() & 0xffff_0000) | v).to_u32())?
-    0
 }

@@ -1,0 +1,438 @@
+/// The machine's links to networks: `lo` and one for each card, their addresses, and the routes.
+///
+/// All three are small tables that are read all the time and changed almost never. Readers take no lock: an entry is
+/// switched off, changed and switched on again, so a reader sees a whole one or none. Who changes something holds a mutex.
+namespace bernel
+
+// ---- links: 256 bytes each. Link `n` has the number `n + 1`, as programs see it
+
+pub const LK_NAME: u64 = 0
+pub const LK_FLAGS: u64 = 16
+/// Its address, the first byte lowest.
+pub const LK_ADDRESS: u64 = 24
+pub const LK_MTU: u64 = 32
+/// [[LINK_LOOP]], [[LINK_VIRTIO]] or [[LINK_METAL]], and the card.
+pub const LK_KIND: u64 = 40
+pub const LK_CARD: u64 = 48
+/// What the card does itself, see [[CAN_SUM]].
+pub const LK_CAN: u64 = 56
+/// Packets and bytes in, out, and thrown away. Each is counted by one thread at a time, nearly always.
+pub const LK_IN: u64 = 64
+pub const LK_IN_BYTES: u64 = 72
+pub const LK_OUT: u64 = 128
+pub const LK_OUT_BYTES: u64 = 136
+pub const LK_IN_LOST: u64 = 80
+pub const LK_OUT_LOST: u64 = 144
+const LINK_SIZE: u64 = 256
+const LINKS_MAX: u64 = 16
+
+pub const LINK_LOOP: u64 = 0
+pub const LINK_VIRTIO: u64 = 1
+pub const LINK_METAL: u64 = 2
+
+/// Checksums of what goes out, cutting long packets of TCP over IPv4 and over IPv6, checksums of what comes in.
+pub const CAN_SUM: u64 = 1
+pub const CAN_CUT4: u64 = 2
+pub const CAN_CUT6: u64 = 4
+pub const CAN_CHECK: u64 = 8
+
+const LINK_UP: u64 = 1
+const LINK_BROADCASTS: u64 = 2
+const LINK_IS_LOOP: u64 = 8
+const LINK_RUNS: u64 = 0x40
+const LINK_MULTICASTS: u64 = 0x1000
+
+/// The frame of links, how many there are, the frame of addresses, the two of routes, and the mutex for changes.
+const V_LINKS: u64 = V_IO + 760
+// Up to 767 is mine. What else there is goes into the first frame, past the links.
+const LINKS_COUNT: u64 = 4096 - 8
+const LINKS_MUTEX: u64 = 4096 - 64
+const LINKS_ADDRESSES: u64 = 4096 - 72
+const LINKS_ROUTES: u64 = 4096 - 80
+const LINKS_NEIGHBORS: u64 = 4096 - 88
+const LINKS_NEIGHBOR_LOCK: u64 = 4096 - 112
+const LINKS_ONLY: u64 = 15
+
+/// The table of neighbors, see `io/ip.blood`, and its lock.
+pub fn neighbors() -> u64 needs { Hw } { Hw.r64(global(V_LINKS) + LINKS_NEIGHBORS) }
+pub fn neighbors_lock() -> u64 needs { Hw } { global(V_LINKS) + LINKS_NEIGHBOR_LOCK }
+
+pub fn links_start() needs { Hw } {
+    let at = DIRECT + frame()
+    Hw.w64(at + LINKS_ADDRESSES, DIRECT + frame())
+    Hw.w64(at + LINKS_ROUTES, DIRECT + frame())
+    let neighbors = frames_run(16)
+    if neighbors == 0 { panic("no memory for the table of neighbors") }
+    Hw.zero(DIRECT + neighbors, 16 * PAGE)
+    Hw.w64(at + LINKS_NEIGHBORS, DIRECT + neighbors)
+    set_global(V_LINKS, at)
+    let l = link_new(LINK_LOOP, 0, 0, 65536)
+    Hw.w64(l + LK_NAME, 0x6f6c)
+    Hw.w64(l + LK_FLAGS, LINK_UP | LINK_IS_LOOP | LINK_RUNS)
+    let _ = try { address_add(l, LOOP4, 104)?; address_add(l, LOOP6, 128)?; true } catch { Errno { .. } => false }
+}
+
+fn links_mutex() -> u64 needs { Hw } { global(V_LINKS) + LINKS_MUTEX }
+
+/// A link for a card, called `eth` and a number, down. 0 when there are too many.
+pub fn link_new(kind: u64, card: u64, address: u64, mtu: u64) -> u64 needs { Hw } {
+    let n = Hw.r64(global(V_LINKS) + LINKS_COUNT)
+    if n >= LINKS_ONLY { return 0 }
+    let l = global(V_LINKS) + n * LINK_SIZE
+    Hw.w64(l + LK_KIND, kind)
+    Hw.w64(l + LK_CARD, card)
+    Hw.w64(l + LK_ADDRESS, address)
+    Hw.w64(l + LK_MTU, mtu)
+    if kind != LINK_LOOP {
+        // `eth0` to `eth9`, `eth10` and on.
+        let i = n - 1
+        Hw.w64(l + LK_NAME, 0x687465 | (if i < 10 { (0x30 + i) << 24 } else { ((0x30 + i / 10) << 24) | ((0x30 + i % 10) << 32) }))
+        Hw.w64(l + LK_FLAGS, LINK_BROADCASTS | LINK_MULTICASTS)
+    }
+    Hw.store_rel64(global(V_LINKS) + LINKS_COUNT, n + 1)
+    l
+}
+
+pub fn links_count() -> u64 needs { Hw } { Hw.load_acq64(global(V_LINKS) + LINKS_COUNT) }
+pub fn link_at(n: u64) -> u64 needs { Hw } { global(V_LINKS) + n * LINK_SIZE }
+pub fn link_number(l: u64) -> u64 needs { Hw } { (l - global(V_LINKS)) / LINK_SIZE + 1 }
+pub fn link_is_up(l: u64) -> bool needs { Hw } { Hw.vr64(l + LK_FLAGS) & LINK_UP != 0 }
+
+fn link_named(name: u64, more: u64) -> u64 needs { Hw } {
+    for i in 0..links_count() { if Hw.r64(link_at(i) + LK_NAME) == name && more == 0 { return link_at(i) } }
+    0
+}
+
+// ---- addresses: 32 bytes each: the address, how many bits of it name the network, and the link plus 1, or 0 for an
+// empty place
+
+const AD_BITS: u64 = 16
+const AD_LINK: u64 = 24
+const ADDRESSES_MAX: u64 = 128
+
+fn address_at(i: u64) -> u64 needs { Hw } { Hw.r64(global(V_LINKS) + LINKS_ADDRESSES) + i * 32 }
+
+/// Whether this machine has that address.
+pub fn addr_ours(a: Addr) -> bool needs { Hw } {
+    if is_loop(a) { return true }
+    for i in 0..ADDRESSES_MAX {
+        let e = address_at(i)
+        if Hw.load_acq64(e + AD_LINK) != 0 && addr_same(addr_at(e), a) { return true }
+    }
+    false
+}
+
+/// The first address of a link in one family, or none.
+fn link_address(l: u64, four: bool) -> u64 needs { Hw } {
+    for i in 0..ADDRESSES_MAX {
+        let e = address_at(i)
+        if Hw.load_acq64(e + AD_LINK) == link_number(l) && is_four(addr_at(e)) == four { return e }
+    }
+    0
+}
+
+/// Whether an IPv4 address means everyone on a link's network.
+pub fn addr_everyone(l: u64, a: Addr) -> bool needs { Hw } {
+    if a.lo == 0xffff_ffff_ffff_0000 { return is_four(a) }
+    if !is_four(a) { return false }
+    for i in 0..ADDRESSES_MAX {
+        let e = address_at(i)
+        let bits = Hw.r64(e + AD_BITS)
+        if Hw.load_acq64(e + AD_LINK) == link_number(l) && is_four(addr_at(e)) && bits < 127 && addr_same(addr_masked(a, bits), addr_masked(addr_at(e), bits)) && addr_same(addr_filled(a, bits), a) { return true }
+    }
+    false
+}
+
+/// Ones in the first `bits` bits of a word, in the order of the wire.
+fn wire_mask(bits: u64) -> u64 {
+    if bits >= 64 { return NONE }
+    if bits == 0 { return 0 }
+    swap8(NONE << (64 - bits))
+}
+
+fn swap8(v: u64) -> u64 {
+    let a = ((v & 0x00ff_00ff_00ff_00ff) << 8) | ((v >> 8) & 0x00ff_00ff_00ff_00ff)
+    let b = ((a & 0x0000_ffff_0000_ffff) << 16) | ((a >> 16) & 0x0000_ffff_0000_ffff)
+    (b << 32) | (b >> 32)
+}
+
+fn addr_masked(a: Addr, bits: u64) -> Addr { Addr { hi: a.hi & wire_mask(bits), lo: a.lo & wire_mask(if bits > 64 { bits - 64 } else { 0 }) } }
+fn addr_filled(a: Addr, bits: u64) -> Addr { Addr { hi: a.hi | (wire_mask(bits) ^ NONE), lo: a.lo | (wire_mask(if bits > 64 { bits - 64 } else { 0 }) ^ NONE) } }
+
+/// Give a link an address whose first `bits` of 128 name its network, and the route to that.
+pub fn address_add(l: u64, a: Addr, bits: u64) needs { Hw } fails { Errno } {
+    if bits > 128 { fail EINVAL }
+    mutex_lock(links_mutex())
+    let r: Result<u64, Errno> = try {
+        let place: u64 = 0
+        for i in 0..ADDRESSES_MAX {
+            let e = address_at(i)
+            if Hw.r64(e + AD_LINK) == 0 { if place == 0 { place = e } } else { if addr_same(addr_at(e), a) { fail EEXIST } }
+        }
+        if place == 0 { fail ENOSPC }
+        addr_put(place, a)
+        Hw.w64(place + AD_BITS, bits)
+        Hw.store_rel64(place + AD_LINK, link_number(l))
+        // Within the machine no route is asked for.
+        if Hw.r64(l + LK_KIND) != LINK_LOOP && bits < 128 { route_put(addr_masked(a, bits), bits, ANY6, l, a)? }
+        0
+    }
+    mutex_unlock(links_mutex())
+    let _ = unpack(r)?
+}
+
+/// Take an address away, with the routes that need it.
+pub fn address_remove(l: u64, a: Addr) needs { Hw } fails { Errno } {
+    mutex_lock(links_mutex())
+    let found = false
+    for i in 0..ADDRESSES_MAX {
+        let e = address_at(i)
+        if Hw.r64(e + AD_LINK) == link_number(l) && addr_same(addr_at(e), a) {
+            Hw.store_rel64(e + AD_LINK, 0)
+            found = true
+        }
+    }
+    for i in 0..ROUTES_MAX {
+        let r = route_at(i)
+        if Hw.r64(r + RT_LINK) == link_number(l) && addr_same(addr_at(r + RT_FROM), a) { Hw.store_rel64(r + RT_LINK, 0) }
+    }
+    mutex_unlock(links_mutex())
+    if !found { fail EADDRNOTAVAIL }
+}
+
+// ---- routes: 64 bytes each: where to, how many bits of that count, the next machine or [[ANY6]], the address we use, and
+// the link's number, or 0 for an empty place
+
+const RT_BITS: u64 = 16
+const RT_NEXT: u64 = 24
+const RT_FROM: u64 = 40
+const RT_LINK: u64 = 56
+const ROUTES_MAX: u64 = 64
+
+fn route_at(i: u64) -> u64 needs { Hw } { Hw.r64(global(V_LINKS) + LINKS_ROUTES) + i * 64 }
+
+/// The caller holds the mutex.
+fn route_put(to: Addr, bits: u64, next: Addr, l: u64, from: Addr) needs { Hw } fails { Errno } {
+    for i in 0..ROUTES_MAX {
+        let r = route_at(i)
+        if Hw.r64(r + RT_LINK) != 0 { continue }
+        addr_put(r, to)
+        Hw.w64(r + RT_BITS, bits)
+        addr_put(r + RT_NEXT, next)
+        addr_put(r + RT_FROM, from)
+        Hw.store_rel64(r + RT_LINK, link_number(l))
+        return
+    }
+    fail ENOSPC
+}
+
+/// The way to an address: the link, the machine to hand it to, and the address we use on that link.
+@derive(Copy)
+pub struct Hop { link: u64, next: Addr, from: Addr }
+
+/// The way over the route that names the most bits of `to`. Fails when there is none. Not for this machine's own.
+pub fn way_to(to: Addr) -> Hop needs { Hw } fails { Errno } {
+    let best: u64 = 0
+    let most: u64 = 0
+    for i in 0..ROUTES_MAX {
+        let r = route_at(i)
+        let n = Hw.load_acq64(r + RT_LINK)
+        if n == 0 || !link_is_up(link_at(n - 1)) { continue }
+        let bits = Hw.r64(r + RT_BITS)
+        // IPv4 lives in the 96 bits behind `::ffff:`, so both families can share a table.
+        if bits + 1 > most && is_four(addr_at(r)) == is_four(to) && addr_same(addr_masked(to, bits), addr_masked(addr_at(r), bits)) {
+            best = r
+            most = bits + 1
+        }
+    }
+    if best == 0 { fail ENETUNREACH }
+    let next = addr_at(best + RT_NEXT)
+    Hop { link: link_at(Hw.r64(best + RT_LINK) - 1), next: if is_any(next) { to } else { next }, from: addr_at(best + RT_FROM) }
+}
+
+/// The address a packet to `to` leaves from, if the socket has none of its own.
+pub fn addr_from(to: Addr) -> Addr needs { Hw } fails { Errno } {
+    if is_loop(to) { return if is_four(to) { LOOP4 } else { LOOP6 } }
+    if addr_ours(to) { return to }
+    if to.lo == 0xffff_ffff_ffff_0000 && is_four(to) {
+        // Everyone: over the first card that is up.
+        for i in 1..links_count() {
+            let e = link_address(link_at(i), true)
+            if link_is_up(link_at(i)) { return if e != 0 { addr_at(e) } else { ANY4 } }
+        }
+    }
+    way_to(to)?.from
+}
+
+/// The longest packet, with its IP header, on the way to an address.
+pub fn addr_mtu(to: Addr) -> u64 needs { Hw } {
+    if addr_ours(to) { return 65536 }
+    try { Hw.r64(way_to(to)?.link + LK_MTU) } catch { Errno { .. } => 1500 }
+}
+
+/// Whether the way to an address has a card that cuts long packets itself.
+pub fn addr_cuts(to: Addr) -> bool needs { Hw } {
+    let can = try { Hw.r64(way_to(to)?.link + LK_CAN) } catch { Errno { .. } => 0 }
+    can & (if is_four(to) { CAN_CUT4 } else { CAN_CUT6 }) != 0
+}
+
+fn link_up(l: u64, up: bool) needs { Hw } {
+    if up { let _ = Hw.or64(l + LK_FLAGS, LINK_UP | LINK_RUNS) } else { let _ = Hw.and64(l + LK_FLAGS, (LINK_UP | LINK_RUNS) ^ NONE) }
+}
+
+// ---- the old calls: `struct ifreq` is a name of 16 bytes and 24 more
+
+fn mask_of(bits: u64) -> u64 { if bits <= 96 { 0 } else { wire_mask(bits - 96) & 0xffff_ffff } }
+
+/// How many ones a network mask begins with. Others aren't masks.
+fn bits_of(mask: u64) -> u64 fails { Errno } {
+    for bits in 96..129 { if mask_of(bits) == mask { return bits } }
+    fail EINVAL
+}
+
+pub fn interface_ioctl(what: u64, at: u64) needs { Hw } fails { Errno } {
+    match what {
+        0x8912 => {
+            interfaces_out(at)?
+            return
+        }
+        0x8910 => {
+            let n = get_user32(at + 16)?.to_u64()
+            if n == 0 || n > links_count() { fail ENODEV }
+            put_user64(at, Hw.r64(link_at(n - 1) + LK_NAME))?
+            put_user64(at + 8, 0)?
+            return
+        }
+        0x890b | 0x890c => {
+            route_ioctl(at, what == 0x890b)?
+            return
+        }
+        _ => {}
+    }
+    let l = link_named(get_user64(at)?, get_user64(at + 8)?)
+    if l == 0 { fail ENODEV }
+    let changes = what == 0x8914 || what == 0x8916 || what == 0x891a || what == 0x891c || what == 0x8922 || what == 0x8924
+    if changes && my_uid() != 0 { fail EPERM }
+    let e = link_address(l, true)
+    let bits = if e == 0 { 128 } else { Hw.r64(e + AD_BITS) }
+    let own: u64 = if e == 0 { 0 } else { Hw.r64(e + 8) >> 32 }
+    match what {
+        0x8913 => {
+            put_user32(at + 16, ((get_user32(at + 16)?.to_u64() & 0xffff_0000) | (Hw.vr64(l + LK_FLAGS) & 0xffff)).to_u32())?
+        }
+        0x8914 => link_up(l, get_user32(at + 16)? & 1 != 0),
+        0x8915 | 0x8917 | 0x8919 | 0x891b => {
+            if e == 0 { fail EADDRNOTAVAIL }
+            let loops = Hw.r64(l + LK_KIND) == LINK_LOOP
+            let a = match what {
+                0x891b => mask_of(bits),
+                0x8919 => if loops { 0 } else { (own | (mask_of(bits) ^ 0xffff_ffff)) & 0xffff_ffff },
+                0x8917 => if loops { 0 } else { own },
+                _ => own,
+            }
+            put_user64(at + 16, AF_INET | (a << 32))?
+            put_user64(at + 24, 0)?
+        }
+        0x8916 => {
+            // A new address in place of the old. The network's size follows from the address until someone says it.
+            let w = get_user64(at + 16)?
+            if w & 0xffff != AF_INET { fail EINVAL }
+            let a = w >> 32
+            if e != 0 { address_remove(l, addr_at(e))? }
+            if a != 0 {
+                let first = a & 0xff
+                address_add(l, addr4(a), if first < 128 { 104 } else { if first < 192 { 112 } else { 120 } })?
+                link_up(l, true)
+            }
+        }
+        0x891c => {
+            if e == 0 { fail EADDRNOTAVAIL }
+            let new = bits_of(get_user64(at + 16)? >> 32)?
+            let a = addr_at(e)
+            address_remove(l, a)?
+            address_add(l, a, new)?
+        }
+        // Which address means everyone follows from the mask.
+        0x891a => {}
+        0x891d => put_user32(at + 16, 0)?,
+        0x8921 => put_user32(at + 16, Hw.r64(l + LK_MTU).to_u32())?,
+        0x8922 => {
+            let mtu = get_user32(at + 16)?.to_u64()
+            if mtu < 576 || mtu > (if Hw.r64(l + LK_KIND) == LINK_LOOP { 65536 } else { 1500 }) { fail EINVAL }
+            Hw.vw64(l + LK_MTU, mtu)
+        }
+        0x8927 => {
+            let mac = Hw.r64(l + LK_ADDRESS)
+            put_user64(at + 16, (if Hw.r64(l + LK_KIND) == LINK_LOOP { 772 } else { 1 }) | (mac << 16))?
+            put_user64(at + 24, 0)?
+        }
+        0x8933 => put_user32(at + 16, link_number(l).to_u32())?,
+        0x8942 => put_user32(at + 16, 1000)?,
+        _ => fail EINVAL,
+    }
+}
+
+/// `SIOCGIFCONF`: name and address of every link that has one, as long as there is room.
+fn interfaces_out(at: u64) needs { Hw } fails { Errno } {
+    let room = get_user32(at)?.to_u64()
+    let to = get_user64(at + 8)?
+    let used: u64 = 0
+    for i in 0..links_count() {
+        let e = link_address(link_at(i), true)
+        if e == 0 { continue }
+        if to != 0 {
+            if room >= 1 << 31 || used + 40 > room { break }
+            put_user64(to + used, Hw.r64(link_at(i) + LK_NAME))?
+            put_user64(to + used + 8, 0)?
+            put_user64(to + used + 16, AF_INET | (Hw.r64(e + 8) >> 32 << 32))?
+            put_user64(to + used + 24, 0)?
+            put_user64(to + used + 32, 0)?
+        }
+        used += 40
+    }
+    put_user32(at, used.to_u32())?
+}
+
+/// `SIOCADDRT` and `SIOCDELRT`: `struct rtentry` has the destination at 8, the next machine at 24 and the mask at 40, each a
+/// `struct sockaddr_in`, flags at 56 and a link's name behind the address at 80.
+fn route_ioctl(at: u64, add: bool) needs { Hw } fails { Errno } {
+    if my_uid() != 0 { fail EPERM }
+    let to = get_user64(at + 8)? >> 32
+    let next = get_user64(at + 24)? >> 32
+    let mask = get_user64(at + 40)? >> 32
+    let flags = get_user32(at + 56)?.to_u64()
+    let name_at = get_user64(at + 80)?
+    let single = flags & 4 != 0
+    let bits = if single { 128 } else { bits_of(mask)? }
+    let l: u64 = 0
+    if name_at != 0 {
+        let name = get_user64(name_at)?
+        // What is behind the end of the name doesn't count.
+        let i: u64 = 0
+        while i < 8 && (name >> (i * 8)) & 0xff != 0 { i += 1 }
+        l = link_named(if i == 8 { name } else { name & ((1 << (i * 8)) - 1) }, 0)
+        if l == 0 { fail ENODEV }
+    }
+    let gateway = flags & 2 != 0
+    if gateway && l == 0 { l = way_to(addr4(next))?.link }
+    mutex_lock(links_mutex())
+    let r: Result<u64, Errno> = try {
+        let place: u64 = 0
+        for i in 0..ROUTES_MAX {
+            let r = route_at(i)
+            if Hw.r64(r + RT_LINK) != 0 && is_four(addr_at(r)) && Hw.r64(r + RT_BITS) == bits && addr_same(addr_at(r), addr_masked(addr4(to), bits)) && (!gateway || add || addr_same(addr_at(r + RT_NEXT), addr4(next))) { place = r }
+        }
+        if add {
+            if place != 0 { fail EEXIST }
+            if l == 0 { fail ENODEV }
+            let own = link_address(l, true)
+            route_put(addr_masked(addr4(to), bits), bits, if gateway { addr4(next) } else { ANY6 }, l, if own == 0 { ANY4 } else { addr_at(own) })?
+        } else {
+            if place == 0 { fail ESRCH }
+            Hw.store_rel64(place + RT_LINK, 0)
+        }
+        0
+    }
+    mutex_unlock(links_mutex())
+    let _ = unpack(r)?
+}

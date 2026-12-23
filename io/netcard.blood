@@ -1,0 +1,266 @@
+/// Virtio network cards, after the virtio specification 1.2: one pair of rings for now. The card fills whole frames, as many
+/// as a packet needs, and cuts long packets of TCP and fills in checksums itself where it can.
+namespace bernel
+
+// ---- a card: a frame
+
+const NC_DEVICE: u64 = 0
+const NC_RING_IN: u64 = 8
+const NC_RING_OUT: u64 = 16
+/// The descriptor of each buffer to fill, 16 bytes each.
+const NC_TABLES: u64 = 24
+const NC_LINK: u64 = 32
+/// Who waits for packets: a queue.
+const NC_WAITING: u64 = 64
+
+/// In front of every packet: flags, kind, length of the headers, length of a cut piece, where the checksum begins and goes,
+/// and how many buffers it fills.
+const CARD_HEAD: u64 = 12
+
+const F_NET_SUM: u64 = 1 << 0
+const F_NET_CHECK: u64 = 1 << 1
+const F_NET_ADDRESS: u64 = 1 << 5
+const F_NET_JOIN4: u64 = 1 << 7
+const F_NET_JOIN6: u64 = 1 << 8
+const F_NET_CUT4: u64 = 1 << 11
+const F_NET_CUT6: u64 = 1 << 12
+const F_NET_BUFFERS: u64 = 1 << 15
+
+pub fn netcard_start(dev: u64) needs { Hw } fails { Errno } {
+    let d = virtio_start(dev, F_NET_SUM | F_NET_CHECK | F_NET_ADDRESS | F_NET_JOIN4 | F_NET_JOIN6 | F_NET_CUT4 | F_NET_CUT6 | F_NET_BUFFERS)?
+    let has = Hw.r64(d + D_FEATURES)
+    // Without this a buffer would have to hold the longest packet in one piece.
+    if has & F_NET_BUFFERS == 0 { fail ENODEV }
+    let address = if has & F_NET_ADDRESS != 0 { virtio_config32(d, 0) | ((virtio_config32(d, 4) & 0xffff) << 32) } else { (random64() & 0xffff_ffff_fffc) | 2 }
+    if address & 1 != 0 || address == 0 { fail ENODEV }
+    let c = DIRECT + frame()
+    Hw.w64(c + NC_DEVICE, d)
+    Hw.w64(c + NC_TABLES, DIRECT + frame())
+    let turn = links_count() % global(V_CPUS)
+    let into = ring_start(d, 0, turn)?
+    let out = ring_start(d, 1, turn)?
+    ring_belongs(into, c)
+    ring_belongs(out, c)
+    Hw.w64(c + NC_RING_IN, into)
+    Hw.w64(c + NC_RING_OUT, out)
+    let l = link_new(LINK_VIRTIO, c, address, 1500)
+    if l == 0 { fail ENOSPC }
+    Hw.w64(l + LK_CAN, (if has & F_NET_SUM != 0 { CAN_SUM } else { 0 }) | (if has & F_NET_CUT4 != 0 && has & F_NET_SUM != 0 { CAN_CUT4 } else { 0 }) | (if has & F_NET_CUT6 != 0 && has & F_NET_SUM != 0 { CAN_CUT6 } else { 0 }) | (if has & F_NET_CHECK != 0 { CAN_CHECK } else { 0 }))
+    Hw.w64(c + NC_LINK, l)
+    virtio_ready(d)
+    for i in 0..ring_size(into) {
+        let f = frame_unclean()
+        if f == 0 || !netcard_give(c, i, f) { break }
+    }
+    log("a virtio network card")
+}
+
+/// Let the card fill frame `f`, with descriptor `i`. Its word is both.
+fn netcard_give(c: u64, i: u64, f: u64) -> bool needs { Hw } {
+    let table = Hw.r64(c + NC_TABLES) + i * 16
+    piece_put(table, 0, f, PAGE, true, true)
+    try { ring_try(Hw.r64(c + NC_RING_IN), table, 1, f | i)? } catch { Errno { .. } => false }
+}
+
+/// Something happened on one of its rings.
+pub fn netcard_interrupt(c: u64) needs { Hw } { wake(c + NC_WAITING, IN, EVERYONE) }
+
+pub const RUN_NETCARD: u64 = 21
+
+/// One thread for each card, once programs can run.
+pub fn netcards_start() needs { Hw } fails { Errno } {
+    for i in 1..links_count() { thread_start(thread_new(RUN_NETCARD, link_at(i))?) }
+}
+
+/// Take in what the card brings, for good.
+pub fn netcard_run(l: u64) needs { Hw } {
+    // It never ends, so nobody may wait for that.
+    let _ = Hw.add64(Hw.at_k_vars() + V_THREADS, NONE)
+    let c = Hw.r64(l + LK_CARD)
+    let virtio = Hw.r64(l + LK_KIND) == LINK_VIRTIO
+    let queue = if virtio { c + NC_WAITING } else { card_queue(c) }
+    let into = if virtio { Hw.r64(c + NC_RING_IN) } else { 0 }
+    while true {
+        let n = if virtio { netcard_work(l, c) } else { metal_work(l, c) }
+        net_run()
+        if n != 0 {
+            give_way()
+            continue
+        }
+        wait_add(queue, thread_waiter(), IN, this_thread())
+        sleep_prepare()
+        if virtio { ring_loud(into, true) }
+        // A driver of `metal/` doesn't say whether there is more without taking it. So there it is looked at again in a while.
+        if virtio && ring_has(into) { sleep_cancel() } else { wait_sleep(thread_waiter(), if virtio { NEVER } else { nanos() + 10_000_000 }) }
+        let _ = wait_remove(thread_waiter())
+        if virtio { ring_loud(into, false) }
+    }
+}
+
+fn metal_work(l: u64, c: u64) -> u64 needs { Hw } {
+    let done: u64 = 0
+    while done < 64 {
+        let (f, len) = card_take(c)
+        if f == 0 { break }
+        done += 1
+        let k = chunk_of(f, len)
+        if k == 0 { frame_free(f) } else { frame_in(l, k, 0, len, false) }
+    }
+    done
+}
+
+/// Up to 64 packets, and the frames of those that were sent.
+fn netcard_work(l: u64, c: u64) -> u64 needs { Hw } {
+    netcard_sent(c)
+    let into = Hw.r64(c + NC_RING_IN)
+    let done: u64 = 0
+    while done < 64 {
+        let len: u64 = 0
+        let word = ring_take_len(into, mut len)
+        if word == 0 { break }
+        done += 1
+        netcard_in(l, c, into, word, len)
+    }
+    done
+}
+
+/// A packet that begins in this buffer. Every buffer goes back to the card at once with a fresh frame, or, when there is no
+/// memory, with its old one, and then the packet is lost.
+fn netcard_in(l: u64, c: u64, into: u64, first: u64, first_len: u64) needs { Hw } {
+    let f = round_down(first, PAGE)
+    let head = DIRECT + f
+    let good = first_len >= CARD_HEAD && first_len <= PAGE
+    let n: u64 = if good { le16(head + 10) } else { 1 }
+    let flags: u64 = if good { Hw.r8(head).to_u64() } else { 0 }
+    if n == 0 { n = 1 }
+    // A short one is copied, so its frame can stay where it is.
+    if good && n == 1 && first_len <= 384 {
+        let k = try { chunk_new(first_len)? } catch { Errno { .. } => 0 }
+        if k != 0 {
+            let row: u64 = 0
+            Hw.copy(chunk_at(k, 0, mut row), head, first_len)
+            Hw.w64(k + CH_LEN, first_len)
+        }
+        let _ = netcard_give(c, first % PAGE, f)
+        if k != 0 { frame_in(l, k, CARD_HEAD, first_len - CARD_HEAD, flags & 3 != 0) }
+        return
+    }
+    let k = if good && n <= CHUNK_FRAMES { chunk_empty() } else { 0 }
+    let word = first
+    let len = first_len
+    let total: u64 = 0
+    for i in 0..n {
+        if i != 0 {
+            word = ring_take_len(into, mut len)
+            // It said there would be more. A card that breaks its word gets no more of this packet's buffers back from us.
+            if word == 0 { good = false; break }
+        }
+        let old = round_down(word, PAGE)
+        // All but the last are full, or the bytes wouldn't lie in a row.
+        if len > PAGE || i + 1 < n && len != PAGE { good = false }
+        let new: u64 = if k != 0 && good { frame_unclean() } else { 0 }
+        if new == 0 {
+            good = false
+            let _ = netcard_give(c, word % PAGE, old)
+        } else {
+            chunk_append(k, old)
+            total += len
+            let _ = netcard_give(c, word % PAGE, new)
+        }
+    }
+    if k == 0 { return }
+    Hw.w64(k + CH_LEN, total)
+    if good { frame_in(l, k, CARD_HEAD, total - CARD_HEAD, flags & 3 != 0) } else { chunk_drop(k) }
+}
+
+// ---- out. What is on its way is described by an object of 512 bytes: descriptors, then the headers, then what to free
+
+const SENT_HEAD: u64 = 320
+const SENT_PACKET: u64 = 464
+const SENT_FRAME: u64 = 472
+
+/// Send a packet, or lose it when the ring is full. It takes the packet.
+pub fn netcard_send(l: u64, mac: u64, p: u64) needs { Hw } {
+    let c = Hw.r64(l + LK_CARD)
+    netcard_sent(c)
+    let r = try { object_new(K_CHUNK)? } catch { Errno { .. } => 0 }
+    let ok = false
+    if r != 0 {
+        let h = r + SENT_HEAD
+        let can = Hw.r64(l + LK_CAN)
+        let n = headers_put(h + CARD_HEAD, l, mac, p, can & CAN_SUM == 0)
+        let len = Hw.r64(p + P_LEN)
+        let four = is_four(addr_at(p + P_TO))
+        let protocol = Hw.r64(p + P_PROTOCOL)
+        if can & CAN_SUM != 0 && (protocol == IPPROTO_TCP || protocol == IPPROTO_UDP) {
+            // The checksum is the card's to finish: from where it begins, and where in that it goes.
+            Hw.w8(h, 1)
+            put16(h + 6, ETHERNET + (if four { 20 } else { 40 }))
+            put16(h + 8, if protocol == IPPROTO_TCP { 16 } else { 6 })
+        }
+        let mss = Hw.r64(p + P_CUT)
+        if protocol == IPPROTO_TCP && mss != 0 && len > mss {
+            // And so is cutting it into segments.
+            Hw.w8(h + 1, if four { 1 } else { 4 })
+            put16(h + 2, n)
+            put16(h + 4, mss)
+        }
+        let count: u64 = 1
+        let off = Hw.r64(p + P_OFF)
+        let end = off + len
+        piece_put(r, 0, h - DIRECT, CARD_HEAD + n, false, len == 0)
+        while off < end {
+            let row: u64 = 0
+            let at = chunk_at(Hw.r64(p + P_CHUNK), off, mut row)
+            row = smaller(row, end - off)
+            off += row
+            piece_put(r, count, at - DIRECT, row, false, off == end)
+            count += 1
+        }
+        Hw.w64(r + SENT_PACKET, p)
+        ok = try { ring_try(Hw.r64(c + NC_RING_OUT), r, count, r)? } catch { Errno { .. } => false }
+        if !ok { object_free(K_CHUNK, r) }
+    }
+    if !ok {
+        let _ = Hw.add64(l + LK_OUT_LOST, 1)
+        packet_free(p)
+    }
+}
+
+/// Send `len` bytes at the start of a frame. False when there is no room; then the frame is still the caller's.
+pub fn netcard_send_frame(l: u64, f: u64, len: u64) -> bool needs { Hw } {
+    let c = Hw.r64(l + LK_CARD)
+    let r = try { object_new(K_CHUNK)? } catch { Errno { .. } => 0 }
+    if r == 0 { return false }
+    piece_put(r, 0, r + SENT_HEAD - DIRECT, CARD_HEAD, false, false)
+    piece_put(r, 1, f, len, false, true)
+    Hw.w64(r + SENT_FRAME, f)
+    let ok = try { ring_try(Hw.r64(c + NC_RING_OUT), r, 2, r)? } catch { Errno { .. } => false }
+    if !ok { object_free(K_CHUNK, r) }
+    ok
+}
+
+/// At the end of a run: wait a moment for what is still on its way out, so nothing is missing when frames are counted.
+pub fn netcards_settle() needs { Hw } {
+    let end = nanos() + 100_000_000
+    for i in 1..links_count() {
+        if Hw.r64(link_at(i) + LK_KIND) != LINK_VIRTIO { continue }
+        let c = Hw.r64(link_at(i) + LK_CARD)
+        netcard_sent(c)
+        while ring_busy(Hw.r64(c + NC_RING_OUT)) && nanos() < end {
+            thread_yield()
+            netcard_sent(c)
+        }
+    }
+}
+
+/// Let go of what the card has sent.
+fn netcard_sent(c: u64) needs { Hw } {
+    while true {
+        let r = ring_take(Hw.r64(c + NC_RING_OUT))
+        if r == 0 { return }
+        if Hw.r64(r + SENT_PACKET) != 0 { packet_free(Hw.r64(r + SENT_PACKET)) }
+        if Hw.r64(r + SENT_FRAME) != 0 { frame_free(Hw.r64(r + SENT_FRAME)) }
+        object_free(K_CHUNK, r)
+    }
+}
