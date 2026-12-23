@@ -106,33 +106,11 @@ A boot is repeated when the host took more than 0.5% of its time. That is strict
 
 Read these with care. bernel has far fewer drivers and features to set up, and no defenses against processor bugs yet. Its other processors join while the first program already runs; Linux waits for them. And a Linux tuned further than Firecracker's configuration would come closer. `bench/boot.py` makes these numbers, and [docs/climb.md](docs/climb.md) says how they came about.
 
-## Against Linux
+## Against other kernels
 
-Nanoseconds each, the same static program in the same virtual machine (2 processors, 1 GiB, nested KVM on an AMD EPYC), nine boots each in turn, December 23, 2026. Linux is Ubuntu's 7.0.0-44. The middle boot, and the fastest and slowest in brackets.
+[docs/numbers.md](docs/numbers.md) has every row against Ubuntu's Linux, a small one, Asterinas, Unikraft and gVisor, with the versions, the noise and the commands to repeat it. Files are in [docs/climb-files.md](docs/climb-files.md), sockets in [docs/climb-net.md](docs/climb-net.md).
 
-| | bernel | Linux | Linux, `mitigations=off` |
-|---|---|---|---|
-| `getppid` | 35 (33 to 39) | 38 (37 to 41) | 39 (38 to 43) |
-| `clock_gettime` as a system call | 64 (63 to 71) | 65 (63 to 68) | 68 (62 to 76) |
-| a call that doesn't exist | 31 (30 to 32) | 35 (34 to 37) | 36 (34 to 42) |
-| `mmap` and `munmap` of a page | 180 (176 to 187) | 700 (669 to 824) | 718 (652 to 1000) |
-| the same, touching the page | 513 (506 to 541) | 1813 (1730 to 2009) | 1811 (1715 to 2215) |
-| page fault, 4 KiB | 292 (277 to 371) | 523 (456 to 605) | 460 (436 to 650) |
-| unmapping a touched page | 55 (52 to 61) | 59 (57 to 70) | 57 (55 to 61) |
-| pipe, one byte in and out | 201 (195 to 217) | 156 (152 to 204) | 156 (151 to 162) |
-| pipe, 64 KiB in and out | 1896 (1852 to 2075) | 2363 (2237 to 2710) | 2266 (2196 to 2741) |
-| a signal to itself, handled | 651 (624 to 697) | 719 (714 to 823) | 721 (694 to 789) |
-| thread, start and join | 11028 (10705 to 12217) | 25321 (20616 to 29525) | 20549 (17616 to 25730) |
-| pipe, to a thread and back | 9140 (8974 to 10942) | 14007 (10409 to 16486) | 10605 (10391 to 15232) |
-| `fork`, exit, wait | 24365 (21128 to 27290) | 32766 (28906 to 49696) | 32002 (29558 to 51009) |
-| `vfork`, `execve`, exit, wait | 31557 (26071 to 38410) | 47507 (41733 to 57216) | 45322 (40584 to 54018) |
-| `fork` with 64 MiB, exit, wait | 215214 (210000 to 233514) | 701091 (645271 to 768317) | 706964 (586919 to 829597) |
-
-**One byte through a pipe is slower than on Linux**, by 29% here and 24% on a second machine. `getppid`, `clock_gettime` and unmapping a page are close: their ranges overlap or nearly do.
-
-These replace an earlier table that nobody had checked for a busy host. It gave `fork` as 33 against 76 microseconds, a lead that didn't hold. Linux's `fork` has two speeds on these machines, around 30 and around 55 microseconds, and which one a boot gets changes the middle. A second machine measured the same way gave 33 against 58, and one byte through a pipe as 230 against 185. The table shows the machine where bernel's lead in `fork` is smaller. `test/bench.sh` now repeats every boot during which the host took more than 20 ms, for all kernels alike.
-
-Read these with care. bernel does less per call: no accounting, no memory or process limits, no security modules, no tracing, and no mitigations for processor bugs. Some of the lead will go as those arrive. Mitigations cost Linux nothing visible here: the ranges of its two columns overlap in every row. Programs normally read the clock without a system call on Linux, and bernel can't do that yet.
+bernel does less per call than Linux: no security modules, no tracing, no cgroups, and few defenses against processor bugs. Some of its lead will go as those arrive. Programs normally read the clock without a system call on Linux, and bernel can't do that yet.
 
 ## Known gaps
 

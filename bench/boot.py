@@ -14,6 +14,12 @@ KERNELS = {
     "bernel": ("bernel", "quiet {init}"),
     "linux-ubuntu": ("vmlinuz", "console=ttyS0 quiet loglevel=0 panic=-1 {rdinit}"),
     "linux-small": ("vmlinux-small", "console=ttyS0 quiet loglevel=0 panic=-1 {rdinit}"),
+    # Doesn't start with 1 GiB this way.
+    "asterinas": ("asterinas", "earlycon console=ttyS0 loglevel=3 {rdinit}"),
+    # One process and no fork, so no script.
+    "unikraft": ("unikraft", 'vfs.fstab=[ "initrd0:/:extract:::" ] -- {program}'),
+    # A process on this machine, not a kernel to boot.
+    "gvisor": ("gvisor/runsc", "kvm"),
 }
 
 def host():
@@ -25,11 +31,14 @@ def boot(kernel, cpus, mem, script):
     stolen, ticks = host()
     image, line = KERNELS[kernel]
     program = "/bin/sh -- /boot.sh" if script else "/first"
-    line = line.format(init="init=" + program, rdinit="rdinit=" + program)
+    line = line.format(init="init=" + program, rdinit="rdinit=" + program, program=program)
     args = ["qemu-system-x86_64", "-nodefaults", "-no-user-config", "-no-reboot", "-display", "none", "-serial", "stdio",
             "-machine", "q35", "-accel", "kvm", "-cpu", "host", "-smp", str(cpus), "-m", mem,
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
             "-kernel", os.path.join(OUT, image), "-initrd", os.path.join(OUT, "boot.cpio"), "-append", line]
+    if kernel == "gvisor":
+        args = ["sudo", "taskset", "-c", "0-%d" % (cpus - 1), os.path.join(OUT, image), "--platform=" + line, "--network=none", "do"]
+        args += [os.path.join(OUT, "boot", "first")]
     marks, seen, start = {}, b"", time.monotonic()
     p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     fd = p.stdout.fileno()
@@ -57,7 +66,7 @@ def boot(kernel, cpus, mem, script):
 def main():
     rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 5
     # KERNELS=a,b picks some. bernel-NAME is out/bernel-NAME, to compare two builds.
-    picked = os.environ.get("KERNELS", "bernel,linux-ubuntu,linux-small").split(",")
+    picked = os.environ.get("KERNELS", "bernel,linux-ubuntu,linux-small,asterinas,unikraft,gvisor").split(",")
     for k in picked:
         KERNELS.setdefault(k, (k, "quiet {init}"))
     kernels = [k for k in picked if os.path.exists(os.path.join(OUT, KERNELS[k][0]))]
@@ -68,6 +77,7 @@ def main():
         for cpus, mem in shapes:
             for script in (False, True):
                 for i in range(len(kernels)):
+                    if script and kernels[(i + r) % len(kernels)] in ("unikraft", "gvisor"): continue
                     # Another one first each round, so no kernel always follows the same neighbour.
                     # A boot the host took time from is done again, judged by that alone and alike for every kernel.
                     for again in range(6):
