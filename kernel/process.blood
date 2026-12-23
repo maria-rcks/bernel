@@ -517,18 +517,23 @@ pub fn threads_alert(r: u64) needs { Hw } {
     }
 }
 
+/// A thread leaves memory that others still use: clear its number where it was asked to, and wake who waits for that.
+fn thread_leaves(t: u64, r: u64) needs { Hw } {
+    let at = Hw.r64(t + T_CLEAR_TID)
+    Hw.w64(t + T_CLEAR_TID, 0)
+    if at == 0 || (Hw.vr64(r + R_THREAD_COUNT) == 1 && space_users(Hw.r64(t + T_SPACE)) == 1) { return }
+    let _ = try {
+        put_user32(at, 0)?
+        futex_wake(at, 1, 0xffff_ffff, true)?
+    } catch { Errno { .. } => 0 }
+}
+
 /// End this thread, and the process with its last one. Doesn't return.
 pub fn thread_exit(status: u64) needs { Hw } {
     let t = this_thread()
     let r = this_process()
     robust_end(t)
-    let at = Hw.r64(t + T_CLEAR_TID)
-    if at != 0 {
-        let _ = try {
-            put_user32(at, 0)?
-            futex_wake(at, 1, 0xffff_ffff, true)?
-        } catch { Errno { .. } => 0 }
-    }
+    thread_leaves(t, r)
     Hw.w64(t + T_SPACE, 0)
     space_enter(0)
     let flags = family_lock()
@@ -826,6 +831,7 @@ fn process_become(file: u64, name: Bytes, words: u64) needs { Hw } fails { Errno
     }
     others_end(r)
     robust_end(t)
+    thread_leaves(t, r)
     // Past this point the old program is gone, so a failure ends the process.
     let old = Hw.r64(t + T_SPACE)
     let family = family_lock()
@@ -851,7 +857,6 @@ fn process_become(file: u64, name: Bytes, words: u64) needs { Hw } fails { Errno
     }
     signals_reset(r)
     Hw.zero(t + T_ALT_SP, 24)
-    Hw.w64(t + T_CLEAR_TID, 0)
     Hw.w64(t + T_SET_TID, 0)
     command_name(r, name)
     Hw.vw64(r + R_EXIT_SIGNAL, SIGCHLD)

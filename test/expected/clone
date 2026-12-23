@@ -22,6 +22,11 @@ only others: -1 No child process
 spawned: USR1 as at first
 spawn 0
 ended 5
+let go 1, and runs 1, ended 6
+no such program: let go 1, ended 77
+many: let go 300, ended 300
+its maker is gone, it says l
+alone: 7 after the end, 7 after execve
 too short: -1 Invalid argument
 too long: -1 Argument list too long
 unknown wishes: -1 Argument list too long

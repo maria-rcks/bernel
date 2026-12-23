@@ -182,6 +182,9 @@ pub fn space_enter(space: u64) needs { Hw } {
 }
 
 /// One more process uses the space.
+/// How many processes use it.
+pub fn space_users(space: u64) -> u64 needs { Hw } { Hw.vr64(space + S_USERS) }
+
 pub fn space_keep(space: u64) needs { Hw } { let _ = Hw.add64(space + S_USERS, 1) }
 
 /// A process is done with a space no processor runs in for it any more. The last one frees everything mapped there.
