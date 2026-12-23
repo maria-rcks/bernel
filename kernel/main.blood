@@ -50,6 +50,7 @@ pub fn run() needs { Hw } {
     apic_detect()
     apic_start()
     set_this_cpu(C_APIC, apic_id())
+    kicks_detect()
     clock_measure()
     log_num("clock at ", global(V_TSC_KHZ) / 1000, " MHz")
     cpus_find()

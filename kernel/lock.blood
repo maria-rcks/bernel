@@ -1,24 +1,39 @@
 /// Spin locks that hand over in order.
 ///
-/// A lock is a word that says whether it is held, and the end of a queue. Who finds it held joins the queue and
-/// spins on a word of its own, so a release disturbs one waiter and not all. Only the first in line watches the
-/// lock.
+/// A lock is 16 bytes: a word that says whether it is held, and the end of a queue. Who finds it held joins the queue
+/// and spins on a word of its own, so a release disturbs one waiter and not all. Only the first in line watches the lock.
 ///
-/// Holding a lock keeps interrupts off; waiting for one doesn't. A host may pause the processor that is next, and
-/// all behind it would miss their timers. So an interrupt handler must never take a lock that is also taken with
-/// interrupts on: it could wait behind the code it interrupted. Such a lock is always taken with [[lock_irq]]. A handler may wait for another lock, which is why a
+/// Holding a lock keeps interrupts off; waiting for one doesn't, so a long queue costs nobody its timer. That is why an
+/// interrupt handler must never take a lock that is also taken with interrupts on: it could wait behind the code it
+/// interrupted. Such a lock is always taken with [[lock_irq]]. A handler may wait for another lock, which is why a
 /// processor has a few places to queue with.
+///
+/// **In a virtual machine** the host may pause any processor at any time, also the one that is next, and strict order
+/// would make all behind it wait for the host. So there, who is running may take a free lock past the queue, a waiter
+/// that has spun for a while halts, which gives its time to the others, and whoever makes it next wakes it with a call
+/// to the host.
 namespace bernel
 
+/// 0 is free, 1 is held, and with 3 the first in line has halted and wants to be woken.
+const FREE: u32 = 0
+const HELD: u32 = 1
+const HELD_WAKE: u32 = 3
+/// The processor that is first in line, for 3.
+const L_FIRST: u64 = 4
 const L_TAIL: u64 = 8
 const W_NEXT: u64 = 0
+/// 0: it is your turn. 1: wait. 2: you have halted.
 const W_WAIT: u64 = 8
+
+/// How often to look before halting, some tens of microseconds, and before joining the queue at all.
+const LOOKS: u64 = 4096
+const LOOKS_FIRST: u64 = 64
 
 /// Take the lock at `at`. Returns the interrupt state to hand back to [[unlock]].
 @inline
 pub fn lock(at: u64) -> u64 needs { Hw } {
     let flags = Hw.irq_save()
-    if Hw.vr64(at + L_TAIL) != 0 || Hw.cas32(at, 0, 1) != 0 { lock_queue(at, flags) }
+    if Hw.cas32(at, FREE, HELD) != FREE { lock_queue(at, flags) }
     flags
 }
 
@@ -26,12 +41,27 @@ pub fn lock(at: u64) -> u64 needs { Hw } {
 @inline
 pub fn lock_irq(at: u64) -> u64 needs { Hw } {
     let flags = Hw.irq_save()
-    if Hw.vr64(at + L_TAIL) != 0 || Hw.cas32(at, 0, 1) != 0 { lock_queue(at, 0) }
+    if Hw.cas32(at, FREE, HELD) != FREE { lock_queue(at, 0) }
     flags
+}
+
+@inline
+pub fn unlock(at: u64, flags: u64) needs { Hw } {
+    if global(V_KICKS) == 0 { Hw.store_rel32(at, FREE) } else {
+        if Hw.swap32(at, FREE) == HELD_WAKE { kick(cpu_at(Hw.vr32(at + L_FIRST).to_u64())) }
+    }
+    Hw.irq_restore(flags)
 }
 
 @inline(never)
 fn lock_queue(at: u64, flags: u64) needs { Hw } {
+    let virtual = global(V_KICKS) == 1
+    if virtual {
+        for _ in 0..LOOKS_FIRST {
+            if Hw.vr32(at) == FREE && Hw.cas32(at, FREE, HELD) == FREE { return }
+            Hw.pause()
+        }
+    }
     let depth = this_cpu(C_WAITS)
     if depth >= WAITS_MAX { panic("too many locks waited for at once") }
     set_this_cpu(C_WAITS, depth + 1)
@@ -40,22 +70,66 @@ fn lock_queue(at: u64, flags: u64) needs { Hw } {
     Hw.w64(me + W_WAIT, 1)
     let before = Hw.swap64(at + L_TAIL, me)
     if before != 0 { Hw.store_rel64(before + W_NEXT, me) }
-    if flags & 0x200 != 0 { Hw.sti() }
-    if before != 0 {
-        while Hw.load_acq64(me + W_WAIT) != 0 { Hw.pause() }
-    }
-    while Hw.vr32(at) != 0 || Hw.cas32(at, 0, 1) != 0 { Hw.pause() }
+    let open = flags & 0x200 != 0
+    if open { Hw.sti() }
+    if before != 0 { queue_wait(me, virtual, open) }
+    first_wait(at, virtual, open)
     Hw.cli()
     if Hw.vr64(me + W_NEXT) != 0 || Hw.cas64(at + L_TAIL, me, 0) != me {
         // Someone joined: wait until they are linked, then make them the first in line.
         while Hw.vr64(me + W_NEXT) == 0 { Hw.pause() }
-        Hw.store_rel64(Hw.load_acq64(me + W_NEXT) + W_WAIT, 0)
+        let next = Hw.load_acq64(me + W_NEXT)
+        // A place to queue with is in its processor's block, which is a page.
+        if virtual { if Hw.swap64(next + W_WAIT, 0) == 2 { kick(round_down(next, PAGE)) } } else { Hw.store_rel64(next + W_WAIT, 0) }
     }
     set_this_cpu(C_WAITS, depth)
 }
 
-@inline
-pub fn unlock(at: u64, flags: u64) needs { Hw } {
-    Hw.store_rel32(at, 0)
-    Hw.irq_restore(flags)
+/// Wait to become the first in line.
+fn queue_wait(me: u64, virtual: bool, open: bool) needs { Hw } {
+    let looks: u64 = 0
+    while Hw.load_acq64(me + W_WAIT) != 0 {
+        Hw.pause()
+        looks += 1
+        if !virtual || looks < LOOKS { continue }
+        looks = 0
+        // From 2 on, who hands over also kicks. A kick that comes before the halt ends it at once.
+        if Hw.cas64(me + W_WAIT, 1, 2) == 0 { return }
+        halt(open)
+        let _ = Hw.cas64(me + W_WAIT, 2, 1)
+    }
+}
+
+/// As the first in line, wait for the lock itself and take it.
+fn first_wait(at: u64, virtual: bool, open: bool) needs { Hw } {
+    let looks: u64 = 0
+    while true {
+        if Hw.vr32(at) == FREE && Hw.cas32(at, FREE, HELD) == FREE { return }
+        Hw.pause()
+        looks += 1
+        if !virtual || looks < LOOKS { continue }
+        looks = 0
+        Hw.vw32(at + L_FIRST, this_cpu(C_INDEX).to_u32())
+        // Either it was free and is ours now, at the price of one needless kick, or its holder wakes us.
+        if Hw.swap32(at, HELD_WAKE) == FREE { return }
+        halt(open)
+    }
+}
+
+/// Sleep until an interrupt or a kick. The host counts a kick also with interrupts off.
+fn halt(open: bool) needs { Hw } { if open { Hw.sti_hlt() } else { Hw.hlt() } }
+
+/// Wake a processor that has halted, or is about to.
+fn kick(cpu: u64) needs { Hw } {
+    let apic = Hw.r64(cpu + C_APIC)
+    if global(V_AMD) == 1 { Hw.vmmcall(5, 0, apic) } else { Hw.vmcall(5, 0, apic) }
+}
+
+/// Whether the host is KVM and lets a processor wake another out of a halt.
+pub fn kicks_detect() needs { Hw } {
+    if !on_kvm() || (Hw.cpuid_ab(0x4000_0001, 0) >> 7) & 1 == 0 { return }
+    // AMD and Intel have an instruction each. "Auth" of AuthenticAMD, or "Hygo" of HygonGenuine.
+    let vendor = Hw.cpuid_ab(0, 0) >> 32
+    set_global(V_AMD, if vendor == 0x6874_7541 || vendor == 0x6f67_7948 { 1 } else { 0 })
+    set_global(V_KICKS, 1)
 }
