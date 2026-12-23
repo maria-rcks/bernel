@@ -40,6 +40,8 @@ const R_ALL_NEXT: u64 = 240
 const R_ALL_BEFORE: u64 = 248
 /// What `io/` keeps for it: the root, the working directory and `umask`. 0 until there is one.
 const R_PLACE: u64 = 256
+/// 1 for a process the kernel started. An orphan has no parent either, but doesn't count as a program.
+const R_FIRST: u64 = 264
 /// Real and effective user and group.
 pub const R_UID: u64 = 280
 pub const R_EUID: u64 = 288
@@ -431,6 +433,7 @@ fn process_end(r: u64) needs { Hw } {
     space_drop(Hw.r64(r + R_SPACE))
     let status = Hw.r64(r + R_STATUS)
     let id = Hw.r64(r + R_ID)
+    let counts = Hw.r64(r + R_FIRST) == 1
     let flags = family_lock()
     // Children go to the first process, as long as there is one.
     let first = process_find(1)
@@ -464,7 +467,7 @@ fn process_end(r: u64) needs { Hw } {
         wake(parent + R_CHILD_QUEUE, IN, EVERYONE)
     }
     family_unlock(flags)
-    if parent == 0 { program_ended(status) }
+    if counts { program_ended(status) }
 }
 
 /// Take an ended process out of the family for good. With the family locked.
@@ -725,6 +728,61 @@ pub fn program_name() -> Bytes needs { Hw } {
     Bytes { at, len: 4 }
 }
 
+/// After this long without a program's end, say what the rest is doing.
+const QUIET_FOR: u64 = 10_000_000_000
+
+/// Every thread of every process: whether it sleeps, and in which call, or where the program is.
+pub fn processes_show() needs { Hw } {
+    let family = family_lock()
+    let r = process_first()
+    let lines: u64 = 0
+    while r != 0 && lines < 40 {
+        let t = Hw.r64(r + R_THREAD)
+        if t == 0 {
+            let flags = log_start()
+            put_dec(Hw.r64(r + R_ID))
+            put(" ended, not waited for by ")
+            put_dec(if Hw.r64(r + R_PARENT) == 0 { 0 } else { Hw.r64(Hw.r64(r + R_PARENT) + R_ID) })
+            log_end(flags)
+        }
+        while t != 0 && lines < 40 {
+            thread_show(r, t)
+            lines += 1
+            t = Hw.r64(t + T_SIBLING_NEXT)
+        }
+        r = process_after(r)
+    }
+    family_unlock(family)
+}
+
+fn thread_show(r: u64, t: u64) needs { Hw } {
+    let frame = thread_frame(t)
+    let flags = log_start()
+    put_dec(Hw.r64(r + R_ID))
+    put("/")
+    put_dec(Hw.r64(t + T_ID))
+    put(" ")
+    put_at(r + R_NAME, 16)
+    put(match Hw.vr32(t) { 0 => " ready", 1 => " about to sleep", 2 => " asleep", _ => " ending" })
+    if Hw.r64(frame + F_VECTOR) == 256 {
+        put(" in call ")
+        put_dec(Hw.r64(frame + F_ERROR))
+        for i in 0..3 {
+            put(" ")
+            put_hex(Hw.r64(frame + (match i { 0 => F_RDI, 1 => F_RSI, _ => F_RDX })))
+        }
+    }
+    put(", program at ")
+    put_hex(Hw.r64(frame + F_RIP))
+    put(", stopped ")
+    put_dec(Hw.r64(r + R_STOPPED))
+    put(", pending ")
+    put_hex(Hw.r64(t + T_PENDING) | Hw.r64(r + R_PENDING))
+    put(" blocked ")
+    put_hex(Hw.r64(t + T_MASK))
+    log_end(flags)
+}
+
 /// Run the command line's program `runs=` times, or as often on each processor with `everywhere`, as many at once as
 /// there are processors for. Whether all ended well and gave everything back.
 pub fn programs_run() -> bool needs { Hw } {
@@ -746,8 +804,9 @@ pub fn programs_run() -> bool needs { Hw } {
         wait_add(queue, thread_waiter(), IN, this_thread())
         sleep_prepare()
         let now = Hw.load_acq64(done)
-        if now < total && started - now >= at_once || now < total && started == total { wait_sleep(thread_waiter(), NEVER) } else { sleep_cancel() }
-        let _ = wait_remove(thread_waiter())
+        let full = now < total && (started - now >= at_once || started == total)
+        if full { wait_sleep(thread_waiter(), nanos() + QUIET_FOR) } else { sleep_cancel() }
+        if wait_remove(thread_waiter()) == 0 && full && Hw.load_acq64(done) == now { processes_show() }
     }
     // The last thread still has to leave its stack.
     while global(V_THREADS) > 1 { thread_yield() }
@@ -784,7 +843,7 @@ fn everything_back() -> bool needs { Hw } {
     false
 }
 
-/// A process without a parent ended: note how, and tell [[programs_run]].
+/// A process the kernel started ended: note how, and tell [[programs_run]].
 fn program_ended(status: u64) needs { Hw } {
     if status != 0 {
         let _ = Hw.add64(Hw.at_k_vars() + V_FAILED, 1)
@@ -822,7 +881,10 @@ fn program_empty(t: u64) needs { Hw } fails { Errno } {
     }
     Hw.w64(t + T_SPACE, space)
     // The kernel starts so few that a number is always free.
-    if made is .Ok(r) { family_join(t, r, 0)? }
+    if made is .Ok(r) {
+        Hw.w64(r + R_FIRST, 1)
+        family_join(t, r, 0)?
+    }
 }
 
 /// What the thread of such a process does first.

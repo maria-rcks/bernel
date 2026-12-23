@@ -5,7 +5,7 @@ namespace bernel
 @overflow(wrap)
 pub fn random64() -> u64 needs { Hw } {
     let t = Hw.rdtsc()
-    if (Hw.cpuid_cd(1, 0) >> 30) & 1 == 1 { return Hw.rdrand() ^ mix(t) }
+    if global(V_HAS_RDRAND) == 1 { return Hw.rdrand() ^ mix(t) }
     mix(t ^ (this_cpu(C_INDEX) << 56))
 }
 

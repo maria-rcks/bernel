@@ -86,6 +86,10 @@ pub const V_IDS: u64 = 4848
 pub const V_PROCESSES: u64 = 4856
 /// Futex buckets, a frame of them.
 pub const V_FUTEXES: u64 = 4864
+/// What the processor said at boot. Asking again is a trip to the host in a virtual machine.
+pub const V_FPU_PARTS: u64 = 4888
+pub const V_FEATURES: u64 = 4896
+pub const V_HAS_RDRAND: u64 = 4904
 /// 1 when every system call is logged.
 pub const V_TRACE: u64 = 4880
 /// The size of the vector registers in memory.

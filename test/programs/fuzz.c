@@ -51,12 +51,16 @@ int main(void) {
         if (n == SYS_write || n == SYS_writev) a = 77;
         if (n == SYS_pipe2) b |= 04000;
         if (n == SYS_wait4) c |= 1;
+        // A pipe that waits after all would keep this program forever.
+        if (n == SYS_fcntl && (b & 0xffffffff) == 4) continue;
+        // A random handler for a signal that comes, or a random stack for it, ends this program: rarely.
+        if ((n == SYS_rt_sigaction || n == SYS_sigaltstack || n == SYS_arch_prctl || n == SYS_rt_sigreturn) && draw() & 1023) b = 0, a = n == SYS_sigaltstack ? 0 : a & 63, n = n == SYS_rt_sigreturn ? SYS_getpid : n;
         if (n == SYS_poll) c &= 1;
         if (n == SYS_ppoll) c = (unsigned long)&soon;
         // Signals that do nothing, or don't exist.
         if (n == SYS_kill || n == SYS_tkill) b = draw() & 1 ? 0 : 17;
         if (n == SYS_tgkill) c = draw() & 1 ? 17 : 65 + (c & 0xffff);
-        if (n == SYS_futex) { syscall(n, a, b, c, (b & 127) == 0 ? (unsigned long)&soon : pick(), pick(), pick()); continue; }
+        if (n == SYS_futex) { syscall(n, a, b, c, ((b & 127) == 0 || (b & 127) == 9) ? (unsigned long)&soon : pick(), pick(), pick()); continue; }
         if (n == SYS_mmap && (draw() & 3)) syscall(n, a, b, c, 0x22 | (draw() & 0x10), -1, 0);
         else syscall(n, a, b, c, pick(), pick(), pick());
     }

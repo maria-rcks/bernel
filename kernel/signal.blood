@@ -336,7 +336,7 @@ fn signal_push(frame: u64, h: Handler, what: News) needs { Hw } fails { Errno } 
     copy_out(fpu, page, wide)?
     put_user32(fpu + FPU_MARK, MAGIC1)?
     put_user32(fpu + FPU_MARK + 4, (wide + 4).to_u32())?
-    put_user64(fpu + FPU_MARK + 8, Hw.cpuid_ab(13, 0) & 0xe7)?
+    put_user64(fpu + FPU_MARK + 8, global(V_FPU_PARTS))?
     put_user64(fpu + FPU_MARK + 16, wide)?
     put_user32(fpu + wide, MAGIC2)?
 
@@ -400,7 +400,7 @@ pub fn signal_return(frame: u64) -> u64 needs { Hw } fails { Errno } {
         // Loading a state that breaks the rules is a fault in the kernel, so make it follow them.
         copy_in(page, fpu, wide)?
         Hw.w32(page + 24, Hw.r32(page + 24) & 0xffff)
-        Hw.w64(page + 512, Hw.r64(page + 512) & Hw.cpuid_ab(13, 0) & 0xe7)
+        Hw.w64(page + 512, Hw.r64(page + 512) & global(V_FPU_PARTS))
         Hw.zero(page + 520, 56)
         let irq = Hw.irq_save()
         Hw.xrstor(page)

@@ -56,12 +56,16 @@ The other side changes the condition first and then calls `wake(queue, events, m
 
 ## Who does what
 
-`io/` takes `openat` and everything with a path, `lseek`, `stat`, directories, mounts, `ioctl`, terminals, `poll`, `epoll`, sockets, and later `io_uring`. Its system calls go in `io/calls.blood` as `io_call(frame, nr)`, which `kernel/syscall.blood` asks for every number it doesn't know. `kernel/` keeps descriptors (`fd_file`, `fd_new`, `fd_swap`), `mmap` and `execve`.
+`io/` takes `openat` and everything with a path, `lseek`, `stat`, directories, mounts, `ioctl`, terminals, `epoll`, sockets, and later `io_uring`. Its system calls go in `io/calls.blood` as `io_call(frame, nr)`, which `kernel/syscall.blood` asks for every number it doesn't know. `kernel/` keeps descriptors (`fd_file`, `fd_new`, `fd_swap`), `mmap`, `execve` and `poll`.
 
-**Not settled yet**, so ask before relying on it:
+**Settled since**
 
-- `kind_page(f, index)`, a frame of a file for `mmap`, shared with the page cache. It needs frames with a count, which come with copy-on-write.
-- the process's root, working directory, `umask` and user, which `fork` copies.
-- `signal_waits()` says no until signals exist. Terminals will get `group_signal(group, signal)`.
+- A frame has a count of owners. `frame_share` adds one, `frame_free` gives one up, `frame_mine` says whether the caller is the only one. One with several may be mapped by programs: never reuse it for something else.
+- `kind_page(f, index)`, yours: the page cache's frame for a page of the file, with a share for the caller; `ENXIO` past the end. `kind_page_written(f, index)` comes before the first write through a shared mapping.
+- `path_open(name, flags, mode)`, yours, for `execve`.
+- `io/place.blood`, yours: one word per process for its root, working directory and `umask`. User ids are `R_UID`, `R_EUID`, `R_GID`, `R_EGID` in the process.
+- `signal_waits()` is true when a wait should end; fail with `RESTART`, and the call starts again or becomes `EINTR`, as the handler wants. `group_signal(group, sig)` is for terminals. Call it from a thread.
+- `kind_waits(f)` says whether a file has queues. `poll` uses it with `kind_queue` and `kind_poll`.
+- `C_GAVE_WAY` is set only in `schedule` and by ticks from user mode or an idle processor.
 
 `test/programs.sh` must pass, and `threads=SECONDS` on the command line stresses all of this.

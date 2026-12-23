@@ -70,7 +70,7 @@ pub fn elf_stack(p: Program, words: u64) -> u64 needs { Hw } fails { Errno } {
     put_user64(sp, args)?
     words_put(words, text, sp + 8)?
     let at = sp + 8 + (args + 1 + words_env(words) + 1) * 8
-    let features = Hw.cpuid_cd(1, 0) >> 32
+    let features = global(V_FEATURES)
     at = put_pair(at, 3, p.headers)?
     at = put_pair(at, 4, 56)?
     at = put_pair(at, 5, p.header_count)?
