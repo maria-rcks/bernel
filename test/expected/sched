@@ -57,6 +57,8 @@ may ask: 0
 nice in /proc 0
 nice in /proc 5
 three times as much
+after fork and exec: slack 50003
+after exec: slack 50003
 may run everywhere 1
 one after another, wrong 0
 a new thread stays 1

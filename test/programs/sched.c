@@ -43,7 +43,8 @@ static void pins(void) {
     int go[2], back[2]; pipe(go), pipe(back); p = fork(); if (!p) { pin(0, 1ul << last); char c; int wrong = 0; while (read(go[0], &c, 1) == 1 && c) wrong += here() != last, write(back[1], &c, 1); exit(wrong != 0); } pin(0, 1); char c = 1; for (int i = 0; i < 20000; i++) write(go[1], &c, 1), read(back[0], &c, 1); c = 0, write(go[1], &c, 1), waitpid(p, &s, 0), printf("woken elsewhere, wrong %d\n", s);
     p = fork(); if (!p) { setuid(1000), say("another's", pin(1, 1)), say("may look", may(1) != 0), exit(0); } waitpid(p, &s, 0), pin(0, all), printf("everywhere again %d\n", may(0) == all);
 }
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1) { printf("%s: slack %ld\n", argv[1], slack()); return 0; }
     int s, p; struct sched_param q = {5}; struct timespec t; struct attr a; pthread_t th;
     say("policy", syscall(SYS_sched_getscheduler, 0)), say("of itself by number", syscall(SYS_sched_getscheduler, getpid())), say("of nobody", syscall(SYS_sched_getscheduler, 99999)), say("negative", syscall(SYS_sched_getscheduler, -1));
     say("priority", syscall(SYS_sched_getparam, 0, &q)), printf("%d\n", q.sched_priority), say("of nobody", syscall(SYS_sched_getparam, 99999, &q)), say("nowhere", syscall(SYS_sched_getparam, 0, 0)), say("a bad place", syscall(SYS_sched_getparam, 0, 8));
@@ -60,5 +61,7 @@ int main(void) {
     int kid[8]; mkdir("/proc", 0755); long t0[2] = {0}, tck = sysconf(_SC_CLK_TCK); mount("proc", "/proc", "proc", 0, 0), setpriority(PRIO_PROCESS, 0, 0); for (int i = 0; i < 8; i++) { kid[i] = fork(); if (!kid[i]) { setpriority(PRIO_PROCESS, 0, i % 2 ? 5 : 0); for (;;); } } usleep(200000);
     for (int round = 0; round < 2; round++) { for (int i = 0; i < 8; i++) { char f[64], b[512] = ""; long u = 0, k = 0, n = 0; snprintf(f, 64, "/proc/%d/stat", kid[i]); int d = open(f, O_RDONLY); read(d, b, 511), close(d); char *c = strrchr(b, ')'); sscanf(c + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %ld %ld %*d %*d %*d %ld", &u, &k, &n); t0[i % 2] += round ? u + k : -(u + k); if (round && i < 2) printf("nice in /proc %ld\n", n); } if (!round) usleep(2500000); }
     double share = (double)t0[0] / (t0[1] + 1); if (share > 2 && share < 4.6) puts("three times as much"); else printf("WRONG: 5 steps gave %.2f times as much\n", share); for (int i = 0; i < 8; i++) kill(kid[i], 9), waitpid(kid[i], &s, 0);
+    // The slack stays with a program that starts another, in the same process and through a child, with no environment.
+    fflush(stdout), p = fork(); if (!p) { char *none[] = {0}; prctl(PR_SET_TIMERSLACK, 50003); if (!fork()) execle("/proc/self/exe", "sched", "after fork and exec", (char *)0, none), _exit(1); wait(&s), execle("/proc/self/exe", "sched", "after exec", (char *)0, none), _exit(1); } waitpid(p, &s, 0);
     pins(), puts("done"), tcdrain(1); return 0;
 }
