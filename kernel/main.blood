@@ -7,6 +7,7 @@ const PVH_MAGIC: u32 = 0x336e_c578
 @c_fn("bn_main", signal_safe: true)
 pub fn main(start_info: u64) -> u64 needs { Hw } {
     set_global(V_BOOT_TSC, Hw.rdtsc())
+    mark(MARK_BLOOD)
     serial_init()
     put("bernel\n")
     let info = DIRECT + start_info
@@ -40,6 +41,7 @@ pub fn main(start_info: u64) -> u64 needs { Hw } {
     shares_start()
     put_map(map_at, entries)
     let stack = stack_new(0)
+    mark(MARK_TABLES)
     set_this_cpu(C_STACK, stack)
     stack
 }
@@ -52,13 +54,17 @@ pub fn run() needs { Hw } {
     set_this_cpu(C_APIC, apic_id())
     kicks_detect()
     clock_measure()
+    mark(MARK_CLOCK)
     log_num("clock at ", global(V_TSC_KHZ) / 1000, " MHz")
     cpus_find()
+    mark(MARK_FOUND)
     timer_start()
     Hw.sti()
     log_num("processors running: ", cpus_start(), "")
+    mark(MARK_PROCESSORS)
     Hw.breakpoint()
     let ok = check()
+    mark(MARK_TESTED)
     try_death()
     log(if ok { "boot ok" } else { "boot FAILED" })
     if !ok { finish(false) }
@@ -74,11 +80,13 @@ pub fn run() needs { Hw } {
 
 /// The first thread: starts devices, runs the thread tests if asked for, then programs.
 pub fn main_thread() needs { Hw } {
+    mark(MARK_THREAD)
     processes_start()
     set_global(V_TRACE, if has_word("trace") { 1 } else { 0 })
     set_global(V_FPU_SIZE, Hw.cpuid_ab(13, 0) >> 32)
     while Hw.load_acq64(Hw.at_k_vars() + V_SERVING) < global(V_ONLINE) { Hw.pause() }
     io_start()
+    mark(MARK_FILES)
     let seconds = option_number("threads=", 0)
     if seconds != 0 && !threads_check(seconds) { finish(false) }
     let fuzz = option_number("fuzz=", 0)
@@ -89,6 +97,7 @@ pub fn main_thread() needs { Hw } {
 
 /// The end of a run: stop the machine and say whether all went well, or stay up with `stay`.
 pub fn finish(ok: bool) needs { Hw } {
+    if has_word("marks") { marks_show() }
     io_stop()
     log(if ok { "all ok" } else { "FAILED" })
     if has_word("stay") { while true { Hw.sti_hlt() } }

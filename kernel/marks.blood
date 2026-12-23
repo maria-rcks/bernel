@@ -1,0 +1,50 @@
+/// Where the time of a boot goes: `marks` on the command line prints when each step was reached.
+namespace bernel
+
+pub const MARK_BLOOD: u64 = 0
+pub const MARK_TABLES: u64 = 1
+pub const MARK_CLOCK: u64 = 2
+pub const MARK_FOUND: u64 = 3
+pub const MARK_PROCESSORS: u64 = 4
+pub const MARK_TESTED: u64 = 5
+pub const MARK_THREAD: u64 = 6
+pub const MARK_FILES: u64 = 7
+pub const MARK_PROGRAM: u64 = 8
+pub const MARK_CALL: u64 = 9
+pub const MARK_ENDED: u64 = 10
+
+/// Note the time of a step, the first time it is reached.
+pub fn mark(i: u64) needs { Hw } {
+    let at = Hw.at_k_vars() + V_MARKS + i * 8
+    if Hw.r64(at) == 0 { Hw.w64(at, Hw.rdtsc()) }
+}
+
+/// Microseconds from the first mark to each, and from the one before.
+pub fn marks_show() needs { Hw } {
+    let first = Hw.r64(Hw.at_k_vars() + V_MARKS)
+    let last = first
+    for i in 0..MARKS_MAX {
+        let t = Hw.r64(Hw.at_k_vars() + V_MARKS + i * 8)
+        if t == 0 { continue }
+        let flags = log_start()
+        put(match i {
+            MARK_BLOOD => "first Blood code",
+            MARK_TABLES => "page tables",
+            MARK_CLOCK => "clock",
+            MARK_FOUND => "processors found",
+            MARK_PROCESSORS => "processors started",
+            MARK_TESTED => "self-test",
+            MARK_THREAD => "first thread",
+            MARK_FILES => "files and devices",
+            MARK_PROGRAM => "program loaded",
+            MARK_CALL => "its first system call",
+            _ => "its end",
+        })
+        put(": ")
+        put_dec((t - first) * 1000 / global(V_TSC_KHZ))
+        put(" us, step ")
+        put_dec((t - last) * 1000 / global(V_TSC_KHZ))
+        log_end(flags)
+        last = t
+    }
+}

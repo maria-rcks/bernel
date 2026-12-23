@@ -166,6 +166,8 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         157 => 0,
         158 => arch_prctl(a, b)?,
         169 => {
+            mark(MARK_ENDED)
+            if has_word("marks") { marks_show() }
             log("the program asked to stop the machine")
             power_off(0x10)
             0

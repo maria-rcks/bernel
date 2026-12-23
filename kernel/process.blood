@@ -890,6 +890,7 @@ fn everything_back() -> bool needs { Hw } {
 
 /// A process the kernel started ended: note how, and tell [[programs_run]].
 fn program_ended(status: u64) needs { Hw } {
+    mark(MARK_ENDED)
     if status != 0 {
         let _ = Hw.add64(Hw.at_k_vars() + V_FAILED, 1)
         set_global(V_STATUS, if status & 0x7f == 0 { status >> 8 } else { 128 + (status & 0x7f) })
@@ -952,6 +953,7 @@ pub fn program_run() needs { Hw } {
         false
     } }
     if !ok { process_exit(127 << 8) }
+    mark(MARK_PROGRAM)
     let frame = thread_frame(this_thread())
     before_user(frame)
     Hw.user_enter(frame)

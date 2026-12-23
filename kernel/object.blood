@@ -36,7 +36,7 @@ const O_KEEP: u64 = 64
 
 @inline
 @overflow(wrap)
-fn mark(at: u64) -> u64 { at ^ 0xdead_0b1e_c700_0000 }
+fn free_mark(at: u64) -> u64 { at ^ 0xdead_0b1e_c700_0000 }
 
 /// A zeroed object.
 pub fn object_new(kind: u64) -> u64 needs { Hw } fails { Errno } {
@@ -45,7 +45,7 @@ pub fn object_new(kind: u64) -> u64 needs { Hw } fails { Errno } {
     if Hw.r64(list) == 0 { object_refill(kind, list) }
     let at = Hw.r64(list)
     if at != 0 {
-        if Hw.r64(at + 8) != mark(at) { panic("a free object was written to") }
+        if Hw.r64(at + 8) != free_mark(at) { panic("a free object was written to") }
         Hw.w64(list, Hw.r64(at))
         Hw.w64(list + 8, Hw.r64(list + 8) - 1)
         Hw.w64(list + 16, Hw.r64(list + 16) + 1)
@@ -58,10 +58,10 @@ pub fn object_new(kind: u64) -> u64 needs { Hw } fails { Errno } {
 
 pub fn object_free(kind: u64, at: u64) needs { Hw } {
     let flags = Hw.irq_save()
-    if Hw.r64(at + 8) == mark(at) { panic("an object was freed twice") }
+    if Hw.r64(at + 8) == free_mark(at) { panic("an object was freed twice") }
     let list = Hw.cpu() + C_OBJECTS + kind * 32
     Hw.w64(at, Hw.r64(list))
-    Hw.w64(at + 8, mark(at))
+    Hw.w64(at + 8, free_mark(at))
     Hw.w64(list, at)
     let n = Hw.r64(list + 8) + 1
     Hw.w64(list + 8, n)
@@ -92,7 +92,7 @@ fn object_refill(kind: u64, list: u64) needs { Hw } {
         for i in 0..got {
             let at = DIRECT + f + i * size
             Hw.w64(at, Hw.r64(list))
-            Hw.w64(at + 8, mark(at))
+            Hw.w64(at + 8, free_mark(at))
             Hw.w64(list, at)
         }
     }

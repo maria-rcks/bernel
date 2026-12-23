@@ -20,7 +20,7 @@ A PVH loader (`qemu -kernel`) enters `arch/boot.S` in 32-bit mode. That sets up 
 - **Frames.** Boot leaves free memory untouched. A processor allocates from its own list and takes the shared lock once per 32 frames.
 - **Raw access.** Blood can't check it, so it stays in few places: user memory only in `kernel/user.blood` and two loops in `arch/boot.S`, page tables of programs only through `page_slot`.
 - **Kernel objects** *(planned)*. One slab cache per type and processor. An object is a small `Copy` struct around its address, with a function per field, so two processors never overwrite each other's fields through a copied struct.
-- **Address spaces.** Areas say what may be where; pages come on first touch. Today that is a sorted array, at most 84 areas, for one processor. *(planned)* A tree with a lock per area, so page faults in different areas of one process run in parallel, and copy-on-write with a count per frame.
+- **Address spaces.** Areas say what may be where; pages come on first touch. The areas are in a tree under one mutex, which is never held while a file is asked for a page. A file knows who maps it. *(planned)* A lock per area, so page faults in different areas of one process run in parallel.
 - **User memory.** Copies check the range, open SMAP for the copy only, and turn a fault that can't be served into `EFAULT`. A page without rights isn't present at all, so the kernel can't read it for the program either.
 
 ## Running things

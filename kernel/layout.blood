@@ -100,6 +100,9 @@ pub const V_KICKS: u64 = 4936
 pub const V_AMD: u64 = 4944
 /// Usable frames there were at boot.
 pub const V_FRAMES_ALL: u64 = 4952
+/// When each step of the boot was reached, in TSC ticks: see [[mark]].
+pub const V_MARKS: u64 = 4960
+pub const MARKS_MAX: u64 = 18
 /// 1 when every system call is logged.
 pub const V_TRACE: u64 = 4880
 /// The size of the vector registers in memory.
