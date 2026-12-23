@@ -1,7 +1,7 @@
 // Times what programs do with files, on bernel and Linux. As the first program it mounts what it is told and works
 // there: fsbench KIND [seconds per row, in tenths] [processes] [set] [parts]. KIND is ext4, xfs or tmpfs. `set` 2 is the
-// second set of inputs, which nobody looks at while tuning. `parts` picks some: s for small files and calls, b for a big
-// file, f for a folder of 100000 files.
+// second set of inputs, which nobody looks at while tuning. `parts` picks some: s for small files and calls, y for only those
+// of them that sync, b for a big file, f for a folder of 100000 files.
 //
 // Every row prints "row NAME VALUE UNIT". ns is time per operation as a whole machine sees it: with 16 processes, the
 // time all of them took divided by all they did. Smaller is better, except for MB/s.
@@ -115,6 +115,12 @@ static void f_list(u64 i) {
 static void f_stat_huge(u64 i) { struct stat s; sprintf(name, "/w/huge/entry %lu", draw() % 100000); MUST(stat(name, &s)); }
 static double once(void (*f)(u64)) { double t = now(); f(0); return now() - t; }
 
+static void sync_rows(int n) {
+    ns("append 4K+fsync", n, -1, fresh, f_fsync, gone_log);
+    ns("write 4K+fdatasync", n, -1, own_file, f_fdatasync, 0);
+    ns("create+write+fsync", n, 3000, in_own, f_create_fsync, 0);
+}
+
 static void big_file(void) {
     sync();
     int f = open("/w/big", O_CREAT | O_RDWR, 0644); MUST(f);
@@ -186,12 +192,9 @@ int main(int argc, char **argv) {
         limit = keep;
         ns("mkdir+rmdir", n, -1, in_own, f_mkdir, 0);
         ns("write a small file", n, -1, in_own, f_small, 0);
-        if (disk) {
-            ns("append 4K+fsync", n, -1, fresh, f_fsync, gone_log);
-            ns("write 4K+fdatasync", n, -1, own_file, f_fdatasync, 0);
-            ns("create+write+fsync", n, 3000, in_own, f_create_fsync, 0);
-        }
+        if (disk) sync_rows(n);
     }
+    for (int k = 0; k < 2 && strchr(some, 'y'); k++) sync_rows(counts[k]);
     if (strchr(some, 'b')) big_file();
     if (strchr(some, 'f')) folder();
     printf("fsbench done\n");
