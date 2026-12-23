@@ -301,6 +301,18 @@ pub fn names_trim(want: u64) needs { Hw } {
 
 /// Take every name of a file system out of the cache, and its root with them. Nobody uses it any more.
 pub fn names_forget(fs: u64) needs { Hw } {
+    let root = Hw.r64(fs + FS_ROOT)
+    // A removed directory that still had names in the cache, as only a damaged disk makes them, is in no chain. It goes
+    // with the last of those, and may leave the one above it free after its chain was looked at.
+    while names_let_go(fs) && Hw.vr64(root + NM_COUNT) > 1 {}
+    name_drop(root)
+    if Hw.cas64(root + NM_COUNT, 0, NAME_DEAD) != 0 { panic("a file system was let go while in use") }
+    name_free(root)
+}
+
+/// One time over all chains. Whether anything could go.
+fn names_let_go(fs: u64) -> bool needs { Hw } {
+    let any = false
     for i in 0..NAME_CHAINS {
         let chain = global(V_NAME_TABLE) + i * 32
         while Hw.vr64(chain + 16) != 0 {
@@ -313,6 +325,7 @@ pub fn names_forget(fs: u64) needs { Hw } {
             }
             unlock(chain, flags)
             if nm == 0 { break }
+            any = true
             // With its last name, a directory can go too, and so on upwards.
             while true {
                 let up = Hw.r64(nm + NM_PARENT)
@@ -325,10 +338,7 @@ pub fn names_forget(fs: u64) needs { Hw } {
         }
         if i % 64 == 0 { give_way() }
     }
-    let root = Hw.r64(fs + FS_ROOT)
-    name_drop(root)
-    if Hw.cas64(root + NM_COUNT, 0, NAME_DEAD) != 0 { panic("a file system was let go while in use") }
-    name_free(root)
+    any
 }
 
 /// The file system a name belongs to. The caller has it, or its chain.
