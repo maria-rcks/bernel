@@ -178,8 +178,19 @@ fn put_map(map_at: u64, entries: u64) needs { Hw } {
     put(" MiB\n")
 }
 
-/// Timers fire on every processor, locks exclude, and no frame is given out twice.
+/// The other processors wait for this before they serve threads, so it always runs, but most of it only when asked:
+/// `selftest`, `soak=` or `fuzz=`.
 fn check() -> bool needs { Hw } {
+    if has_word("selftest") || option_number("soak=", 0) != 0 || option_number("fuzz=", 0) != 0 { return self_test() }
+    Hw.store_rel64(Hw.at_k_vars() + V_TEST_GO, SKIP)
+    global(V_ONLINE) == global(V_CPUS)
+}
+
+/// The value of `V_TEST_GO` that says there is no test.
+pub const SKIP: u64 = 2
+
+/// Timers fire on every processor, locks exclude, and no frame is given out twice.
+fn self_test() -> bool needs { Hw } {
     let vars = Hw.at_k_vars()
     let n = global(V_ONLINE)
     let ok = n == global(V_CPUS)

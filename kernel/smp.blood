@@ -111,7 +111,7 @@ pub fn ap_main(cpu: u64) needs { Hw } {
 fn idle() needs { Hw } {
     let vars = Hw.at_k_vars()
     while Hw.load_acq64(vars + V_TEST_GO) == 0 { Hw.sti_hlt() }
-    test_work()
+    if Hw.load_acq64(vars + V_TEST_GO) != SKIP { test_work() }
     while Hw.load_acq64(vars + V_PROGRAMS_GO) == 0 { Hw.pause() }
     threads_serve()
 }
