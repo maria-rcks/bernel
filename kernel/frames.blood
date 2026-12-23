@@ -245,10 +245,13 @@ pub fn frames_free(list: u64, n: u64) needs { Hw } {
         while i < to {
             let frame = Hw.r64(list + i * 8)
             let at = share_at(frame)
-            if Hw.load_acq32(at) == 0 || Hw.add32(at, 0xffff_ffff) == 0 {
-                Hw.w32(at, 0)
-                frame_ends(at)
-                frame_put(Hw.cpu(), frame)
+            // Mostly it has one owner, and no control group pays for it.
+            if Hw.vr64(at) == 0 { frame_put(Hw.cpu(), frame) } else {
+                if Hw.load_acq32(at) == 0 || Hw.add32(at, 0xffff_ffff) == 0 {
+                    Hw.w32(at, 0)
+                    frame_ends(at)
+                    frame_put(Hw.cpu(), frame)
+                }
             }
             i += 1
         }

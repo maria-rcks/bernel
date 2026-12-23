@@ -591,21 +591,27 @@ fn pages_drop(space: u64, from: u64, to: u64) needs { Hw } {
     let g = Going { count: 0, lone: 0, list: 0, first: 0, last: 0 }
     let at = next_touched(space, from, to)
     while at < to {
-        stroll(at)
+        // From here on in the same table, which stays: the space is held alone.
         let slot = page_slot(space, at, false)
-        let e = Hw.r64(slot)
-        if e != 0 {
-            Hw.w64(slot, 0)
-            if g.count == 0 { g = Going { first: at, ..g } }
-            if going_add(mut g, e & PTE_ADDR) { g = Going { last: at, ..g } } else {
-                // Without a list it goes by itself.
-                forget_pages(space, at, 1)
-                pages_count(space, NONE)
-                frame_free(e & PTE_ADDR)
+        let end = smaller(to, round_down(at, TABLE_SPAN) + TABLE_SPAN)
+        while at < end {
+            stroll(at)
+            let e = Hw.r64(slot)
+            if e != 0 {
+                Hw.w64(slot, 0)
+                if g.count == 0 { g = Going { first: at, ..g } }
+                if going_add(mut g, e & PTE_ADDR) { g = Going { last: at, ..g } } else {
+                    // Without a list it goes by itself.
+                    forget_pages(space, at, 1)
+                    pages_count(space, NONE)
+                    frame_free(e & PTE_ADDR)
+                }
+                if g.count >= GOING_MOST { going_end(space, mut g) }
             }
-            if g.count >= GOING_MOST { going_end(space, mut g) }
+            at += PAGE
+            slot += 8
         }
-        at = next_touched(space, at + PAGE, to)
+        at = next_touched(space, at, to)
     }
     going_end(space, mut g)
 }
