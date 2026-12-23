@@ -389,6 +389,13 @@ fn group_hold_mine(n: u64) -> u64 needs { Hw } {
     0
 }
 
+/// Whether the running program is in no other group than that of everything, so nothing it gets has to be paid for.
+pub fn group_is_top() -> bool needs { Hw } {
+    let t = this_thread()
+    let r: u64 = if t == 0 { 0 } else { Hw.r64(t + T_PROCESS) }
+    r == 0 || Hw.vr64(r + R_CGROUP) == group_top()
+}
+
 /// The same where there is no way to say no, or to wait. The group may have more than it should then, and the next page
 /// a program asks for finds that out.
 pub fn group_pays_anyway(frame: u64, kind: u64) needs { Hw } {

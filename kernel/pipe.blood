@@ -1,6 +1,7 @@
 /// Pipes: a ring of 64 KiB, and a queue for each side.
 ///
-/// The memory comes a frame at a time, as bytes arrive, and goes back when a frame has been read.
+/// The memory comes a frame at a time, as bytes arrive, and goes back when a frame has been read. A large write into an
+/// empty pipe gets a run of frames for all of it instead, until the pipe is empty again.
 namespace bernel
 
 const P_MUTEX: u64 = 0
@@ -18,6 +19,8 @@ const P_FRAME_COUNT: u64 = 16
 /// How often it was opened for reading, and in the upper half for writing. Only for one with a name.
 const P_OPENED: u64 = 280
 const P_SIZE: u64 = 0x1_0000
+/// The run of frames all of it is in now, or 0.
+const P_RUN: u64 = 288
 /// A write up to this long is never mixed with another.
 const PIPE_BUF: u64 = 4096
 
@@ -63,8 +66,17 @@ pub fn pipe_opened(p: u64, write: bool) -> u64 needs { Hw } {
 /// How many ends there are.
 pub fn pipe_ends(p: u64) -> u64 needs { Hw } { Hw.vr64(p + P_ENDS) }
 
+/// Writes from this size on are worth a run of frames.
+const RUN_FROM: u64 = 3 * PAGE
+
+/// How many bytes from byte `n` on lie in a row.
+@inline
+fn pipe_row(p: u64, n: u64) -> u64 needs { Hw } { if Hw.r64(p + P_RUN) != 0 { P_SIZE - n % P_SIZE } else { PAGE - n % PAGE } }
+
 /// The place of byte `n` of the stream, made if `make`; 0 without memory.
 fn pipe_place(p: u64, n: u64, make: bool) -> u64 needs { Hw } {
+    let run = Hw.r64(p + P_RUN)
+    if run != 0 { return DIRECT + run + n % P_SIZE }
     let slot = p + P_FRAMES + n / PAGE % P_FRAME_COUNT * 8
     let f = Hw.r64(slot)
     if f == 0 {
@@ -88,6 +100,7 @@ pub fn pipe_read(p: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
     mutex_lock(p + P_MUTEX)
     let r = try pipe_take(p, mut b)
     let more = Hw.r64(p + P_IN) != Hw.r64(p + P_OUT)
+    if !more { pipe_run_back(p) }
     mutex_unlock(p + P_MUTEX)
     if r is .Ok(n) && n != 0 { wake_after(p + P_WRITE_QUEUE, OUT, 1) }
     if r is .Ok(_) && more { wake_after(p + P_READ_QUEUE, IN, 1) }
@@ -100,13 +113,13 @@ fn pipe_take(p: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
         let out = Hw.r64(p + P_OUT)
         let inside = Hw.r64(p + P_IN) - out
         if inside == 0 { break }
-        let n = least(least(b.left, inside), PAGE - out % PAGE)
+        let n = least(least(b.left, inside), pipe_row(p, out))
         let ok = try { buf_put(mut b, pipe_place(p, out, false), n)?; true } catch { Errno { .. } => false }
         if !ok { if done != 0 { return done } else { fail EFAULT } }
         done += n
         Hw.store_rel64(p + P_OUT, out + n)
         // The frame is empty, unless a nearly full pipe already wrote its next lap into it.
-        if (out + n) % PAGE == 0 && Hw.r64(p + P_IN) - (out + n) <= P_SIZE - PAGE {
+        if (out + n) % PAGE == 0 && Hw.r64(p + P_RUN) == 0 && Hw.r64(p + P_IN) - (out + n) <= P_SIZE - PAGE {
             let slot = p + P_FRAMES + out / PAGE % P_FRAME_COUNT * 8
             frame_free(Hw.r64(slot))
             Hw.w64(slot, 0)
@@ -120,7 +133,10 @@ pub fn pipe_write(p: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
     if b.left == 0 { return 0 }
     mutex_lock(p + P_MUTEX)
     let r = try pipe_give(p, mut b)
-    let room = Hw.r64(p + P_IN) - Hw.r64(p + P_OUT) < P_SIZE
+    let inside = Hw.r64(p + P_IN) - Hw.r64(p + P_OUT)
+    let room = inside < P_SIZE
+    // The program's memory couldn't be read.
+    if inside == 0 { pipe_run_back(p) }
     mutex_unlock(p + P_MUTEX)
     if r is .Ok(_) { wake_after(p + P_READ_QUEUE, IN, 1) }
     // Pass on what room is left, but only after a success: a writer that found too little is in this queue itself.
@@ -132,12 +148,13 @@ fn pipe_give(p: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
     if Hw.load_acq64(p + P_READERS) == 0 { fail EPIPE }
     let want = b.left
     let done: u64 = 0
+    if want >= RUN_FROM && Hw.r64(p + P_RUN) == 0 && Hw.r64(p + P_IN) == Hw.r64(p + P_OUT) { Hw.w64(p + P_RUN, run_take()) }
     while b.left != 0 {
         let at = Hw.r64(p + P_IN)
         let room = P_SIZE - (at - Hw.r64(p + P_OUT))
         // The start of a short write needs room for all of it.
         if room == 0 || (done == 0 && want <= PIPE_BUF && room < want) { break }
-        let n = least(least(b.left, room), PAGE - at % PAGE)
+        let n = least(least(b.left, room), pipe_row(p, at))
         let place = pipe_place(p, at, true)
         if place == 0 { if done != 0 { return done } else { fail ENOMEM } }
         let ok = try { buf_get(mut b, place, n)?; true } catch { Errno { .. } => false }
@@ -147,6 +164,14 @@ fn pipe_give(p: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
     }
     if done == 0 { fail EAGAIN }
     done
+}
+
+/// The pipe is empty or gone.
+fn pipe_run_back(p: u64) needs { Hw } {
+    let run = Hw.r64(p + P_RUN)
+    if run == 0 { return }
+    Hw.w64(p + P_RUN, 0)
+    run_give(run)
 }
 
 pub fn pipe_queue(p: u64, write: bool) -> u64 { if write { p + P_WRITE_QUEUE } else { p + P_READ_QUEUE } }
@@ -190,6 +215,7 @@ pub fn pipe_close(p: u64, write: bool) needs { Hw } {
     wake(p + P_WRITE_QUEUE, OUT | ERR, EVERYONE)
     // Counted separately and last: until here this end still touches the object.
     if Hw.add64(p + P_ENDS, 0xffff_ffff_ffff_ffff) != 1 { return }
+    pipe_run_back(p)
     for i in 0..P_FRAME_COUNT {
         let f = Hw.r64(p + P_FRAMES + i * 8)
         if f != 0 { frame_free(f) }

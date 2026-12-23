@@ -319,3 +319,54 @@ pub fn frame_first() -> u64 needs { Hw } {
     Hw.zero(DIRECT + f, PAGE)
     f
 }
+
+// ---- runs of 16 frames in a row
+
+/// Copying 64 KiB in one piece is a fifth faster than in 16. So pipes borrow one of these for as long as something large is
+/// in them. There are only so many: what is in one takes 64 KiB, also when it is the last byte of it.
+pub const RUN_FRAMES: u64 = 16
+const RUNS_MOST: u64 = 64
+
+/// A run that belongs to nobody, with old bytes in it, or 0. The running program's control group pays for it.
+pub fn run_take() -> u64 needs { Hw } {
+    let irq = Hw.irq_save()
+    let cpu = Hw.cpu()
+    let run = Hw.r64(cpu + C_RUN)
+    Hw.w64(cpu + C_RUN, 0)
+    Hw.irq_restore(irq)
+    if run == 0 { run = run_find() }
+    if run != 0 && !group_is_top() { for i in 0..RUN_FRAMES { frame_wait_paid(run + i * PAGE, FOR_KERNEL) } }
+    run
+}
+
+@inline(never)
+fn run_find() -> u64 needs { Hw } {
+    let vars = Hw.at_k_vars()
+    let flags = lock(vars + V_RUN_LOCK)
+    let run = Hw.r64(vars + V_RUN_LIST)
+    let more = run == 0 && Hw.r64(vars + V_RUN_COUNT) < RUNS_MOST
+    if run != 0 { Hw.w64(vars + V_RUN_LIST, Hw.r64(DIRECT + run)) }
+    if more { Hw.w64(vars + V_RUN_COUNT, Hw.r64(vars + V_RUN_COUNT) + 1) }
+    unlock(vars + V_RUN_LOCK, flags)
+    if !more { return run }
+    run = frames_run(RUN_FRAMES)
+    // They never become single frames again, so they count as the kernel's for good. Without any left, nobody tries again.
+    if run != 0 { let _ = Hw.add64(vars + V_TABLE_FRAMES, RUN_FRAMES) }
+    run
+}
+
+pub fn run_give(run: u64) needs { Hw } {
+    let irq = Hw.irq_save()
+    if payer_of(run) != 0 { for i in 0..RUN_FRAMES { frame_ends(share_at(run + i * PAGE)) } }
+    let cpu = Hw.cpu()
+    let old = Hw.r64(cpu + C_RUN)
+    Hw.w64(cpu + C_RUN, run)
+    if old != 0 {
+        let vars = Hw.at_k_vars()
+        let flags = lock(vars + V_RUN_LOCK)
+        Hw.w64(DIRECT + old, Hw.r64(vars + V_RUN_LIST))
+        Hw.w64(vars + V_RUN_LIST, old)
+        unlock(vars + V_RUN_LOCK, flags)
+    }
+    Hw.irq_restore(irq)
+}
