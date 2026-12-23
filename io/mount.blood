@@ -447,10 +447,19 @@ fn call_mount(source: u64, at: u64, kind: u64, given: u64, data: u64) -> u64 nee
     0
 }
 
+/// The file system a program names, or 0.
+fn kind_named(name: Bytes) -> u64 needs { Hw } {
+    if bytes_are(name, "ext4") { return FS_EXT4 }
+    if bytes_are(name, "tmpfs") || bytes_are(name, "ramfs") { return FS_MEMORY }
+    if bytes_are(name, "devtmpfs") { return FS_DEVICES }
+    if bytes_are(name, "devpts") { return FS_PTYS }
+    0
+}
+
 /// A file system of the kind whose name is at user address `kind`.
 fn mount_source(source: u64, kind: u64, read_only: bool, data: u64, directory: bool) -> u64 needs { Hw } fails { Errno } {
     let name = path_take(kind)?
-    let which: u64 = if bytes_are(name, "ext4") { FS_EXT4 } else { if bytes_are(name, "tmpfs") || bytes_are(name, "ramfs") { FS_MEMORY } else { if bytes_are(name, "devtmpfs") { FS_DEVICES } else { 0 } } }
+    let which = kind_named(name)
     frame_free(name.at - DIRECT)
     if which == 0 { fail ENODEV }
     if !directory { fail ENOTDIR }
@@ -466,7 +475,8 @@ fn mount_source(source: u64, kind: u64, read_only: bool, data: u64, directory: b
             Hw.w64(root + N_GID, gid)
             fs
         }
-        // There is one `/dev`, wherever it is mounted.
+        // There is one `/dev`, and one `/dev/pts`, wherever they are mounted.
+        FS_PTYS => global(V_PTY_FILES),
         _ => global(V_DEVICE_FILES),
     }
 }

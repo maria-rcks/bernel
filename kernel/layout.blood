@@ -108,6 +108,8 @@ pub const MARKS_MAX: u64 = 18
 /// Bytes the serial port takes before the next look, and 1 for a quiet boot.
 pub const V_SERIAL_ROOM: u64 = 5104
 pub const V_QUIET: u64 = 5112
+/// A frame with the names of the machine and its domain, 64 bytes each.
+pub const V_HOST_NAMES: u64 = 8064
 /// 1 when every system call is logged.
 pub const V_TRACE: u64 = 4880
 /// The size of the vector registers in memory.

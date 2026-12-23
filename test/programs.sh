@@ -21,14 +21,18 @@ one pages 2 512M 33 'pages test: wrong 0' 'init=/hello test=pages' &
 one maps 2 512M 33 'give all back' init=/maps &
 one process 2 512M 33 'orphan comes to the first: 1' init=/process &
 one threads 4 1G 33 'busy thread: 9' init=/threads &
+one terminal 2 512M 33 '^done' init=/terminal &
+one first 2 512M 33 'the year is known' 'init=/first.sh -- a b' &
 one shell 2 512M 33 'the end' 'init=/bin/sh -- /script.sh a b' &
 if [ -r out/vmlinuz ]; then
-  for p in hello memory files paths mounts process threads maps; do
+  for p in hello memory files paths mounts process threads maps terminal; do
     CPUS=2 timeout 50 tools/linux.sh $p > "$dir/linux-$p" 2>&1 < /dev/null &
   done
   CPUS=2 timeout 50 tools/linux.sh bin/sh -- /script.sh a b > "$dir/linux-shell" 2>&1 < /dev/null &
+  CPUS=2 timeout 50 tools/linux.sh first.sh -- a b > "$dir/linux-first" 2>&1 < /dev/null &
 fi
 wait
+if CPUS=2 timeout 50 test/typing.py tools/run.sh init=/bin/sh > "$dir/typing"; then echo 'ok   typing'; else echo 'FAIL typing'; tail -20 "$dir/typing"; fi &
 one glibc 2 512M 33 'hello from glibc' init=glibc &
 one threads-glibc 4 1G 33 'busy thread: 9' init=/threads-glibc &
 one dynamic 2 512M 33 'hello from /dynamic' init=/dynamic &
@@ -65,7 +69,7 @@ one glibc-everywhere 16 8G 33 'programs finished: 1600' 'init=glibc everywhere r
 one shells 16 8G 33 'programs finished: 160' 'init=/bin/sh everywhere runs=10 -- /script.sh a b'
 one threads-everywhere 16 8G 33 'programs finished: 48' 'init=/threads everywhere runs=3'
 if [ -r out/vmlinuz ]; then
-  for p in hello memory files paths mounts process threads maps shell; do
+  for p in hello memory files paths mounts process threads maps terminal shell first; do
     clean "$dir/$p" > "$dir/a"; clean "$dir/linux-$p" > "$dir/b"
     if [ -s "$dir/b" ] && diff -a "$dir/a" "$dir/b" > "$dir/diff"; then echo "ok   $p prints the same as on Linux ($(wc -l < "$dir/a") lines)"
     else echo "FAIL $p differs from Linux"; head -20 "$dir/diff"; fi

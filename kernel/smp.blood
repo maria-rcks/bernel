@@ -8,7 +8,7 @@ fn trampoline() -> u64 needs { Hw } { if metal(M_TRAMPOLINE) != 0 { metal(M_TRAM
 fn is_table(at: u64, name: u32) -> bool needs { Hw } { Hw.r32(at) == name }
 
 /// The physical address of the ACPI table called `name` (four letters, little-endian), or 0.
-fn acpi_find(name: u32) -> u64 needs { Hw } {
+pub fn acpi_find(name: u32) -> u64 needs { Hw } {
     let rsdp = global(V_RSDP)
     if rsdp == 0 { return 0 }
     let r = reach(rsdp, 36)

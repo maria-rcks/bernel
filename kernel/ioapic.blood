@@ -1,0 +1,32 @@
+/// The I/O APIC: interrupts of devices that are older than message interrupts, such as the serial port.
+namespace bernel
+
+const USUAL_PLACE: u64 = 0xfec0_0000
+
+/// Send the old interrupt line `irq` to the first processor as `vector`. The firmware's tables say where the chip is and
+/// which of its inputs the line is on.
+pub fn irq_route(irq: u64, vector: u64) needs { Hw } {
+    let place = USUAL_PLACE
+    let input = irq
+    let pa = acpi_find(0x4349_5041)
+    if pa != 0 {
+        let len = Hw.r32(reach(pa, 44) + 4).to_u64()
+        let t: u64 = if len <= 0x1_0000 { reach(pa, len) } else { 0 }
+        let at: u64 = 44
+        while t != 0 && at + 2 <= len {
+            let kind = Hw.r8(t + at)
+            let size = Hw.r8(t + at + 1).to_u64()
+            if size < 2 || at + size > len { break }
+            if kind == 1 && size >= 12 && Hw.r32(t + at + 8) == 0 { place = Hw.r32(t + at + 4).to_u64() }
+            if kind == 2 && size >= 10 && Hw.r8(t + at + 3).to_u64() == irq { input = Hw.r32(t + at + 4).to_u64() }
+            at += size
+        }
+    }
+    if input > 23 { return }
+    let chip = device_map(place, 32)
+    let register = (0x10 + input * 2).to_u32()
+    Hw.vw32(chip, register + 1)
+    Hw.vw32(chip + 16, ((Hw.r64(cpu_at(0) + C_APIC) & 0xff) << 24).to_u32())
+    Hw.vw32(chip, register)
+    Hw.vw32(chip + 16, vector.to_u32())
+}

@@ -136,6 +136,23 @@ pub fn group_signal(group: u64, sig: u64) -> u64 needs { Hw } {
     n
 }
 
+/// Send `sig` to the process that leads a session.
+pub fn leader_signal(session: u64, sig: u64) needs { Hw } {
+    let flags = family_lock()
+    let r = process_find(session)
+    if r != 0 { signal_post(r, 0, sig, 0x80, 0, 0) }
+    family_unlock(flags)
+}
+
+/// Whether the running thread ignores or blocks `sig`.
+pub fn signal_refused(sig: u64) -> bool needs { Hw } {
+    let r = this_process()
+    let flags = lock(r + R_LOCK)
+    let no = Hw.r64(this_thread() + T_MASK) & bit(sig) != 0 || Hw.r64(handler_at(r, sig)) == IGNORE
+    unlock(r + R_LOCK, flags)
+    no
+}
+
 fn post_to_group(group: u64, sig: u64, code: u64) -> u64 needs { Hw } {
     let n: u64 = 0
     let r = process_first()
@@ -221,7 +238,9 @@ pub fn signals_serve(frame: u64) needs { Hw } {
         unlock(r + R_LOCK, flags)
         if h.at == IGNORE || (h.at == 0 && bit(sig) & QUIET != 0) { continue }
         if h.at == 0 {
-            if bit(sig) & STOPS != 0 { process_stop(r, sig) } else { process_exit(sig) }
+            if bit(sig) & STOPS == 0 { process_exit(sig) }
+            // Nobody could make an orphaned group go on, so a terminal doesn't stop it.
+            if sig == SIGSTOP || !group_orphaned(Hw.vr64(r + R_GROUP)) { process_stop(r, sig) }
             continue
         }
         signal_enter(frame, h, what)

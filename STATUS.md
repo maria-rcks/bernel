@@ -13,6 +13,9 @@
 - files and memory together: `mmap` of files, private and shared, `mremap`, `madvise`, and pages that go away when a file is cut
 - up to 65,530 memory areas per program
 - locks that keep working when the host pauses processors (KVM)
+- terminals: the serial console one can type on, and pseudoterminals, with line editing, echo, job control and hang-up
+- the time of day, from the PC's clock
+- a script as the first program
 - a watchdog for stuck processors
 - programs, static or with glibc's loader and shared libraries, built with musl, glibc or [blibc](https://github.com/maria-rcks/blibc)
 - `fork` with copy-on-write, `vfork`, `execve` with scripts, threads, `wait4`, process groups and sessions
@@ -131,7 +134,7 @@ Read these with care. bernel does less per call: no accounting, no memory or pro
 - A frame freed to a list never becomes part of a larger block again.
 - The clock assumes a TSC that runs at one speed on all processors.
 - With 16 processors on a 16-processor host, a tick can come up to about 30 ms late. The host's own count of the time it took explains most of those, not all.
-- Console output waits for the serial port with the log locked and interrupts off.
+- Console output waits for the serial port with the log locked and interrupts off, 64 bytes at a time.
 - An NMI only stops a processor for a panic. Any other is a panic itself.
 
 ## Build and run

@@ -39,10 +39,11 @@ const V_FS_DEVICES: u64 = V_IO + 432
 pub const V_DEVICE_FILES: u64 = V_IO + 456
 /// Not a kind of its own, only a name for `mount`.
 pub const FS_DEVICES: u64 = 100
+pub const FS_PTYS: u64 = 101
 
 /// A mount of this file system is gone, and all of it is written back. After the last one, let go of it.
 pub fn fs_end(fs: u64) needs { Hw } {
-    if Hw.add64(fs + FS_MOUNTS, NONE) != 1 || fs == global(V_DEVICE_FILES) { return }
+    if Hw.add64(fs + FS_MOUNTS, NONE) != 1 || fs == global(V_DEVICE_FILES) || fs == global(V_PTY_FILES) { return }
     // Out of the list first, so nobody writes it back meanwhile.
     mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
     fs_list_remove(fs)

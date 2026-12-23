@@ -10,8 +10,14 @@ pub fn serial_init() needs { Hw } {
     Hw.out8(COM1 + 1, 0)
     Hw.out8(COM1 + 3, 3)
     Hw.out8(COM1 + 2, 0xc7)
-    Hw.out8(COM1 + 4, 3)
+    Hw.out8(COM1 + 4, 11)
 }
+
+/// Interrupt for every byte that comes in.
+pub fn serial_interrupts_on() needs { Hw } { Hw.out8(COM1 + 1, 1) }
+
+/// The next byte that came in, or a number over 255 when there is none.
+pub fn serial_get() -> u64 needs { Hw } { if Hw.in8(COM1 + 5) & 1 == 0 { 256 } else { Hw.in8(COM1).to_u64() } }
 
 /// How many bytes the port's buffer still takes without asking. Asking and writing are both trips to the host in a
 /// virtual machine, and an empty buffer takes 16.

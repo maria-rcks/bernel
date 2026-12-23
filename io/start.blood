@@ -13,6 +13,11 @@ pub fn files_start() needs { Hw } fails { Errno } {
     device_enter(top, "random", S_IFCHR | 0x1b6, 0x108)?
     device_enter(top, "urandom", S_IFCHR | 0x1b6, 0x109)?
     device_enter(top, "tty", S_IFCHR | 0x1b6, 0x500)?
+    device_enter(top, "ptmx", S_IFCHR | 0x1b6, 0x502)?
+    device_enter(top, "pts", S_IFDIR | 0x1ed, 0)?
+    let pts = memory_new(0x1ed)?
+    set_global(V_PTY_FILES, pts)
+    device_enter(Hw.r64(pts + FS_ROOT), "ptmx", S_IFCHR | 0x1b6, 0x502)?
     device_enter(top, "console", S_IFCHR | 0x180, 0x501)?
     device_enter(top, "ttyS0", S_IFCHR | 0x180, 0x440)?
 }
@@ -92,6 +97,25 @@ fn name_enter(parent: u64, t: Bytes, mode: u64, device: u64, target: Bytes) need
         unpack(r)?
     }
     mutex_unlock(dir + N_LOCK)
+    let _ = unpack(r)?
+}
+
+/// Take `t` away again, if it is there.
+pub fn name_exit(parent: u64, t: Bytes) needs { Hw } fails { Errno } {
+    let dir = Hw.r64(parent + NM_NODE)
+    mutex_lock(dir + N_LOCK)
+    let gone: u64 = 0
+    let r: Result<u64, Errno> = try {
+        gone = name_look(parent, t)?
+        let n = Hw.r64(gone + NM_NODE)
+        if n != 0 {
+            fs_unlink(dir, t, n)?
+            name_leave(gone)
+        }
+        0
+    }
+    mutex_unlock(dir + N_LOCK)
+    if gone != 0 { name_drop(gone) }
     let _ = unpack(r)?
 }
 

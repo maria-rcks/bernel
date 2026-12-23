@@ -86,7 +86,7 @@ pub fn pci_map(dev: u64, bar: u64, offset: u64, len: u64) -> u64 needs { Hw } fa
 }
 
 /// Physical addresses that are registers and not memory.
-fn device_map(pa: u64, len: u64) -> u64 needs { Hw } {
+pub fn device_map(pa: u64, len: u64) -> u64 needs { Hw } {
     let from = round_down(pa, PAGE)
     let size = round_up(pa + len, PAGE) - from
     let at = global(V_DEVICE_NEXT)
@@ -107,18 +107,25 @@ pub fn msix_start(dev: u64) -> (u64, u64) needs { Hw } fails { Errno } {
     (table, count)
 }
 
-/// Send interrupt `i` of the table to processor `cpu`, where it means `owner`.
-pub fn msix_route(table: u64, i: u64, cpu: u64, owner: u64) needs { Hw } fails { Errno } {
+/// A vector of its own for `owner`.
+pub fn vector_new(owner: u64) -> u64 needs { Hw } fails { Errno } {
     let n = global(V_VECTOR_COUNT)
-    let apic = Hw.r64(cpu_at(cpu) + C_APIC)
-    // The message has room for 8 bits of the processor's id.
-    if n >= VECTOR_IGNORED - VECTOR_IO || apic > 255 { fail ENOSPC }
+    if n >= VECTOR_IGNORED - VECTOR_IO { fail ENOSPC }
     set_global(V_VECTOR_COUNT, n + 1)
     Hw.store_rel64(global(V_VECTORS) + n * 8, owner)
+    VECTOR_IO + n
+}
+
+/// Send interrupt `i` of the table to processor `cpu`, where it means `owner`.
+pub fn msix_route(table: u64, i: u64, cpu: u64, owner: u64) needs { Hw } fails { Errno } {
+    let apic = Hw.r64(cpu_at(cpu) + C_APIC)
+    // The message has room for 8 bits of the processor's id.
+    if apic > 255 { fail ENOSPC }
+    let vector = vector_new(owner)?
     let entry = table + i * 16
     Hw.vw32(entry, (0xfee0_0000 | (apic << 12)).to_u32())
     Hw.vw32(entry + 4, 0)
-    Hw.vw32(entry + 8, (VECTOR_IO + n).to_u32())
+    Hw.vw32(entry + 8, vector.to_u32())
     Hw.vw32(entry + 12, 0)
 }
 

@@ -1,0 +1,1068 @@
+/// Terminals: the serial console, and pseudoterminals.
+///
+/// A terminal is a frame with its settings and state, and three more for what was typed and what is on its way out.
+/// Both sorts share all of the line editing and job control. They differ only in who types and who reads the output: the
+/// serial port, or the program that holds the master side.
+///
+/// One mutex per terminal covers it. Typed bytes are always worked on by a thread, never by the interrupt that brought
+/// them, because they may echo and send signals.
+namespace bernel
+
+pub const KIND_TERMINAL: u64 = 32
+/// The master side of a pseudoterminal.
+pub const KIND_PTY: u64 = 33
+/// The terminal of an open file, in the object of [[io/open.blood]].
+const OP_TERMINAL: u64 = 72
+
+// Settings, in the order programs know them: 36 bytes, and two more words for the newer calls.
+const TY_IN: u64 = 0
+const TY_OUT: u64 = 4
+const TY_LINE_FLAGS: u64 = 12
+const TY_CHARS: u64 = 17
+const TY_SPEEDS: u64 = 36
+/// Rows, columns, and two sizes in pixels, 16 bits each.
+const TY_SIZE: u64 = 48
+const TY_MUTEX: u64 = 64
+/// Who waits to read what was typed, and who for room to write.
+const TY_READERS: u64 = 112
+const TY_WRITERS: u64 = 144
+/// The same for the master side.
+const TY_MASTER_READERS: u64 = 176
+const TY_MASTER_WRITERS: u64 = 208
+/// The session it controls, and the group in front.
+const TY_SESSION: u64 = 240
+const TY_GROUP: u64 = 248
+// What was typed: places counted from the start of time. Up to TY_WHOLE it is ready to read, the rest is a line that
+// can still be edited.
+const TY_HEAD: u64 = 256
+const TY_WHOLE: u64 = 264
+const TY_TAIL: u64 = 272
+const TY_OUT_HEAD: u64 = 280
+const TY_OUT_TAIL: u64 = 288
+/// Where the cursor is, and where it was when the line being typed began.
+const TY_COLUMN: u64 = 296
+const TY_LINE_COLUMN: u64 = 304
+/// 1: the next byte is taken as it is. 1: output is stopped.
+const TY_LITERAL: u64 = 312
+const TY_STOPPED: u64 = 320
+/// Two frames of typed bytes, 16 bits each with marks, and one of output.
+const TY_TYPED: u64 = 328
+const TY_TYPED_MORE: u64 = 336
+const TY_OUTPUT: u64 = 344
+/// Its place in the table. 0 is the serial port, and pseudoterminal `n` is at `n + 1`.
+const TY_INDEX: u64 = 352
+/// Open files of each side. Under the mutex of the table.
+const TY_MASTERS: u64 = 360
+const TY_SLAVES: u64 = 368
+/// 1: the master side is gone. 1: the last of the other side is gone. 1: the other side can't be opened yet.
+const TY_HUNG: u64 = 376
+const TY_LEFT: u64 = 384
+const TY_LOCKED: u64 = 392
+/// When the last byte was typed.
+const TY_TYPED_AT: u64 = 400
+
+const TYPED_MOST: u64 = 4096
+const LINE_MOST: u64 = 4095
+const OUTPUT_MOST: u64 = 4096
+/// The end of a line, and an end of the file: a mark without a byte.
+const MARK_LINE: u16 = 0x100
+const MARK_END: u16 = 0x200
+
+// What comes in.
+const ISTRIP: u32 = 0x20
+const INLCR: u32 = 0x40
+const IGNCR: u32 = 0x80
+const ICRNL: u32 = 0x100
+const IXON: u32 = 0x400
+const IXANY: u32 = 0x800
+const IMAXBEL: u32 = 0x2000
+const IUTF8: u32 = 0x4000
+// What goes out.
+const OPOST: u32 = 1
+const ONLCR: u32 = 4
+const OCRNL: u32 = 8
+const ONOCR: u32 = 0x10
+const ONLRET: u32 = 0x20
+const TAB_SPACES: u32 = 0x1800
+// Editing and echo.
+const ISIG: u32 = 1
+const ICANON: u32 = 2
+const ECHO: u32 = 8
+const ECHOE: u32 = 0x10
+const ECHOK: u32 = 0x20
+const ECHONL: u32 = 0x40
+const NOFLSH: u32 = 0x80
+const TOSTOP: u32 = 0x100
+const ECHOCTL: u32 = 0x200
+const ECHOKE: u32 = 0x800
+const IEXTEN: u32 = 0x8000
+// Which byte does what.
+const CC_INTR: u64 = 0
+const CC_QUIT: u64 = 1
+const CC_ERASE: u64 = 2
+const CC_KILL: u64 = 3
+const CC_EOF: u64 = 4
+const CC_TIME: u64 = 5
+const CC_MIN: u64 = 6
+const CC_START: u64 = 8
+const CC_STOP: u64 = 9
+const CC_SUSP: u64 = 10
+const CC_EOL: u64 = 11
+const CC_REPRINT: u64 = 12
+const CC_WERASE: u64 = 14
+const CC_LNEXT: u64 = 15
+const CC_EOL2: u64 = 16
+
+const SIGHUP: u64 = 1
+const SIGINT: u64 = 2
+const SIGQUIT: u64 = 3
+const SIGTSTP: u64 = 20
+const SIGTTIN: u64 = 21
+const SIGTTOU: u64 = 22
+const SIGWINCH: u64 = 28
+
+// ---- the table
+
+/// From here to the end of the globals of `io/` is for terminals, `epoll` and `/proc`: a frame of all terminals, its mutex, and what the serial port brought.
+const V_TERMINALS: u64 = V_IO + 768
+const V_TERMINALS_MUTEX: u64 = V_IO + 776
+const V_SERIAL_RING: u64 = V_IO + 824
+const V_SERIAL_HEAD: u64 = V_IO + 832
+const V_SERIAL_TAIL: u64 = V_IO + 840
+const V_SERIAL_QUEUE: u64 = V_IO + 848
+/// The file system of `/dev/pts`.
+pub const V_PTY_FILES: u64 = V_IO + 880
+const TERMINALS_MAX: u64 = 512
+/// From [[RUN_IO]] on.
+pub const RUN_TERMINAL: u64 = 18
+
+fn tty_table_lock() needs { Hw } { mutex_lock(Hw.at_k_vars() + V_TERMINALS_MUTEX) }
+
+fn tty_table_unlock() needs { Hw } { mutex_unlock(Hw.at_k_vars() + V_TERMINALS_MUTEX) }
+
+@inline
+fn tty_at(index: u64) -> u64 needs { Hw } { Hw.r64(global(V_TERMINALS) + index * 8) }
+
+/// A terminal with the settings every program expects at first.
+fn tty_new(index: u64) -> u64 needs { Hw } fails { Errno } {
+    let t = io_frame_new()
+    let a = io_frame_new()
+    let b = io_frame_new()
+    let c = io_frame_new()
+    if t == 0 || a == 0 || b == 0 || c == 0 {
+        for f in [t, a, b, c] { if f != 0 { io_frame_free(f) } }
+        fail ENOMEM
+    }
+    let ty = DIRECT + t
+    Hw.w64(ty + TY_TYPED, DIRECT + a)
+    Hw.w64(ty + TY_TYPED_MORE, DIRECT + b)
+    Hw.w64(ty + TY_OUTPUT, DIRECT + c)
+    Hw.w64(ty + TY_INDEX, index)
+    Hw.w32(ty + TY_IN, ICRNL | IXON)
+    Hw.w32(ty + TY_OUT, OPOST | ONLCR)
+    // 38400 baud for a pseudoterminal, 115200 for the port, which has no modem: 8 bits, and receiving.
+    let speed: u32 = if index == 0 { 0x1002 } else { 0xf }
+    Hw.w32(ty + 8, speed | (if index == 0 { 0xcb0 } else { 0xb0 }))
+    Hw.w32(ty + TY_LINE_FLAGS, ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN)
+    let baud: u32 = if index == 0 { 115200 } else { 38400 }
+    Hw.w32(ty + TY_SPEEDS, baud)
+    Hw.w32(ty + TY_SPEEDS + 4, baud)
+    for i in 0..17 {
+        let c: u8 = match i { 0 => 3, 1 => 28, 2 => 127, 3 => 21, 4 => 4, 6 => 1, 8 => 17, 9 => 19, 10 => 26, 12 => 18, 13 => 15, 14 => 23, 15 => 22, _ => 0 }
+        Hw.w8(ty + TY_CHARS + i, c)
+    }
+    ty
+}
+
+fn tty_free(ty: u64) needs { Hw } {
+    io_frame_free(Hw.r64(ty + TY_TYPED) - DIRECT)
+    io_frame_free(Hw.r64(ty + TY_TYPED_MORE) - DIRECT)
+    io_frame_free(Hw.r64(ty + TY_OUTPUT) - DIRECT)
+    io_frame_free(ty - DIRECT)
+}
+
+/// The console, and room for the rest. Before any program.
+pub fn terminals_start() needs { Hw } {
+    set_global(V_TERMINALS, DIRECT + frame())
+    set_global(V_SERIAL_RING, DIRECT + frame())
+    let console = tty_new(0) ?? 0
+    if console == 0 { panic("no memory for the console") }
+    Hw.w64(global(V_TERMINALS), console)
+    let ok = try {
+        thread_start(thread_new(RUN_TERMINAL, 0)?)
+        serial_listen()?
+        true
+    } catch { Errno { .. } => false }
+    if !ok { log("the console can't be typed on") }
+}
+
+/// The terminal of an open file. The file keeps it.
+@inline
+fn tty_of(f: u64) -> u64 needs { Hw } {
+    let o = file_data(f)
+    if o == 0 { tty_at(0) } else { Hw.r64(o + OP_TERMINAL) }
+}
+
+@inline
+fn is_master(f: u64) -> bool needs { Hw } { file_kind(f) == KIND_PTY }
+
+// ---- opening and closing
+
+/// Open a terminal device: `/dev/tty`, `/dev/console`, `/dev/ttyS0`, `/dev/ptmx`, or a pseudoterminal.
+pub fn terminal_open(at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    let device = Hw.r64(n + N_DEVICE)
+    let master = device == 0x502
+    let ty: u64 = if master { pty_new()? } else { tty_enter(device)? }
+    let r = try open_file(if master { KIND_PTY } else { KIND_TERMINAL }, at, n, flags)
+    match r {
+        .Ok(f) => {
+            Hw.w64(file_data(f) + OP_TERMINAL, ty)
+            // The console never becomes a session's terminal by itself, only when asked.
+            if flags & 0x100 == 0 && !master && device != 0x501 && device != 0x500 { let _ = tty_adopt(ty, false) }
+            f
+        }
+        .Err(e) => {
+            tty_leave(ty, master)
+            fail e
+        }
+    }
+}
+
+/// The terminal behind a device number, with one more open file counted.
+fn tty_enter(device: u64) -> u64 needs { Hw } fails { Errno } {
+    tty_table_lock()
+    let ty: u64 = 0
+    if device == 0x500 { ty = tty_of_session(Hw.r64(this_process() + R_SESSION)) } else {
+        let index: u64 = if device >> 8 == 0x88 { (device & 0xff) + 1 } else { 0 }
+        ty = tty_at(index)
+    }
+    let e: u64 = if ty == 0 { if device == 0x500 { 6 } else { 5 } } else { if Hw.r64(ty + TY_HUNG) != 0 || Hw.r64(ty + TY_LOCKED) != 0 { 5 } else { 0 } }
+    if e == 0 {
+        Hw.w64(ty + TY_SLAVES, Hw.r64(ty + TY_SLAVES) + 1)
+        Hw.vw64(ty + TY_LEFT, 0)
+    }
+    tty_table_unlock()
+    if e != 0 { fail Errno { code: e } }
+    ty
+}
+
+/// With the table locked.
+fn tty_of_session(session: u64) -> u64 needs { Hw } {
+    if session == 0 { return 0 }
+    for i in 0..TERMINALS_MAX {
+        let ty = tty_at(i)
+        if ty != 0 && Hw.r64(ty + TY_SESSION) == session { return ty }
+    }
+    0
+}
+
+/// An open file of a terminal is closed.
+pub fn terminal_close(f: u64) needs { Hw } {
+    // The console the kernel opened itself was never counted.
+    if file_data(f) != 0 { tty_leave(tty_of(f), is_master(f)) }
+}
+
+fn tty_leave(ty: u64, master: bool) needs { Hw } {
+    let index = Hw.r64(ty + TY_INDEX)
+    if master { tty_hang_up(ty) }
+    tty_table_lock()
+    let side = ty + (if master { TY_MASTERS } else { TY_SLAVES })
+    Hw.w64(side, Hw.r64(side) - 1)
+    let slaves = Hw.r64(ty + TY_SLAVES)
+    let over = index != 0 && slaves == 0 && Hw.r64(ty + TY_MASTERS) == 0
+    if over { Hw.w64(global(V_TERMINALS) + index * 8, 0) }
+    if !over && index != 0 && slaves == 0 { Hw.vw64(ty + TY_LEFT, 1) }
+    // The master sleeps at most in a file that keeps the terminal, so waking it here is safe.
+    if !over && slaves == 0 { wake(ty + TY_MASTER_READERS, IN | HUP, EVERYONE) }
+    tty_table_unlock()
+    if over { tty_free(ty) }
+}
+
+/// A new pseudoterminal, for its master side. Its other side is locked until the program says otherwise.
+fn pty_new() -> u64 needs { Hw } fails { Errno } {
+    let ty = tty_new(1)?
+    tty_table_lock()
+    let index: u64 = 1
+    while index <= 256 && tty_at(index) != 0 { index += 1 }
+    if index <= 256 {
+        Hw.w64(ty + TY_INDEX, index)
+        Hw.w64(ty + TY_MASTERS, 1)
+        Hw.w64(ty + TY_LOCKED, 1)
+        Hw.w64(global(V_TERMINALS) + index * 8, ty)
+    }
+    tty_table_unlock()
+    if index > 256 {
+        tty_free(ty)
+        fail ENOSPC
+    }
+    let r = try { pty_name(index - 1, true)?; 0u64 }
+    if r is .Err(e) {
+        tty_leave(ty, true)
+        fail e
+    }
+    ty
+}
+
+/// Make the name of pseudoterminal `n` in `/dev/pts`, or take it away.
+fn pty_name(n: u64, make: bool) needs { Hw } fails { Errno } {
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let t = number_text(DIRECT + page, n)
+    let top = Hw.r64(global(V_PTY_FILES) + FS_ROOT)
+    let r = try {
+        if make { name_enter(top, t, S_IFCHR | 0x180, 0x8800 | n, Bytes { at: 0, len: 0 })? } else { name_exit(top, t)? }
+        0u64
+    }
+    frame_free(page)
+    let _ = unpack(r)?
+}
+
+/// `n` in decimal at `at`.
+pub fn number_text(at: u64, n: u64) -> Bytes needs { Hw } {
+    let unit: u64 = 1
+    while n / unit >= 10 { unit = unit * 10 }
+    let len: u64 = 0
+    while unit > 0 {
+        Hw.w8(at + len, (n / unit % 10).to_u8() + 48)
+        unit = unit / 10
+        len += 1
+    }
+    Bytes { at, len }
+}
+
+/// The master side closes: who uses the other side learns of it, and reads and writes there end.
+fn tty_hang_up(ty: u64) needs { Hw } {
+    let _ = try { pty_name(Hw.r64(ty + TY_INDEX) - 1, false)?; true } catch { Errno { .. } => false }
+    mutex_lock(ty + TY_MUTEX)
+    let session = Hw.r64(ty + TY_SESSION)
+    let group = Hw.r64(ty + TY_GROUP)
+    Hw.vw64(ty + TY_HUNG, 1)
+    Hw.w64(ty + TY_SESSION, 0)
+    Hw.w64(ty + TY_GROUP, 0)
+    mutex_unlock(ty + TY_MUTEX)
+    if session != 0 { leader_signal(session, SIGHUP); leader_signal(session, SIGCONT) }
+    if group != 0 { let _ = group_signal(group, SIGHUP); let _ = group_signal(group, SIGCONT) }
+    wake(ty + TY_READERS, IN | HUP, EVERYONE)
+    wake(ty + TY_WRITERS, OUT | HUP, EVERYONE)
+}
+
+/// A session's leader ends: its terminal is free again, and the group in front is told.
+pub fn terminal_session_ends(session: u64) needs { Hw } {
+    tty_table_lock()
+    let ty = tty_of_session(session)
+    let group: u64 = 0
+    if ty != 0 {
+        mutex_lock(ty + TY_MUTEX)
+        group = Hw.r64(ty + TY_GROUP)
+        Hw.w64(ty + TY_SESSION, 0)
+        Hw.w64(ty + TY_GROUP, 0)
+        mutex_unlock(ty + TY_MUTEX)
+    }
+    tty_table_unlock()
+    if group != 0 { let _ = group_signal(group, SIGHUP); let _ = group_signal(group, SIGCONT) }
+}
+
+// ---- job control
+
+/// Make it the terminal of this process's session, if the process leads one that has none. `steal` takes it from another.
+fn tty_adopt(ty: u64, steal: bool) -> bool needs { Hw } {
+    let me = this_process()
+    let session = Hw.r64(me + R_SESSION)
+    if session == 0 || session != Hw.r64(me + R_ID) { return false }
+    tty_table_lock()
+    let has = tty_of_session(session)
+    let ok = has == ty || (has == 0 && (Hw.r64(ty + TY_SESSION) == 0 || (steal && Hw.r64(me + R_EUID) == 0)))
+    if ok && has == 0 {
+        mutex_lock(ty + TY_MUTEX)
+        Hw.w64(ty + TY_SESSION, session)
+        Hw.w64(ty + TY_GROUP, Hw.r64(me + R_GROUP))
+        mutex_unlock(ty + TY_MUTEX)
+    }
+    tty_table_unlock()
+    ok
+}
+
+/// Whether it is the terminal of the running process's session.
+fn is_mine(ty: u64) -> bool needs { Hw } {
+    let session = Hw.vr64(ty + TY_SESSION)
+    session != 0 && session == Hw.r64(this_process() + R_SESSION)
+}
+
+/// Stop a group that isn't in front with `sig` before it reads or changes the terminal. The call starts again when the
+/// group goes on. Who can't be stopped fails when reading, and just goes on otherwise.
+fn front_only(ty: u64, sig: u64) needs { Hw } fails { Errno } {
+    if !is_mine(ty) { return }
+    let group = Hw.vr64(this_process() + R_GROUP)
+    if group == Hw.vr64(ty + TY_GROUP) || Hw.vr64(ty + TY_GROUP) == 0 { return }
+    if signal_refused(sig) { if sig == SIGTTIN { fail EIO } else { return } }
+    if group_orphaned(group) { fail EIO }
+    let _ = group_signal(group, sig)
+    fail RESTART
+}
+
+// ---- output. With the terminal locked
+
+@inline
+fn tty_room(ty: u64) -> u64 needs { Hw } { OUTPUT_MOST - (Hw.r64(ty + TY_OUT_TAIL) - Hw.r64(ty + TY_OUT_HEAD)) }
+
+/// One byte as it is. Dropped when there is no room: who writes looks first, and an echo nobody reads isn't kept.
+fn tty_emit(ty: u64, b: u8) needs { Hw } {
+    if tty_room(ty) == 0 { tty_flush(ty) }
+    if tty_room(ty) == 0 { return }
+    let tail = Hw.r64(ty + TY_OUT_TAIL)
+    Hw.w8(Hw.r64(ty + TY_OUTPUT) + tail % OUTPUT_MOST, b)
+    Hw.store_rel64(ty + TY_OUT_TAIL, tail + 1)
+}
+
+/// The serial port takes what it gets. A master reads for itself.
+fn tty_flush(ty: u64) needs { Hw } {
+    if Hw.r64(ty + TY_INDEX) != 0 { return }
+    let head = Hw.r64(ty + TY_OUT_HEAD)
+    let tail = Hw.r64(ty + TY_OUT_TAIL)
+    while head != tail {
+        // In pieces, because interrupts are off meanwhile.
+        let end = smaller(tail, head + 64)
+        let flags = lock(Hw.at_k_vars() + V_LOG_LOCK)
+        for i in head..end { put_byte(Hw.r8(Hw.r64(ty + TY_OUTPUT) + i % OUTPUT_MOST)) }
+        unlock(Hw.at_k_vars() + V_LOG_LOCK, flags)
+        head = end
+    }
+    Hw.w64(ty + TY_OUT_HEAD, head)
+}
+
+/// One byte the way the output settings want it.
+fn tty_put(ty: u64, b: u8) needs { Hw } {
+    let o = Hw.r32(ty + TY_OUT)
+    if o & OPOST == 0 {
+        tty_emit(ty, b)
+        return
+    }
+    let column = Hw.r64(ty + TY_COLUMN)
+    match b {
+        10 => {
+            if o & ONLCR != 0 { tty_emit(ty, 13) }
+            if o & (ONLCR | ONLRET) != 0 { column = 0 }
+            tty_emit(ty, 10)
+        }
+        13 => {
+            if o & ONOCR != 0 && column == 0 { return }
+            if o & OCRNL != 0 {
+                tty_emit(ty, 10)
+                if o & ONLRET != 0 { column = 0 }
+            } else {
+                tty_emit(ty, 13)
+                column = 0
+            }
+        }
+        9 => {
+            let n = 8 - column % 8
+            if o & TAB_SPACES == TAB_SPACES { for _ in 0..n { tty_emit(ty, 32) } } else { tty_emit(ty, 9) }
+            column += n
+        }
+        8 => {
+            tty_emit(ty, 8)
+            if column > 0 { column -= 1 }
+        }
+        _ => {
+            tty_emit(ty, b)
+            if b >= 32 && b != 127 && !(Hw.r32(ty + TY_IN) & IUTF8 != 0 && b & 0xc0 == 0x80) { column += 1 }
+        }
+    }
+    Hw.w64(ty + TY_COLUMN, column)
+}
+
+// ---- what was typed. With the terminal locked
+
+@inline
+fn typed_slot(ty: u64, i: u64) -> u64 needs { Hw } {
+    let at = i % TYPED_MOST
+    if at < TYPED_MOST / 2 { Hw.r64(ty + TY_TYPED) + at * 2 } else { Hw.r64(ty + TY_TYPED_MORE) + (at - TYPED_MOST / 2) * 2 }
+}
+
+@inline
+fn typed_get(ty: u64, i: u64) -> u16 needs { Hw } { Hw.r16(typed_slot(ty, i)) }
+
+fn typed_add(ty: u64, v: u16, whole: bool) needs { Hw } {
+    let tail = Hw.r64(ty + TY_TAIL)
+    if tail == Hw.r64(ty + TY_WHOLE) { Hw.w64(ty + TY_LINE_COLUMN, Hw.r64(ty + TY_COLUMN)) }
+    Hw.w16(typed_slot(ty, tail), v)
+    Hw.w64(ty + TY_TAIL, tail + 1)
+    if whole { Hw.store_rel64(ty + TY_WHOLE, tail + 1) }
+}
+
+/// Whether `b` is the byte that does `which` now. 0 as a setting means none does.
+@inline
+fn is_key(ty: u64, which: u64, b: u8) -> bool needs { Hw } { b != 0 && Hw.r8(ty + TY_CHARS + which) == b }
+
+/// Show a typed byte. Control bytes show as `^A`.
+fn echo(ty: u64, b: u8) needs { Hw } {
+    if (b < 32 && b != 9 || b == 127) && Hw.r32(ty + TY_LINE_FLAGS) & ECHOCTL != 0 {
+        tty_put(ty, 94)
+        tty_put(ty, b ^ 0x40)
+    } else { tty_put(ty, b) }
+}
+
+/// The column behind typed byte `b` when it begins at `column`.
+fn column_after(ty: u64, b: u8, column: u64) -> u64 needs { Hw } {
+    if b == 9 { return column + 8 - column % 8 }
+    if b < 32 || b == 127 { return if Hw.r32(ty + TY_LINE_FLAGS) & ECHOCTL != 0 { column + 2 } else { column } }
+    if Hw.r32(ty + TY_IN) & IUTF8 != 0 && b & 0xc0 == 0x80 { column } else { column + 1 }
+}
+
+/// Take away the end of the line being typed, down to place `to`, also on the screen.
+fn line_cut(ty: u64, to: u64) needs { Hw } {
+    let tail = Hw.r64(ty + TY_TAIL)
+    let flags = Hw.r32(ty + TY_LINE_FLAGS)
+    if flags & ECHO != 0 {
+        // From the end, one character after the other.
+        while tail > to {
+            let last = (typed_get(ty, tail - 1) & 0xff).to_u8()
+            let column = Hw.r64(ty + TY_LINE_COLUMN)
+            for i in Hw.r64(ty + TY_WHOLE)..tail - 1 { column = column_after(ty, (typed_get(ty, i) & 0xff).to_u8(), column) }
+            let wide = column_after(ty, last, column) - column
+            for _ in 0..wide {
+                tty_put(ty, 8)
+                if last != 9 {
+                    tty_put(ty, 32)
+                    tty_put(ty, 8)
+                }
+            }
+            tail -= 1
+        }
+    }
+    Hw.w64(ty + TY_TAIL, to)
+}
+
+/// Where the last character of the line begins.
+fn before_character(ty: u64, end: u64) -> u64 needs { Hw } {
+    let from = Hw.r64(ty + TY_WHOLE)
+    let at = end - 1
+    if Hw.r32(ty + TY_IN) & IUTF8 != 0 { while at > from && typed_get(ty, at) & 0xc0 == 0x80 { at -= 1 } }
+    at
+}
+
+fn is_word(v: u16) -> bool {
+    let b = v & 0xff
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
+}
+
+/// Handle an erasing key. False when `b` is none.
+fn line_erase(ty: u64, b: u8) -> bool needs { Hw } {
+    let flags = Hw.r32(ty + TY_LINE_FLAGS)
+    let from = Hw.r64(ty + TY_WHOLE)
+    let tail = Hw.r64(ty + TY_TAIL)
+    if is_key(ty, CC_ERASE, b) {
+        if tail == from { return true }
+        if flags & ECHOE == 0 {
+            Hw.w64(ty + TY_TAIL, before_character(ty, tail))
+            if flags & ECHO != 0 { echo(ty, b) }
+        } else { line_cut(ty, before_character(ty, tail)) }
+        return true
+    }
+    if is_key(ty, CC_KILL, b) {
+        if flags & ECHO != 0 && (flags & ECHOK == 0 || flags & ECHOKE == 0 || flags & ECHOE == 0) {
+            Hw.w64(ty + TY_TAIL, from)
+            echo(ty, b)
+            if flags & ECHOK != 0 { tty_put(ty, 10) }
+        } else { line_cut(ty, from) }
+        return true
+    }
+    if flags & IEXTEN != 0 && is_key(ty, CC_WERASE, b) {
+        let to = tail
+        while to > from && !is_word(typed_get(ty, to - 1)) { to -= 1 }
+        while to > from && is_word(typed_get(ty, to - 1)) { to -= 1 }
+        line_cut(ty, to)
+        return true
+    }
+    false
+}
+
+/// A key that sends a signal to the group in front.
+fn key_signal(ty: u64, b: u8, sig: u64) needs { Hw } {
+    let flags = Hw.r32(ty + TY_LINE_FLAGS)
+    if flags & NOFLSH == 0 {
+        typed_forget(ty)
+        if Hw.r64(ty + TY_INDEX) != 0 { Hw.w64(ty + TY_OUT_HEAD, Hw.r64(ty + TY_OUT_TAIL)) }
+    }
+    if Hw.r32(ty + TY_IN) & IXON != 0 { tty_go_on(ty) }
+    if flags & ECHO != 0 { echo(ty, b) }
+    let group = Hw.r64(ty + TY_GROUP)
+    if group != 0 { let _ = group_signal(group, sig) }
+}
+
+fn typed_forget(ty: u64) needs { Hw } {
+    let tail = Hw.r64(ty + TY_TAIL)
+    Hw.w64(ty + TY_WHOLE, tail)
+    Hw.w64(ty + TY_HEAD, tail)
+    Hw.w64(ty + TY_LITERAL, 0)
+    wake(ty + TY_MASTER_WRITERS, OUT, EVERYONE)
+}
+
+fn tty_go_on(ty: u64) needs { Hw } {
+    if Hw.r64(ty + TY_STOPPED) == 0 { return }
+    Hw.vw64(ty + TY_STOPPED, 0)
+    wake(ty + TY_WRITERS, OUT, EVERYONE)
+}
+
+/// Whether a typed byte must wait because programs don't read. A line that is too long can't be read before it ends, so
+/// that never waits: it loses its end.
+@inline
+fn typed_full(ty: u64) -> bool needs { Hw } {
+    Hw.r64(ty + TY_TAIL) - Hw.r64(ty + TY_HEAD) >= LINE_MOST
+        && (Hw.r32(ty + TY_LINE_FLAGS) & ICANON == 0 || Hw.r64(ty + TY_WHOLE) != Hw.r64(ty + TY_HEAD))
+}
+
+/// Work on one typed byte. False when there is no room for it now.
+fn tty_type(ty: u64, typed: u8) -> bool needs { Hw } {
+    let b = typed
+    let i = Hw.r32(ty + TY_IN)
+    let flags = Hw.r32(ty + TY_LINE_FLAGS)
+    let line = flags & ICANON != 0
+    if i & ISTRIP != 0 { b = b & 0x7f }
+    if Hw.r64(ty + TY_LITERAL) != 0 {
+        if typed_full(ty) { return false }
+        Hw.w64(ty + TY_LITERAL, 0)
+        typed_keep(ty, b, flags, line, false)
+        return true
+    }
+    if i & IXON != 0 {
+        if is_key(ty, CC_START, b) { tty_go_on(ty); return true }
+        if is_key(ty, CC_STOP, b) { Hw.vw64(ty + TY_STOPPED, 1); return true }
+        if i & IXANY != 0 { tty_go_on(ty) }
+    }
+    if flags & ISIG != 0 {
+        let sig: u64 = if is_key(ty, CC_INTR, b) { SIGINT } else { if is_key(ty, CC_QUIT, b) { SIGQUIT } else { if is_key(ty, CC_SUSP, b) { SIGTSTP } else { 0 } } }
+        if sig != 0 { key_signal(ty, b, sig); return true }
+    }
+    if typed_full(ty) { return false }
+    // In raw mode a return that became a newline moves the cursor, and a newline of its own shows as a control byte.
+    let turned = b == 13 && i & ICRNL != 0
+    if b == 13 {
+        if i & IGNCR != 0 { return true }
+        if i & ICRNL != 0 { b = 10 }
+    } else { if b == 10 && i & INLCR != 0 { b = 13 } }
+    if !line {
+        typed_keep(ty, b, flags, false, turned)
+        return true
+    }
+    if line_erase(ty, b) { return true }
+    if flags & IEXTEN != 0 && is_key(ty, CC_LNEXT, b) {
+        Hw.w64(ty + TY_LITERAL, 1)
+        if flags & ECHO != 0 && flags & ECHOCTL != 0 { tty_put(ty, 94); tty_put(ty, 8) }
+        return true
+    }
+    if flags & IEXTEN != 0 && flags & ECHO != 0 && is_key(ty, CC_REPRINT, b) {
+        echo(ty, b)
+        tty_put(ty, 10)
+        for k in Hw.r64(ty + TY_WHOLE)..Hw.r64(ty + TY_TAIL) { echo(ty, (typed_get(ty, k) & 0xff).to_u8()) }
+        return true
+    }
+    if b == 10 {
+        if flags & (ECHO | ECHONL) != 0 { tty_put(ty, 10) }
+        typed_add(ty, 10 | MARK_LINE, true)
+        return true
+    }
+    if is_key(ty, CC_EOF, b) {
+        typed_add(ty, MARK_END, true)
+        return true
+    }
+    if is_key(ty, CC_EOL, b) || (flags & IEXTEN != 0 && is_key(ty, CC_EOL2, b)) {
+        if flags & ECHO != 0 { echo(ty, b) }
+        typed_add(ty, b.to_u16() | MARK_LINE, true)
+        return true
+    }
+    typed_keep(ty, b, flags, true, false)
+    true
+}
+
+/// An ordinary byte. In a line that is full it is lost, with a bell.
+fn typed_keep(ty: u64, b: u8, flags: u32, line: bool, turned: bool) needs { Hw } {
+    if Hw.r64(ty + TY_TAIL) - Hw.r64(ty + TY_HEAD) >= LINE_MOST {
+        if Hw.r32(ty + TY_IN) & IMAXBEL != 0 { tty_put(ty, 7) }
+        return
+    }
+    typed_add(ty, b.to_u16(), !line)
+    if flags & ECHO != 0 { if turned { tty_put(ty, 10) } else { echo(ty, b) } }
+}
+
+/// `n` bytes from kernel memory were typed. Returns how many there was room for, and tells who waits.
+fn tty_typed(ty: u64, from: u64, n: u64) -> u64 needs { Hw } {
+    mutex_lock(ty + TY_MUTEX)
+    let done: u64 = 0
+    while done < n && tty_type(ty, Hw.r8(from + done)) { done += 1 }
+    Hw.w64(ty + TY_TYPED_AT, nanos())
+    tty_flush(ty)
+    let ready = Hw.r64(ty + TY_WHOLE) != Hw.r64(ty + TY_HEAD)
+    let shown = Hw.r64(ty + TY_OUT_TAIL) != Hw.r64(ty + TY_OUT_HEAD)
+    mutex_unlock(ty + TY_MUTEX)
+    if ready { wake(ty + TY_READERS, IN, EVERYONE) }
+    if shown { wake(ty + TY_MASTER_READERS, IN, EVERYONE) }
+    done
+}
+
+// ---- reading and writing
+
+pub fn terminal_read(f: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
+    let ty = tty_of(f)
+    if is_master(f) { return master_read(ty, mut b)? }
+    if Hw.vr64(ty + TY_HUNG) != 0 { return 0 }
+    front_only(ty, SIGTTIN)?
+    if b.left == 0 { return 0 }
+    mutex_lock(ty + TY_MUTEX)
+    let line = Hw.r32(ty + TY_LINE_FLAGS) & ICANON != 0
+    let r = try { if line { read_line(ty, mut b)? } else { read_raw(ty, mut b, file_flags(f) & O_NONBLOCK != 0)? } }
+    mutex_unlock(ty + TY_MUTEX)
+    if r is .Ok(_) { wake(ty + TY_MASTER_WRITERS, OUT, EVERYONE) }
+    unpack(r)?
+}
+
+/// At most one line. An end of file is only seen when nothing is in front of it.
+fn read_line(ty: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
+    let head = Hw.r64(ty + TY_HEAD)
+    let whole = Hw.r64(ty + TY_WHOLE)
+    if head == whole { fail EAGAIN }
+    let word = this_thread() + T_WORD
+    let done: u64 = 0
+    while head != whole {
+        let v = typed_get(ty, head)
+        if v & MARK_END != 0 {
+            head += 1
+            break
+        }
+        if b.left == 0 { break }
+        Hw.w8(word, (v & 0xff).to_u8())
+        let r = try { buf_put(mut b, word, 1)?; 0u64 }
+        if r is .Err(e) {
+            Hw.w64(ty + TY_HEAD, head)
+            if done == 0 { fail e }
+            return done
+        }
+        head += 1
+        done += 1
+        if v & MARK_LINE != 0 { break }
+    }
+    Hw.w64(ty + TY_HEAD, head)
+    done
+}
+
+/// Bytes as they came: at least as many as the settings ask for, or what there is once enough time went by.
+fn read_raw(ty: u64, mut b: Buf, now: bool) -> u64 needs { Hw } fails { Errno } {
+    let head = Hw.r64(ty + TY_HEAD)
+    let count = Hw.r64(ty + TY_WHOLE) - head
+    let least = Hw.r8(ty + TY_CHARS + CC_MIN).to_u64()
+    let time = Hw.r8(ty + TY_CHARS + CC_TIME).to_u64()
+    if count == 0 {
+        if least == 0 && time == 0 { return 0 }
+        fail EAGAIN
+    }
+    let late = time != 0 && nanos() - Hw.r64(ty + TY_TYPED_AT) >= time * 100_000_000
+    if count < smaller(least, b.left) && !late && !now { fail EAGAIN }
+    let word = this_thread() + T_WORD
+    let n = smaller(count, b.left)
+    for i in 0..n {
+        Hw.w8(word, (typed_get(ty, head + i) & 0xff).to_u8())
+        let r = try { buf_put(mut b, word, 1)?; 0u64 }
+        if r is .Err(e) {
+            Hw.w64(ty + TY_HEAD, head + i)
+            if i == 0 { fail e }
+            return i
+        }
+    }
+    Hw.w64(ty + TY_HEAD, head + n)
+    n
+}
+
+/// Until when a read that began at `began` waits: the settings may give it a time.
+pub fn terminal_until(f: u64, began: u64) -> u64 needs { Hw } {
+    let ty = tty_of(f)
+    let time = Hw.r8(ty + TY_CHARS + CC_TIME).to_u64() * 100_000_000
+    if is_master(f) || time == 0 || Hw.r32(ty + TY_LINE_FLAGS) & ICANON != 0 { return NEVER }
+    if Hw.r8(ty + TY_CHARS + CC_MIN) == 0 { return began + time }
+    if Hw.vr64(ty + TY_WHOLE) == Hw.vr64(ty + TY_HEAD) { NEVER } else { Hw.vr64(ty + TY_TYPED_AT) + time }
+}
+
+/// Whether the time is over for a read that has slept since `began`. Fails when the terminal hung up under it.
+pub fn terminal_slept(f: u64, began: u64) -> bool needs { Hw } fails { Errno } {
+    let ty = tty_of(f)
+    if !is_master(f) && Hw.vr64(ty + TY_HUNG) != 0 { fail EIO }
+    !is_master(f) && nanos() >= terminal_until(f, began) && Hw.r32(ty + TY_LINE_FLAGS) & ICANON == 0 && Hw.r8(ty + TY_CHARS + CC_MIN) == 0
+}
+
+fn master_read(ty: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
+    mutex_lock(ty + TY_MUTEX)
+    let head = Hw.r64(ty + TY_OUT_HEAD)
+    let count = Hw.r64(ty + TY_OUT_TAIL) - head
+    let r = try {
+        if count == 0 {
+            if Hw.vr64(ty + TY_LEFT) != 0 { fail EIO }
+            fail EAGAIN
+        }
+        let n = smaller(smaller(count, b.left), OUTPUT_MOST - head % OUTPUT_MOST)
+        buf_put(mut b, Hw.r64(ty + TY_OUTPUT) + head % OUTPUT_MOST, n)?
+        Hw.w64(ty + TY_OUT_HEAD, head + n)
+        n
+    }
+    mutex_unlock(ty + TY_MUTEX)
+    if r is .Ok(_) { wake(ty + TY_WRITERS, OUT, EVERYONE) }
+    unpack(r)?
+}
+
+pub fn terminal_write(f: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
+    let ty = tty_of(f)
+    let master = is_master(f)
+    if !master {
+        if Hw.vr64(ty + TY_HUNG) != 0 { fail EIO }
+        if Hw.r32(ty + TY_LINE_FLAGS) & TOSTOP != 0 { front_only(ty, SIGTTOU)? }
+    }
+    let page = frame_unclean()
+    if page == 0 { fail ENOMEM }
+    let done: u64 = 0
+    let full = false
+    while b.left != 0 && !full {
+        // A piece that runs into missing memory isn't written at all, as on Linux.
+        let from = b
+        let n = smaller(b.left, PAGE)
+        let ok = try { buf_get(mut b, DIRECT + page, n)?; true } catch { Errno { .. } => false }
+        if !ok {
+            frame_free(page)
+            if done == 0 { fail EFAULT }
+            return done
+        }
+        let k = if master { tty_typed(ty, DIRECT + page, n) } else { tty_write(ty, DIRECT + page, n) }
+        done += k
+        if k < n {
+            b = Buf { at: from.at + k, left: from.left - k, user: from.user }
+            full = true
+        }
+        // A terminal is slow, and a write can be long: let others run, and end early for a signal.
+        give_way()
+        if signal_waits() { break }
+    }
+    frame_free(page)
+    if done == 0 && full { fail EAGAIN }
+    done
+}
+
+fn tty_write(ty: u64, from: u64, n: u64) -> u64 needs { Hw } {
+    mutex_lock(ty + TY_MUTEX)
+    let done: u64 = 0
+    while done < n && Hw.r64(ty + TY_STOPPED) == 0 {
+        if tty_room(ty) < 8 {
+            tty_flush(ty)
+            if tty_room(ty) < 8 { break }
+        }
+        tty_put(ty, Hw.r8(from + done))
+        done += 1
+    }
+    tty_flush(ty)
+    mutex_unlock(ty + TY_MUTEX)
+    wake(ty + TY_MASTER_READERS, IN, EVERYONE)
+    done
+}
+
+pub fn terminal_queue(f: u64, write: bool) -> u64 needs { Hw } {
+    let ty = tty_of(f)
+    if is_master(f) { ty + (if write { TY_MASTER_WRITERS } else { TY_MASTER_READERS }) } else { ty + (if write { TY_WRITERS } else { TY_READERS }) }
+}
+
+pub fn terminal_poll(f: u64) -> u64 needs { Hw } {
+    let ty = tty_of(f)
+    if is_master(f) {
+        let some = Hw.vr64(ty + TY_OUT_TAIL) != Hw.vr64(ty + TY_OUT_HEAD)
+        return (if some { IN } else { 0 }) | (if Hw.vr64(ty + TY_LEFT) != 0 { HUP } else { 0 }) | (if typed_full(ty) { 0 } else { OUT })
+    }
+    if Hw.vr64(ty + TY_HUNG) != 0 { return IN | OUT | ERR | HUP }
+    let count = Hw.vr64(ty + TY_WHOLE) - Hw.vr64(ty + TY_HEAD)
+    let least: u64 = if Hw.r32(ty + TY_LINE_FLAGS) & ICANON != 0 || Hw.r8(ty + TY_CHARS + CC_TIME) != 0 { 1 } else { larger(Hw.r8(ty + TY_CHARS + CC_MIN).to_u64(), 1) }
+    (if count >= least { IN } else { 0 }) | (if Hw.vr64(ty + TY_STOPPED) == 0 && tty_room(ty) >= 8 { OUT } else { 0 })
+}
+
+// ---- settings
+
+const SETTINGS: u64 = 36
+const SETTINGS_NEW: u64 = 44
+
+/// `ioctl` on a terminal.
+pub fn terminal_control(f: u64, what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
+    let ty = tty_of(f)
+    if !is_master(f) && Hw.vr64(ty + TY_HUNG) != 0 { fail EIO }
+    match what & 0xffff_ffff {
+        0x5401 => copy_out(at, ty, SETTINGS)?,
+        0x802c_542a => copy_out(at, ty, SETTINGS_NEW)?,
+        0x5402 | 0x5403 => settings_change(ty, at, SETTINGS, false)?,
+        0x5404 => settings_change(ty, at, SETTINGS, true)?,
+        0x402c_542b | 0x402c_542c => settings_change(ty, at, SETTINGS_NEW, false)?,
+        0x402c_542d => settings_change(ty, at, SETTINGS_NEW, true)?,
+        // Output is already on its way, and there is no line to break.
+        0x5409 | 0x5425 => front_only(ty, SIGTTOU)?,
+        0x540a => flow(ty, at)?,
+        0x540b => {
+            front_only(ty, SIGTTOU)?
+            if at > 2 { fail EINVAL }
+            mutex_lock(ty + TY_MUTEX)
+            if at != 1 { typed_forget(ty) }
+            if at != 0 { Hw.w64(ty + TY_OUT_HEAD, Hw.r64(ty + TY_OUT_TAIL)) }
+            mutex_unlock(ty + TY_MUTEX)
+            wake(ty + TY_WRITERS, OUT, EVERYONE)
+        }
+        0x540c | 0x540d => {}
+        0x540e => if !tty_adopt(ty, at == 1) { fail EPERM },
+        0x540f => {
+            if !is_master(f) && !is_mine(ty) { fail ENOTTY }
+            put_user32(at, Hw.vr64(ty + TY_GROUP).to_u32())?
+        }
+        0x5410 => front_set(ty, get_user32(at)?.to_u64())?,
+        0x5411 => put_user32(at, 0)?,
+        0x5413 => copy_out(at, ty + TY_SIZE, 8)?,
+        0x5414 => {
+            let new = get_user64(at)?
+            mutex_lock(ty + TY_MUTEX)
+            let old = Hw.r64(ty + TY_SIZE)
+            Hw.w64(ty + TY_SIZE, new)
+            let group = Hw.r64(ty + TY_GROUP)
+            mutex_unlock(ty + TY_MUTEX)
+            if new != old && group != 0 { let _ = group_signal(group, SIGWINCH) }
+        }
+        0x541b => put_user32(at, typed_count(f, ty).to_u32())?,
+        0x5422 => {
+            if !is_mine(ty) { fail ENOTTY }
+            if Hw.r64(this_process() + R_SESSION) == Hw.r64(this_process() + R_ID) { terminal_session_ends(Hw.r64(this_process() + R_SESSION)) }
+        }
+        0x5429 => {
+            if !is_master(f) && !is_mine(ty) || Hw.vr64(ty + TY_SESSION) == 0 { fail ENOTTY }
+            put_user32(at, Hw.vr64(ty + TY_SESSION).to_u32())?
+        }
+        0x8004_5430 => {
+            if !is_master(f) { fail ENOTTY }
+            put_user32(at, (Hw.r64(ty + TY_INDEX) - 1).to_u32())?
+        }
+        0x4004_5431 => {
+            if !is_master(f) { fail ENOTTY }
+            Hw.vw64(ty + TY_LOCKED, if get_user32(at)? == 0 { 0 } else { 1 })
+        }
+        0x8004_5439 => {
+            if !is_master(f) { fail ENOTTY }
+            put_user32(at, Hw.vr64(ty + TY_LOCKED).to_u32())?
+        }
+        _ => fail ENOTTY,
+    }
+    0
+}
+
+/// How many bytes a read could have now.
+fn typed_count(f: u64, ty: u64) -> u64 needs { Hw } {
+    if is_master(f) { return Hw.vr64(ty + TY_OUT_TAIL) - Hw.vr64(ty + TY_OUT_HEAD) }
+    mutex_lock(ty + TY_MUTEX)
+    let n: u64 = 0
+    for i in Hw.r64(ty + TY_HEAD)..Hw.r64(ty + TY_WHOLE) { if typed_get(ty, i) & MARK_END == 0 { n += 1 } }
+    mutex_unlock(ty + TY_MUTEX)
+    n
+}
+
+fn settings_change(ty: u64, at: u64, size: u64, forget: bool) needs { Hw } fails { Errno } {
+    front_only(ty, SIGTTOU)?
+    let page = frame_unclean()
+    if page == 0 { fail ENOMEM }
+    let r = try { copy_in(DIRECT + page, at, size)?; 0u64 }
+    if r is .Ok(_) {
+        mutex_lock(ty + TY_MUTEX)
+        let was = Hw.r32(ty + TY_LINE_FLAGS)
+        Hw.copy(ty, DIRECT + page, size)
+        let now = Hw.r32(ty + TY_LINE_FLAGS)
+        if forget { typed_forget(ty) }
+        if (was ^ now) & ICANON != 0 {
+            // What was typed so far can be read as it is. Going back to lines, it is one.
+            let tail = Hw.r64(ty + TY_TAIL)
+            if now & ICANON != 0 && tail != Hw.r64(ty + TY_HEAD) { Hw.w16(typed_slot(ty, tail - 1), typed_get(ty, tail - 1) | MARK_LINE) }
+            Hw.store_rel64(ty + TY_WHOLE, tail)
+        }
+        if Hw.r32(ty + TY_IN) & IXON == 0 { tty_go_on(ty) }
+        mutex_unlock(ty + TY_MUTEX)
+        // Who waits may be waiting for something else now.
+        wake(ty + TY_READERS, IN, EVERYONE)
+    }
+    frame_free(page)
+    let _ = unpack(r)?
+}
+
+/// `tcflow`.
+fn flow(ty: u64, what: u64) needs { Hw } fails { Errno } {
+    front_only(ty, SIGTTOU)?
+    mutex_lock(ty + TY_MUTEX)
+    match what {
+        0 => Hw.vw64(ty + TY_STOPPED, 1),
+        1 => tty_go_on(ty),
+        2 => tty_emit(ty, Hw.r8(ty + TY_CHARS + CC_STOP)),
+        3 => tty_emit(ty, Hw.r8(ty + TY_CHARS + CC_START)),
+        _ => {}
+    }
+    tty_flush(ty)
+    mutex_unlock(ty + TY_MUTEX)
+    if what > 3 { fail EINVAL }
+}
+
+/// Bring a group of this session to the front.
+fn front_set(ty: u64, group: u64) needs { Hw } fails { Errno } {
+    if !is_mine(ty) { fail ENOTTY }
+    front_only(ty, SIGTTOU)?
+    if group >> 31 != 0 { fail EINVAL }
+    group_in_session(group, Hw.r64(this_process() + R_SESSION))?
+    mutex_lock(ty + TY_MUTEX)
+    Hw.vw64(ty + TY_GROUP, group)
+    mutex_unlock(ty + TY_MUTEX)
+}
+
+// ---- the serial port
+
+const SERIAL_RING: u64 = 4096
+/// What [[vector_owner]] says for the port's interrupt. No address looks like this.
+pub const OWNER_SERIAL: u64 = 1
+
+/// Let the port interrupt when something was typed.
+fn serial_listen() needs { Hw } fails { Errno } {
+    irq_route(4, vector_new(OWNER_SERIAL)?)
+    serial_interrupts_on()
+}
+
+/// Fetch what the port has. An interrupt handler.
+pub fn serial_interrupt() needs { Hw } {
+    // The bound is for a port that isn't there, which reads as always ready.
+    for _ in 0..256 {
+        let b = serial_get()
+        if b > 255 { return }
+        console_typed(b.to_u8())
+    }
+}
+
+/// A byte was typed on the console, by whatever device. Only for interrupt handlers of the first processor, so that no
+/// two of them do this at once. It keeps the byte and wakes the thread below, which does the rest.
+pub fn console_typed(b: u8) needs { Hw } {
+    let tail = global(V_SERIAL_TAIL)
+    if global(V_SERIAL_RING) == 0 || tail - Hw.load_acq64(Hw.at_k_vars() + V_SERIAL_HEAD) >= SERIAL_RING { return }
+    Hw.w8(global(V_SERIAL_RING) + tail % SERIAL_RING, b)
+    Hw.store_rel64(Hw.at_k_vars() + V_SERIAL_TAIL, tail + 1)
+    wake(Hw.at_k_vars() + V_SERIAL_QUEUE, IN, EVERYONE)
+}
+
+/// The thread that types what the port brought.
+pub fn terminal_run() needs { Hw } {
+    // It never ends, so nobody may wait for that.
+    let _ = Hw.add64(Hw.at_k_vars() + V_THREADS, NONE)
+    let ring = global(V_SERIAL_RING)
+    let head: u64 = 0
+    while true {
+        let tail = Hw.load_acq64(Hw.at_k_vars() + V_SERIAL_TAIL)
+        if tail == head {
+            wait_add(Hw.at_k_vars() + V_SERIAL_QUEUE, thread_waiter(), IN, this_thread())
+            sleep_prepare()
+            if Hw.load_acq64(Hw.at_k_vars() + V_SERIAL_TAIL) == head { wait_sleep(thread_waiter(), NEVER) } else { sleep_cancel() }
+            let _ = wait_remove(thread_waiter())
+            continue
+        }
+        let n = smaller(tail - head, SERIAL_RING - head % SERIAL_RING)
+        // Nobody can make a serial port wait, so what doesn't fit is lost.
+        let _ = tty_typed(tty_at(0), ring + head % SERIAL_RING, n)
+        head += n
+        Hw.store_rel64(Hw.at_k_vars() + V_SERIAL_HEAD, head)
+    }
+}

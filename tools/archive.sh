@@ -6,7 +6,7 @@ mkdir -p out
 # Outside the tree: Blood lists every folder of the package, and fails if one goes away meanwhile.
 to=$(mktemp -d); trap 'rm -rf "$to"' EXIT
 cc() { musl-gcc -static -O2 -w "$@"; }
-for p in hello memory files paths names mounts disk fsbench process threads maps fuzz bench gs; do cc -o "$to"/$p test/programs/$p.c & done
+for p in hello memory files paths names mounts terminal disk fsbench process threads maps fuzz bench gs; do cc -o "$to"/$p test/programs/$p.c & done
 cc -DSTEP -o "$to"/step test/programs/gs.c &
 cc -static-pie -fPIE -o "$to"/pie test/programs/hello.c &
 clang -static -O2 -o "$to"/glibc test/programs/hello.c &
@@ -26,9 +26,10 @@ for f in $(ldd "$to"/dynamic-threads | grep -oE '/[^ ]+') $(ldconfig -p | grep -
 if busybox=$(command -v busybox) && file -L "$busybox" | grep -q 'static'; then
   mkdir -p "$to"/bin
   cp "$busybox" "$to"/bin/busybox
-  for n in sh tr sort head sed awk seq md5sum sleep cat wc yes uniq dd test echo true false kill; do ln -s busybox "$to"/bin/$n; done
+  for n in sh tr sort head sed awk seq md5sum sleep cat stty wc yes uniq dd test echo true false kill date hostname; do ln -s busybox "$to"/bin/$n; done
   cp test/script.sh "$to"/script.sh
-  chmod +x "$to"/script.sh
+  cp test/first.sh "$to"/first.sh
+  chmod +x "$to"/script.sh "$to"/first.sh
 fi
 (cd "$to" && find . -mindepth 1 | sed 's/^..//' | cpio --quiet -o -H newc) > "$to.cpio"
 mv "$to.cpio" out/programs.cpio

@@ -101,7 +101,7 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             signal_suspend(Hw.r64(this_thread() + T_MASK))?
             0
         }
-        35 => sleep(a, b, false)?,
+        35 => sleep(a, b, false, false)?,
         39 => Hw.r64(this_process() + R_ID),
         56 => process_clone(frame, a & 0xffff_ffff_ffff_ff00, b, c, arg(frame, F_R10), arg(frame, F_R8))?,
         57 => process_clone(frame, 0, 0, 0, 0, 0)?,
@@ -123,6 +123,7 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         72 => fcntl(a, b, c)?,
         96 => {
             if a != 0 { let _ = clock_gettime(0, a)?; put_user64(a + 8, get_user64(a + 8)? / 1000)? }
+            if b != 0 { zero_out(b, 8)? }
             0
         }
         98 => {
@@ -164,6 +165,24 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             0
         }
         157 => 0,
+        164 => {
+            if a != 0 {
+                // The first word before the second, so an address at the very end is refused before it grows.
+                let seconds = get_user64(a)?
+                let micro = get_user64(a + 8)?
+                if micro >= 1_000_000 { fail EINVAL }
+                clock_set(0, seconds, micro * 1000)?
+            }
+            0
+        }
+        170 => {
+            host_name_set(0, a, b)?
+            0
+        }
+        171 => {
+            host_name_set(1, a, b)?
+            0
+        }
         158 => arch_prctl(a, b)?,
         169 => {
             mark(MARK_ENDED)
@@ -177,14 +196,32 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             signal_thread(0, a, b)?
             0
         }
+        201 => {
+            let now = wall_nanos() / 1_000_000_000
+            if a != 0 { put_user64(a, now)? }
+            now
+        }
         202 => futex(a, b, c, arg(frame, F_R10), arg(frame, F_R8), arg(frame, F_R9))?,
         204 => affinity(b, c)?,
         218 => {
             Hw.w64(this_thread() + T_CLEAR_TID, a)
             Hw.r64(this_thread() + T_ID)
         }
+        227 => {
+            let seconds = get_user64(b)?
+            clock_set(a, seconds, get_user64(b + 8)?)?
+            0
+        }
         228 => clock_gettime(a, b)?,
-        230 => sleep(c, arg(frame, F_R10), b & 1 == 1)?,
+        229 => {
+            if a > 11 { fail EINVAL }
+            if b != 0 { put_user64(b, 0)?; put_user64(b + 8, 1)? }
+            0
+        }
+        230 => {
+            if a > 11 { fail EINVAL }
+            sleep(c, arg(frame, F_R10), b & 1 == 1, is_wall(a))?
+        }
         231 => {
             process_exit((a & 0xff) << 8)
             0
@@ -263,7 +300,7 @@ fn futex(at: u64, op: u64, value: u64, time: u64, second: u64, third: u64) -> u6
             let end = NEVER
             if time != 0 {
                 let t = time_in(time)?
-                end = if what == 0 { nanos() + t } else { t }
+                end = if what == 0 { nanos() + t } else { if op & FUTEX_REALTIME != 0 { nanos_at_wall(t) } else { t } }
             }
             futex_wait(at, word, if what == 0 { 0xffff_ffff } else { third & 0xffff_ffff }, end, shared)?
         }
@@ -430,9 +467,9 @@ fn pipe(to: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
 }
 
 /// `nanosleep` and `clock_nanosleep`. A signal ends it early, and `left` gets the rest.
-fn sleep(at: u64, left: u64, until: bool) -> u64 needs { Hw } fails { Errno } {
+fn sleep(at: u64, left: u64, until: bool, wall: bool) -> u64 needs { Hw } fails { Errno } {
     let t = time_in(at)?
-    let end = if until { t } else { nanos() + t }
+    let end = if until { if wall { nanos_at_wall(t) } else { t } } else { nanos() + t }
     while nanos() < end {
         sleep_prepare()
         if signal_waits() {
@@ -520,21 +557,43 @@ fn arch_prctl(what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
     fail EINVAL
 }
 
+/// `sethostname`, and `setdomainname` when `which` is 1.
+fn host_name_set(which: u64, at: u64, len: u64) needs { Hw } fails { Errno } {
+    if Hw.r64(this_process() + R_EUID) != 0 { fail EPERM }
+    if len > 64 { fail EINVAL }
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let r = try { copy_in(DIRECT + page, at, len)?; 0u64 }
+    if r is .Ok(_) { Hw.copy(global(V_HOST_NAMES) + which * 64, DIRECT + page, 64) }
+    frame_free(page)
+    let _ = unpack(r)?
+}
+
 /// Six fields of 65 bytes. The release is the Linux whose calls the C library may expect.
 fn uname(to: u64) -> u64 needs { Hw } fails { Errno } {
     zero_out(to, 390)?
     put_text(to, "Linux")?
-    put_text(to + 65, "bernel")?
+    let names = global(V_HOST_NAMES)
+    if Hw.vr8(names) == 0 { put_text(to + 65, "(none)")? } else { copy_out(to + 65, names, 64)? }
+    if Hw.vr8(names + 64) == 0 { put_text(to + 325, "(none)")? } else { copy_out(to + 325, names + 64, 64)? }
     put_text(to + 130, "6.8.0-bernel")?
     put_text(to + 195, "#1 bernel")?
     put_text(to + 260, "x86_64")?
     0
 }
 
-/// Every clock counts from boot for now: nothing reads the time of day yet.
+/// Whether a clock tells the time of day. The others count from the boot.
+fn is_wall(clock: u64) -> bool { clock == 0 || clock == 5 || clock == 8 || clock == 11 }
+
+fn clock_set(clock: u64, seconds: u64, part: u64) needs { Hw } fails { Errno } {
+    if clock != 0 || part >= 1_000_000_000 || seconds > 9_000_000_000 { fail EINVAL }
+    if Hw.r64(this_process() + R_EUID) != 0 { fail EPERM }
+    wall_set(seconds * 1_000_000_000 + part)?
+}
+
 fn clock_gettime(clock: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
     if clock > 11 { fail EINVAL }
-    let t = nanos()
+    let t = if is_wall(clock) { wall_nanos() } else { nanos() }
     put_user64(to, t / 1_000_000_000)?
     if !user_range(to, 16) { fail EFAULT }
     put_user64(to + 8, t % 1_000_000_000)?

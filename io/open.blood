@@ -81,7 +81,8 @@ fn open_device(at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errno 
         0x105 => KIND_ZERO,
         0x107 => KIND_FULL,
         0x108 | 0x109 => KIND_RANDOM,
-        0x500 | 0x501 | 0x440 => KIND_CONSOLE,
+        0x500 | 0x501 | 0x502 | 0x440 => return terminal_open(at, n, flags)?,
+        x if x >> 8 == 0x88 => return terminal_open(at, n, flags)?,
         _ => fail ENXIO,
     }
     open_file(kind, at, n, flags)?
@@ -120,7 +121,7 @@ pub fn open_close(f: u64) needs { Hw } {
 /// The kinds of file whose data is such an object. A console the kernel opened itself has none.
 pub fn open_of(f: u64) -> u64 needs { Hw } {
     let kind = file_kind(f)
-    if kind == KIND_CONSOLE || (kind >= KIND_FILE && kind <= KIND_RANDOM) { file_data(f) } else { 0 }
+    if kind == KIND_TERMINAL || kind == KIND_PTY || (kind >= KIND_FILE && kind <= KIND_RANDOM) { file_data(f) } else { 0 }
 }
 
 /// The node an open file reads and writes, or 0.

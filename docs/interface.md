@@ -58,6 +58,15 @@ The other side changes the condition first and then calls `wake(queue, events, m
 
 `io/` takes `openat` and everything with a path, `lseek`, `stat`, directories, mounts, `ioctl`, terminals, `epoll`, sockets, and later `io_uring`. Its system calls go in `io/calls.blood` as `io_call(frame, nr)`, which `kernel/syscall.blood` asks for every number it doesn't know. `kernel/` keeps descriptors (`fd_file`, `fd_new`, `fd_swap`), `mmap`, `execve` and `poll`.
 
+Two agents share `io/`:
+
+| Processes and terminals | Files and network |
+|---|---|
+| `terminal`: consoles, line editing, job control, pseudoterminals | paths, mounts, `chroot`, `pivot_root`, the root on a disk |
+| `epoll`, with `eventfd`, `timerfd` and `signalfd` | file systems and disks, `inotify` |
+| `proc`: `/proc` | sockets, Unix ones too, TCP/IP, `virtio-net` |
+| kinds 32 to 47 | kinds 16 to 31, and 48 and up |
+
 **Settled since**
 
 - A frame has a count of owners. `frame_share` adds one, `frame_free` gives one up, `frame_mine` says whether the caller is the only one. One with several may be mapped by programs: never reuse it for something else.
@@ -77,6 +86,6 @@ The other side changes the condition first and then calls `wake(queue, events, m
 - **An address in the image isn't at a fixed place in memory.** The boot program loads the kernel where the firmware has room. `image_pa(va)` gives the physical address; don't subtract `KBASE`.
 - `metal_first`, `metal_mapped` and `metal_cpu_start` are called where they stand in `main` and `cpu_start`. Under PVH the first has nothing to do, so a virtual machine pays for a few comparisons.
 - `put_byte` also writes to the screen, if there is one. The screen understands the escape sequences of a plain terminal (`TERM=linux`). `metal(M_SCREEN_AT)` is 0 without one.
-- *(to be settled with terminals)* Keys arrive as bytes, the way a serial terminal would send them, in an interrupt on the first processor. The terminal gives a function that may be called there and only keeps the byte, as it does for the serial port. `metal/` calls it and knows nothing of line editing or signals.
+- Keys arrive as bytes, the way a serial terminal would send them. `console_typed(b)` in `io/terminal.blood` takes one. Call it only in an interrupt on the first processor: the serial port does the same, and no two calls may overlap. It only keeps the byte. `metal/` knows nothing of line editing or signals.
 - *(to be settled with files)* A disk of `metal/` offers what `request_send` and `disk_flush` need. No disk is written unless the kernel's options name it.
 - Names of `metal/` globals start with `M_`; they are in a page of their own, `k_metal`.

@@ -1043,6 +1043,11 @@ fn above(o: u64) -> u64 needs { Hw } {
 /// Until there are terminals: only the answer that this isn't one, or how big it would be.
 fn call_ioctl(fd: u64, what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
     let f = fd_file(fd)?
+    if file_kind(f) == KIND_TERMINAL || file_kind(f) == KIND_PTY {
+        let r = try { terminal_control(f, what, at)? }
+        file_drop(f)
+        return unpack(r)?
+    }
     let n = file_node(f)
     file_drop(f)
     if n != 0 && node_kind(n) == S_IFBLK && what & 0xffff_ffff == 0x8008_1272 {

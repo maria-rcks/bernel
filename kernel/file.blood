@@ -121,6 +121,7 @@ fn file_try(f: u64, mut b: Buf, at: u64, write: bool) -> Result<u64, Errno> need
 fn file_move(f: u64, whole: Buf, at: u64, write: bool) -> u64 needs { Hw } fails { Errno } {
     let b = whole
     let done: u64 = 0
+    let began: u64 = 0
     while true {
         let place: u64 = if at == HERE { HERE } else { at + done }
         let r = file_try(f, mut b, place, write)
@@ -131,10 +132,14 @@ fn file_move(f: u64, whole: Buf, at: u64, write: bool) -> u64 needs { Hw } fails
             sleep_prepare()
             r = file_try(f, mut b, place, write)
             let stopped = signal_waits()
-            if r is .Err(e) && e.code == EAGAIN.code && !stopped { wait_sleep(thread_waiter(), NEVER) } else { sleep_cancel() }
+            if r is .Err(e) && e.code == EAGAIN.code && !stopped {
+                if began == 0 { began = nanos() }
+                wait_sleep(thread_waiter(), if write { NEVER } else { kind_until(f, began) })
+            } else { sleep_cancel() }
             let fired = wait_remove(thread_waiter())
             if r is .Err(e) && e.code == EAGAIN.code {
                 if !stopped {
+                    if !write && kind_slept(f, began)? { return done }
                     give_way()
                     continue
                 }
