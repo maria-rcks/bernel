@@ -119,6 +119,7 @@ pub fn ap_main(cpu: u64) needs { Hw } {
     let at = Hw.at_k_vars() + V_STACK_LOCK
     let flags = lock(at)
     let stack = stack_new(index)
+    isolate_cpu(cpu)
     unlock(at, flags)
     Hw.w64(cpu + C_STACK, stack)
     Hw.stack_switch(stack, Hw.at_bn_ap_run(), 0)

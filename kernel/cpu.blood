@@ -45,6 +45,8 @@ pub fn cpu_start(cpu: u64) needs { Hw } {
     for i in 0..4 {
         let stack = DIRECT + frame_for_good()
         Hw.w64(stack + PAGE - 8, cpu)
+        // The tables for a trap on it, before the first can come: see `nested_apart` in arch/boot.S.
+        Hw.w64(stack + PAGE - 16, Hw.cr3() & PTE_ADDR)
         Hw.w64(tss + 36 + i * 8, stack + PAGE - 16)
     }
     Hw.w32(tss + 100, 104 << 16)
@@ -81,7 +83,7 @@ pub fn cpu_start(cpu: u64) needs { Hw } {
     if (has >> 7) & 1 != 0 { cr4 = cr4 | 0x10_0000 }
     if (has >> 20) & 1 != 0 { cr4 = cr4 | 0x20_0000 }
     if (has_c >> 2) & 1 != 0 { cr4 = cr4 | 0x800 }
-    Hw.set_cr4(cr4)
+    Hw.set_cr4(isolate_cr4(cr4))
 
     // The vector registers a program may use: x87, SSE, AVX and AVX-512, as far as they exist.
     Hw.set_cr0((Hw.cr0() | 2) & (0xc ^ 0xffff_ffff_ffff_ffff))

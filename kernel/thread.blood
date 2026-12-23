@@ -347,7 +347,7 @@ fn switch_to(old: u64, new: u64) needs { Hw } {
     Hw.w64(new + T_CPU, Hw.r64(cpu + C_INDEX))
     Hw.w64(cpu + C_THREAD, new)
     Hw.w64(cpu + C_STACK, Hw.r64(new + T_STACK))
-    Hw.w64(cpu + C_TSS + 4, Hw.r64(new + T_STACK))
+    if Hw.r64(cpu + C_ENTRY_STACK) == 0 { Hw.w64(cpu + C_TSS + 4, Hw.r64(new + T_STACK)) }
     if Hw.r64(new + T_SPACE) != Hw.r64(cpu + C_SPACE) { space_enter(Hw.r64(new + T_SPACE)) }
     if Hw.r64(new + T_FPU) != 0 {
         Hw.xrstor(DIRECT + Hw.r64(new + T_FPU))

@@ -10,6 +10,7 @@ namespace bernel
 const SITE_SMAP: u8 = 0
 const SITE_CLEAR: u8 = 1
 const SITE_FENCE: u8 = 2
+const SITE_APART: u8 = 3
 
 /// Bits of what is switched on.
 const M_DEFENSES: u64 = 1568
@@ -18,6 +19,8 @@ const D_FENCE: u64 = 2
 const D_BRANCHES: u64 = 4
 /// The switch for it is where AMD has it.
 const D_BRANCHES_AMD: u64 = 8
+/// Programs have page tables of their own.
+const D_APART: u64 = 16
 const M_MICROCODE_FILE: u64 = 168
 const M_MICROCODE_LEN: u64 = 176
 
@@ -47,10 +50,12 @@ pub fn sites_patch() needs { Hw } {
     let clear = wanted(buffers_leak())
     // A guess about where a trap came from may be wrong, and what follows would use the program's %gs (CVE-2019-1125).
     let fence = wanted(is_intel())
+    let apart = isolate_wanted()
+    if apart { set_metal(M_DEFENSES, metal(M_DEFENSES) | D_APART) }
     set_metal(M_DEFENSES, metal(M_DEFENSES) | (if clear { D_CLEAR } else { 0 }) | (if fence { D_FENCE } else { 0 }))
     let at = Hw.at_k_smap_sites()
     while at < Hw.at_k_smap_sites_end() {
-        let (yes, len): (bool, u64) = match Hw.r8(at + 15) { SITE_SMAP => (smap, 3), SITE_CLEAR => (clear, 7), _ => (fence, 3) }
+        let (yes, len): (bool, u64) = match Hw.r8(at + 15) { SITE_SMAP => (smap, 3), SITE_CLEAR => (clear, 7), SITE_APART => (apart, 7), _ => (fence, 3) }
         if yes { Hw.copy(Hw.r64(at), at + 8, len) }
         at += 16
     }
@@ -76,9 +81,10 @@ fn defenses_put() needs { Hw } {
     put("  defenses: ")
     if on & D_CLEAR != 0 { put("buffers cleared, ") }
     if on & D_FENCE != 0 { put("entry fenced, ") }
+    if on & D_APART != 0 { put("programs apart from the kernel, ") }
     put(if on & D_BRANCHES != 0 { "kernel's branches apart" } else { "nothing for branches" })
     put("\n  still missing: ")
-    if is_intel() && immune() & 1 == 0 { put("Meltdown (programs may read the kernel's memory), ") }
+    if has_meltdown() && on & D_APART == 0 { put("Meltdown (programs may read the kernel's memory), ") }
     if is_intel() && metal(M_DEFENSES) & D_CLEAR == 0 && immune() & 0x20 == 0 { put("a microcode update against MDS, ") }
     put("branches between programs\n")
 }

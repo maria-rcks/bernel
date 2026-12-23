@@ -75,7 +75,21 @@ Not there yet: Realtek's cards. QEMU has none of the kind that PCs have.
 
 ## Processor bugs and microcode
 
-`metal/defend.blood` decides at boot what this processor needs. `defend=all` and `defend=none` force it. The stick's screen says what is on and what is missing.
+`metal/defend.blood` decides at boot what this processor needs. `defend=all` forces everything, and `defend=none` leaves out all but the separate page tables, which only `meltdown=allow` does.
+
+**Meltdown.** Affected are processors that aren't AMD's or Hygon's and don't say they are free of it, which means Intel's up to about 2018. What the separate tables cost there isn't known yet. Forced on an EPYC without the bug, in a nested virtual machine, middle of nine boots in turns, in nanoseconds:
+
+| | shared tables | separate |
+|---|---|---|
+| `getppid` | 36 (35 to 38) | 481 (461 to 505) |
+| page fault, 4 KiB | 318 (296 to 464) | 772 (755 to 866) |
+| one byte through a pipe, in and out | 216 (211 to 230) | 1290 (1266 to 1316) |
+| a signal to itself | 743 (704 to 817) | 2628 (2567 to 2728) |
+| thread, start and join | 16078 (15088 to 18100) | 23105 (19987 to 25915) |
+| `fork`, exit, wait | 27959 (17347 to 32799) | 32278 (26551 to 33120) |
+
+The left column is the same as before the change, within its range, in all 15 rows of the test. Seen from outside, through QEMU's monitor, a running program's tables reached the kernel's memory in 40 of 40 looks with shared tables and in none with separate ones.
+ The stick's screen says what is on and what is missing.
 
 An update of the processor's microcode is applied before the kernel asks what the processor can do, if the stick has one: `MICROCODE=file tools/stick.sh`, with a file as Intel publishes them. bernel doesn't contain any. The choice of the right update was checked with Intel's files; loading one was not, because a virtual machine can't. AMD's format isn't read yet.
 

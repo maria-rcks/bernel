@@ -191,8 +191,15 @@ k_ap_entry:
     ud2
 
 // ---- interrupt and exception entry
+//
+// These pages are all of the kernel's code that a program's page tables show, where programs have their own (see
+// metal/isolate.blood). So everything up to the switch to the kernel's tables, and from the switch back, must be in here
+// and touch nothing but the processor's block and its trap stacks.
 
-    .balign 16
+    .text
+    .balign 4096
+    .globl k_entry, k_entry_end
+k_entry:
     .globl k_vectors
 k_vectors:                          // 256 entries, 16 bytes each
     .set v, 0
@@ -212,7 +219,7 @@ k_vectors:                          // 256 entries, 16 bytes each
     .endr
 
 // Bytes a processor without SMAP must not run. Boot writes the instruction over each no-op. An entry of the table is an
-// address, up to seven bytes for it, and what they are for: 0 SMAP, 1 and 2 as below. See metal/defend.blood.
+// address, up to seven bytes for it, and what they are for: 0 SMAP, 1 to 3 as below. See metal/defend.blood.
     .macro smap_site bytes:vararg
 8:  .byte 0x0f, 0x1f, 0x00
     .pushsection .rodata.smap, "a"
@@ -234,6 +241,16 @@ k_vectors:                          // 256 entries, 16 bytes each
     .pushsection .rodata.smap, "a"
     .quad 8b
     .byte 0x0f, 0xae, 0xe8, 0, 0, 0, 0, 2           // lfence
+    .popsection
+    .endm
+// apart: where the tables must be switched, go to `there` instead.
+    .macro apart there
+8:  .byte 0x0f, 0x1f, 0x80, 0, 0, 0, 0
+    .pushsection .rodata.smap, "a"
+    .quad 8b
+    .byte 0xe9                                      // jmp there
+    .long \there - 8b - 5
+    .byte 0x66, 0x90, 3
     .popsection
     .endm
 // after_entry: on the kernel's stack, all registers saved, before the first return or branch that could be misled.
@@ -292,6 +309,7 @@ trap_entry:
     testb $3, 24(%rsp)
     jz trap_on_stack
     swapgs
+    apart trap_apart
 trap_on_stack:
     entry_fence
     push_registers
@@ -309,6 +327,7 @@ trap_leave:
     pop_registers
     testb $3, 24(%rsp)
     jz 1f
+    apart leave_apart
     swapgs
 1:  addq $16, %rsp
     iretq
@@ -321,8 +340,10 @@ trap_entry_own_stack:
     jz 2f
     // From a program: the thread's own stack is free, so move there and go on like any other trap.
     swapgs
+    apart trap_apart
     entry_fence
     movq %rax, %gs:56
+trap_to_thread:
     movq %rsp, %rax
     movq %gs:48, %rsp
     pushq 48(%rax)
@@ -338,6 +359,8 @@ trap_entry_own_stack:
     push_registers
     cld
     user_close
+    apart nested_apart
+nested:
     movl $0xc0000101, %ecx
     rdmsr
     shlq $32, %rdx
@@ -360,6 +383,8 @@ trap_entry_own_stack:
     movq %r12, %rdx
     shrq $32, %rdx
     wrmsr
+    apart nested_back
+nested_out:
     pop_registers
     addq $16, %rsp
     iretq
@@ -371,6 +396,8 @@ trap_entry_own_stack:
 k_syscall:
     swapgs
     movq %rsp, %gs:56               // C_USER_SP
+    apart syscall_apart
+syscall_in:
     movq %gs:48, %rsp               // C_STACK
     pushq $0x23
     pushq %gs:56
@@ -399,9 +426,76 @@ k_syscall:
     pop_registers
     movq 16(%rsp), %rcx
     movq 32(%rsp), %r11
+    apart sysret_apart
     movq 40(%rsp), %rsp
     swapgs
     sysretq
+
+// Where programs have their own tables. %gs is the kernel's in all of these, and interrupts are off.
+//
+// 1088 is C_KERNEL_TABLES, 1096 C_PROGRAM_TABLES, 1104 C_PROGRAM_KEEP, 1112 C_ENTRY_STACK, 1120 C_ENTRY_ROOM.
+    .macro to_program
+    movq %gs:1096, %rax
+    movq %rax, %cr3
+    movq %gs:1104, %rax
+    movq %rax, %gs:1096
+    .endm
+
+// From a program, on the entry stack or one of the four: to the kernel's tables, and then the frame to the thread's stack.
+trap_apart:
+    entry_fence
+    movq %rax, %gs:56
+    movq %gs:1088, %rax
+    movq %rax, %cr3
+    jmp trap_to_thread
+
+syscall_apart:
+    movq %gs:1088, %rsp             // free here: the program's is kept
+    movq %rsp, %cr3
+    jmp syscall_in
+
+// Back with sysret: %rcx and %r11 are set, the rest is in the frame. The thread's stack is gone with the tables.
+sysret_apart:
+    movq %rax, %gs:1120
+    movq 40(%rsp), %rax
+    movq %rax, %gs:56
+    to_program
+    movq %gs:1120, %rax
+    movq %gs:56, %rsp
+    swapgs
+    sysretq
+
+// Back with iretq: it reads its frame after the switch, so that goes to the entry stack first.
+leave_apart:
+    movq %rax, %gs:1120
+    movq %rsp, %rax
+    movq %gs:1112, %rsp
+    pushq 48(%rax)
+    pushq 40(%rax)
+    pushq 32(%rax)
+    pushq 24(%rax)
+    pushq 16(%rax)
+    to_program
+    movq %gs:1120, %rax
+    swapgs
+    iretq
+
+// An NMI and its like, out of the kernel or out of the code above: on which tables, only %cr3 knows. The kernel's own
+// are in the second last word of the stack.
+nested_apart:
+    movq %cr3, %r13
+    movq %rsp, %rax
+    orq $4095, %rax
+    movq -15(%rax), %rax
+    movq %rax, %cr3
+    jmp nested
+nested_back:
+    movq %r13, %cr3
+    jmp nested_out
+
+    .balign 4096
+k_entry_end:
+    .text
 
 // bn_user_enter(frame): start running a user program from a frame.
     .globl bn_user_enter

@@ -38,6 +38,8 @@ pub const S_PINS: u64 = 200
 const S_ALONE: u64 = 208
 /// The lines that were ever used, one bit each: the only ones that need a look.
 const S_SEEN: u64 = 216
+/// The top level a program runs on, where that isn't the kernel's: see metal/isolate.blood. Its lower half is the same.
+const S_VISIBLE: u64 = 224
 pub const SPACE_SIZE: u64 = 256
 
 pub const PROT_READ: u64 = 1
@@ -128,11 +130,17 @@ fn space_unlock(space: u64) needs { Hw } {
 
 /// This processor forgets what it knows of the page at `va` in the space it runs in.
 @inline
-pub fn tlb_page(va: u64) needs { Hw } { Hw.invlpg(va) }
+pub fn tlb_page(va: u64) needs { Hw } {
+    Hw.invlpg(va)
+    program_forgets()
+}
 
 /// It forgets all pages of programs. The kernel's own stay.
 @inline
-pub fn tlb_all() needs { Hw } { Hw.set_cr3(Hw.cr3()) }
+pub fn tlb_all() needs { Hw } {
+    Hw.set_cr3(Hw.cr3())
+    program_forgets()
+}
 
 fn space_changed(space: u64) needs { Hw } { Hw.w64(space + S_CHANGES, Hw.r64(space + S_CHANGES) + 1) }
 
@@ -143,7 +151,9 @@ pub fn space_new() -> u64 needs { Hw } fails { Errno } {
     let space = object_new(K_SPACE)?
     let pml4 = frame_try()
     let sharers = frame_try()
-    if pml4 == 0 || sharers == 0 {
+    let visible = visible_new() ?? NONE
+    if pml4 == 0 || sharers == 0 || visible == NONE {
+        if visible != NONE && visible != 0 { frame_free(visible) }
         if pml4 != 0 { frame_free(pml4) }
         if sharers != 0 { frame_free(sharers) }
         object_free(K_SPACE, space)
@@ -152,6 +162,7 @@ pub fn space_new() -> u64 needs { Hw } fails { Errno } {
     Hw.w64(space + S_SHARERS, DIRECT + sharers)
     Hw.copy(DIRECT + pml4 + 2048, DIRECT + global(V_PML4) + 2048, 2048)
     Hw.w64(space + S_PML4, pml4)
+    Hw.w64(space + S_VISIBLE, visible)
     Hw.w64(space + S_USERS, 1)
     space
 }
@@ -165,7 +176,7 @@ pub fn space_enter(space: u64) needs { Hw } {
     // Set the bit first: who changes a table sees it, or this processor reads the changed table.
     if space != 0 { let _ = Hw.or64(space + S_CPUS + index / 64 * 8, bit) }
     set_this_cpu(C_SPACE, space)
-    Hw.set_cr3(if space == 0 { global(V_PML4) } else { Hw.r64(space + S_PML4) })
+    if space == 0 { Hw.set_cr3(global(V_PML4)) } else { tables_enter(Hw.r64(space + S_PML4), Hw.r64(space + S_VISIBLE)) }
     if old != 0 && old != space { let _ = Hw.and64(old + S_CPUS + index / 64 * 8, bit ^ 0xffff_ffff_ffff_ffff) }
     Hw.irq_restore(flags)
 }
@@ -188,6 +199,7 @@ pub fn space_drop(space: u64) needs { Hw } {
     let pml4 = Hw.r64(space + S_PML4)
     for i in 0..256 { table_free(Hw.r64(DIRECT + pml4 + i * 8), 3) }
     frame_free(pml4)
+    if Hw.r64(space + S_VISIBLE) != 0 { frame_free(Hw.r64(space + S_VISIBLE)) }
     frame_free(Hw.r64(space + S_SHARERS) - DIRECT)
     // The list is in the same form as that of removed areas.
     areas_bury(Hw.r64(space + S_FIRST))
@@ -284,6 +296,8 @@ fn page_slot(space: u64, va: u64, make: bool) -> u64 needs { Hw } {
                 frame_free(page)
                 e = was
             }
+            // Who sees the new entry before this is done faults once more, and finds it then.
+            if shift == 39 && Hw.r64(space + S_VISIBLE) != 0 { Hw.store_rel64(DIRECT + Hw.r64(space + S_VISIBLE) + ((va >> 39) & 511) * 8, e) }
         }
         table = e & PTE_ADDR
         shift -= 9

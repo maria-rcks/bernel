@@ -51,7 +51,9 @@ Sources: opened while writing this were Linux's interface headers for virtio, th
 
 ## Processor bugs
 
-The places are in the entry code and in `switch_to`. As with SMAP, each is written as no-ops that boot replaces on processors that need it, so others pay nothing. Three defenses exist, in `metal/defend.blood`: a fence after the entry's `swapgs`, clearing the processor's buffers on the way out, and the one switch that newer processors have to keep a program's branch history away from the kernel. The rest of the table is *(planned)*, most of all the separate tables against Meltdown.
+The places are in the entry code and in `switch_to`. As with SMAP, each is written as no-ops that boot replaces on processors that need it, so others pay nothing. Four defenses exist, in `metal/defend.blood` and `metal/isolate.blood`: page tables of their own for programs, a fence after the entry's `swapgs`, clearing the processor's buffers on the way out, and the one switch that newer processors have to keep a program's branch history away from the kernel. The rest of the table is *(planned)*.
+
+With tables of its own a program sees two pages of the kernel's code, the interrupt table, and six pages for each processor, none with secrets in it. [docs/interface.md](docs/interface.md#programs-apart-from-the-kernel) has the rules. Every entry then forgets the processor's memory of tables. Numbers for tables (PCID) would avoid that; the code is there behind the option `numbered`, but no machine to test it on, so it is off.
 
 | Where | What | Against |
 |---|---|---|

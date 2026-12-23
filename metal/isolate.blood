@@ -1,0 +1,154 @@
+/// Page tables of their own for programs, on processors where a program can read all that is mapped (Meltdown,
+/// CVE-2017-5754). docs/interface.md says what the kernel's core does for it, arch/boot.S has the switches.
+///
+/// A program runs on a table whose upper half is the *visible* one: the entry code, the interrupt
+/// table, and each processor's block and stacks for traps. Nothing in there is secret. Everything else of the kernel isn't
+/// mapped while a program runs, and nothing is marked as global, so nothing stays in the processor's memory of tables.
+namespace bernel
+
+/// The visible table, or 0 where programs share the kernel's.
+const M_VISIBLE: u64 = 1584
+/// Bit 63 of `cr3`: keep what is remembered of these tables. Only with [[M_NUMBERED]].
+const CR3_KEEP: u64 = 1 << 63
+/// 1 when the processor can tell two sets of tables apart by a number. The kernel's is 0, the program's 1.
+const M_NUMBERED: u64 = 1592
+
+/// Whether this processor lets programs read past their rights. AMD's never did. All others do, unless they say no.
+fn has_meltdown() -> bool needs { Hw } {
+    let maker = Hw.cpuid_ab(0, 0) >> 32
+    if maker == 0x6874_7541 || maker == 0x6f67_7948 { return false }
+    immune() & 1 == 0
+}
+
+/// Decided once, before the entry code is patched.
+fn isolate_wanted() -> bool needs { Hw } {
+    if bytes_are(option("defend="), "all") || bytes_are(option("meltdown="), "defend") { return true }
+    has_meltdown() && !bytes_are(option("meltdown="), "allow")
+}
+
+@inline
+pub fn is_isolated() -> bool needs { Hw } { metal(M_DEFENSES) & D_APART != 0 }
+
+/// The bits of `cr4` that go with it: nothing global, and numbers for tables if there are any.
+pub fn isolate_cr4(cr4: u64) -> u64 needs { Hw } {
+    if !is_isolated() { return cr4 }
+    // Only when asked: whether everything stale is forgotten can't be tried in the machines there are to test with.
+    let numbers = has_word("numbered") && (Hw.cpuid_cd(1, 0) >> 17) & 1 == 1
+    if numbers { set_metal(M_NUMBERED, 1) }
+    (cr4 & (0x80 ^ NONE)) | (if numbers { 0x2_0000 } else { 0 })
+}
+
+/// On the first processor, once the kernel's tables are in use.
+pub fn isolate_start() needs { Hw } {
+    if !is_isolated() { return }
+    let visible = frame_for_good()
+    // Programs' tables copy the top level, so all of it must exist now.
+    for i in 256..512 { if Hw.r64(DIRECT + global(V_PML4) + i * 8) != 0 { let _ = table_under(DIRECT + visible + i * 8) } }
+    let entry = Hw.at_k_entry()
+    map(visible, entry, image_pa(entry), Hw.at_k_entry_end() - entry, 0)
+    map(visible, global(V_IDT), global(V_IDT) - DIRECT, PAGE, PTE_NX)
+    set_metal(M_VISIBLE, visible)
+    isolate_cpu(Hw.cpu())
+}
+
+/// Show programs what traps on this processor need. One processor at a time.
+pub fn isolate_cpu(cpu: u64) needs { Hw } {
+    let visible = metal(M_VISIBLE)
+    if visible == 0 { return }
+    map(visible, cpu, cpu - DIRECT, PAGE, PTE_W | PTE_NX)
+    for i in 0..4 {
+        // Traps that may hit between the tables bring the kernel's own from the end of their stack.
+        let stack = round_down(Hw.r64(cpu + C_TSS + 36 + i * 8), PAGE)
+        Hw.w64(stack + PAGE - 16, global(V_PML4))
+        map(visible, stack, stack - DIRECT, PAGE, PTE_W | PTE_NX)
+    }
+    let stack = DIRECT + frame_for_good()
+    map(visible, stack, stack - DIRECT, PAGE, PTE_W | PTE_NX)
+    Hw.w64(cpu + C_ENTRY_STACK, stack + PAGE)
+    Hw.w64(cpu + C_TSS + 4, stack + PAGE)
+}
+
+/// A new space gets its second top level: its frame, or 0 when there is none to have.
+pub fn visible_new() -> u64 needs { Hw } fails { Errno } {
+    let visible = metal(M_VISIBLE)
+    if visible == 0 { return 0 }
+    let f = frame_try()
+    if f == 0 { fail ENOMEM }
+    Hw.copy(DIRECT + f + 2048, DIRECT + visible + 2048, 2048)
+    f
+}
+
+/// This processor goes into a space with these tables. Interrupts are off.
+pub fn tables_enter(kernel: u64, program: u64) needs { Hw } {
+    if program != 0 {
+        let numbered = metal(M_NUMBERED) != 0
+        set_this_cpu(C_KERNEL_TABLES, if numbered { kernel | CR3_KEEP } else { kernel })
+        // The first way out forgets the last program's pages, later ones keep them.
+        set_this_cpu(C_PROGRAM_TABLES, if numbered { program | 1 } else { program })
+        set_this_cpu(C_PROGRAM_KEEP, if numbered { program | 1 | CR3_KEEP } else { program })
+    }
+    Hw.set_cr3(kernel)
+}
+
+/// The program's side must forget too, on the next way out. Part of [[tlb_page]] and [[tlb_all]].
+@inline
+pub fn program_forgets() needs { Hw } { if this_cpu(C_PROGRAM_TABLES) >> 63 != 0 { set_this_cpu(C_PROGRAM_TABLES, this_cpu(C_PROGRAM_TABLES) & (CR3_KEEP ^ NONE)) } }
+
+// ---- looking at the result
+
+/// Go through what a program's tables show of the kernel: how many pages, and how many that don't belong there. Any page
+/// with more than its own 4 KiB, or one a program may touch by itself, is wrong too.
+pub fn isolate_check() -> (u64, u64) needs { Hw } {
+    let shown: u64 = 0
+    let wrong: u64 = 0
+    let visible = metal(M_VISIBLE)
+    if visible == 0 { return (0, 0) }
+    for a in 256..512 {
+        let l4 = Hw.r64(DIRECT + visible + a * 8)
+        if l4 & PTE_P == 0 { continue }
+        for b in 0..512 {
+            let l3 = Hw.r64(DIRECT + (l4 & PTE_ADDR) + b * 8)
+            if l3 & PTE_P == 0 { continue }
+            if l3 & PTE_LARGE != 0 { wrong += 1; continue }
+            for c in 0..512 {
+                let l2 = Hw.r64(DIRECT + (l3 & PTE_ADDR) + c * 8)
+                if l2 & PTE_P == 0 { continue }
+                if l2 & PTE_LARGE != 0 { wrong += 1; continue }
+                for d in 0..512 {
+                    let e = Hw.r64(DIRECT + (l2 & PTE_ADDR) + d * 8)
+                    if e & PTE_P == 0 { continue }
+                    shown += 1
+                    let va = (0xffff << 48) | (a << 39) | (b << 30) | (c << 21) | (d << 12)
+                    if !may_show(va, e) { wrong += 1 }
+                }
+            }
+        }
+    }
+    (shown, wrong)
+}
+
+fn may_show(va: u64, e: u64) -> bool needs { Hw } {
+    if e & PTE_U != 0 { return false }
+    let pa = e & PTE_ADDR
+    if va >= Hw.at_k_entry() && va < Hw.at_k_entry_end() { return pa == image_pa(va) && e & PTE_W == 0 && e & PTE_NX == 0 }
+    if pa != va - DIRECT || e & PTE_NX == 0 { return false }
+    if va == global(V_IDT) { return e & PTE_W == 0 }
+    for i in 0..global(V_CPUS) {
+        let cpu = cpu_at(i)
+        if va == cpu || va == Hw.r64(cpu + C_ENTRY_STACK) - PAGE { return true }
+        for j in 0..4 { if va == round_down(Hw.r64(cpu + C_TSS + 36 + j * 8), PAGE) { return true } }
+    }
+    false
+}
+
+/// `test=isolate`: say what [[isolate_check]] found.
+pub fn isolate_test() needs { Hw } {
+    let (shown, wrong) = isolate_check()
+    let flags = log_start()
+    put("programs see ")
+    put_dec(shown)
+    put(" pages of the kernel, wrong ")
+    put_dec(wrong)
+    put(if metal(M_NUMBERED) != 0 { ", tables numbered" } else { "" })
+    log_end(flags)
+}

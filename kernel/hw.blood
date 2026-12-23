@@ -115,6 +115,8 @@ pub extern service Hw {
     fn at_k_smap_sites() -> u64 = "bn_at_k_smap_sites";
     fn at_k_smap_sites_end() -> u64 = "bn_at_k_smap_sites_end";
     fn at_k_thread_start() -> u64 = "bn_at_k_thread_start";
+    fn at_k_entry() -> u64 = "bn_at_k_entry";
+    fn at_k_entry_end() -> u64 = "bn_at_k_entry_end";
     fn at_k_metal() -> u64 = "bn_at_k_metal";
     fn at_loader_page() -> u64 = "bn_at_loader_page";
     fn at_bn_ap_run() -> u64 = "bn_at_bn_ap_run";
