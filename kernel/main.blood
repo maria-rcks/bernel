@@ -98,7 +98,7 @@ pub fn main_thread() needs { Hw } {
     mark(MARK_FILES)
     let seconds = option_number("threads=", 0)
     // Programs may start while processors are still coming. Tests want all of them.
-    if (seconds != 0 || option_number("fuzz=", 0) != 0 || has_word("everywhere")) && !cpus_wait(V_SERVING) { finish(false) }
+    if (seconds != 0 || option_number("fuzz=", 0) != 0 || has_word("everywhere") || has_word("settle")) && !cpus_wait(V_SERVING) { finish(false) }
     if seconds != 0 && !threads_check(seconds) { finish(false) }
     let fuzz = option_number("fuzz=", 0)
     if fuzz != 0 && !programs_fuzz(fuzz) { finish(false) }

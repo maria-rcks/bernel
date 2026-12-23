@@ -13,12 +13,8 @@ def cell(rs, key):
     return (f"{statistics.median(v):.0f} ({max(v):.0f})" if v else "-") + (f" !{missing}" if missing else "")
 print("| milliseconds from starting the machine | processors | memory | " + " | ".join(kernels) + " |")
 print("|---|---|---|" + "---|" * len(kernels))
-for what, key, text in (("first", "first_ms", "to the first program"), ("script", "last_ms", "to the end of a shell script")):
-    for mem in ("512M", "8G"):
-        for cpus in (1, 2, 16):
-            if any((what, mem, cpus, k) in rows for k in kernels):
-                print(f"| {text} | {cpus} | {mem} | " + " | ".join(cell(rows[(what, mem, cpus, k)], key) for k in kernels) + " |")
-for mem in ("512M", "8G"):
-    for cpus in (1, 2, 16):
-        if any((("script", mem, cpus, k) in rows) for k in kernels):
-            print(f"| KiB in use after the script | {cpus} | {mem} | " + " | ".join(cell(rows[("script", mem, cpus, k)], "used_kb") for k in kernels) + " |")
+size = lambda m: int(m[:-1]) * (1024 if m[-1] == "G" else 1)
+shapes = sorted({(m, c) for (_, m, c, _) in rows}, key=lambda s: (size(s[0]), s[1]))
+for what, key, text in (("first", "first_ms", "to the first program"), ("script", "last_ms", "to the end of a shell script"), ("script", "used_kb", "KiB in use after the script")):
+    for mem, cpus in shapes:
+        print(f"| {text} | {cpus} | {mem} | " + " | ".join(cell(rows[(what, mem, cpus, k)], key) for k in kernels) + " |")

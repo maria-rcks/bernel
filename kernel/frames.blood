@@ -62,7 +62,7 @@ pub fn frames_free_now() -> u64 needs { Hw } {
 pub fn frames_count() -> u64 needs { Hw } {
     let n = global(V_FRAMES_FREE)
     for i in 0..global(V_CPUS) { n += Hw.r64(Hw.r64(Hw.at_k_vars() + V_CPU_TABLE + i * 8) + C_FRAMES_LEN) }
-    n + global(V_TABLE_FRAMES) + global(V_OBJECT_FRAMES) + global(V_STACK_COUNT) * STACK_SIZE / PAGE + io_frames()
+    n + global(V_TABLE_FRAMES) + global(V_OBJECT_FRAMES) + io_frames()
 }
 
 /// `len` bytes of never used memory, aligned to `align`. Physical address, not zeroed; 0 when there is none.

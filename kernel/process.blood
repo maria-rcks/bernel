@@ -828,10 +828,12 @@ fn thread_show(r: u64, t: u64) needs { Hw } {
 /// Run the command line's program `runs=` times, or as often on each processor with `everywhere`, as many at once as
 /// there are processors for. Whether all ended well and gave everything back.
 pub fn programs_run() -> bool needs { Hw } {
-    let at_once: u64 = option_number("at-once=", if has_word("everywhere") { global(V_ONLINE) } else { 1 })
-    let total = option_number("runs=", 1) * (if has_word("everywhere") { global(V_ONLINE) } else { 1 })
+    let at_once: u64 = option_number("at-once=", if has_word("everywhere") { global(V_CPUS) } else { 1 })
+    let total = option_number("runs=", 1) * (if has_word("everywhere") { global(V_CPUS) } else { 1 })
     let queue = Hw.at_k_vars() + V_DONE_QUEUE
     let done = Hw.at_k_vars() + V_PROGRAMS_DONE
+    // A processor that joins meanwhile takes memory for itself, and would look like a leak. Tests wait for all.
+    let settled = Hw.load_acq64(Hw.at_k_vars() + V_SERVING) == global(V_CPUS)
     set_global(V_FRAMES_BEFORE, frames_count())
     let started: u64 = 0
     while Hw.load_acq64(done) < total {
@@ -858,7 +860,7 @@ pub fn programs_run() -> bool needs { Hw } {
         log_num("ended with an error: ", failed, "")
         log_num("the last such status: ", global(V_STATUS), "")
     }
-    let kept = everything_back()
+    let kept = !settled || everything_back()
     kept && failed == 0
 }
 

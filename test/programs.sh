@@ -7,7 +7,7 @@ dir=$(mktemp -d)
 clean() { tr -d '\r' < "$1" | grep -avE '^\[[0-9 .]+(ms)?\]|^  (0x|free)|^bernel$|^$'; }
 # name, processors, memory, exit status, text that must appear, command line
 one() {
-  CPUS=$2 MEM=$3 CPU_FLAGS=$CPU_FLAGS timeout 50 tools/run.sh $6 > "$dir/$1" 2>&1 < /dev/null
+  CPUS=$2 MEM=$3 CPU_FLAGS=$CPU_FLAGS timeout 50 tools/run.sh settle $6 > "$dir/$1" 2>&1 < /dev/null
   got=$?
   if expr $got : "$4\$" > /dev/null && grep -qaE "$5" "$dir/$1" && ! grep -qaE 'NOT ENFORCED|not given back' "$dir/$1"; then echo "ok   $1"
   else echo "FAIL $1: exit $got, wanted $4 and /$5/"; grep -av ' to 0x' "$dir/$1" | tail -12; fi

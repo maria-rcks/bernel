@@ -111,7 +111,7 @@ pub fn stack_new(slot: u64) -> u64 needs { Hw } {
     let top = STACKS + (slot + 1) * STACK_SLOT
     let at = top - STACK_SIZE
     while at < top {
-        map(global(V_PML4), at, frame(), PAGE, PTE_W | PTE_NX | PTE_G)
+        map(global(V_PML4), at, frame_for_good(), PAGE, PTE_W | PTE_NX | PTE_G)
         at += PAGE
     }
     top
