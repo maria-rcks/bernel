@@ -92,3 +92,19 @@ Two agents share `io/`:
 - `vector_owner` may name something of `metal/`: `metal_owns(owner)` says so, and `metal_interrupt(owner)` serves it.
 - **Network cards** *(a first form, to be settled with the network)*. `card_at(n)` is card `n` or 0. `card_send(card, frame, len)` gives a frame with one packet to the card, which frees it when it is gone; false means no room, and the frame is still yours. `card_take(card)` is the next packet as `(frame, len)`, and the frame is yours. `card_queue(card)` is a wait queue that wakes with `IN` for packets, room and cable. `card_address` and `card_link` say the rest. One pair of rings per card so far, no checksums and no joining or cutting of packets by the card; say what you need first.
 - Names of `metal/` globals start with `M_`; they are in a page of their own, `k_metal`.
+
+## Programs apart from the kernel *(proposed by `metal/`, for `kernel/` to object to)*
+
+On processors with Meltdown a program can read whatever its page tables map, also the kernel's half. There each address space gets a second top-level table for the time a program runs. Its lower half is the same as the first one's. Its upper half shows only what the first and last instructions in the kernel need: the entry code, the interrupt table, and of each processor its block, its four trap stacks and one entry stack. Other processors keep one table and the code they have now.
+
+What that asks of `kernel/`:
+
+- **Entry and exit** (`arch/boot.S`): the vectors, `trap_entry`, `k_syscall` and the ways out move to pages of their own. Six no-ops of 7 bytes become jumps where the tables must be switched, as with SMAP. No Blood code runs on a program's tables.
+- **`space_new`, `space_enter`, `space_drop` and `page_slot`** know the second table. `page_slot` copies a new top-level entry to it, which happens once per 512 GiB.
+- **Never call `invlpg` or reload `cr3` directly for user memory.** `tlb_page(va)` and `tlb_all()` do it, and note that the program's side has to forget as well.
+- **Nothing secret in a processor's block** (`C_...`), because programs could read it there: no data of programs, no keys. Addresses are fine. A word on its way through `C_WORD` is wiped after use.
+- `TSS.rsp0` stays on the entry stack there, so `switch_to` doesn't set it.
+- A kernel page added to the upper half after boot needs nothing. A *top-level* entry added there does; all of them exist before the first program, as today.
+
+`defend=all` forces it on any processor, for tests. A processor that needs it can't run programs without it unless the options say `meltdown=allow`.
+
