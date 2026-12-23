@@ -324,7 +324,15 @@ fn inode_place(fs: u64, number: u64, mut at: u64) -> u64 needs { Hw } fails { Er
     let table = group_field(fs, (number - 1) / per_group, GROUP_TABLE)?
     let off = (number - 1) % per_group * size
     if table >= Hw.r64(fs + X4_BLOCKS) { fail EUCLEAN }
-    let p = record(fs, table + off / PAGE)?
+    // Who asks for one inode soon asks for its neighbors: they are files made at the same time. So a piece of 128 KiB
+    // of the table comes in one go.
+    let block = table + off / PAGE
+    if tree_get(Hw.r64(fs + X4_META), block) == 0 {
+        let first = off / PAGE / 32 * 32
+        let blocks = smaller(first + 32, blocks_for(per_group * size, PAGE)) - first
+        let _ = page_read(Hw.r64(fs + X4_META), table + first, blocks, false, 0)
+    }
+    let p = record(fs, block)?
     at = page_data(p) + off % PAGE
     p
 }

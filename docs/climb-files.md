@@ -131,5 +131,9 @@ won 84, lost 26, rounds 4
 
 ## Kept
 
+Each line is old against new, booted in turns on two machines. The factor is the new speed divided by the old one in the same turn: the middle, and the lowest and highest.
+
+1. **Inodes come from the disk 128 KiB at a time.** `stat` in a folder of 100,000 with a cold cache read 4 KiB per inode, though its neighbors are wanted next. One of 100,000 with 16 processes 22x and 9.8x (7.0 to 50), with one 1.6x and 15x (1.3 to 18), creating them 3.6x and 1.6x (1.1 to 4.8), deleting them 4.8x and 1.3x (1.1 to 5.2).
+
 ## Tried and undone
 
