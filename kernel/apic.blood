@@ -277,6 +277,12 @@ fn clock_set_rate(khz: u64) needs { Hw } {
 pub fn micros() -> u64 needs { Hw } { nanos() / 1000 }
 
 pub fn wait_micros(n: u64) needs { Hw } {
+    if global(V_NANO_FACTOR) == 0 {
+        // Nobody knows the clock's rate yet, but hardly one is faster than this.
+        let from = Hw.rdtsc()
+        while Hw.rdtsc() - from < n * 5000 { Hw.pause() }
+        return
+    }
     let end = micros() + n
     while micros() < end { Hw.pause() }
 }

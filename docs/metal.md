@@ -104,7 +104,7 @@ The left column is the same as before the change, within its range, in all 15 ro
 
 An update of the processor's microcode is applied before the kernel asks what the processor can do, if the stick has one: `MICROCODE=file tools/stick.sh`, with a file as Intel publishes them. bernel doesn't contain any. Two threads of one core must not load at the same time, so all processors take turns, and the second on a core finds it done. The choice of the right update is tested with Intel's files; loading one is not, because a virtual machine can't. AMD's format isn't read yet.
 
-`panic=60` restarts a machine a minute after a panic, for one that nobody watches.
+`panic=60` restarts a machine a minute after a panic, for one that nobody watches, however it was started.
 
 ## What only real machines do
 

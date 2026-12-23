@@ -53,6 +53,8 @@ pub fn main(start_info: u64, metal: u64) -> u64 needs { Hw } {
     isolate_start()
     kept_tell()
     if global(V_QUIET) == 0 { put_map(map_at, entries) }
+    // Before there is a clock, which a restart must do without.
+    if has_word("die=early") { panic("asked to") }
     let stack = stack_new(0)
     mark(MARK_TABLES)
     set_this_cpu(C_STACK, stack)
@@ -258,7 +260,7 @@ fn self_test() -> bool needs { Hw } {
 
 /// Die on purpose when the command line asks, to test the panic path.
 fn try_death() needs { Hw } {
-    if has_word("die=panic") { panic("asked to") }
+    if has_word("die=panic") || has_word("die=twice") { panic("asked to") }
     if has_word("die=overflow") { put_dec(global(V_CPUS) - 1000) }
     if has_word("die=bounds") {
         let four: [u64; 4] = [1, 2, 3, 4]

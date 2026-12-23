@@ -66,7 +66,8 @@ pub fn acpi_measure() -> (u64, u64) needs { Hw } {
 /// Start the machine again, by every way there is, the best first. Doesn't return.
 pub fn machine_restart() needs { Hw } {
     kept_save()
-    let t = fadt()
+    // Before the clock is known the tables may be out of reach.
+    let t = if global(V_NANO_FACTOR) == 0 { Bytes { at: 0, len: 0 } } else { fadt() }
     if field32(t, FA_FLAGS) & 0x400 != 0 && t.len > FA_RESET_VALUE {
         let v = Hw.r8(t.at + FA_RESET_VALUE)
         let at = Hw.r64(t.at + FA_RESET + 4)
@@ -85,8 +86,12 @@ pub fn machine_restart() needs { Hw } {
     wait_micros(100_000)
     Hw.out8(0x64, 0xfe)
     wait_micros(100_000)
-    // An exception without a table to look it up in.
-    Hw.lidt(DIRECT + frame())
+    machine_reset()
+}
+
+/// What always works: an exception without a table to look it up in.
+pub fn machine_reset() needs { Hw } {
+    Hw.lidt(DIRECT + frame_try())
     Hw.breakpoint()
     while true { Hw.hlt() }
 }

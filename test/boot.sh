@@ -29,4 +29,8 @@ one bounds 2 256M 35 'index out of range: 102 of 4' die=bounds &
 one null 2 256M 35 'page fault.*address 0x8' die=null &
 one text 2 256M 35 'page fault.*error 0x3' die=text &
 one stack 2 256M 35 'double fault' die=stack &
+# A restart ends QEMU with 0, and a kernel that only stops runs into the time limit.
+PLAIN=1 one restart 2 256M 0 'bn_run' 'die=panic panic=1' &
+PLAIN=1 one restart-without-a-clock 2 256M 0 'asked to' 'die=early panic=1' &
+PLAIN=1 one restart-after-two-faults 2 256M 0 'bn_run' 'die=twice panic=1' &
 wait
