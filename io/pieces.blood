@@ -1,0 +1,169 @@
+/// Buffers in several pieces, as `readv`, `writev` and `sendmsg` have them.
+namespace bernel
+
+/// `struct iovec` entries at a user address. `left` is the sum of their lengths, taken once, so a program that changes
+/// them meanwhile only gets fewer bytes.
+@derive(Copy)
+pub struct Pieces { list: u64, count: u64, left: u64, now: Buf }
+
+pub fn pieces_one(at: u64, len: u64) -> Pieces needs { Hw } fails { Errno } {
+    let b = buf_user(at, smaller(len, LONGEST))?
+    Pieces { list: 0, count: 0, left: b.left, now: b }
+}
+
+pub fn pieces_many(list: u64, count: u64) -> Pieces needs { Hw } fails { Errno } {
+    if count > 1024 { fail EMSGSIZE }
+    if !user_range(list, count * 16) { fail EFAULT }
+    let sum: u64 = 0
+    for i in 0..count {
+        let at = get_user64(list + i * 16)?
+        let len = get_user64(list + i * 16 + 8)?
+        if len >= 1 << 63 { fail EINVAL }
+        if !user_range(at, len) { fail EFAULT }
+        sum = smaller(sum + smaller(len, LONGEST), LONGEST)
+    }
+    Pieces { list, count, left: sum, now: Buf { at: 0, left: 0, user: true } }
+}
+
+/// Bytes of the kernel's own, as one piece.
+pub fn pieces_of(b: Buf) -> Pieces { Pieces { list: 0, count: 0, left: b.left, now: b } }
+
+/// Go to the next piece that isn't empty.
+pub fn pieces_next(mut v: Pieces) needs { Hw } fails { Errno } {
+    while v.now.left == 0 {
+        if v.count == 0 { fail EFAULT }
+        let at = get_user64(v.list)?
+        let len = get_user64(v.list + 8)?
+        v.list += 16
+        v.count -= 1
+        v.now = buf_user(at, smaller(len, v.left))?
+    }
+}
+
+/// `n` bytes from the pieces to the kernel's `to`. `n` is at most `left`.
+pub fn pieces_get(mut v: Pieces, to: u64, n: u64) needs { Hw } fails { Errno } {
+    let done: u64 = 0
+    while done < n {
+        pieces_next(mut v)?
+        let k = smaller(n - done, v.now.left)
+        buf_get(mut v.now, to + done, k)?
+        v.left -= k
+        done += k
+    }
+}
+
+pub fn pieces_put(mut v: Pieces, from: u64, n: u64) needs { Hw } fails { Errno } {
+    let done: u64 = 0
+    while done < n {
+        pieces_next(mut v)?
+        let k = smaller(n - done, v.now.left)
+        buf_put(mut v.now, from + done, k)?
+        v.left -= k
+        done += k
+    }
+}
+
+// ---- the calls
+
+const FLAG_DSYNC: u64 = 2
+const FLAG_SYNC: u64 = 4
+/// Those two, and the one that asks for speed.
+const FLAGS_KNOWN: u64 = 7
+
+/// `readv`, `writev` and the four others of that family. `at` is a position or [[HERE]].
+pub fn call_pieces(fd: u64, list: u64, count: u64, at: u64, flags: u64, write: bool) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let r: Result<u64, Errno> = try { pieces_move(f, list, count, at, flags, write)? }
+    let socket = file_kind(f) == KIND_SOCKET
+    file_drop(f)
+    if r is .Err(e) && e.code == EPIPE.code && !socket { signal_post(this_process(), this_thread(), SIGPIPE, 0, Hw.r64(this_process() + R_ID), 0) }
+    unpack(r)?
+}
+
+fn pieces_move(f: u64, list: u64, count: u64, at: u64, flags: u64, write: bool) -> u64 needs { Hw } fails { Errno } {
+    if at != HERE {
+        if at >= 1 << 63 { fail EINVAL }
+        if !kind_has_position(f) { fail ESPIPE }
+    }
+    if file_flags(f) & 3 == (if write { 0 } else { O_WRONLY }) { fail EBADF }
+    if count > 1024 { fail EINVAL }
+    let v = pieces_many(list, count)?
+    if v.left == 0 { return 0 }
+    if flags & (FLAGS_KNOWN ^ NONE) != 0 { fail ENOTSUP }
+    if file_kind(f) == KIND_SOCKET { return socket_pieces(f, v, write)? }
+    let small = v.left <= PAGE
+    if write && small { return pieces_write_small(f, v, at, flags)? }
+    // Files that hand out bytes once, a pipe for example: what is there now, in one go.
+    if !write && small && kind_waits(f) { return pieces_read_small(f, v)? }
+    // The position is ours until all pieces are done.
+    let mine = at == HERE && kind_has_position(f)
+    if mine { mutex_lock(f + O_LOCK) }
+    let from: u64 = if !mine { at } else { if write && file_flags(f) & O_APPEND != 0 { kind_size(f) } else { Hw.r64(f + O_POSITION) } }
+    let r: Result<u64, Errno> = try { pieces_each(f, v, from, write)? }
+    if mine {
+        if r is .Ok(n) { Hw.w64(f + O_POSITION, from + n) }
+        mutex_unlock(f + O_LOCK)
+    }
+    if write && r is .Ok(_) { pieces_safe(f, flags)? }
+    unpack(r)?
+}
+
+fn pieces_each(f: u64, all: Pieces, from: u64, write: bool) -> u64 needs { Hw } fails { Errno } {
+    let v = all
+    let done: u64 = 0
+    while v.left != 0 {
+        let r: Result<u64, Errno> = try {
+            pieces_next(mut v)?
+            // Only the first byte is worth waiting for.
+            if !write && done != 0 && kind_waits(f) {
+                let b = v.now
+                kind_read(f, mut b, HERE)?
+            } else { file_move(f, v.now, if from == HERE { HERE } else { from + done }, write)? }
+        }
+        match r {
+            .Ok(n) => {
+                done += n
+                if n < v.now.left { return done }
+                v.left -= n
+                v.now.left = 0
+            }
+            .Err(e) => if done != 0 { return done } else { fail e }
+        }
+    }
+    done
+}
+
+/// Few bytes are gathered first and then written at once, so two programs that write lines to the same pipe or the
+/// end of the same file don't mix them up.
+fn pieces_write_small(f: u64, all: Pieces, at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let v = all
+    let r: Result<u64, Errno> = try {
+        pieces_get(mut v, DIRECT + page, all.left)?
+        file_write(f, Buf { at: DIRECT + page, left: all.left, user: false }, at)?
+    }
+    frame_free(page)
+    if r is .Ok(_) { pieces_safe(f, flags)? }
+    unpack(r)?
+}
+
+fn pieces_read_small(f: u64, all: Pieces) -> u64 needs { Hw } fails { Errno } {
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let v = all
+    let r: Result<u64, Errno> = try {
+        let n = file_read(f, Buf { at: DIRECT + page, left: all.left, user: false }, HERE)?
+        pieces_put(mut v, DIRECT + page, n)?
+        n
+    }
+    frame_free(page)
+    unpack(r)?
+}
+
+/// What was written is to be safe before the call returns, if it asked for that.
+fn pieces_safe(f: u64, flags: u64) needs { Hw } fails { Errno } {
+    if flags & (FLAG_DSYNC | FLAG_SYNC) == 0 { return }
+    let n = file_node(f)
+    if n != 0 { fs_sync_node(n, flags & FLAG_SYNC == 0)? }
+}

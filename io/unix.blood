@@ -1,0 +1,1239 @@
+/// Sockets within the machine: streams, datagrams and sequenced packets, by name or in pairs, with descriptors and
+/// credentials passed along.
+///
+/// What is sent becomes a message of its own and hangs in the receiver's queue, in frames that are copied once in and
+/// once out, never with a lock held. A stream's small messages are joined in the last one's frame.
+namespace bernel
+
+// ---- a socket: 704 bytes. The first 256 are [[io/socket.blood]]'s
+
+const U_COUNT: u64 = 256
+/// Held while its state changes: a name, another side, listening.
+const U_MUTEX: u64 = 264
+const U_STATE: u64 = 312
+const U_OTHER: u64 = 320
+/// The queue of messages: a lock, first, last, and bytes in it.
+const U_QUEUE: u64 = 336
+const U_FIRST: u64 = 352
+const U_LAST: u64 = 360
+const U_BYTES: u64 = 368
+const U_MESSAGES: u64 = 376
+/// Held by who takes messages out, also while copying to the program.
+const U_TAKING: u64 = 384
+/// For a listening one: connections nobody accepted yet, in the same list as messages, linked here; and how many fit.
+const U_NEXT_WAITING: u64 = 432
+const U_WAITING_MOST: u64 = 440
+/// Who the other side sees: process, user and group.
+const U_PID: u64 = 448
+const U_UID: u64 = 456
+const U_GID: u64 = 464
+/// Its name: `struct sockaddr_un` up to 110 bytes, and the length. With a path, also the place, held.
+const U_NAME_LEN: u64 = 472
+const U_NAME: u64 = 480
+const U_PLACE_MOUNT: u64 = 592
+const U_PLACE_NAME: u64 = 600
+const U_NAME_NEXT: u64 = 608
+/// For descriptors in flight: its open file, how many messages hold that, and its neighbors in the list of such.
+const U_FILE: u64 = 616
+const U_FLYING: u64 = 624
+const U_FLYING_NEXT: u64 = 632
+/// Whether it is in the table of names. An accepted one shows its listener's name, but isn't found by it.
+const U_LISTED: u64 = 640
+/// Datagram sockets connected to this one, and the neighbors of such a one: they wait for room here.
+const U_FOLLOWERS: u64 = 648
+const U_FOLLOW_NEXT: u64 = 656
+const U_FOLLOW_BEFORE: u64 = 664
+/// For the search of circles, see [[flying_search]].
+const U_LEFT: u64 = 672
+const U_FOUND_NEXT: u64 = 680
+const U_FLYING_BEFORE: u64 = 688
+
+const NEW: u64 = 0
+const LISTENS: u64 = 1
+const JOINED: u64 = 2
+const CLOSED: u64 = 3
+
+/// Datagrams that may wait at one socket, as on Linux.
+const DATAGRAMS_MOST: u64 = 256
+
+// ---- a message: 512 bytes, with room for 376 of data or for the frames of 188 KiB
+
+const MS_NEXT: u64 = 0
+const MS_LEN: u64 = 8
+/// How much of a stream's message was read.
+const MS_READ: u64 = 16
+const MS_PID: u64 = 24
+const MS_UID: u64 = 32
+const MS_GID: u64 = 40
+const MS_FILES: u64 = 48
+/// The sender's name, for datagrams: an object with a length and the bytes.
+const MS_FROM: u64 = 56
+const MS_FROM_LEN: u64 = 64
+const MS_IN_FRAMES: u64 = 72
+const MS_DATA: u64 = 128
+const MS_OWN: u64 = 384
+const MS_FRAMES: u64 = 48
+
+/// The longest datagram, and the longest piece of a stream in one message.
+const MESSAGE_MOST: u64 = MS_FRAMES * PAGE
+const STREAM_PIECE: u64 = 0x1_0000
+
+/// The names: chains of sockets by their place's node, or by their bytes.
+const V_UNIX_NAMES: u64 = V_IO + 560
+const UNIX_CHAINS: u64 = 128
+/// Descriptors in flight: a mutex, the first socket among them, and how many sockets.
+const V_FLYING: u64 = V_IO + 568
+const V_FLYING_FIRST: u64 = V_IO + 616
+
+pub fn unix_start() needs { Hw } { set_global(V_UNIX_NAMES, DIRECT + frame()) }
+
+pub fn unix_new(kind: u64, protocol: u64) -> u64 needs { Hw } fails { Errno } {
+    if kind != SOCK_STREAM && kind != SOCK_DGRAM && kind != SOCK_SEQPACKET && kind != 3 { fail ESOCKTNOSUPPORT }
+    if protocol > 1 { fail EPROTONOSUPPORT }
+    let s = object_new(K_UNIX)?
+    // A raw one is a datagram socket here.
+    socket_begin(s, AF_UNIX, if kind == 3 { SOCK_DGRAM } else { kind }, protocol)
+    Hw.w64(s + U_COUNT, 1)
+    unix_owner(s)
+    s
+}
+
+/// The running process is who the other side sees.
+fn unix_owner(s: u64) needs { Hw } {
+    let r = this_process()
+    Hw.w64(s + U_PID, Hw.r64(r + R_ID))
+    Hw.w64(s + U_UID, Hw.r64(r + R_EUID))
+    Hw.w64(s + U_GID, Hw.r64(r + R_EGID))
+}
+
+fn unix_keep(s: u64) needs { Hw } { let _ = Hw.add64(s + U_COUNT, 1) }
+
+fn unix_drop(s: u64) needs { Hw } { if Hw.add64(s + U_COUNT, NONE) == 1 { retire(K_UNIX, s) } }
+
+pub fn unix_has_file(s: u64, f: u64) needs { Hw } { Hw.w64(s + U_FILE, f) }
+
+pub fn unix_pair(a: u64, b: u64) needs { Hw } {
+    unix_keep(a)
+    unix_keep(b)
+    Hw.w64(a + U_OTHER, b)
+    Hw.w64(b + U_OTHER, a)
+    Hw.w64(a + U_STATE, JOINED)
+    Hw.w64(b + U_STATE, JOINED)
+}
+
+pub fn unix_listens(s: u64) -> bool needs { Hw } { Hw.vr64(s + U_STATE) == LISTENS }
+
+/// Process, user and group of the other side.
+pub fn unix_peer(s: u64) -> (u64, u64, u64) needs { Hw } {
+    let o = Hw.r64(s + U_OTHER)
+    if o == 0 || Hw.r64(s + S_TYPE) == SOCK_DGRAM && Hw.r64(o + U_OTHER) != s { return (0, 0xffff_ffff, 0xffff_ffff) }
+    (Hw.r64(o + U_PID), Hw.r64(o + U_UID), Hw.r64(o + U_GID))
+}
+
+// ---- names
+
+fn name_chain4(key: u64) -> u64 needs { Hw } { global(V_UNIX_NAMES) + key % UNIX_CHAINS * 32 }
+
+/// Whether an address is a path, and not an abstract name, which begins with a zero byte.
+fn is_path(name: Bytes) -> bool needs { Hw } { Hw.r8(name.at + 2) != 0 }
+
+fn abstract_key(name: Bytes) -> u64 needs { Hw } { text_hash(0, Bytes { at: name.at + 2, len: name.len - 2 }) }
+
+/// Abstract names are apart for each type of socket.
+fn same_name(s: u64, name: Bytes, kind: u64) -> bool needs { Hw } { Hw.r64(s + U_PLACE_NAME) == 0 && Hw.r64(s + S_TYPE) == kind && Hw.r64(s + U_NAME_LEN) == name.len && text_same(s + U_NAME, name.at, name.len) }
+
+fn place_node(s: u64) -> u64 needs { Hw } {
+    let nm = Hw.r64(s + U_PLACE_NAME)
+    if nm == 0 { 0 } else { Hw.r64(nm + NM_NODE) }
+}
+
+/// The path of an address, in a frame of its own.
+fn name_path(name: Bytes) -> Bytes needs { Hw } fails { Errno } {
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let n: u64 = 0
+    while n < name.len - 2 && Hw.r8(name.at + 2 + n) != 0 { n += 1 }
+    Hw.copy(DIRECT + page, name.at + 2, n)
+    Bytes { at: DIRECT + page, len: n }
+}
+
+pub fn unix_bind(s: u64, name: Bytes) needs { Hw } fails { Errno } {
+    if name.len > 110 { fail EINVAL }
+    mutex_lock(s + U_MUTEX)
+    let r: Result<u64, Errno> = try {
+        if Hw.r64(s + U_NAME_LEN) != 0 { fail EINVAL }
+        if name.len == 2 { unix_bind_any(s)? } else {
+            if is_path(name) { unix_bind_path(s, name)? } else {
+                let r: Result<u64, Errno> = try { unix_bind_bytes(s, name)?; 0 }
+                if r is .Err(_) {
+                    // Maybe a socket has it that nobody can reach any more.
+                    if nanos() - global(V_FLYING_LOOKED) >= global(V_FLYING_PEACE) { flying_look() } else { flying_ask() }
+                    unix_bind_bytes(s, name)?
+                }
+            }
+        }
+        0
+    }
+    mutex_unlock(s + U_MUTEX)
+    let _ = unpack(r)?
+}
+
+fn unix_bind_bytes(s: u64, name: Bytes) needs { Hw } fails { Errno } {
+    let chain = name_chain4(abstract_key(name))
+    let flags = lock(chain)
+    let o = Hw.r64(chain + 16)
+    while o != 0 && !same_name(o, name, Hw.r64(s + S_TYPE)) { o = Hw.r64(o + U_NAME_NEXT) }
+    if o == 0 {
+        Hw.copy(s + U_NAME, name.at, name.len)
+        Hw.w64(s + U_NAME_LEN, name.len)
+        Hw.w64(s + U_NAME_NEXT, Hw.r64(chain + 16))
+        Hw.w64(s + U_LISTED, 1)
+        Hw.w64(chain + 16, s)
+    }
+    unlock(chain, flags)
+    if o != 0 { fail EADDRINUSE }
+}
+
+/// No name was given: five hexadecimal digits after a zero byte, as on Linux.
+fn unix_bind_any(s: u64) needs { Hw } fails { Errno } {
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let to = DIRECT + page
+    let r: Result<u64, Errno> = try {
+        put16(to, AF_UNIX)
+        let ok = false
+        for _ in 0..1000 {
+            if ok { break }
+            let n = random64()
+            for i in 0..5 {
+                let d = (n >> (i * 4)) & 15
+                Hw.w8(to + 3 + i, (if d < 10 { d + 48 } else { d + 87 }).to_u8())
+            }
+            ok = try { unix_bind_bytes(s, Bytes { at: to, len: 8 })?; true } catch { Errno { .. } => false }
+        }
+        if !ok { fail ENOSPC }
+        0
+    }
+    frame_free(page)
+    let _ = unpack(r)?
+}
+
+/// Make the file that stands for it.
+fn unix_bind_path(s: u64, name: Bytes) needs { Hw } fails { Errno } {
+    let path = name_path(name)?
+    let last = path
+    let slash = false
+    let r: Result<u64, Errno> = try {
+        let dir = walk(0, path, WALK_PARENT, mut last, mut slash)?
+        let spot = Spot { dir, name: last, slash, frame: 0 }
+        let r: Result<u64, Errno> = try { name_make_held(spot, S_IFSOCK | (0x1ff & (my_umask() ^ 0xfff)), 0, Bytes { at: 0, len: 0 })? }
+        if r is .Ok(nm) {
+            mount_keep(dir.mount)
+            Hw.w64(s + U_PLACE_MOUNT, dir.mount)
+            Hw.w64(s + U_PLACE_NAME, nm)
+        }
+        place_let_go(dir)
+        unpack(r)?
+    }
+    frame_free(path.at - DIRECT)
+    if r is .Err(e) {
+        if e.code == EEXIST.code { fail EADDRINUSE }
+        fail e
+    }
+    // The name as it was given, with the zero behind it.
+    let n: u64 = 0
+    while n < name.len - 2 && Hw.r8(name.at + 2 + n) != 0 { n += 1 }
+    Hw.copy(s + U_NAME, name.at, n + 2)
+    Hw.w8(s + U_NAME + 2 + n, 0)
+    Hw.w64(s + U_NAME_LEN, n + 3)
+    let chain = name_chain4(mix(place_node(s)))
+    let flags = lock(chain)
+    Hw.w64(s + U_NAME_NEXT, Hw.r64(chain + 16))
+    Hw.w64(s + U_LISTED, 1)
+    Hw.w64(chain + 16, s)
+    unlock(chain, flags)
+}
+
+/// The socket an address names, with a reference, for one of type `kind`.
+fn unix_find(name: Bytes, kind: u64) -> u64 needs { Hw } fails { Errno } {
+    if name.len <= 2 || name.len > 110 || le16(name.at) != AF_UNIX { fail EINVAL }
+    let node: u64 = 0
+    let key: u64 = 0
+    if is_path(name) {
+        let path = name_path(name)?
+        let last = path
+        let slash = false
+        let p = try { walk(0, path, WALK_FOLLOW, mut last, mut slash)? } catch { e => {
+            frame_free(path.at - DIRECT)
+            fail e
+        } }
+        frame_free(path.at - DIRECT)
+        node = node_of(p)
+        let right = may(node, MAY_WRITE)
+        let is_socket = node_kind(node) == S_IFSOCK
+        // Only compared below, never looked into, so it needn't be held.
+        place_let_go(p)
+        if !right { fail EACCES }
+        if !is_socket { fail ECONNREFUSED }
+        key = mix(node)
+    } else { key = abstract_key(name) }
+    let chain = name_chain4(key)
+    let flags = lock(chain)
+    let s = Hw.r64(chain + 16)
+    while s != 0 && !(if node != 0 { place_node(s) == node } else { same_name(s, name, kind) }) { s = Hw.r64(s + U_NAME_NEXT) }
+    if s != 0 { unix_keep(s) }
+    unlock(chain, flags)
+    if s == 0 { fail ECONNREFUSED }
+    s
+}
+
+fn unix_unname(s: u64) needs { Hw } {
+    if Hw.r64(s + U_LISTED) == 0 { return }
+    Hw.w64(s + U_LISTED, 0)
+    let node = place_node(s)
+    let chain = name_chain4(if node != 0 { mix(node) } else { abstract_key(Bytes { at: s + U_NAME, len: Hw.r64(s + U_NAME_LEN) }) })
+    let flags = lock(chain)
+    let at = chain + 16
+    while Hw.r64(at) != 0 && Hw.r64(at) != s { at = Hw.r64(at) + U_NAME_NEXT }
+    if Hw.r64(at) == s { Hw.w64(at, Hw.r64(s + U_NAME_NEXT)) }
+    unlock(chain, flags)
+    if node != 0 { place_let_go(Place { mount: Hw.r64(s + U_PLACE_MOUNT), name: Hw.r64(s + U_PLACE_NAME) }) }
+}
+
+pub fn unix_name_out(s: u64, other: bool, at: u64, len_at: u64) needs { Hw } fails { Errno } {
+    if at == 0 { return }
+    let of = s
+    if other {
+        of = Hw.r64(s + U_OTHER)
+        if of == 0 { fail ENOTCONN }
+    }
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let len = Hw.r64(of + U_NAME_LEN)
+    Hw.w64(DIRECT + page, AF_UNIX)
+    if len != 0 { Hw.copy(DIRECT + page, of + U_NAME, len) }
+    let r: Result<u64, Errno> = try { name_out(Bytes { at: DIRECT + page, len: larger(len, 2) }, at, len_at)?; 0 }
+    frame_free(page)
+    let _ = unpack(r)?
+}
+
+// ---- connections
+
+pub fn unix_listen(s: u64, most: u64) needs { Hw } fails { Errno } {
+    if Hw.r64(s + S_TYPE) == SOCK_DGRAM { fail ENOTSUP }
+    mutex_lock(s + U_MUTEX)
+    let state = Hw.r64(s + U_STATE)
+    let named = Hw.r64(s + U_NAME_LEN) != 0
+    if named && (state == NEW || state == LISTENS) {
+        Hw.w64(s + U_WAITING_MOST, most)
+        unix_owner(s)
+        Hw.store_rel64(s + U_STATE, LISTENS)
+    }
+    mutex_unlock(s + U_MUTEX)
+    if !named || (state != NEW && state != LISTENS) { fail EINVAL }
+    wake(s + S_WRITERS, OUT, EVERYONE)
+}
+
+pub fn unix_connect(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let s = a.s
+    let name = Bytes { at: a.name, len: a.name_len }
+    if Hw.r64(s + S_TYPE) == SOCK_DGRAM {
+        unix_aim(s, name)?
+        return 0
+    }
+    // Found once, and held while this waits for a place there.
+    if a.other == 0 { a.other = unix_find(name, Hw.r64(s + S_TYPE))? }
+    let l = a.other
+    a.room = l + S_WRITERS
+    if Hw.r64(l + S_TYPE) != Hw.r64(s + S_TYPE) { fail EPROTOTYPE }
+    let new = unix_new(Hw.r64(s + S_TYPE), 0)?
+    mutex_lock(s + U_MUTEX)
+    let r: Result<u64, Errno> = try {
+        match Hw.r64(s + U_STATE) {
+            NEW => {}
+            JOINED => fail EISCONN,
+            _ => fail EINVAL,
+        }
+        if Hw.r64(s + U_NAME_LEN) == 0 && Hw.vr64(s + S_OPTIONS) & OPTION_PASSCRED != 0 { unix_bind_any(s)? }
+        // A listening one never connects, so these two locks have one order.
+        mutex_lock(l + U_MUTEX)
+        let state = Hw.r64(l + U_STATE)
+        let full = Hw.r64(l + U_MESSAGES) > Hw.r64(l + U_WAITING_MOST)
+        if state == LISTENS && !full {
+            // The other end sees who listens, and shows its name.
+            Hw.copy(new + U_PID, l + U_PID, 24)
+            Hw.copy(new + U_NAME_LEN, l + U_NAME_LEN, 120)
+            Hw.w64(new + S_SEND_ROOM, Hw.r64(l + S_SEND_ROOM))
+            Hw.w64(new + S_OPTIONS, Hw.r64(l + S_OPTIONS))
+            unix_owner(s)
+            unix_pair(s, new)
+            let flags = lock(l + U_QUEUE)
+            let last = Hw.r64(l + U_LAST)
+            Hw.w64(if last == 0 { l + U_FIRST } else { last + U_NEXT_WAITING }, new)
+            Hw.w64(l + U_LAST, new)
+            Hw.store_rel64(l + U_MESSAGES, Hw.r64(l + U_MESSAGES) + 1)
+            unlock(l + U_QUEUE, flags)
+        }
+        mutex_unlock(l + U_MUTEX)
+        if state != LISTENS { fail ECONNREFUSED }
+        if full { fail EAGAIN }
+        0
+    }
+    mutex_unlock(s + U_MUTEX)
+    if r is .Err(e) {
+        unix_drop(new)
+        fail e
+    }
+    wake(l + S_READERS, IN, 1)
+    wake(s + S_WRITERS, OUT, EVERYONE)
+    0
+}
+
+/// The first connection that waits, or `EAGAIN`.
+pub fn unix_accept(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let s = a.s
+    if Hw.r64(s + S_TYPE) == SOCK_DGRAM { fail ENOTSUP }
+    if Hw.vr64(s + U_STATE) != LISTENS { fail EINVAL }
+    let new = waiting_take(s)
+    if new == 0 {
+        if Hw.vr64(s + S_SHUT) & SHUT_READ != 0 { fail EINVAL }
+        fail EAGAIN
+    }
+    wake(s + S_WRITERS, OUT, 1)
+    if Hw.vr64(s + U_FIRST) != 0 { wake(s + S_READERS, IN, 1) }
+    new
+}
+
+fn waiting_take(s: u64) -> u64 needs { Hw } {
+    let flags = lock(s + U_QUEUE)
+    let new = Hw.r64(s + U_FIRST)
+    if new != 0 {
+        let next = Hw.r64(new + U_NEXT_WAITING)
+        Hw.w64(s + U_FIRST, next)
+        if next == 0 { Hw.w64(s + U_LAST, 0) }
+        Hw.w64(s + U_MESSAGES, Hw.r64(s + U_MESSAGES) - 1)
+    }
+    unlock(s + U_QUEUE, flags)
+    new
+}
+
+/// `connect` for datagrams: where they go from now on, and the only one they are taken from. An empty family takes
+/// that back.
+fn unix_aim(s: u64, name: Bytes) needs { Hw } fails { Errno } {
+    if le16(name.at) == 0 {
+        unix_unaim(s)
+        return
+    }
+    let to = unix_find(name, SOCK_DGRAM)?
+    let r: Result<u64, Errno> = try {
+        if Hw.r64(to + S_TYPE) != SOCK_DGRAM { fail EPROTOTYPE }
+        // One that listens to somebody else only wouldn't take anything from here.
+        let its = Hw.vr64(to + U_OTHER)
+        if its != 0 && its != s { fail EPERM }
+        0
+    }
+    if r is .Err(e) {
+        unix_drop(to)
+        fail e
+    }
+    unix_turn(s, to)
+}
+
+fn unix_unaim(s: u64) needs { Hw } { unix_turn(s, 0) }
+
+/// Take over the reference to `to`, and let go of the one it had.
+fn unix_turn(s: u64, to: u64) needs { Hw } {
+    mutex_lock(s + U_MUTEX)
+    let was = Hw.r64(s + U_OTHER)
+    if was != 0 { unfollow(s, was) }
+    if to != 0 { follow(s, to) }
+    let flags = lock(s + U_QUEUE)
+    Hw.vw64(s + U_OTHER, to)
+    Hw.w64(s + U_STATE, if to != 0 { JOINED } else { NEW })
+    unlock(s + U_QUEUE, flags)
+    mutex_unlock(s + U_MUTEX)
+    if was != 0 { unix_drop(was) }
+    wake(s + S_WRITERS, OUT, EVERYONE)
+}
+
+fn follow(s: u64, to: u64) needs { Hw } {
+    let flags = lock(to + U_QUEUE)
+    let first = Hw.r64(to + U_FOLLOWERS)
+    Hw.w64(s + U_FOLLOW_NEXT, first)
+    Hw.w64(s + U_FOLLOW_BEFORE, 0)
+    if first != 0 { Hw.w64(first + U_FOLLOW_BEFORE, s) }
+    Hw.w64(to + U_FOLLOWERS, s)
+    unlock(to + U_QUEUE, flags)
+}
+
+fn unfollow(s: u64, to: u64) needs { Hw } {
+    let flags = lock(to + U_QUEUE)
+    let next = Hw.r64(s + U_FOLLOW_NEXT)
+    let before = Hw.r64(s + U_FOLLOW_BEFORE)
+    Hw.w64(if before == 0 { to + U_FOLLOWERS } else { before + U_FOLLOW_NEXT }, next)
+    if next != 0 { Hw.w64(next + U_FOLLOW_BEFORE, before) }
+    unlock(to + U_QUEUE, flags)
+}
+
+/// The other side with a reference, or 0. It may change under a datagram socket.
+fn other_held(s: u64) -> u64 needs { Hw } {
+    let flags = lock(s + U_QUEUE)
+    let o = Hw.r64(s + U_OTHER)
+    if o != 0 { unix_keep(o) }
+    unlock(s + U_QUEUE, flags)
+    o
+}
+
+// ---- messages
+
+/// Room for `len` bytes, with the sender's credentials.
+fn message_new(a: Ask, len: u64) -> u64 needs { Hw } fails { Errno } {
+    let m = object_new(K_MESSAGE)?
+    Hw.w64(m + MS_LEN, len)
+    Hw.w64(m + MS_PID, a.pid)
+    Hw.w64(m + MS_UID, a.uid)
+    Hw.w64(m + MS_GID, a.gid)
+    if len > MS_OWN {
+        Hw.w64(m + MS_IN_FRAMES, 1)
+        for i in 0..blocks_for(len, PAGE) {
+            let f = frame_unclean()
+            if f == 0 {
+                message_free(m)
+                fail ENOMEM
+            }
+            Hw.w64(m + MS_DATA + i * 8, f)
+        }
+    }
+    m
+}
+
+fn message_free(m: u64) needs { Hw } {
+    if Hw.r64(m + MS_IN_FRAMES) != 0 {
+        for i in 0..MS_FRAMES { if Hw.r64(m + MS_DATA + i * 8) != 0 { frame_free(Hw.r64(m + MS_DATA + i * 8)) } }
+    }
+    if Hw.r64(m + MS_FROM) != 0 { object_free(K_LONG_NAME, Hw.r64(m + MS_FROM)) }
+    if Hw.r64(m + MS_FILES) != 0 { rights_drop_flown(Hw.r64(m + MS_FILES)) }
+    object_free(K_MESSAGE, m)
+}
+
+/// Where byte `off` of a message is, and in `n` how many follow it in a row.
+fn message_at(m: u64, off: u64, mut n: u64) -> u64 needs { Hw } {
+    let left = Hw.r64(m + MS_LEN) - off
+    if Hw.r64(m + MS_IN_FRAMES) == 0 {
+        n = left
+        return m + MS_DATA + off
+    }
+    n = smaller(left, PAGE - off % PAGE)
+    DIRECT + Hw.r64(m + MS_DATA + off / PAGE * 8) + off % PAGE
+}
+
+fn message_fill(m: u64, mut v: Pieces) needs { Hw } fails { Errno } {
+    let off: u64 = 0
+    while off < Hw.r64(m + MS_LEN) {
+        let n: u64 = 0
+        let to = message_at(m, off, mut n)
+        pieces_get(mut v, to, n)?
+        off += n
+    }
+}
+
+/// Hang a message into the queue of `to`. False when that side doesn't take any more.
+fn message_hang(to: u64, m: u64) -> bool needs { Hw } {
+    let flags = lock(to + U_QUEUE)
+    let open = Hw.r64(to + S_SHUT) & SHUT_READ == 0
+    if open {
+        let last = Hw.r64(to + U_LAST)
+        Hw.w64(if last == 0 { to + U_FIRST } else { last + MS_NEXT }, m)
+        Hw.w64(to + U_LAST, m)
+        Hw.w64(to + U_BYTES, Hw.r64(to + U_BYTES) + Hw.r64(m + MS_LEN))
+        Hw.store_rel64(to + U_MESSAGES, Hw.r64(to + U_MESSAGES) + 1)
+    }
+    unlock(to + U_QUEUE, flags)
+    open
+}
+
+pub fn unix_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let s = a.s
+    if a.flags & 1 != 0 { fail ENOTSUP }
+    socket_error(s)?
+    if Hw.vr64(s + S_SHUT) & SHUT_WRITE != 0 { fail EPIPE }
+    if Hw.r64(s + S_TYPE) == SOCK_DGRAM { return datagram_send(mut a)? }
+    // A program may name the other side, but only when there is none.
+    let to = Hw.vr64(s + U_OTHER)
+    if Hw.vr64(s + U_STATE) != JOINED || to == 0 {
+        if a.name != 0 { fail ENOTSUP }
+        fail ENOTCONN
+    }
+    if a.name != 0 { fail EISCONN }
+    if Hw.vr64(to + S_SHUT) & SHUT_READ != 0 { fail EPIPE }
+    let stream = Hw.r64(s + S_TYPE) == SOCK_STREAM
+    let room = Hw.r64(s + S_SEND_ROOM)
+    if a.v.left == 0 && stream {
+        // Nothing to carry them, so descriptors that came along go nowhere.
+        if a.files != 0 { rights_drop(a.files) }
+        a.files = 0
+        return 0
+    }
+    if !stream && a.v.left > smaller(room, MESSAGE_MOST) { fail EMSGSIZE }
+    let inside = Hw.vr64(to + U_BYTES)
+    if inside >= room || Hw.vr64(to + U_MESSAGES) >= 4096 { fail EAGAIN }
+    // A part of a stream is better than waiting. A record goes whole, a little past the limit if need be.
+    let n = if stream { smaller(a.v.left, smaller(STREAM_PIECE, larger(room - inside, 1))) } else { a.v.left }
+    if stream && a.files == 0 && n <= MS_OWN / 2 && stream_join(to, mut a, n)? {
+        wake(to + S_READERS, IN, 1)
+        return n
+    }
+    let m = message_new(a, n)?
+    let r: Result<u64, Errno> = try { message_fill(m, mut a.v)?; 0 }
+    if r is .Err(e) {
+        message_free(m)
+        fail e
+    }
+    message_send(to, m, a)?
+    n
+}
+
+/// Give a filled message its descriptors and hang it into a queue.
+fn message_send(to: u64, m: u64, a: Ask) needs { Hw } fails { Errno } {
+    if a.files != 0 {
+        rights_fly(a.files)
+        Hw.w64(m + MS_FILES, a.files)
+    }
+    if !message_hang(to, m) {
+        // The descriptors stay the caller's, who lets go of them when this fails.
+        if a.files != 0 {
+            rights_land(a.files)
+            Hw.w64(m + MS_FILES, 0)
+        }
+        message_free(m)
+        fail EPIPE
+    }
+    wake(to + S_READERS, IN, 1)
+}
+
+/// Add a few bytes of a stream to the last message, if it is one of small ones from the same sender with room left. So
+/// a program that writes single bytes doesn't use an object for each.
+fn stream_join(to: u64, mut a: Ask, n: u64) -> bool needs { Hw } fails { Errno } {
+    // Copied before the lock: it may fault and sleep.
+    let page = frame_unclean()
+    if page == 0 { return false }
+    let before = a.v
+    let r: Result<u64, Errno> = try { pieces_get(mut a.v, DIRECT + page, n)?; 0 }
+    if r is .Err(e) {
+        frame_free(page)
+        fail e
+    }
+    let flags = lock(to + U_QUEUE)
+    let m = Hw.r64(to + U_LAST)
+    let fits = m != 0 && Hw.r64(to + S_SHUT) & SHUT_READ == 0 && Hw.r64(m + MS_IN_FRAMES) == 0 && Hw.r64(m + MS_LEN) + n <= MS_OWN && Hw.r64(m + MS_FILES) == 0 && Hw.r64(m + MS_PID) == a.pid && Hw.r64(m + MS_UID) == a.uid && Hw.r64(m + MS_GID) == a.gid
+    if fits {
+        Hw.copy(m + MS_DATA + Hw.r64(m + MS_LEN), DIRECT + page, n)
+        Hw.store_rel64(m + MS_LEN, Hw.r64(m + MS_LEN) + n)
+        Hw.w64(to + U_BYTES, Hw.r64(to + U_BYTES) + n)
+    }
+    unlock(to + U_QUEUE, flags)
+    frame_free(page)
+    if !fits { a.v = before }
+    fits
+}
+
+fn datagram_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let s = a.s
+    if a.v.left > smaller(Hw.r64(s + S_SEND_ROOM), MESSAGE_MOST) { fail EMSGSIZE }
+    if a.other == 0 {
+        a.other = if a.name != 0 { unix_find(Bytes { at: a.name, len: a.name_len }, SOCK_DGRAM)? } else { other_held(s) }
+        if a.other == 0 { fail ENOTCONN }
+    }
+    let to = a.other
+    a.room = to + S_WRITERS
+    if Hw.r64(to + S_TYPE) != SOCK_DGRAM { fail EPROTOTYPE }
+    let its = Hw.vr64(to + U_OTHER)
+    if its != 0 && its != s { fail EPERM }
+    if Hw.vr64(to + U_STATE) == CLOSED {
+        if a.name == 0 { unix_unaim(s) }
+        fail ECONNREFUSED
+    }
+    if Hw.vr64(to + S_SHUT) & SHUT_READ != 0 { fail EPIPE }
+    if Hw.vr64(to + U_MESSAGES) >= DATAGRAMS_MOST || Hw.vr64(to + U_BYTES) >= Hw.r64(to + S_READ_ROOM) { fail EAGAIN }
+    if Hw.r64(s + U_NAME_LEN) == 0 && Hw.vr64(s + S_OPTIONS) & OPTION_PASSCRED != 0 {
+        mutex_lock(s + U_MUTEX)
+        let r: Result<u64, Errno> = try { if Hw.r64(s + U_NAME_LEN) == 0 { unix_bind_any(s)? }; 0 }
+        mutex_unlock(s + U_MUTEX)
+        let _ = unpack(r)?
+    }
+    let n = a.v.left
+    let m = message_new(a, n)?
+    let r: Result<u64, Errno> = try {
+        message_fill(m, mut a.v)?
+        let len = Hw.r64(s + U_NAME_LEN)
+        if len != 0 {
+            let from = object_new(K_LONG_NAME)?
+            Hw.copy(from, s + U_NAME, len)
+            Hw.w64(m + MS_FROM, from)
+            Hw.w64(m + MS_FROM_LEN, len)
+        }
+        0
+    }
+    if r is .Err(e) {
+        message_free(m)
+        fail e
+    }
+    message_send(to, m, a)?
+    n
+}
+
+// ---- receiving
+
+/// Whether nothing more can come.
+fn at_end(s: u64) -> bool needs { Hw } {
+    if Hw.vr64(s + S_SHUT) & SHUT_READ != 0 { return true }
+    let o = Hw.vr64(s + U_OTHER)
+    Hw.r64(s + S_TYPE) != SOCK_DGRAM && o != 0 && Hw.vr64(o + S_SHUT) & SHUT_WRITE != 0
+}
+
+pub fn unix_receive(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let s = a.s
+    if a.flags & 1 != 0 { fail ENOTSUP }
+    let kind = Hw.r64(s + S_TYPE)
+    if kind != SOCK_DGRAM && Hw.vr64(s + U_STATE) != JOINED { fail if kind == SOCK_STREAM { EINVAL } else { ENOTCONN } }
+    mutex_lock(s + U_TAKING)
+    let r: Result<u64, Errno> = try {
+        if Hw.load_acq64(s + U_FIRST) == 0 {
+            socket_error(s)?
+            // What was sent before the end is there before the end is seen, so look at the queue once more.
+            let ended = at_end(s)
+            Hw.fence()
+            if Hw.load_acq64(s + U_FIRST) == 0 {
+                if !ended { fail EAGAIN }
+                a.flags = a.flags & 0xffff_ffff
+                mutex_unlock(s + U_TAKING)
+                return 0
+            }
+        }
+        if kind == SOCK_STREAM { stream_take(mut a)? } else { record_take_out(mut a)? }
+    }
+    mutex_unlock(s + U_TAKING)
+    let n = unpack(r)?
+    if a.flags & MSG_PEEK == 0 {
+        // Those who send wait at the other end of a connection, or at this very socket.
+        let o = Hw.vr64(s + U_OTHER)
+        if kind != SOCK_DGRAM { if o != 0 { wake(o + S_WRITERS, OUT, 1) } } else { room_made(s) }
+        if Hw.vr64(s + U_FIRST) != 0 { wake(s + S_READERS, IN, 1) }
+    }
+    n
+}
+
+/// There is room at a datagram socket again: tell who waits there, and who watches a socket connected to it.
+fn room_made(s: u64) needs { Hw } {
+    wake(s + S_WRITERS, OUT, 1)
+    if Hw.vr64(s + U_FOLLOWERS) == 0 || Hw.vr64(s + U_MESSAGES) + 1 < DATAGRAMS_MOST && Hw.vr64(s + U_BYTES) + MESSAGE_MOST < Hw.r64(s + S_READ_ROOM) { return }
+    let flags = lock(s + U_QUEUE)
+    let f = Hw.r64(s + U_FOLLOWERS)
+    while f != 0 {
+        wake(f + S_WRITERS, OUT, EVERYONE)
+        f = Hw.r64(f + U_FOLLOW_NEXT)
+    }
+    unlock(s + U_QUEUE, flags)
+}
+
+/// The first message was read to its end. The caller holds [[U_TAKING]], so it still is the first.
+fn message_unhang(s: u64, m: u64) needs { Hw } {
+    let flags = lock(s + U_QUEUE)
+    let next = Hw.r64(m + MS_NEXT)
+    Hw.store_rel64(s + U_FIRST, next)
+    if next == 0 { Hw.w64(s + U_LAST, 0) }
+    Hw.w64(s + U_BYTES, Hw.r64(s + U_BYTES) - (Hw.r64(m + MS_LEN) - Hw.r64(m + MS_READ)))
+    Hw.w64(s + U_MESSAGES, Hw.r64(s + U_MESSAGES) - 1)
+    unlock(s + U_QUEUE, flags)
+}
+
+/// Copy bytes `off..off + n` of a message to the program.
+fn message_give(m: u64, from: u64, n: u64, mut v: Pieces) needs { Hw } fails { Errno } {
+    let off = from
+    while off < from + n {
+        let k: u64 = 0
+        let at = message_at(m, off, mut k)
+        k = smaller(k, from + n - off)
+        pieces_put(mut v, at, k)?
+        off += k
+    }
+}
+
+fn creds_take(mut a: Ask, m: u64) needs { Hw } {
+    a.pid = Hw.r64(m + MS_PID)
+    a.uid = Hw.r64(m + MS_UID)
+    a.gid = Hw.r64(m + MS_GID)
+}
+
+/// Read a stream across messages, up to and with one that brings descriptors, or up to one from someone else when that
+/// is asked for.
+fn stream_take(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let s = a.s
+    let peek = a.flags & MSG_PEEK != 0
+    let creds = Hw.vr64(s + S_OPTIONS) & OPTION_PASSCRED != 0
+    let done: u64 = 0
+    let m = Hw.load_acq64(s + U_FIRST)
+    let first = m
+    while m != 0 {
+        let read = Hw.r64(m + MS_READ)
+        if m != first && creds && !(Hw.r64(m + MS_PID) == a.pid && Hw.r64(m + MS_UID) == a.uid && Hw.r64(m + MS_GID) == a.gid) { break }
+        if m == first { creds_take(mut a, m) }
+        let n = smaller(Hw.load_acq64(m + MS_LEN) - read, a.v.left)
+        let given: Result<u64, Errno> = try { message_give(m, read, n, mut a.v)?; 0 }
+        if given is .Err(e) {
+            if done == 0 { fail e }
+            break
+        }
+        done += n
+        if Hw.r64(m + MS_FILES) != 0 && a.files == 0 {
+            if peek { a.files = rights_copy(Hw.r64(m + MS_FILES)) } else {
+                a.files = Hw.r64(m + MS_FILES)
+                rights_land(a.files)
+                Hw.w64(m + MS_FILES, 0)
+            }
+        }
+        if peek {
+            m = Hw.load_acq64(m + MS_NEXT)
+        } else {
+            let flags = lock(s + U_QUEUE)
+            Hw.w64(m + MS_READ, read + n)
+            Hw.w64(s + U_BYTES, Hw.r64(s + U_BYTES) - n)
+            // More may have been joined to it since.
+            let over = Hw.r64(m + MS_LEN) == read + n
+            unlock(s + U_QUEUE, flags)
+            if over {
+                message_unhang(s, m)
+                message_free(m)
+                m = Hw.load_acq64(s + U_FIRST)
+            }
+        }
+        if a.v.left == 0 || a.files != 0 { break }
+    }
+    a.flags = a.flags & 0xffff_ffff
+    done
+}
+
+/// Take one record: what doesn't fit is lost.
+fn record_take_out(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let s = a.s
+    let peek = a.flags & MSG_PEEK != 0
+    let m = Hw.r64(s + U_FIRST)
+    let len = Hw.r64(m + MS_LEN)
+    let n = smaller(len, a.v.left)
+    message_give(m, 0, n, mut a.v)?
+    creds_take(mut a, m)
+    let out: u64 = if len > n { MSG_TRUNC } else { 0 }
+    if !peek {
+        message_unhang(s, m)
+        a.name = Hw.r64(m + MS_FROM)
+        a.name_len = Hw.r64(m + MS_FROM_LEN)
+        Hw.w64(m + MS_FROM, 0)
+        a.files = Hw.r64(m + MS_FILES)
+        if a.files != 0 { rights_land(a.files) }
+        Hw.w64(m + MS_FILES, 0)
+        message_free(m)
+    } else {
+        if Hw.r64(m + MS_FILES) != 0 { a.files = rights_copy(Hw.r64(m + MS_FILES)) }
+        if Hw.r64(m + MS_FROM) != 0 {
+            let from = try { object_new(K_LONG_NAME)? } catch { Errno { .. } => 0 }
+            if from != 0 {
+                Hw.copy(from, Hw.r64(m + MS_FROM), Hw.r64(m + MS_FROM_LEN))
+                a.name = from
+                a.name_len = Hw.r64(m + MS_FROM_LEN)
+            }
+        }
+    }
+    let whole = a.flags & MSG_TRUNC != 0
+    a.flags = (a.flags & 0xffff_ffff) | (out << 32)
+    if whole { len } else { n }
+}
+
+// ---- what else a socket is asked
+
+pub fn unix_poll(s: u64) -> u64 needs { Hw } {
+    let kind = Hw.r64(s + S_TYPE)
+    let state = Hw.vr64(s + U_STATE)
+    let ready: u64 = if Hw.vr64(s + U_FIRST) != 0 { IN } else { 0 }
+    if state == LISTENS { return ready }
+    let shut = Hw.vr64(s + S_SHUT)
+    let o = Hw.vr64(s + U_OTHER)
+    if Hw.vr64(s + S_ERROR) != 0 { ready = ready | ERR }
+    if kind == SOCK_DGRAM {
+        if shut & SHUT_READ != 0 { ready = ready | IN | RDHUP }
+        if shut == SHUT_READ | SHUT_WRITE { ready = ready | HUP }
+        let to = other_held(s)
+        // Full only counts for the one it is aimed at.
+        let full = to != 0 && Hw.vr64(to + U_STATE) != CLOSED && (Hw.vr64(to + U_MESSAGES) >= DATAGRAMS_MOST || Hw.vr64(to + U_BYTES) >= Hw.r64(to + S_READ_ROOM))
+        if to != 0 { unix_drop(to) }
+        return if full { ready } else { ready | OUT }
+    }
+    if state == NEW { return ready | OUT | HUP }
+    let its = if o != 0 { Hw.vr64(o + S_SHUT) } else { SHUT_READ | SHUT_WRITE }
+    if shut & SHUT_READ != 0 || its & SHUT_WRITE != 0 { ready = ready | IN | RDHUP }
+    if (shut & SHUT_READ != 0 || its & SHUT_WRITE != 0) && (shut & SHUT_WRITE != 0 || its & SHUT_READ != 0) { ready = ready | HUP }
+    if o == 0 || Hw.vr64(o + U_BYTES) * 4 <= Hw.r64(s + S_SEND_ROOM) * 3 || its & SHUT_READ != 0 { ready = ready | OUT }
+    ready
+}
+
+/// Bytes a read would find; for records those of the first.
+pub fn unix_waiting(s: u64) -> u64 needs { Hw } fails { Errno } {
+    if Hw.vr64(s + U_STATE) == LISTENS { fail EINVAL }
+    if Hw.r64(s + S_TYPE) == SOCK_STREAM { return Hw.vr64(s + U_BYTES) }
+    mutex_lock(s + U_TAKING)
+    let m = Hw.load_acq64(s + U_FIRST)
+    let n: u64 = if m == 0 { 0 } else { Hw.r64(m + MS_LEN) }
+    mutex_unlock(s + U_TAKING)
+    n
+}
+
+pub fn unix_unread(s: u64) -> u64 needs { Hw } {
+    let o = other_held(s)
+    if o == 0 { return 0 }
+    let n = Hw.vr64(o + U_BYTES)
+    unix_drop(o)
+    n
+}
+
+pub fn unix_shutdown(s: u64, how: u64) needs { Hw } fails { Errno } {
+    mutex_lock(s + U_MUTEX)
+    let state = Hw.r64(s + U_STATE)
+    if state == JOINED || state == LISTENS || Hw.r64(s + S_TYPE) == SOCK_DGRAM { shut(s, how) }
+    mutex_unlock(s + U_MUTEX)
+    if state == NEW && Hw.r64(s + S_TYPE) != SOCK_DGRAM { fail ENOTCONN }
+}
+
+/// Shut directions and tell everyone.
+fn shut(s: u64, how: u64) needs { Hw } {
+    let flags = lock(s + U_QUEUE)
+    Hw.w64(s + S_SHUT, Hw.r64(s + S_SHUT) | how)
+    unlock(s + U_QUEUE, flags)
+    wake(s + S_READERS, IN | HUP | RDHUP, EVERYONE)
+    wake(s + S_WRITERS, OUT | HUP | ERR, EVERYONE)
+    let o = other_held(s)
+    if o == 0 { return }
+    if Hw.r64(s + S_TYPE) != SOCK_DGRAM {
+        wake(o + S_READERS, IN | HUP | RDHUP, EVERYONE)
+        wake(o + S_WRITERS, OUT | HUP | ERR, EVERYONE)
+    }
+    unix_drop(o)
+}
+
+/// The last user of the socket is gone.
+pub fn unix_close(s: u64) needs { Hw } {
+    mutex_lock(s + U_MUTEX)
+    let state = Hw.r64(s + U_STATE)
+    // Bytes nobody read are an error for who sent them.
+    let unread = state == JOINED && Hw.vr64(s + U_FIRST) != 0 && Hw.r64(s + S_TYPE) != SOCK_DGRAM
+    let o = Hw.r64(s + U_OTHER)
+    if unread && o != 0 { Hw.w64(o + S_ERROR, ECONNRESET.code) }
+    Hw.store_rel64(s + U_STATE, CLOSED)
+    shut(s, SHUT_READ | SHUT_WRITE)
+    unix_unname(s)
+    if o != 0 && Hw.r64(s + S_TYPE) == SOCK_DGRAM { unfollow(s, o) }
+    let flags = lock(s + U_QUEUE)
+    Hw.w64(s + U_OTHER, 0)
+    unlock(s + U_QUEUE, flags)
+    mutex_unlock(s + U_MUTEX)
+    if state == LISTENS {
+        while true {
+            let new = waiting_take(s)
+            if new == 0 { break }
+            // For the one who connected, that is a broken connection and not an end.
+            let c = Hw.r64(new + U_OTHER)
+            if c != 0 { Hw.w64(c + S_ERROR, ECONNRESET.code) }
+            unix_close(new)
+        }
+        wake(s + S_WRITERS, OUT | HUP | ERR, EVERYONE)
+    } else { messages_free(queue_take(s)) }
+    if o != 0 { unix_drop(o) }
+    unix_drop(s)
+    // Searching for lost ones takes longer the more are in flight, so it isn't done for every one that closes.
+    if global(V_FLYING_FIRST) != 0 { flying_ask() }
+    drops_do()
+}
+
+/// Everything in the queue, as a list, and the queue empty.
+fn queue_take(s: u64) -> u64 needs { Hw } {
+    let flags = lock(s + U_QUEUE)
+    let m = Hw.r64(s + U_FIRST)
+    Hw.w64(s + U_FIRST, 0)
+    Hw.w64(s + U_LAST, 0)
+    Hw.w64(s + U_BYTES, 0)
+    Hw.w64(s + U_MESSAGES, 0)
+    unlock(s + U_QUEUE, flags)
+    // Who waits for room sees that the other side is gone.
+    m
+}
+
+fn messages_free(list: u64) needs { Hw } {
+    let m = list
+    while m != 0 {
+        let next = Hw.r64(m + MS_NEXT)
+        message_free(m)
+        m = next
+    }
+}
+
+// ---- descriptors in flight: a frame with a count and then the files, each with a reference
+
+/// The files behind `n` descriptors, whose numbers are at `at` in kernel memory.
+pub fn rights_new(at: u64, n: u64) -> u64 needs { Hw } fails { Errno } {
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let list = DIRECT + page
+    for i in 0..n {
+        let f = try { fd_file(le32(at + i * 4))? } catch { e => {
+            rights_drop(list)
+            fail e
+        } }
+        Hw.w64(list + 8 + i * 8, f)
+        Hw.w64(list, i + 1)
+    }
+    list
+}
+
+pub fn rights_count(list: u64) -> u64 needs { Hw } { Hw.r64(list) }
+
+/// A descriptor of the running process for file `i`.
+pub fn rights_take(list: u64, i: u64, cloexec: bool) -> u64 needs { Hw } fails { Errno } {
+    let f = Hw.r64(list + 8 + i * 8)
+    file_keep(f)
+    fd_new(f, 0, cloexec)?
+}
+
+fn rights_copy(list: u64) -> u64 needs { Hw } {
+    let page = frame_try()
+    if page == 0 { return 0 }
+    let n = Hw.r64(list)
+    Hw.copy(DIRECT + page, list, 8 + n * 8)
+    for i in 0..n { file_keep(Hw.r64(list + 8 + i * 8)) }
+    DIRECT + page
+}
+
+pub fn rights_drop(list: u64) needs { Hw } {
+    for i in 0..Hw.r64(list) { file_drop(Hw.r64(list + 8 + i * 8)) }
+    frame_free(list - DIRECT)
+}
+
+/// Lists whose files are to be let go of, linked at this place, and whether someone is doing that.
+const RIGHTS_NEXT: u64 = 2048
+const V_DROPS: u64 = V_IO + 624
+const V_DROPPING: u64 = V_IO + 632
+
+/// The same for those a message still held. A file among them may be a socket with messages of its own, and so on, as
+/// deep as a program likes. So this only puts them on a list, and [[drops_do]] sees to it without going deeper.
+fn rights_drop_flown(list: u64) needs { Hw } {
+    rights_land(list)
+    let at = Hw.at_k_vars() + V_DROPS
+    while true {
+        let first = Hw.vr64(at)
+        Hw.w64(list + RIGHTS_NEXT, first)
+        if Hw.cas64(at, first, list) == first { return }
+    }
+}
+
+/// Let go of all files on that list, also of those that come to it meanwhile.
+fn drops_do() needs { Hw } {
+    while Hw.vr64(Hw.at_k_vars() + V_DROPS) != 0 {
+        // Whoever does it already, maybe this very thread further up, finds the new ones too.
+        if Hw.cas64(Hw.at_k_vars() + V_DROPPING, 0, 1) != 0 { return }
+        while true {
+            let list = Hw.swap64(Hw.at_k_vars() + V_DROPS, 0)
+            if list == 0 { break }
+            while list != 0 {
+                let next = Hw.r64(list + RIGHTS_NEXT)
+                rights_drop(list)
+                list = next
+                give_way()
+            }
+        }
+        let _ = Hw.swap64(Hw.at_k_vars() + V_DROPPING, 0)
+    }
+}
+
+/// The Unix socket behind a file, or 0.
+fn flying_socket(f: u64) -> u64 needs { Hw } { if file_kind(f) == KIND_SOCKET && Hw.r64(file_data(f) + S_FAMILY) == AF_UNIX { file_data(f) } else { 0 } }
+
+/// These go into a message: count the Unix sockets among them.
+fn rights_fly(list: u64) needs { Hw } {
+    mutex_lock(Hw.at_k_vars() + V_FLYING)
+    for i in 0..Hw.r64(list) {
+        let s = flying_socket(Hw.r64(list + 8 + i * 8))
+        if s != 0 {
+            let n = Hw.r64(s + U_FLYING)
+            Hw.w64(s + U_FLYING, n + 1)
+            if n == 0 {
+                let next = global(V_FLYING_FIRST)
+                Hw.w64(s + U_FLYING_NEXT, next)
+                Hw.w64(s + U_FLYING_BEFORE, 0)
+                if next != 0 { Hw.w64(next + U_FLYING_BEFORE, s) }
+                set_global(V_FLYING_FIRST, s)
+            }
+        }
+    }
+    mutex_unlock(Hw.at_k_vars() + V_FLYING)
+}
+
+/// They left it again.
+fn rights_land(list: u64) needs { Hw } {
+    mutex_lock(Hw.at_k_vars() + V_FLYING)
+    for i in 0..Hw.r64(list) {
+        let s = flying_socket(Hw.r64(list + 8 + i * 8))
+        if s != 0 {
+            let n = Hw.r64(s + U_FLYING) - 1
+            Hw.w64(s + U_FLYING, n)
+            if n == 0 {
+                let next = Hw.r64(s + U_FLYING_NEXT)
+                let before = Hw.r64(s + U_FLYING_BEFORE)
+                if next != 0 { Hw.w64(next + U_FLYING_BEFORE, before) }
+                if before != 0 { Hw.w64(before + U_FLYING_NEXT, next) } else { set_global(V_FLYING_FIRST, next) }
+            }
+        }
+    }
+    mutex_unlock(Hw.at_k_vars() + V_FLYING)
+}
+
+/// Whether someone wants the search, when the last one ended, and how long to leave the rest in peace after it.
+const V_FLYING_ASKED: u64 = V_IO + 640
+const V_FLYING_LOOKED: u64 = V_IO + 648
+const V_FLYING_PEACE: u64 = V_IO + 656
+/// While a search runs, no descriptor takes off or lands. So it gets one part in 32 of the time, however many there are.
+const PEACE_LEAST: u64 = 20_000_000
+const PEACE_PARTS: u64 = 31
+const LOOK_ANYWAY: u64 = 1_000_000_000
+
+fn flying_ask() needs { Hw } { if global(V_FLYING_ASKED) == 0 && Hw.swap64(Hw.at_k_vars() + V_FLYING_ASKED, 1) == 0 { writer_wake() } }
+
+/// For the thread that writes back: search if someone asked and the last time is long enough ago. Closing isn't the
+/// only way to get lost, so while any is in flight it also looks now and then. Returns how long to sleep at most.
+pub fn flying_turn() -> u64 needs { Hw } {
+    if global(V_FLYING_FIRST) == 0 {
+        set_global(V_FLYING_ASKED, 0)
+        return LOOK_ANYWAY
+    }
+    let peace = global(V_FLYING_PEACE)
+    let wanted = if global(V_FLYING_ASKED) != 0 || peace > LOOK_ANYWAY { peace } else { LOOK_ANYWAY }
+    let since = nanos() - global(V_FLYING_LOOKED)
+    if since < wanted { return wanted - since }
+    flying_look()
+    LOOK_ANYWAY
+}
+
+/// Sockets that only messages hold, which only such sockets hold, are lost: nobody can ever read them. Find them and
+/// let go of their messages, and with those of them.
+pub fn flying_look() needs { Hw } {
+    if global(V_FLYING_FIRST) == 0 { return }
+    mutex_lock(Hw.at_k_vars() + V_FLYING)
+    set_global(V_FLYING_ASKED, 0)
+    let start = nanos()
+    let lost = flying_search()
+    let end = nanos()
+    let peace = (end - start) * PEACE_PARTS
+    set_global(V_FLYING_PEACE, if peace < PEACE_LEAST { PEACE_LEAST } else { peace })
+    set_global(V_FLYING_LOOKED, end)
+    mutex_unlock(Hw.at_k_vars() + V_FLYING)
+    messages_free(lost)
+    drops_do()
+}
+
+const NOT_LOST: u64 = 0xffff_ffff_ffff_ffff
+
+/// The messages of all lost sockets. The mutex is held, so nothing takes off or lands meanwhile, and a file that only
+/// messages hold can't get another user.
+fn flying_search() -> u64 needs { Hw } {
+    // Only those without any other user can be lost.
+    let s = global(V_FLYING_FIRST)
+    while s != 0 {
+        let n = Hw.r64(s + U_FLYING)
+        Hw.w64(s + U_LEFT, if Hw.vr64(Hw.r64(s + U_FILE) + O_COUNT) == n { n } else { NOT_LOST })
+        s = Hw.r64(s + U_FLYING_NEXT)
+    }
+    // Take away what candidates hold of each other. What is left over is held from outside.
+    s = global(V_FLYING_FIRST)
+    while s != 0 {
+        if Hw.r64(s + U_LEFT) != NOT_LOST { let _ = flying_mark(s, false, 0) }
+        s = Hw.r64(s + U_FLYING_NEXT)
+    }
+    let found: u64 = 0
+    s = global(V_FLYING_FIRST)
+    while s != 0 {
+        let left = Hw.r64(s + U_LEFT)
+        if left != 0 && left != NOT_LOST { found = found_add(s, found) }
+        s = Hw.r64(s + U_FLYING_NEXT)
+    }
+    // What those hold is found as well, and so on.
+    while found != 0 {
+        s = found
+        found = flying_mark(s, true, Hw.r64(s + U_FOUND_NEXT))
+    }
+    let lost: u64 = 0
+    s = global(V_FLYING_FIRST)
+    while s != 0 {
+        if Hw.r64(s + U_LEFT) == 0 { lost = messages_joined(messages_of(s), lost) }
+        s = Hw.r64(s + U_FLYING_NEXT)
+    }
+    lost
+}
+
+fn found_add(s: u64, found: u64) -> u64 needs { Hw } {
+    Hw.w64(s + U_LEFT, NOT_LOST)
+    Hw.w64(s + U_FOUND_NEXT, found)
+    s
+}
+
+/// All messages at a socket, taken out, and those at connections that wait at it.
+fn messages_of(s: u64) -> u64 needs { Hw } {
+    if Hw.vr64(s + U_STATE) != LISTENS { return queue_take(s) }
+    let all: u64 = 0
+    let flags = lock(s + U_QUEUE)
+    let w = Hw.r64(s + U_FIRST)
+    unlock(s + U_QUEUE, flags)
+    // Nobody can accept them: only messages hold the listening one.
+    while w != 0 {
+        all = messages_joined(queue_take(w), all)
+        w = Hw.r64(w + U_NEXT_WAITING)
+    }
+    all
+}
+
+fn messages_joined(a: u64, b: u64) -> u64 needs { Hw } {
+    if a == 0 { return b }
+    let m = a
+    while Hw.r64(m + MS_NEXT) != 0 { m = Hw.r64(m + MS_NEXT) }
+    Hw.w64(m + MS_NEXT, b)
+    a
+}
+
+/// Go through the messages at a candidate, and the files in them that are candidates: count each off, or put it on the
+/// list of those found, which this returns.
+fn flying_mark(s: u64, find: bool, found: u64) -> u64 needs { Hw } {
+    if Hw.vr64(s + U_STATE) != LISTENS { return queue_mark(s, find, found) }
+    let all = found
+    let w = Hw.r64(s + U_FIRST)
+    while w != 0 {
+        all = queue_mark(w, find, all)
+        w = Hw.r64(w + U_NEXT_WAITING)
+    }
+    all
+}
+
+fn queue_mark(s: u64, find: bool, found: u64) -> u64 needs { Hw } {
+    let all = found
+    let flags = lock(s + U_QUEUE)
+    let m = Hw.r64(s + U_FIRST)
+    while m != 0 {
+        let list = Hw.r64(m + MS_FILES)
+        if list != 0 {
+            for i in 0..Hw.r64(list) {
+                let o = flying_socket(Hw.r64(list + 8 + i * 8))
+                if o != 0 {
+                    let left = Hw.r64(o + U_LEFT)
+                    if left != NOT_LOST { if find { all = found_add(o, all) } else { Hw.w64(o + U_LEFT, left - 1) } }
+                }
+            }
+        }
+        m = Hw.r64(m + MS_NEXT)
+    }
+    unlock(s + U_QUEUE, flags)
+    all
+}

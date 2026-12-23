@@ -30,6 +30,8 @@ pub const K_FS: u64 = 45
 pub const K_PAIR: u64 = 46
 pub const K_LOGGED: u64 = 47
 pub const K_TRANSACTION: u64 = 48
+pub const K_UNIX: u64 = 49
+pub const K_MESSAGE: u64 = 50
 
 /// Set up before any device.
 pub fn state_start() needs { Hw } {

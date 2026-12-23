@@ -926,6 +926,7 @@ pub fn programs_run() -> bool needs { Hw } {
         log_num("ended with an error: ", failed, "")
         log_num("the last such status: ", global(V_STATUS), "")
     }
+    io_settle()
     let kept = !settled || everything_back()
     kept && failed == 0
 }

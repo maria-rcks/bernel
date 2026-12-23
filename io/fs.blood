@@ -291,13 +291,15 @@ fn writer_run() needs { Hw } {
     // It never ends, so nobody may wait for that.
     let _ = Hw.add64(Hw.at_k_vars() + V_THREADS, NONE)
     let next = nanos() + WRITE_AFTER
+    let rest: u64 = 1_000_000_000
     while true {
         wait_add(Hw.at_k_vars() + V_WRITER_QUEUE, thread_waiter(), IN, this_thread())
         sleep_prepare()
-        if global(V_WRITER_ASKED) == 0 { wait_sleep(thread_waiter(), nanos() + 1_000_000_000) } else { sleep_cancel() }
+        if global(V_WRITER_ASKED) == 0 { wait_sleep(thread_waiter(), nanos() + rest) } else { sleep_cancel() }
         let _ = wait_remove(thread_waiter())
         set_global(V_WRITER_ASKED, 0)
         mounts_end()
+        rest = flying_turn()
         let now = nanos()
         let many = tally_about(TALLY_DIRTY) > global(V_DIRTY_MOST) / 2
         if now < next && !many { continue }

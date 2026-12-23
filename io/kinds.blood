@@ -15,6 +15,7 @@ pub const KIND_NULL: u64 = 19
 pub const KIND_ZERO: u64 = 20
 pub const KIND_FULL: u64 = 21
 pub const KIND_RANDOM: u64 = 22
+pub const KIND_SOCKET: u64 = 48
 
 /// Move bytes into `b` from `at` on. Returns how many, 0 at the end, or `EAGAIN` when there are none yet.
 pub fn kind_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {
@@ -25,6 +26,7 @@ pub fn kind_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno 
         KIND_SIGNALS => signals_read(file_data(f), mut b)?,
         KIND_NULL => 0,
         KIND_PIPE => pipe_read(file_data(f), mut b)?,
+        KIND_SOCKET => socket_read(f, mut b)?,
         KIND_ARCHIVE => archive_read(f, mut b, at)?,
         KIND_FILE => open_read(f, mut b, at)?,
         KIND_ZERO | KIND_FULL => made_read(mut b, false)?,
@@ -41,6 +43,7 @@ pub fn kind_write(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno
         KIND_TERMINAL | KIND_PTY => terminal_write(f, mut b)?,
         KIND_EVENT => event_write(file_data(f), mut b)?,
         KIND_PIPE => pipe_write(file_data(f), mut b)?,
+        KIND_SOCKET => socket_write(f, mut b)?,
         KIND_FILE => open_write(f, mut b, at)?,
         KIND_NULL | KIND_ZERO | KIND_RANDOM => {
             let n = b.left
@@ -64,6 +67,7 @@ pub fn kind_queue(f: u64, write: bool) -> u64 needs { Hw } {
         KIND_TIMER => file_data(f),
         // Of the process that asks, because it reads its own signals.
         KIND_SIGNALS => Hw.r64(this_process() + R_SIGNAL_QUEUE),
+        KIND_SOCKET => socket_queue(f, write),
         _ => {
             panic("a file without a queue said EAGAIN")
             0
@@ -74,7 +78,7 @@ pub fn kind_queue(f: u64, write: bool) -> u64 needs { Hw } {
 /// Whether [[kind_queue]] has an answer: false for files that are always ready.
 pub fn kind_waits(f: u64) -> bool needs { Hw } {
     match file_kind(f) {
-        KIND_PIPE | KIND_TERMINAL | KIND_PTY | KIND_EPOLL | KIND_EVENT | KIND_TIMER | KIND_SIGNALS => true,
+        KIND_PIPE | KIND_TERMINAL | KIND_PTY | KIND_EPOLL | KIND_EVENT | KIND_TIMER | KIND_SIGNALS | KIND_SOCKET => true,
         _ => false,
     }
 }
@@ -95,6 +99,9 @@ pub fn kind_slept(f: u64, began: u64) -> bool needs { Hw } fails { Errno } {
     }
 }
 
+/// Nanoseconds a read or write may wait before it fails with `EAGAIN` after all; 0 for as long as it takes.
+pub fn kind_time(f: u64, write: bool) -> u64 needs { Hw } { if file_kind(f) == KIND_SOCKET { socket_time(f, write) } else { 0 } }
+
 /// Which of `IN`, `OUT`, `ERR` and `HUP` hold now.
 pub fn kind_poll(f: u64) -> u64 needs { Hw } {
     match file_kind(f) {
@@ -104,6 +111,7 @@ pub fn kind_poll(f: u64) -> u64 needs { Hw } {
         KIND_EVENT => event_poll(file_data(f)),
         KIND_TIMER => timer_poll(file_data(f)),
         KIND_SIGNALS => signals_poll(file_data(f)),
+        KIND_SOCKET => socket_poll(f),
         _ => IN | OUT,
     }
 }
@@ -120,6 +128,7 @@ pub fn kind_close(f: u64) needs { Hw } {
         KIND_EVENT => object_free(K_EVENT, file_data(f)),
         KIND_TIMER => timer_close(file_data(f)),
         KIND_SIGNALS => object_free(K_SIGNALS, file_data(f)),
+        KIND_SOCKET => socket_close(f),
         _ => open_close(f),
     }
 }
@@ -220,6 +229,8 @@ pub fn io_object_size(kind: u64) -> u64 {
         K_EVENT => EVENT_SIZE,
         K_SIGNALS => SIGNALS_SIZE,
         K_TIMER => TIMER_SIZE,
+        K_UNIX => 704,
+        K_MESSAGE => 512,
         _ => 64,
     }
 }
@@ -230,6 +241,7 @@ pub fn io_start() needs { Hw } {
     wall_start()
     nodes_start()
     names_start()
+    unix_start()
     let ok = try { files_start()?; true } catch { Errno { .. } => false }
     if !ok { panic("no memory for the first files") }
     terminals_start()
@@ -248,6 +260,12 @@ pub fn io_start() needs { Hw } {
     metal_start()
     if has_word("test=disk") { disk_test() }
     if has_word("test=pages") { pages_test() }
+}
+
+/// Do now what is otherwise done a moment later, so that whoever counts sees nothing that only waits to be freed.
+pub fn io_settle() needs { Hw } {
+    flying_look()
+    mounts_end()
 }
 
 /// Before the machine stops: everything on the disks.

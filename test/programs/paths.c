@@ -1,6 +1,8 @@
 // Paths, links, renames, directories and sizes, printed so that the output can be compared with Linux. With an argument
 // it does all of it in a file system of that kind on /dev/vda, else in tmpfs.
 #define _GNU_SOURCE
+#include <signal.h>
+#include <sys/uio.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -142,6 +144,13 @@ int main(int argc, char **argv) {
     say("half gone, wrong", bad), list("many"), say("rmdir", rmdir("many"));
     for (int i = 1; i < 3000; i += 2) { char n[60]; sprintf(n, "many/a file with number %d", i); if (unlink(n)) bad++; }
     say("all gone, wrong", bad), say("rmdir", rmdir("many"));
+    // several pieces at once
+    char p1[4], p2[6000], p3[3]; struct iovec v[4] = {{"ab", 2}, {"", 0}, {big, 6000}, {"yz", 2}}, w[3] = {{p1, 4}, {p2, 6000}, {p3, 3}}; int pp[2];
+    f = open("vec", O_CREAT | O_RDWR | O_TRUNC, 0644), say("writev", writev(f, v, 4)), say("small", writev(f, v, 2)), say("place", lseek(f, 0, SEEK_CUR)), say("pwritev", pwritev(f, v, 2, 100)), say("place", lseek(f, 0, SEEK_CUR)), lseek(f, 0, SEEK_SET);
+    say("readv", readv(f, w, 3)), say("same", !memcmp(p1, "ab", 2) && !memcmp(p1 + 2, big, 2) && !memcmp(p2, big + 2, 96) && !memcmp(p2 + 96, "ab", 2) && !memcmp(p3, "zab", 3)), say("rest", readv(f, w, 3)), say("preadv", preadv(f, w, 1, 6000)), printf("%.4s\n", p1), say("past", preadv(f, w, 3, 99999)), say("before", preadv(f, w, 1, -5)), say("preadv2 here", syscall(327, f, w, 1, -1L, -1L, 0)), say("pwritev2 synced", syscall(328, f, v, 1, 0L, 0L, 2)), say("bad flag", syscall(328, f, v, 1, 0L, 0L, 0x4000));
+    say("none", writev(f, v, 0)), say("only empty", writev(f, v + 1, 1)), say("too many", writev(f, v, 1025)), v[1].iov_len = -1, say("negative", writev(f, v, 2)), v[1] = (struct iovec){(void *)-4096, 5}, say("bad piece", writev(f, v, 2)), v[1] = (struct iovec){"", 0}, close(f);
+    f = open("vec", O_WRONLY | O_APPEND), say("append", writev(f, v, 2)), stat("vec", &s), say("size", s.st_size), say("can't read", readv(f, w, 1)), close(f), f = open("vec", O_RDONLY), say("can't write", writev(f, v, 1)), close(f), unlink("vec");
+    pipe(pp), say("pipe", writev(pp[1], v, 4)), say("pipe place", pwritev(pp[1], v, 1, 0)), say("what is there", readv(pp[0], w, 3)), write(pp[1], big, 3), say("less", readv(pp[0], w, 3)), signal(SIGPIPE, SIG_IGN), close(pp[0]), say("nobody", writev(pp[1], v, 1)), close(pp[1]), say("closed", readv(pp[1], w, 1));
     // devices
     f = open("/dev/null", O_RDWR), say("null", write(f, big, 1000)), say("empty", read(f, t, 9)), close(f);
     f = open("/dev/zero", O_RDWR), t[0] = 1, say("zero", read(f, t, 99)), say("is", t[0]), close(f);

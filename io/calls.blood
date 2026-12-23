@@ -15,6 +15,7 @@ pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
     let c = Hw.r64(frame + F_RDX)
     let d = Hw.r64(frame + F_R10)
     let e = Hw.r64(frame + F_R8)
+    let g = Hw.r64(frame + F_R9)
     match nr {
         2 => call_open(AT_HERE, a, b, c)?,
         4 => call_stat(AT_HERE, a, b, 0)?,
@@ -22,7 +23,24 @@ pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         6 => call_stat(AT_HERE, a, b, AT_NOFOLLOW)?,
         8 => call_seek(a, b, c)?,
         16 => call_ioctl(a, b, c)?,
+        19 => call_pieces(a, b, c, HERE, 0, false)?,
+        20 => call_pieces(a, b, c, HERE, 0, true)?,
         21 => call_access(AT_HERE, a, b, 0)?,
+        41 => call_socket(a, b, c)?,
+        42 => call_connect(a, b, c)?,
+        43 => call_accept(a, b, c, 0)?,
+        44 => call_sendto(a, b, c, d, e, g)?,
+        45 => call_recvfrom(a, b, c, d, e, g)?,
+        46 => call_sendmsg(a, b, c)?,
+        47 => call_recvmsg(a, b, c)?,
+        48 => call_shutdown(a, b)?,
+        49 => call_bind(a, b, c)?,
+        50 => call_listen(a, b)?,
+        51 => call_name(a, b, c, false)?,
+        52 => call_name(a, b, c, true)?,
+        53 => call_socketpair(a, b, c, d)?,
+        54 => call_setsockopt(a, b, c, d, e)?,
+        55 => call_getsockopt(a, b, c, d, e)?,
         74 => call_fsync(a, false)?,
         75 => call_fsync(a, true)?,
         76 => call_truncate(a, b)?,
@@ -68,13 +86,23 @@ pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         268 => call_chmod(a, b, c)?,
         269 => call_access(a, b, c, 0)?,
         280 => call_utimens(a, b, c, d)?,
+        288 => call_accept(a, b, c, d)?,
+        295 => call_pieces(a, b, c, position(d)?, 0, false)?,
+        296 => call_pieces(a, b, c, position(d)?, 0, true)?,
+        299 => call_many(a, b, c, d, e, false)?,
         306 => call_syncfs(a)?,
+        307 => call_many(a, b, c, d, 0, true)?,
         316 => call_rename(a, b, c, d, e)?,
+        327 => call_pieces(a, b, c, d, g & 0xffff_ffff, false)?,
+        328 => call_pieces(a, b, c, d, g & 0xffff_ffff, true)?,
         332 => call_statx(a, b, c, e)?,
         439 => call_access(a, b, c, d)?,
         _ => fail ENOSYS,
     }
 }
+
+/// A position a program gave. Only `preadv2` and `pwritev2` take -1 for the file's own.
+fn position(at: u64) -> u64 fails { Errno } { if at >= 1 << 63 { fail EINVAL } else { at } }
 
 // ---- paths
 
@@ -337,7 +365,10 @@ fn call_mknod(fd: u64, at: u64, mode: u64, device: u64) -> u64 needs { Hw } fail
 }
 
 /// Make something under a name that must be free.
-fn name_make(s: Spot, mode: u64, device: u64, target: Bytes) needs { Hw } fails { Errno } {
+fn name_make(s: Spot, mode: u64, device: u64, target: Bytes) needs { Hw } fails { Errno } { name_drop(name_make_held(s, mode, device, target)?) }
+
+/// The same, and the caller gets the name, held.
+pub fn name_make_held(s: Spot, mode: u64, device: u64, target: Bytes) -> u64 needs { Hw } fails { Errno } {
     if is_dots(s.name) { fail EEXIST }
     let d = node_of(s.dir)
     mutex_lock(d + N_LOCK)
@@ -350,11 +381,12 @@ fn name_make(s: Spot, mode: u64, device: u64, target: Bytes) needs { Hw } fails 
             name_fill(nm, fs_make(d, s.name, mode, device, target)?)
             0
         }
-        name_drop(nm)
-        unpack(r)?
+        if r is .Err(_) { name_drop(nm) }
+        let _ = unpack(r)?
+        nm
     }
     mutex_unlock(d + N_LOCK)
-    let _ = unpack(r)?
+    unpack(r)?
 }
 
 fn call_symlink(target: u64, fd: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
@@ -703,14 +735,15 @@ fn stat_out(n: u64, f: u64, to: u64) needs { Hw } fails { Errno } {
         stat_time(s + 88, Hw.vr64(n + N_MODIFIED))
         stat_time(s + 104, Hw.vr64(n + N_CHANGED))
     } else {
-        // A pipe, or the console the kernel opened itself.
+        // A pipe, a socket, or the console the kernel opened itself.
         let pipe = file_kind(f) == KIND_PIPE
-        Hw.w64(s, 14)
-        Hw.w64(s + 8, if pipe { file_data(f) & 0xffff_ffff } else { 1 })
+        let socket = file_kind(f) == KIND_SOCKET
+        Hw.w64(s, if socket { 8 } else { 14 })
+        Hw.w64(s + 8, if pipe { file_data(f) & 0xffff_ffff } else { if socket { Hw.r64(file_data(f) + S_NUMBER) } else { 1 } })
         Hw.w64(s + 16, 1)
         // The rest are files that only wait: they have rights, but no type.
         let console = file_kind(f) == KIND_TERMINAL
-        Hw.w32(s + 24, if pipe { 0x1180 } else { if console { 0x2190 } else { 0x180 } })
+        Hw.w32(s + 24, if pipe { 0x1180 } else { if socket { 0xc1ff } else { if console { 0x2190 } else { 0x180 } } })
         Hw.w64(s + 40, if console { 0x501 } else { 0 })
         Hw.w64(s + 56, PAGE)
     }
@@ -1062,6 +1095,11 @@ fn call_ioctl(fd: u64, what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
     let f = fd_file(fd)?
     if file_kind(f) == KIND_TERMINAL || file_kind(f) == KIND_PTY {
         let r = try { terminal_control(f, what, at)? }
+        file_drop(f)
+        return unpack(r)?
+    }
+    if file_kind(f) == KIND_SOCKET {
+        let r: Result<u64, Errno> = try { socket_ioctl(f, what, at)? }
         file_drop(f)
         return unpack(r)?
     }

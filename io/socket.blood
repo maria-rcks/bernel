@@ -1,0 +1,702 @@
+/// Sockets: the calls that all kinds share, and the waiting they do. What a kind does itself is a `match` on its family.
+namespace bernel
+
+// ---- what every socket begins with. Kinds go on from 256
+
+pub const S_FAMILY: u64 = 0
+pub const S_TYPE: u64 = 8
+pub const S_PROTOCOL: u64 = 16
+/// Its number, as `stat` shows it.
+pub const S_NUMBER: u64 = 24
+pub const S_OPTIONS: u64 = 32
+/// An error that came by itself, for the next call.
+pub const S_ERROR: u64 = 40
+/// Nanoseconds a call may wait; 0 for as long as it takes.
+const S_READ_TIME: u64 = 48
+const S_WRITE_TIME: u64 = 56
+pub const S_SEND_ROOM: u64 = 64
+pub const S_READ_ROOM: u64 = 72
+/// Who waits to read or accept, and who waits to write.
+pub const S_READERS: u64 = 80
+pub const S_WRITERS: u64 = 112
+/// The two directions that were shut: [[SHUT_READ]], [[SHUT_WRITE]].
+pub const S_SHUT: u64 = 144
+
+pub const AF_UNIX: u64 = 1
+pub const SOCK_STREAM: u64 = 1
+pub const SOCK_DGRAM: u64 = 2
+pub const SOCK_SEQPACKET: u64 = 5
+pub const SHUT_READ: u64 = 1
+pub const SHUT_WRITE: u64 = 2
+/// What Linux gives a socket, too.
+const ROOM_FIRST: u64 = 212992
+
+/// Bits of [[S_OPTIONS]] for the options that are only on or off: 1 shifted by the option's number.
+pub const OPTION_PASSCRED: u64 = 1 << 16
+
+const V_SOCKETS: u64 = V_IO + 552
+
+pub const MSG_PEEK: u64 = 2
+pub const MSG_CTRUNC: u64 = 8
+pub const MSG_TRUNC: u64 = 0x20
+const MSG_DONTWAIT: u64 = 0x40
+const MSG_EOR: u64 = 0x80
+const MSG_WAITALL: u64 = 0x100
+const MSG_NOSIGNAL: u64 = 0x4000
+const MSG_WAITFORONE: u64 = 0x1_0000
+pub const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000
+
+/// Fill in the part all kinds share.
+pub fn socket_begin(s: u64, family: u64, kind: u64, protocol: u64) needs { Hw } {
+    Hw.w64(s + S_FAMILY, family)
+    Hw.w64(s + S_TYPE, kind)
+    Hw.w64(s + S_PROTOCOL, protocol)
+    Hw.w64(s + S_NUMBER, Hw.add64(Hw.at_k_vars() + V_SOCKETS, 1) + 1)
+    Hw.w64(s + S_SEND_ROOM, ROOM_FIRST)
+    Hw.w64(s + S_READ_ROOM, ROOM_FIRST)
+}
+
+/// The socket behind an open file.
+fn socket_of(f: u64) -> u64 needs { Hw } fails { Errno } {
+    if file_kind(f) != KIND_SOCKET { fail ENOTSOCK }
+    file_data(f)
+}
+
+/// The error that came by itself, once.
+pub fn socket_error(s: u64) needs { Hw } fails { Errno } {
+    if Hw.vr64(s + S_ERROR) == 0 { return }
+    let code = Hw.swap64(s + S_ERROR, 0)
+    if code != 0 { fail Errno { code } }
+}
+
+// ---- an operation that may have to wait
+
+/// What a call wants, and what came of it. One place does the waiting for all of them.
+@derive(Copy)
+pub struct Ask {
+    what: u64
+    s: u64
+    v: Pieces
+    flags: u64
+    /// An address in kernel memory: where to send or connect to, or who sent what came.
+    name: u64
+    name_len: u64
+    /// Descriptors to pass, or that came: a list, see [[rights_new]].
+    files: u64
+    /// Another socket the kind found, held until the call is over, and the queue to wait in for room.
+    other: u64
+    room: u64
+    /// Who sent it: process, user, group.
+    pid: u64
+    uid: u64
+    gid: u64
+    has_creds: bool
+}
+
+const ASK_SEND: u64 = 1
+const ASK_RECEIVE: u64 = 2
+const ASK_ACCEPT: u64 = 3
+const ASK_CONNECT: u64 = 4
+
+fn ask_new(what: u64, s: u64, v: Pieces, flags: u64) -> Ask needs { Hw } {
+    let r = this_process()
+    Ask { what, s, v, flags, name: 0, name_len: 0, files: 0, other: 0, room: s + S_WRITERS, pid: Hw.r64(r + R_ID), uid: Hw.r64(r + R_UID), gid: Hw.r64(r + R_GID), has_creds: false }
+}
+
+/// One try. `EAGAIN` when it would have to wait, and then nothing has changed.
+fn ask_try(mut a: Ask) -> Result<u64, Errno> needs { Hw } {
+    match a.what {
+        ASK_SEND => try unix_send(mut a),
+        ASK_RECEIVE => try unix_receive(mut a),
+        ASK_ACCEPT => try unix_accept(mut a),
+        _ => try unix_connect(mut a),
+    }
+}
+
+/// Do it, waiting for as long as the socket and the flags allow.
+fn ask_do(f: u64, mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let write = a.what == ASK_SEND || a.what == ASK_CONNECT
+    let limit = Hw.vr64(a.s + (if write { S_WRITE_TIME } else { S_READ_TIME }))
+    let end: u64 = if limit == 0 { NEVER } else { nanos() + limit }
+    let now = a.flags & MSG_DONTWAIT != 0 || file_flags(f) & O_NONBLOCK != 0
+    while true {
+        let r = ask_try(mut a)
+        if now || !(r is .Err(e) && e.code == EAGAIN.code) { return unpack(r)? }
+        let queue = if write { a.room } else { a.s + S_READERS }
+        let events: u64 = if write { OUT } else { IN }
+        wait_add(queue, thread_waiter(), events | EXCLUSIVE, this_thread())
+        sleep_prepare()
+        r = ask_try(mut a)
+        let again = r is .Err(e) && e.code == EAGAIN.code
+        let stopped = signal_waits()
+        if again && !stopped { wait_sleep(thread_waiter(), end) } else { sleep_cancel() }
+        let fired = wait_remove(thread_waiter())
+        if !again { return unpack(r)? }
+        if stopped || nanos() >= end {
+            // Picked, but leaving: someone else may have use for it.
+            if fired != 0 { wake(queue, events, 1) }
+            if !stopped { fail EAGAIN }
+            // With a time limit, starting over would wait for too long.
+            if limit != 0 { fail EINTR }
+            fail RESTART
+        }
+        give_way()
+    }
+    0
+}
+
+/// Let go of the other socket a call held.
+fn ask_end(a: Ask) needs { Hw } { if a.other != 0 { unix_drop(a.other) } }
+
+/// Send all of it. For a stream that may take several turns.
+fn send_all(f: u64, mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let done: u64 = 0
+    while true {
+        let r: Result<u64, Errno> = try { ask_do(f, mut a)? }
+        match r {
+            .Ok(n) => {
+                done += n
+                if a.v.left == 0 { return done }
+            }
+            .Err(e) => {
+                if done != 0 { return done }
+                if e.code == EPIPE.code && a.flags & MSG_NOSIGNAL == 0 && Hw.r64(a.s + S_TYPE) != SOCK_DGRAM { signal_post(this_process(), this_thread(), SIGPIPE, 0, Hw.r64(this_process() + R_ID), 0) }
+                fail e
+            }
+        }
+        // Descriptors went with the first part.
+        a.files = 0
+        give_way()
+    }
+    done
+}
+
+fn receive_all(f: u64, mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let done = ask_do(f, mut a)?
+    if a.flags & MSG_WAITALL == 0 || a.flags & MSG_PEEK != 0 || Hw.r64(a.s + S_TYPE) != SOCK_STREAM { return done }
+    while a.v.left != 0 && done != 0 && a.files == 0 {
+        let n = try { ask_do(f, mut a)? } catch { Errno { .. } => 0 }
+        if n == 0 { break }
+        done += n
+    }
+    done
+}
+
+// ---- as a file
+
+/// One try for `read`: [[file_read]] does the waiting.
+pub fn socket_read(f: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
+    let a = ask_new(ASK_RECEIVE, file_data(f), pieces_of(b), 0)
+    let r = ask_try(mut a)
+    receive_end(mut a)
+    b.at += b.left - a.v.left
+    b.left = a.v.left
+    unpack(r)?
+}
+
+pub fn socket_write(f: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
+    let a = ask_new(ASK_SEND, file_data(f), pieces_of(b), 0)
+    let r = ask_try(mut a)
+    ask_end(a)
+    b.at += b.left - a.v.left
+    b.left = a.v.left
+    unpack(r)?
+}
+
+/// The whole call for several pieces: on sockets that keep messages apart they are one message.
+pub fn socket_pieces(f: u64, v: Pieces, write: bool) -> u64 needs { Hw } fails { Errno } {
+    let a = ask_new(if write { ASK_SEND } else { ASK_RECEIVE }, file_data(f), v, 0)
+    let r: Result<u64, Errno> = try { if write { send_all(f, mut a)? } else { receive_all(f, mut a)? } }
+    if write { ask_end(a) } else { receive_end(mut a) }
+    unpack(r)?
+}
+
+/// How long `read` or `write` may wait, 0 for as long as it takes.
+pub fn socket_time(f: u64, write: bool) -> u64 needs { Hw } { Hw.vr64(file_data(f) + (if write { S_WRITE_TIME } else { S_READ_TIME })) }
+
+pub fn socket_queue(f: u64, write: bool) -> u64 needs { Hw } { file_data(f) + (if write { S_WRITERS } else { S_READERS }) }
+
+pub fn socket_poll(f: u64) -> u64 needs { Hw } { unix_poll(file_data(f)) }
+
+pub fn socket_close(f: u64) needs { Hw } { unix_close(file_data(f)) }
+
+/// A descriptor for a new socket, whose only user it is.
+fn socket_file(s: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = try { file_new(KIND_SOCKET, s, O_RDWR | (flags & O_NONBLOCK))? } catch { e => {
+        unix_close(s)
+        fail e
+    } }
+    unix_has_file(s, f)
+    fd_new(f, 0, flags & O_CLOEXEC != 0)?
+}
+
+fn flags_right(flags: u64) needs { Hw } fails { Errno } { if flags & ((O_NONBLOCK | O_CLOEXEC) ^ NONE) != 0 { fail EINVAL } }
+
+/// A socket without a name or another side.
+fn socket_new(family: u64, kind: u64, protocol: u64) -> u64 needs { Hw } fails { Errno } {
+    if family != AF_UNIX { fail EAFNOSUPPORT }
+    unix_new(kind & 0xff, protocol)?
+}
+
+// ---- the calls
+
+pub fn call_socket(family: u64, kind: u64, protocol: u64) -> u64 needs { Hw } fails { Errno } {
+    let flags = kind & 0xffff_ff00
+    flags_right(flags)?
+    socket_file(socket_new(family & 0xffff_ffff, kind & 0xff, protocol & 0xffff_ffff)?, flags)?
+}
+
+pub fn call_socketpair(family: u64, kind: u64, protocol: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
+    let flags = kind & 0xffff_ff00
+    flags_right(flags)?
+    let a = socket_new(family & 0xffff_ffff, kind & 0xff, protocol & 0xffff_ffff)?
+    let b = try { socket_new(family & 0xffff_ffff, kind & 0xff, protocol & 0xffff_ffff)? } catch { e => {
+        unix_close(a)
+        fail e
+    } }
+    unix_pair(a, b)
+    let x = try { socket_file(a, flags)? } catch { e => {
+        unix_close(b)
+        fail e
+    } }
+    let y = try { socket_file(b, flags)? } catch { e => {
+        fd_close(x)
+        fail e
+    } }
+    let told: Result<u64, Errno> = try { put_user64(to, x | (y << 32))?; 0 }
+    if told is .Err(e) {
+        fd_close(x)
+        fd_close(y)
+        fail e
+    }
+    0
+}
+
+fn fd_close(fd: u64) needs { Hw } {
+    let f = try { fd_swap(fd, 0, false)? } catch { Errno { .. } => 0 }
+    if f != 0 { file_drop(f) }
+}
+
+/// An address from a program: in a frame the caller frees, with its length. At most 128 bytes, zeros behind it.
+fn name_in(at: u64, len: u64) -> Bytes needs { Hw } fails { Errno } {
+    if len > 128 { fail EINVAL }
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let r: Result<u64, Errno> = try { copy_in(DIRECT + page, at, len)?; 0 }
+    if r is .Err(e) {
+        frame_free(page)
+        fail e
+    }
+    Bytes { at: DIRECT + page, len }
+}
+
+/// An address to a program: as much as it has room for, and how long it is.
+fn name_out(from: Bytes, at: u64, len_at: u64) needs { Hw } fails { Errno } {
+    if at == 0 { return }
+    let room = get_user32(len_at)?.to_u64()
+    if room >= 1 << 31 { fail EINVAL }
+    copy_out(at, from.at, smaller(room, from.len))?
+    put_user32(len_at, from.len.to_u32())?
+}
+
+const NAMES_BIND: u64 = 1
+const NAMES_CONNECT: u64 = 2
+
+fn call_with_name(fd: u64, at: u64, len: u64, what: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd & 0xffff_ffff)?
+    let r: Result<u64, Errno> = try {
+        let s = socket_of(f)?
+        let name = name_in(at, len & 0xffff_ffff)?
+        let r: Result<u64, Errno> = try {
+            if name.len < 2 { fail EINVAL }
+            if le16(name.at) != Hw.r64(s + S_FAMILY) && !(what == NAMES_CONNECT && le16(name.at) == 0) { fail EINVAL }
+            if what == NAMES_BIND { unix_bind(s, name)? } else {
+                let a = ask_new(ASK_CONNECT, s, pieces_of(Buf { at: 0, left: 0, user: false }), 0)
+                a.name = name.at
+                a.name_len = name.len
+                let r: Result<u64, Errno> = try { ask_do(f, mut a)? }
+                ask_end(a)
+                let _ = unpack(r)?
+            }
+            0
+        }
+        frame_free(name.at - DIRECT)
+        unpack(r)?
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+pub fn call_bind(fd: u64, at: u64, len: u64) -> u64 needs { Hw } fails { Errno } { call_with_name(fd, at, len, NAMES_BIND)? }
+
+pub fn call_connect(fd: u64, at: u64, len: u64) -> u64 needs { Hw } fails { Errno } { call_with_name(fd, at, len, NAMES_CONNECT)? }
+
+pub fn call_listen(fd: u64, most: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd & 0xffff_ffff)?
+    let r: Result<u64, Errno> = try { unix_listen(socket_of(f)?, smaller(most & 0xffff_ffff, 4096))?; 0 }
+    file_drop(f)
+    unpack(r)?
+}
+
+pub fn call_accept(fd: u64, at: u64, len_at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    flags_right(flags)?
+    let f = fd_file(fd & 0xffff_ffff)?
+    let r: Result<u64, Errno> = try {
+        let a = ask_new(ASK_ACCEPT, socket_of(f)?, pieces_of(Buf { at: 0, left: 0, user: false }), 0)
+        let new = ask_do(f, mut a)?
+        let x = socket_file(new, flags)?
+        let told: Result<u64, Errno> = try { unix_name_out(new, true, at, len_at)?; 0 }
+        if told is .Err(e) {
+            fd_close(x)
+            fail e
+        }
+        x
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+/// Its own name, or that of the other side.
+pub fn call_name(fd: u64, at: u64, len_at: u64, other: bool) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd & 0xffff_ffff)?
+    let r: Result<u64, Errno> = try { unix_name_out(socket_of(f)?, other, at, len_at)?; 0 }
+    file_drop(f)
+    unpack(r)?
+}
+
+pub fn call_shutdown(fd: u64, how: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd & 0xffff_ffff)?
+    let r: Result<u64, Errno> = try {
+        let s = socket_of(f)?
+        if how & 0xffff_ffff > 2 { fail EINVAL }
+        unix_shutdown(s, (how & 0xffff_ffff) + 1)?
+        0
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+pub fn call_sendto(fd: u64, at: u64, len: u64, flags: u64, name: u64, name_len: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd & 0xffff_ffff)?
+    let r: Result<u64, Errno> = try { send_named(f, pieces_one(at, len)?, flags, name, name_len, 0, mut SenderIs { pid: 0, uid: 0, gid: 0, given: false })? }
+    file_drop(f)
+    unpack(r)?
+}
+
+/// Credentials a program sent along, instead of its own.
+@derive(Copy)
+struct SenderIs { pid: u64, uid: u64, gid: u64, given: bool }
+
+fn send_named(f: u64, v: Pieces, flags: u64, name: u64, name_len: u64, files: u64, mut who: SenderIs) -> u64 needs { Hw } fails { Errno } {
+    let a = ask_new(ASK_SEND, socket_of(f)?, v, flags & 0xffff_ffff)
+    a.files = files
+    if who.given {
+        a.pid = who.pid
+        a.uid = who.uid
+        a.gid = who.gid
+        a.has_creds = true
+    }
+    let n = Bytes { at: 0, len: 0 }
+    if name != 0 && name_len & 0xffff_ffff != 0 { n = name_in(name, name_len & 0xffff_ffff)? }
+    a.name = n.at
+    a.name_len = n.len
+    let r: Result<u64, Errno> = try { send_all(f, mut a)? }
+    ask_end(a)
+    if n.at != 0 { frame_free(n.at - DIRECT) }
+    unpack(r)?
+}
+
+pub fn call_recvfrom(fd: u64, at: u64, len: u64, flags: u64, name: u64, name_len: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd & 0xffff_ffff)?
+    let r: Result<u64, Errno> = try {
+        let a = ask_new(ASK_RECEIVE, socket_of(f)?, pieces_one(at, len)?, flags & 0xffff_ffff)
+        let r: Result<u64, Errno> = try {
+            let n = receive_all(f, mut a)?
+            if name != 0 { name_out(Bytes { at: a.name, len: a.name_len }, name, name_len)? }
+            n
+        }
+        receive_end(mut a)
+        unpack(r)?
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+/// Let go of what came with a message and nobody took.
+fn receive_end(mut a: Ask) needs { Hw } {
+    if a.files != 0 { rights_drop(a.files) }
+    if a.name != 0 { object_free(K_LONG_NAME, a.name) }
+    a.files = 0
+    a.name = 0
+}
+
+// ---- messages with everything: `struct msghdr` is name 0, its length 8, pieces 16, how many 24, control 32, its length
+// 40, flags 48
+
+const HEADER_SIZE: u64 = 56
+const SOL_SOCKET: u64 = 1
+const SCM_RIGHTS: u64 = 1
+const SCM_CREDENTIALS: u64 = 2
+pub const RIGHTS_MOST: u64 = 253
+
+/// Descriptors and credentials a program sends along. `files` becomes a list, see [[rights_new]].
+fn extras_in(at: u64, len: u64, mut files: u64, mut who: SenderIs) needs { Hw } fails { Errno } {
+    if len == 0 { return }
+    if len > 4096 { fail EINVAL }
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let c = DIRECT + page
+    let r: Result<u64, Errno> = try {
+        copy_in(c, at, len)?
+        let i: u64 = 0
+        while i + 16 <= len {
+            let size = Hw.r64(c + i)
+            if size < 16 || size > len - i { fail EINVAL }
+            let level = le32(c + i + 8)
+            let kind = le32(c + i + 12)
+            if level == SOL_SOCKET {
+                match kind {
+                    SCM_RIGHTS => {
+                        let n = (size - 16) / 4
+                        if n > RIGHTS_MOST || files != 0 { fail EINVAL }
+                        if n != 0 { files = rights_new(c + i + 16, n)? }
+                    }
+                    SCM_CREDENTIALS => {
+                        if size != 28 { fail EINVAL }
+                        who = SenderIs { pid: le32(c + i + 16), uid: le32(c + i + 20), gid: le32(c + i + 24), given: true }
+                        let r = this_process()
+                        // Only root may say it is someone else.
+                        if my_uid() != 0 && !(who.pid == Hw.r64(r + R_ID) && (who.uid == Hw.r64(r + R_UID) || who.uid == Hw.r64(r + R_EUID)) && (who.gid == Hw.r64(r + R_GID) || who.gid == Hw.r64(r + R_EGID))) { fail EPERM }
+                    }
+                    _ => fail EINVAL,
+                }
+            }
+            i += round_up(size, 8)
+        }
+        0
+    }
+    frame_free(page)
+    if r is .Err(e) {
+        if files != 0 { rights_drop(files) }
+        files = 0
+        fail e
+    }
+}
+
+fn send_message(f: u64, at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if !user_range(at, HEADER_SIZE) { fail EFAULT }
+    let name = get_user64(at)?
+    let name_len = get_user32(at + 8)?.to_u64()
+    let v = pieces_many(get_user64(at + 16)?, get_user64(at + 24)?)?
+    let files: u64 = 0
+    let who = SenderIs { pid: 0, uid: 0, gid: 0, given: false }
+    let control = get_user64(at + 32)?
+    if control != 0 { extras_in(control, get_user64(at + 40)?, mut files, mut who)? }
+    // On success the message has them.
+    let r: Result<u64, Errno> = try { send_named(f, v, flags, name, name_len, files, mut who)? }
+    if r is .Err(_) && files != 0 { rights_drop(files) }
+    unpack(r)?
+}
+
+/// Give a program what came with a message: as many descriptors as fit, and who sent it.
+fn extras_out(a: Ask, at: u64, room: u64, flags: u64, mut out: u64) -> u64 needs { Hw } fails { Errno } {
+    let used: u64 = 0
+    let files = a.files
+    if Hw.vr64(a.s + S_OPTIONS) & OPTION_PASSCRED != 0 {
+        if room >= 28 {
+            put_user64(at, 28)?
+            put_user64(at + 8, SOL_SOCKET | (SCM_CREDENTIALS << 32))?
+            put_user64(at + 16, a.pid | (a.uid << 32))?
+            put_user32(at + 24, a.gid.to_u32())?
+            used = smaller(32, room)
+        } else { out = out | MSG_CTRUNC }
+    }
+    if files != 0 {
+        let n = rights_count(files)
+        let fits: u64 = if room >= used + 16 { (room - used - 16) / 4 } else { 0 }
+        let given: u64 = 0
+        while given < n && given < fits {
+            let fd = try { rights_take(files, given, flags & MSG_CMSG_CLOEXEC != 0)? } catch { Errno { .. } => NONE }
+            if fd == NONE { break }
+            let told: Result<u64, Errno> = try { put_user32(at + used + 16 + given * 4, fd.to_u32())?; 0 }
+            if told is .Err(e) {
+                fd_close(fd)
+                fail e
+            }
+            given += 1
+        }
+        if given < n { out = out | MSG_CTRUNC }
+        if given != 0 {
+            put_user64(at + used, 16 + given * 4)?
+            put_user64(at + used + 8, SOL_SOCKET | (SCM_RIGHTS << 32))?
+            used = smaller(round_up(used + 16 + given * 4, 8), room)
+        }
+    }
+    used
+}
+
+fn receive_message(f: u64, at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if !user_range(at, HEADER_SIZE) { fail EFAULT }
+    let name = get_user64(at)?
+    let control = get_user64(at + 32)?
+    let room = get_user64(at + 40)?
+    let a = ask_new(ASK_RECEIVE, socket_of(f)?, pieces_many(get_user64(at + 16)?, get_user64(at + 24)?)?, flags & 0xffff_ffff)
+    let r: Result<u64, Errno> = try {
+        let n = receive_all(f, mut a)?
+        // What the kind found out: whether something was cut off or a record ended.
+        let out = a.flags >> 32
+        if name != 0 {
+            let have = get_user32(at + 8)?.to_u64()
+            if a.name != 0 { copy_out(name, a.name, smaller(have, a.name_len))? }
+        }
+        put_user32(at + 8, (if a.name != 0 { a.name_len } else { 0 }).to_u32())?
+        let used = extras_out(a, control, if control == 0 { 0 } else { smaller(room, LONGEST) }, flags, mut out)?
+        put_user64(at + 40, used)?
+        put_user32(at + 48, (out & 0xffff_ffff).to_u32())?
+        n
+    }
+    receive_end(mut a)
+    unpack(r)?
+}
+
+pub fn call_sendmsg(fd: u64, at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd & 0xffff_ffff)?
+    let r: Result<u64, Errno> = try { send_message(f, at, flags)? }
+    file_drop(f)
+    unpack(r)?
+}
+
+pub fn call_recvmsg(fd: u64, at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd & 0xffff_ffff)?
+    let r: Result<u64, Errno> = try { receive_message(f, at, flags)? }
+    file_drop(f)
+    unpack(r)?
+}
+
+/// Several messages with one call: `struct mmsghdr` is a header and how many bytes it moved, 64 bytes.
+pub fn call_many(fd: u64, at: u64, count: u64, flags: u64, time: u64, send: bool) -> u64 needs { Hw } fails { Errno } {
+    let end: u64 = if time == 0 { NEVER } else { nanos() + time_in(time)? }
+    let f = fd_file(fd & 0xffff_ffff)?
+    let n = smaller(count & 0xffff_ffff, 1024)
+    let done: u64 = 0
+    let more = flags
+    let r: Result<u64, Errno> = try {
+        while done < n && nanos() < end {
+            let one = at + done * 64
+            if !user_range(one, 64) { fail EFAULT }
+            let moved = if send { send_message(f, one, more)? } else { receive_message(f, one, more)? }
+            put_user32(one + 56, moved.to_u32())?
+            done += 1
+            if flags & MSG_WAITFORONE != 0 { more = more | MSG_DONTWAIT }
+        }
+        0
+    }
+    file_drop(f)
+    if done != 0 { return done }
+    unpack(r)?
+}
+
+// ---- options
+
+fn time_option(at: u64) -> u64 needs { Hw } fails { Errno } {
+    let seconds = get_user64(at)?
+    let part = get_user64(at + 8)?
+    if part >= 1_000_000 { fail EDOM }
+    if seconds >= 1 << 63 { return 1 }
+    smaller(seconds, 4_000_000_000) * 1_000_000_000 + part * 1000
+}
+
+const EDOM: Errno = Errno { code: 33 }
+
+pub fn call_setsockopt(fd: u64, level: u64, what: u64, at: u64, len: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd & 0xffff_ffff)?
+    let r: Result<u64, Errno> = try {
+        let s = socket_of(f)?
+        if level & 0xffff_ffff != SOL_SOCKET { fail ENOTSUP }
+        if len & 0xffff_ffff < 4 { fail EINVAL }
+        let v = get_user32(at)?.to_u64()
+        match what & 0xffff_ffff {
+            // SO_SNDBUF and SO_RCVBUF, and the same past the limits. Linux doubles what it is told, and says so.
+            7 | 32 => Hw.w64(s + S_SEND_ROOM, larger(smaller(v, 4 << 20) * 2, 4608)),
+            8 | 33 => Hw.w64(s + S_READ_ROOM, larger(smaller(v, 4 << 20) * 2, 2304)),
+            20 | 66 => {
+                if len & 0xffff_ffff < 16 { fail EINVAL }
+                Hw.w64(s + S_READ_TIME, time_option(at)?)
+            }
+            21 | 67 => {
+                if len & 0xffff_ffff < 16 { fail EINVAL }
+                Hw.w64(s + S_WRITE_TIME, time_option(at)?)
+            }
+            // Those that are only on or off: debug, reuse, broadcast, keepalive, passcred and more.
+            n if n == 1 || n == 2 || n == 5 || n == 6 || n == 9 || n == 10 || n == 15 || n == 16 || n == 29 || n == 34 => {
+                if v != 0 { let _ = Hw.or64(s + S_OPTIONS, 1 << n) } else { let _ = Hw.and64(s + S_OPTIONS, (1 << n) ^ NONE) }
+            }
+            12 | 13 => {}
+            _ => fail ENOPROTOOPT,
+        }
+        0
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+pub fn call_getsockopt(fd: u64, level: u64, what: u64, at: u64, len_at: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd & 0xffff_ffff)?
+    let r: Result<u64, Errno> = try {
+        let s = socket_of(f)?
+        let room = get_user32(len_at)?.to_u64()
+        if room >= 1 << 31 { fail EINVAL }
+        if level & 0xffff_ffff != SOL_SOCKET { fail ENOTSUP }
+        let size: u64 = 4
+        let low: u64 = 0
+        let high: u64 = 0
+        match what & 0xffff_ffff {
+            3 => low = Hw.r64(s + S_TYPE),
+            4 => low = Hw.swap64(s + S_ERROR, 0),
+            7 => low = Hw.r64(s + S_SEND_ROOM),
+            8 => low = Hw.r64(s + S_READ_ROOM),
+            13 => size = 8,
+            17 => {
+                size = 12
+                let (pid, uid, gid) = unix_peer(s)
+                low = pid | (uid << 32)
+                high = gid
+            }
+            n if n == 20 || n == 21 || n == 66 || n == 67 => {
+                let t = Hw.r64(s + (if n == 20 || n == 66 { S_READ_TIME } else { S_WRITE_TIME }))
+                size = 16
+                low = t / 1_000_000_000
+                high = t % 1_000_000_000 / 1000
+            }
+            30 => low = if unix_listens(s) { 1 } else { 0 },
+            38 => low = Hw.r64(s + S_PROTOCOL),
+            39 => low = Hw.r64(s + S_FAMILY),
+            n if n == 1 || n == 2 || n == 5 || n == 6 || n == 9 || n == 10 || n == 15 || n == 16 || n == 29 || n == 34 => low = (Hw.vr64(s + S_OPTIONS) >> n) & 1,
+            _ => fail ENOPROTOOPT,
+        }
+        let page = frame_try()
+        if page == 0 { fail ENOMEM }
+        Hw.w64(DIRECT + page, low)
+        Hw.w64(DIRECT + page + 8, high)
+        let r: Result<u64, Errno> = try {
+            copy_out(at, DIRECT + page, smaller(room, size))?
+            put_user32(len_at, smaller(room, size).to_u32())?
+            0
+        }
+        frame_free(page)
+        unpack(r)?
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+/// `FIONREAD` and `SIOCOUTQ`: bytes to read, and bytes sent that nobody read yet.
+pub fn socket_ioctl(f: u64, what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
+    let s = file_data(f)
+    match what & 0xffff_ffff {
+        0x541b => put_user32(at, unix_waiting(s)?.to_u32())?,
+        0x5411 => put_user32(at, unix_unread(s).to_u32())?,
+        _ => fail ENOTTY,
+    }
+    0
+}

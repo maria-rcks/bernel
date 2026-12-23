@@ -7,7 +7,7 @@ mkdir -p out
 to=$(mktemp -d); trap 'rm -rf "$to"' EXIT
 # These run in the background, where a failure would go unnoticed.
 cc() { musl-gcc -static -O2 -w "$@" || touch "$to.failed"; }
-for p in hello memory files paths names mounts terminal events honest disk fsbench process threads maps fuzz bench gs; do cc -o "$to"/$p test/programs/$p.c & done
+for p in hello memory files paths names mounts unix terminal events honest disk fsbench process threads maps fuzz bench gs; do cc -o "$to"/$p test/programs/$p.c & done
 cc -DSTEP -o "$to"/step test/programs/gs.c &
 cc -static-pie -fPIE -o "$to"/pie test/programs/hello.c &
 clang -static -O2 -o "$to"/glibc test/programs/hello.c &

@@ -27,13 +27,14 @@
 - ext4 on virtio disks, read and written, with its journal: what `mke2fs` makes today, 4 KiB blocks only. Either system can recover the other's disk
 - a page cache for all files, `tmpfs`, `/dev` with the simple devices, hard and symbolic links, and paths walked without a lock
 - a root on a disk (`root=/dev/vda`, writable with `rw`), `chroot`, `pivot_root`, bind mounts, moving, remounting and lazy unmounting, as Linux 7 does them
+- Unix sockets: streams, datagrams and sequenced packets, names in the file system and abstract ones, passing descriptors and credentials, time limits. Sockets that only hold each other in messages are found and freed
+- `readv`, `writev` and their four relatives; up to 4 KiB is written in one go, so lines of two programs don't mix
 
 ## Not there yet
 
-- no terminal and no input, no `/proc` or `/sys`, no `epoll`, no sockets and no network
+- no `/proc` or `/sys`, and no network: [docs/network.md](docs/network.md) has the plan
 - of files: `fallocate`, extended attributes, file locks, `inotify`, and FIFOs; `nosuid`, `nodev` and `noexec` are accepted but do nothing yet
-- timers that send signals (`alarm`, `setitimer`, `timer_create`), real-time signals that queue, robust futexes, priorities
-- `CLOCK_REALTIME` counts from boot, but files get the real time
+- `timer_create`, real-time signals that queue, robust futexes, priorities
 - user and group ids are always 0
 
 ## Checked
@@ -41,7 +42,7 @@
 | Command | What it does |
 |---|---|
 | `test/boot.sh` | boots 15 machines, with 1 to 16 processors and up to 8 GiB; eight die on purpose, two of them by running a data page |
-| `test/programs.sh` | programs that work, programs that must be stopped for breaking a memory rule, both fuzzers, crowds of processes and threads on up to 16 processors, and output compared with Linux for six programs, one of them a shell script |
+| `test/programs.sh` | programs that work, programs that must be stopped for breaking a memory rule, both fuzzers, crowds of processes and threads on up to 16 processors, and output compared with Linux for a dozen programs, two of them shell scripts |
 | `test/bench.sh`, `bench/boot.py` | times against Linux in the same machine |
 | `test/crash.py` | cuts the power at every write of a run, see below. Needs root for loop mounts |
 | `init=/disk -- stress 8 16 1`, with `DISK=` an ext4 image | 16 processes write, cut, rename and delete for 8 seconds, every byte compared, also after mounting again |
@@ -59,6 +60,8 @@ The longest run so far, on 16 processors with 8 GiB: 150 seconds of contended lo
 Not checked: real hardware, other loaders (Firecracker, Cloud Hypervisor), more than 16 processors.
 
 **Power cuts.** QEMU logs every write and flush of a run whose steps each end in `fsync`, while another process keeps the journal busy. For every write, `test/crash.py` builds the disk that a cut there would leave, and with `--torn` also ones where only some of the writes since the last flush arrived. `e2fsck` must have nothing to repair beyond replaying the journal and finishing deleted files, and Linux must read every synced byte. 4,892 cuts from five runs, 1,052 of them recovered by bernel itself: nothing lost, nothing damaged. The test is known to notice mistakes: it fails when a flush is left out, when `fsync` returns early, when a file gets its blocks before their data, when freed blocks are used too soon, and when the journal forgets what was freed.
+
+**Damaged disks.** A second machine breaks disk images at random, a few bytes to whole blocks, and lets programs work on them: 669,000 so far. The first ones found two bugs, a crash and an endless loop, both fixed; none since.
 
 **Many at once.** 27 processes on three machines did 115,600 steps on ext4 with every byte checked. `e2fsck` found nothing, and Linux read the same files.
 
@@ -122,7 +125,8 @@ Read these with care. bernel does less per call: no accounting, no memory or pro
 
 - ext4 refuses blocks of 1 and 2 KiB, encryption, inline data and the bitmap clusters of `bigalloc`. Files without extents (from ext2 and ext3) and disks with an unfinished orphan file can only be read.
 - An indexed directory that grows while a program lists it may show a name twice or not at all.
-- Damaged disks are checked for at every step, but not fuzzed yet.
+- One lock covers all descriptors that wait in messages, and while the search for lost sockets runs, none can be sent or received. It gets at most one part in 32 of the time.
+- A socket has no `SO_PEERPIDFD`, `SO_ATTACH_FILTER` or out-of-band bytes.
 - Renames of folders, and from one folder to another, happen one at a time in the whole system.
 - Files in `tmpfs` share half of the memory. `size=` is ignored, and names and empty files don't count.
 

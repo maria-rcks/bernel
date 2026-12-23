@@ -49,3 +49,17 @@ pub const ENOTSUP: Errno = Errno { code: 95 }
 /// The file system on the disk contradicts itself.
 pub const EUCLEAN: Errno = Errno { code: 117 }
 pub const ETIMEDOUT: Errno = Errno { code: 110 }
+pub const ENOTSOCK: Errno = Errno { code: 88 }
+pub const EDESTADDRREQ: Errno = Errno { code: 89 }
+pub const EMSGSIZE: Errno = Errno { code: 90 }
+pub const EPROTOTYPE: Errno = Errno { code: 91 }
+pub const ENOPROTOOPT: Errno = Errno { code: 92 }
+pub const EPROTONOSUPPORT: Errno = Errno { code: 93 }
+pub const ESOCKTNOSUPPORT: Errno = Errno { code: 94 }
+pub const EAFNOSUPPORT: Errno = Errno { code: 97 }
+pub const EADDRINUSE: Errno = Errno { code: 98 }
+pub const ECONNRESET: Errno = Errno { code: 104 }
+pub const EISCONN: Errno = Errno { code: 106 }
+pub const ENOTCONN: Errno = Errno { code: 107 }
+pub const ETOOMANYREFS: Errno = Errno { code: 109 }
+pub const ECONNREFUSED: Errno = Errno { code: 111 }

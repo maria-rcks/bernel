@@ -86,7 +86,6 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         15 => sigreturn(frame),
         17 => read(a, b, c, arg(frame, F_R10))?,
         18 => write(a, b, c, arg(frame, F_R10))?,
-        20 => writev(a, b, c)?,
         22 => pipe(a, 0)?,
         24 => {
             thread_yield()
@@ -532,26 +531,6 @@ fn move_user(f: u64, at: u64, len: u64, place: u64, write: bool) -> u64 needs { 
     // A buffer that reaches out of a program's memory is refused whole, one with a hole only from there on.
     let b = buf_user(at, if len > LONGEST { LONGEST } else { len })?
     if write { file_write(f, b, place)? } else { file_read(f, b, place)? }
-}
-
-fn writev(fd: u64, list: u64, count: u64) -> u64 needs { Hw } fails { Errno } {
-    if count > 1024 { fail EINVAL }
-    if !user_range(list, count * 16) { fail EFAULT }
-    let done: u64 = 0
-    for i in 0..count {
-        let at = get_user64(list + i * 16)?
-        let len = get_user64(list + i * 16 + 8)?
-        if len == 0 { continue }
-        let r = try write(fd, at, len, HERE)
-        match r {
-            .Ok(n) => {
-                done += n
-                if n < len { return done }
-            }
-            .Err(e) => if done > 0 { return done } else { fail e }
-        }
-    }
-    done
 }
 
 /// The path at `at`, copied to a frame of its own. The caller frees `at - at % PAGE - DIRECT`.
