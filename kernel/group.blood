@@ -74,6 +74,8 @@ pub const G_RESTED_FOR: u64 = 416
 pub const G_FILES: u64 = 424
 pub const G_KERNELS: u64 = 432
 pub const G_SHARED: u64 = 440
+/// The node of its `cgroup.events`, as long as there is one.
+pub const G_NODE: u64 = 448
 /// Up to 255 bytes.
 pub const G_NAME: u64 = 512
 
@@ -183,7 +185,7 @@ pub fn group_remove(g: u64) needs { Hw } fails { Errno } {
     Hw.w64(at, Hw.r64(g + G_NEXT))
     Hw.vw64(g + G_DYING, 1)
     if Hw.r64(g + G_CONTROL) & CONTROL_CPU != 0 { set_global(V_SHARING, global(V_SHARING) - 1) }
-    group_tell(g)
+    group_stirs(g)
     family_unlock(flags)
     group_drop(g)
 }
@@ -207,6 +209,12 @@ fn same_bytes(a: u64, b: u64, n: u64) -> bool needs { Hw } {
 
 /// `cgroup.events` says something else now.
 fn group_tell(g: u64) needs { Hw } {
+    group_stirs(g)
+    group_told(g)
+}
+
+/// Wake who waits for a change.
+fn group_stirs(g: u64) needs { Hw } {
     Hw.vw64(g + G_TOLD, Hw.r64(g + G_TOLD) + 1)
     wake(g + G_QUEUE, PRI | ERR, EVERYONE)
 }

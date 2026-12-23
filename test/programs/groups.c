@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -43,6 +44,7 @@ static void files(const char *path) { char *n[200]; int k = 0; DIR *d = opendir(
 static void *rest(void *a) { pause(); return 0; }
 static long sleeper(const char *in) { fflush(stdout); long p = fork(); if (!p) { if (in) put(in, "0");  pause(); _exit(0); } return p; }
 static int wait_for(const char *path, const char *want) { for (int i = 0; i < 500; i++) { if (strstr(get(path), want)) return 1; usleep(10000); } return 0; }
+static void heard(int ino, int wd, const char *what) { char b[4096]; long n; usleep(60000); printf("%s:", what); while ((n = read(ino, b, sizeof b)) > 0) for (char *p = b; p < b + n; p += sizeof(struct inotify_event) + ((struct inotify_event *)p)->len) printf(" %x%s", ((struct inotify_event *)p)->mask, ((struct inotify_event *)p)->wd == wd ? "" : " another"); puts(""); }
 int main(void) {
     struct statfs fs; struct stat st; int s; long p, q; char b[100];
     mkdir("/sys", 0755), mkdir("/proc", 0755), mount("proc", "/proc", "proc", 0, 0);
@@ -92,6 +94,8 @@ int main(void) {
     say("gone", stat(G "/a/b", &st)), say("the same name", mkdir(G "/a/b", 0755)), say("rmdir", rmdir(G "/a/b")), lines(G "/a/cgroup.stat", " nr_descendants "), say("rmdir", rmdir(G "/a")), say("the top", rmdir(G)), printf("the top has:"), files(G);
     // One whose last process hasn't been asked for yet can go, and the process says where it was.
     mkdir(G "/z", 0755), fflush(stdout), p = fork(); if (!p) { put(G "/z/cgroup.procs", "0"); _exit(0); } wait_for(G "/z/cgroup.events", "populated 0"), usleep(20000), waitid(P_PID, p, (siginfo_t *)&text, WEXITED | WNOWAIT), say("rmdir after a zombie", rmdir(G "/z")), snprintf(b, 100, "/proc/%ld/cgroup", p), printf("says %s", strstr(get(b), "0::")), end(p);
+    // And by watching the file.
+    mkdir(G "/w", 0755); int ino = inotify_init1(IN_NONBLOCK), wd = inotify_add_watch(ino, G "/w/cgroup.events", IN_MODIFY); heard(ino, wd, "nothing yet"), p = sleeper(G "/w/cgroup.procs"), wait_for(G "/w/cgroup.events", "populated 1"), heard(ino, wd, "somebody came"), kill(p, 9), end(p), heard(ino, wd, "and left"), say("rmdir", rmdir(G "/w")), heard(ino, wd, "it is gone"), close(ino);
     // Somebody else's, handed to a user.
     mkdir(G "/u", 0755), mkdir(G "/u/in", 0755), chown(G "/u", 1000, 1000), chown(G "/u/cgroup.procs", 1000, 1000), chown(G "/u/in/cgroup.procs", 1000, 1000), stat(G "/u/cgroup.procs", &st), printf("owner %d\n", st.st_uid), p = sleeper(G "/u/cgroup.procs"), q = sleeper(0), wait_for(G "/u/cgroup.events", "populated 1"), fflush(stdout); long r = fork(); if (!r) { put(G "/u/cgroup.procs", "0"), setgid(1000), setuid(1000), say("its mkdir", mkdir(G "/u/v", 0755)), snprintf(b, 100, "%ld", p), say("within", put(G "/u/in/cgroup.procs", b)), snprintf(b, 100, "%ld", q), say("from outside", put(G "/u/in/cgroup.procs", b)), say("the top", put(G "/cgroup.procs", "0")), say("limits", put(G "/u/pids.max", "3")), say("rmdir", rmdir(G "/u/v")), fflush(stdout), _exit(0); } end(r), kill(p, 9), kill(q, 9), end(p), end(q), wait_for(G "/u/cgroup.events", "populated 0"), say("rmdir", rmdir(G "/u/in")), say("rmdir", rmdir(G "/u"));
     mkdir("/two", 0755), say("two at once", mount("cgroup2", "/two", "cgroup2", 0, 0)), mkdir(G "/seen", 0755), say("seen there", stat("/two/seen", &st)), rmdir("/two/seen"), say("and gone", stat(G "/seen", &st)), umount("/two"), say("umount", umount(G)), puts("done"), tcdrain(1);

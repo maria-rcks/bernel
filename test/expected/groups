@@ -184,6 +184,11 @@ the top: -1 Resource busy
 the top has: cgroup.controllers cgroup.procs cgroup.stat cgroup.subtree_control cgroup.threads memory.stat
 rmdir after a zombie: 0 
 says 0::/z (deleted)
+nothing yet:
+somebody came: 2
+and left: 2
+rmdir: 0 
+it is gone:
 owner 1000
 its mkdir: 0 
 within: 0 

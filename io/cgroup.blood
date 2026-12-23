@@ -118,6 +118,11 @@ fn cg_node(fs: u64, g: u64, what: u64) -> u64 needs { Hw } fails { Errno } {
         Hw.w64(n + N_MODE, mode)
         Hw.w64(n + N_LINKS, 1)
         for at in [N_ACCESSED, N_MODIFIED, N_CHANGED, N_BORN] { Hw.w64(n + at, now) }
+        if what == E_G_EVENTS {
+            let flags = family_lock()
+            Hw.w64(g + G_NODE, n)
+            family_unlock(flags)
+        }
         let own = cg_owner_at(g, what)
         if own != 0 {
             Hw.w64(n + N_UID, Hw.r64(own) & 0xffff_ffff)
@@ -160,7 +165,19 @@ pub fn cg_attributes(n: u64) needs { Hw } {
 }
 
 /// Nobody uses the node any more.
-pub fn cg_node_free(n: u64) needs { Hw } { if proc_what(n) >= E_G_FOLDER && Hw.r64(n + N_CGROUP) != 0 { group_drop(Hw.r64(n + N_CGROUP)) } }
+pub fn cg_node_free(n: u64) needs { Hw } {
+    let g: u64 = if proc_what(n) >= E_G_FOLDER { Hw.r64(n + N_CGROUP) } else { 0 }
+    if g == 0 { return }
+    if proc_what(n) == E_G_EVENTS {
+        let flags = family_lock()
+        if Hw.r64(g + G_NODE) == n { Hw.w64(g + G_NODE, 0) }
+        family_unlock(flags)
+    }
+    group_drop(g)
+}
+
+/// `cgroup.events` of a group says something else: tell who watches the file. With the family locked.
+pub fn group_told(g: u64) needs { Hw } { if Hw.r64(g + G_NODE) != 0 { told_node(Hw.r64(g + G_NODE), IN_MODIFY) } }
 
 /// Whether a cached name still stands for something: controllers come and go, and their files with them.
 fn cg_name_good(n: u64) -> bool needs { Hw } {
@@ -228,6 +245,7 @@ pub fn cg_make(dir: u64, t: Bytes, mode: u64) -> u64 needs { Hw } fails { Errno 
 /// `rmdir`, which works although there are files in it.
 pub fn cg_unlink(dir: u64, n: u64) needs { Hw } fails { Errno } {
     if proc_what(n) != E_G_FOLDER { fail EPERM }
+    // Who watches a file of it hears nothing of that, on Linux either.
     group_remove(Hw.r64(n + N_CGROUP))?
     node_links(dir, NONE)
     Hw.w64(n + N_LINKS, 0)
