@@ -32,12 +32,25 @@ static void count(int s) { signals++; }
 static int fine(int p, int st) { return p > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0; }
 static void *idle(void *a) { return a; }
 static char block[65536];
+// A clock is only right if nobody who has seen a time gets an earlier one. One thread tells its time, and the other asks
+// after it has read that.
+static volatile long long told; static volatile int over;
+static long long asks(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ll + t.tv_nsec; }
+static void on(int cpu) { unsigned long set[16] = {1ul << cpu}; syscall(SYS_sched_setaffinity, 0, sizeof set, set); } // where a kernel can
+static void *tells(void *a) { on(1); while (!over) __atomic_store_n(&told, asks(), __ATOMIC_RELEASE); return 0; }
+static long goes_back(void) {
+    pthread_t t; long back = 0; unsigned long all[16] = {0}; int can = syscall(SYS_sched_getaffinity, 0, sizeof all, all) > 0;
+    over = 0, pthread_create(&t, 0, tells, 0), on(0);
+    for (long i = 0; i < 200000; i++) { long long before = __atomic_load_n(&told, __ATOMIC_ACQUIRE); back += asks() < before; }
+    over = 1, pthread_join(t, 0); if (can) syscall(SYS_sched_setaffinity, 0, sizeof all, all); return back;
+}
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "exit")) return 0;
     int pa = MAP_PRIVATE | MAP_ANONYMOUS;
     struct timespec ts;
     MEASURE("getppid", 20000, MUST(syscall(SYS_getppid) >= 0));
     MEASURE("clock_gettime call", 20000, MUST(syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts) == 0));
+    for (int k = 0; k < 5; k++) bad |= goes_back() > 0;
     MEASURE("clock_gettime of the C library", 20000, MUST(clock_gettime(CLOCK_MONOTONIC, &ts) == 0));
     MEASURE("unknown call", 20000, MUST(syscall(999) == -1));
     MEASURE("mmap and munmap a page", 2000, MUST(munmap(mmap(0, 4096, 3, pa, -1, 0), 4096) == 0));

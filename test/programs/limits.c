@@ -1,7 +1,9 @@
 // Limits: what is set can be read back, and what is limited stops there. Prints the same on Linux.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,6 +11,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/resource.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -22,8 +25,20 @@ static void hit(int s) { got++; }
 static int deep(int n) { volatile char b[4096]; b[0] = n; return n ? deep(n - 1) + b[0] : 0; }
 static void ended(int p) { int s; waitpid(p, &s, 0); if (WIFSIGNALED(s)) printf("ended by %d\n", WTERMSIG(s)); else if (s) printf("ended with %d\n", WEXITSTATUS(s)); }
 #define IN(...) ended(({ int p_ = fork(); if (!p_) { __VA_ARGS__; _exit(0); } p_; }))
+static int listed(void) { mkdir("/proc", 0755), mount("proc", "/proc", "proc", 0, 0); DIR *d = opendir("/proc/self/fd"); int n = 0; struct dirent *e; while (d && (e = readdir(d))) n += e->d_name[0] != '.'; if (d) closedir(d); return n - 1; }
+static void many(void) { // More descriptors than fit into one page of them.
+    struct rlimit l; getrlimit(RLIMIT_NOFILE, &l), printf("at first %ld %ld\n", (long)l.rlim_cur, (long)l.rlim_max), say("more than there can be", setrlimit(RLIMIT_NOFILE, &(struct rlimit){1048577, 1048577})), set(RLIMIT_NOFILE, 1048576, 1048576);
+    int p[2], bad = 0, before = listed(), st; pipe(p); for (int i = p[1] + 1; i < 3000; i++) bad += dup(p[0]) != i; printf("one after another, wrong %d, listed %d\n", bad, listed() - before);
+    say("a hole", (close(1500), close(700), dup(p[0]))), say("the next", dup(p[0])), say("then", dup(p[0])), say("from 600", fcntl(p[0], F_DUPFD, 600)), say("from 4000", fcntl(p[0], F_DUPFD_CLOEXEC, 4000)), say("far", dup2(p[0], 600000)), say("the last", dup2(p[0], 1048575)), say("past it", dup2(p[0], 1048576)), say("nothing there", fcntl(5000, F_GETFD)), say("nor there", fcntl(900000, F_GETFD)), say("closed twice", (close(600000), close(600000)));
+    fcntl(2000, F_SETFD, 1), printf("marked %d %d %d\n", fcntl(2000, F_GETFD), fcntl(2001, F_GETFD), fcntl(4000, F_GETFD));
+    struct pollfd w = {2500, POLLIN}; say("poll", poll(&w, 1, 0)), write(p[1], "x", 1), say("poll", poll(&w, 1, 0)); unsigned long *s = calloc(1, 1 << 17); s[2900 / 64] = 1ul << 2900 % 64; struct timeval t = {0, 0}; say("select", syscall(SYS_select, 2901, s, 0, 0, &t)), printf("%d\n", s[2900 / 64] == 1ul << 2900 % 64);
+    if (!fork()) { char c = 0; printf("a child reads %ld", (long)read(1048575, &c, 1)), printf(" %c, listed %d\n", c, listed() - before), dup2(p[0], 9999), exit(0); } wait(&st), say("not in the parent", fcntl(9999, F_GETFD));
+    fflush(stdout); if (!fork()) execl("/proc/self/exe", "limits", "after", (char *)0), _exit(1); wait(&st);
+    say("close many", syscall(SYS_close_range, 100, ~0u, 0)), printf("listed %d\n", listed() - before), say("the lowest", fcntl(p[0], F_DUPFD, 90)), say("again", dup(p[0]));
+}
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
+    if (argc > 1 && !strcmp(argv[1], "after")) { printf("after exec %d %d %d %d\n", fcntl(1999, F_GETFD), fcntl(2000, F_GETFD), fcntl(4000, F_GETFD), fcntl(1048575, F_GETFD)); return 0; }
     if (argc > 1) { struct rlimit l; getrlimit(RLIMIT_STACK, &l), printf("%s: stack %ld\n", argv[1], (long)l.rlim_cur); if (argc > 2) printf("%d\n", deep(100) > 0); return 0; }
     struct rlimit l; char b[4096] = {0};
     getrlimit(RLIMIT_STACK, &l), printf("stack %ld %ld\n", (long)l.rlim_cur, (long)l.rlim_max), getrlimit(RLIMIT_CORE, &l), printf("core %ld\n", (long)l.rlim_cur), say("no such limit", getrlimit(16, &l));
@@ -33,6 +48,7 @@ int main(int argc, char **argv) {
     // Open files.
     IN(set(RLIMIT_NOFILE, 10, 20); int k; while ((k = open("/", O_RDONLY)) >= 0) p = k; printf("the last is %d, then %s\n", p, strerror(errno)), say("copy past it", fcntl(0, F_DUPFD, 15)), set(RLIMIT_NOFILE, 12, 20), say("two more", open("/", O_RDONLY)), say("beyond", (close(11), dup2(0, 12))));
     IN(for (int i = 5; i < 12; i++) dup2(0, i); say("close some", syscall(SYS_close_range, 6, 9, 0)), printf("%d%d%d%d\n", fcntl(5, F_GETFD) >= 0, fcntl(6, F_GETFD) >= 0, fcntl(9, F_GETFD) >= 0, fcntl(10, F_GETFD) >= 0), say("mark the rest", syscall(SYS_close_range, 10, ~0u, 4)), printf("%d %d\n", fcntl(5, F_GETFD), fcntl(10, F_GETFD)), say("backwards", syscall(SYS_close_range, 9, 3, 0)), say("strangely", syscall(SYS_close_range, 3, 9, 99)));
+    IN(many());
     // Size of files.
     IN(set(RLIMIT_FSIZE, 6000, 6000), signal(SIGXFSZ, hit); int f = open("/size", O_CREAT | O_RDWR, 0600); say("fits", write(f, b, 4096)), say("the rest", write(f, b, 4096)), say("nothing", write(f, b, 1)), printf("told %d\n", got), say("before it", pwrite(f, b, 10, 5000)), say("cut across", pwrite(f, b, 100, 5950)));
     IN(set(RLIMIT_FSIZE, 10, 10); write(open("/size", O_WRONLY | O_APPEND), b, 1));

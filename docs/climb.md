@@ -98,6 +98,12 @@ A handler starts with its registers and a description of the signal on the progr
 
 A program asked the kernel for the time with a system call. Now each has a page that reads the processor's counter itself. `clock_gettime` of the C library: 64.3 (63.8 to 65.4) to 19.2 ns (19.1 to 19.6), eight boots each in turn. The kernel's clock multiplies by a factor now instead of dividing twice: the system call went from 65.8 (65.2 to 66.7) to 59.5 ns (58.8 to 63.1), and a byte to another thread and back from 1,338 (1,321 to 1,346) to 1,273 (1,257 to 1,287). The other rows overlap in a longer run of fourteen boots each.
 
+Most of the 19 ns is the fence before the counter is read: without it, it would be 8.8. But then the processor may read the counter before the program has seen what comes first, and a thread that has seen another's time can get an earlier one. `bench/rivals.py` checks that now. Asterinas' clock went back in all of eight boots, in one of them in 291,643 of a million reads.
+
+## Descriptors
+
+A process could have 512. It can have 1,048,576 now, and `fork`, `execve` and exit only look as far as the highest one that was used. `fork`, exit and wait: 23.7 (22.2 to 26.0) to 21.7 µs (21.3 to 23.2), six boots each in turn. All rows overlap.
+
 ## A fork of much memory
 
 `fork` copied each entry of the page tables and counted each page once more, though most children soon end or start another program. Now parent and child share the last level's table wherever private memory without a file fills all 2 MiB of it, and only who changes something there gets a copy. With 64 MiB, `fork`, exit and wait went from 361 (354 to 374) to 23 µs (22 to 30), three boots each in turn; the other rows overlap.

@@ -354,8 +354,9 @@ pub fn proc_name_good(nm: u64) -> bool needs { Hw } {
     let extra = proc_extra(n)
     match proc_what(n) {
         E_FD | E_FD_INFO => {
+            // Nothing is locked here, so the frames for higher ones may be gone. Those are looked up anew each time.
             let table = Hw.vr64(r + R_FILES)
-            table != 0 && extra < FILES_MAX && Hw.vr64(table + extra * 8) != 0
+            table != 0 && extra < 512 && Hw.vr64(table + extra * 8) != 0
         }
         E_THREAD => {
             let t = thread_find(extra)
@@ -442,17 +443,9 @@ fn thread_process(id: u64) -> u64 needs { Hw } {
 
 /// Descriptor `fd` of a process, held, or 0.
 fn file_of(pid: u64, serial: u64, fd: u64) -> u64 needs { Hw } {
-    if fd >= FILES_MAX { return 0 }
-    let f: u64 = 0
     let flags = family_lock()
     let r = process_known(pid, serial)
-    if r != 0 {
-        let own = lock(r + R_LOCK)
-        let table = Hw.r64(r + R_FILES)
-        if table != 0 { f = Hw.r64(table + fd * 8) & (NONE - 1) }
-        if f != 0 { file_keep(f) }
-        unlock(r + R_LOCK, own)
-    }
+    let f: u64 = if r == 0 { 0 } else { fd_file_of(r, fd) }
     family_unlock(flags)
     f
 }
@@ -500,13 +493,13 @@ fn number_after(what: u64, pid: u64, serial: u64, from: u64) -> u64 needs { Hw }
         let r: u64 = if what == E_ROOT { 0 } else { process_known(pid, serial) }
         let found = NONE
         if what == E_ROOT || r != 0 {
-            let table: u64 = if r == 0 { 0 } else { Hw.vr64(r + R_FILES) }
+            if what == E_FDS || what == E_FD_INFOS {
+                i = fd_after(r, i, end)
+                if i < end { found = i }
+                if end >= fds_end(r) { most = end }
+            }
             while i < end && found == NONE {
-                let here = match what {
-                    E_ROOT => process_find(i) != 0,
-                    E_TASKS => thread_process(i) == r,
-                    _ => table != 0 && Hw.vr64(table + i * 8) != 0,
-                }
+                let here = if what == E_ROOT { process_find(i) != 0 } else { thread_process(i) == r }
                 if here { found = i }
                 i += 1
             }
@@ -1130,6 +1123,7 @@ const L_BLOCKED: u64 = 552
 const L_IGNORED: u64 = 560
 const L_CAUGHT: u64 = 568
 const L_NAME: u64 = 576
+const L_FILES: u64 = 592
 /// How many groups, and the first of them, 32 bits each.
 const L_GROUPS: u64 = 600
 const L_GROUPS_MOST: u64 = 700
@@ -1158,6 +1152,7 @@ fn look_at(pid: u64, serial: u64, thread: u64, to: u64) -> bool needs { Hw } {
             any = Hw.r64(any + T_SIBLING_NEXT)
         }
         Hw.w64(to + L_THREADS, count)
+        Hw.w64(to + L_FILES, fds_end(r))
         // Running or ready, asleep, stopped, or ended and not waited for.
         let state: u8 = if Hw.r64(r + R_STOPPED) != 0 { 'T' } else { if t == 0 { 'Z' } else { if Hw.vr32(t) == 2 { 'S' } else { 'R' } } }
         Hw.w8(to + L_STATE, state)
@@ -1371,7 +1366,7 @@ fn process_status(x: u64, r: u64, space: u64, id: u64) needs { Hw } {
         }
         out(x, 10)
     }
-    say_field(x, "FDSize", FILES_MAX)
+    say_field(x, "FDSize", larger(512, round_up(Hw.r64(r + L_FILES), 512)))
     say(x, "Groups:\t")
     for i in 0..Hw.r64(r + L_GROUPS) {
         say_dec(x, Hw.r32(r + L_GROUPS + 8 + i * 4).to_u64())

@@ -1,0 +1,263 @@
+/// The descriptors of a process: which open file each number stands for.
+///
+/// A place holds the file's address, and bit 0 says that `execve` closes it. The first 512 places are a frame every
+/// process has. Frames for higher ones come when somebody uses them, and are found over two more levels. No frame goes
+/// before the process does.
+namespace bernel
+
+/// As many as Linux allows by default.
+pub const FILES_MAX: u64 = 0x10_0000
+const FD_EACH: u64 = 512
+const FD_FLAGS: u64 = 1
+const FD_FILE: u64 = 0xffff_ffff_ffff_fffe
+
+/// The place of a descriptor, or 0 when it has no frame yet. The process is locked, or nobody else uses its table.
+@inline
+fn fd_slot(r: u64, fd: u64) -> u64 needs { Hw } { if fd < FD_EACH { Hw.r64(r + R_FILES) + fd * 8 } else { fd_slot_far(r, fd) } }
+
+@inline(never)
+fn fd_slot_far(r: u64, fd: u64) -> u64 needs { Hw } {
+    if fd >= FILES_MAX { return 0 }
+    let list = Hw.r64(r + R_FILES_MORE + (fd >> 18) * 8)
+    if list == 0 { return 0 }
+    let places = Hw.r64(list + ((fd >> 9) & 511) * 8)
+    if places == 0 { 0 } else { places + (fd & 511) * 8 }
+}
+
+/// See that `fd` has a place. The process isn't locked, and memory is paid for by its group.
+fn fd_room(r: u64, fd: u64) needs { Hw } fails { Errno } {
+    if fd < FD_EACH { return }
+    let list = fd_frame(r, r + R_FILES_MORE + (fd >> 18) * 8)?
+    let _ = fd_frame(r, list + ((fd >> 9) & 511) * 8)?
+}
+
+/// The frame noted at `at`, made if there is none.
+fn fd_frame(r: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
+    let there = Hw.load_acq64(at)
+    if there != 0 { return there }
+    let f = frame_try()
+    if f == 0 { fail ENOMEM }
+    group_pays_anyway(f, FOR_KERNEL)
+    // Another thread may have been faster.
+    let was = Hw.cas64(at, 0, DIRECT + f)
+    if was == 0 { return DIRECT + f }
+    frame_free(f)
+    was
+}
+
+/// How many descriptors from 0 on may be in use.
+pub fn fds_end(r: u64) -> u64 needs { Hw } { Hw.vr64(r + R_FILES_END) }
+
+/// The file behind a descriptor, with a reference the caller drops.
+pub fn fd_file(fd: u64) -> u64 needs { Hw } fails { Errno } {
+    let r = this_process()
+    let flags = lock(r + R_LOCK)
+    let slot = fd_slot(r, fd)
+    let f: u64 = if slot == 0 { 0 } else { Hw.r64(slot) & FD_FILE }
+    if f != 0 { file_keep(f) }
+    unlock(r + R_LOCK, flags)
+    if f == 0 { fail EBADF }
+    f
+}
+
+/// The same for another process, or 0. The family is locked, so the process stays.
+pub fn fd_file_of(r: u64, fd: u64) -> u64 needs { Hw } {
+    let flags = lock(r + R_LOCK)
+    // It has no table any more when it is about to go.
+    let slot: u64 = if Hw.r64(r + R_FILES) == 0 { 0 } else { fd_slot(r, fd) }
+    let f: u64 = if slot == 0 { 0 } else { Hw.r64(slot) & FD_FILE }
+    if f != 0 { file_keep(f) }
+    unlock(r + R_LOCK, flags)
+    f
+}
+
+/// The first descriptor in `from..to` that process has open, or `to`. The family is locked.
+pub fn fd_after(r: u64, from: u64, to: u64) -> u64 needs { Hw } {
+    let flags = lock(r + R_LOCK)
+    let fd = from
+    if Hw.r64(r + R_FILES) == 0 { fd = to }
+    while fd < to {
+        let slot = fd_slot(r, fd)
+        if slot != 0 && Hw.r64(slot) != 0 { break }
+        fd += 1
+    }
+    unlock(r + R_LOCK, flags)
+    fd
+}
+
+/// The file of a descriptor for the time of one call, to be given to [[fd_done]]. In a process with one thread nobody else
+/// can close it meanwhile, so it needs neither the lock nor a reference. The lowest bit says whether it has one.
+pub fn fd_use(fd: u64) -> u64 needs { Hw } fails { Errno } {
+    let r = this_process()
+    if Hw.vr64(r + R_THREAD_COUNT) != 1 { return fd_file(fd)? | 1 }
+    let slot = fd_slot(r, fd)
+    let f: u64 = if slot == 0 { 0 } else { Hw.r64(slot) & FD_FILE }
+    if f == 0 { fail EBADF }
+    f
+}
+
+@inline
+pub fn fd_done(f: u64) needs { Hw } { if f & 1 == 1 { file_drop(f - 1) } }
+
+/// Note `v` in a place, and what that says about the whole table. The process is locked.
+fn fd_put(r: u64, fd: u64, slot: u64, v: u64) needs { Hw } {
+    Hw.w64(slot, v)
+    if v == 0 { if fd < Hw.r64(r + R_FILES_FREE) { Hw.w64(r + R_FILES_FREE, fd) } } else {
+        if fd >= Hw.r64(r + R_FILES_END) { Hw.vw64(r + R_FILES_END, fd + 1) }
+    }
+}
+
+/// Put `f` at the lowest free descriptor from `from` up. The table takes over the caller's reference, also on failure.
+pub fn fd_new(f: u64, from: u64, cloexec: bool) -> u64 needs { Hw } fails { Errno } {
+    let r = this_process()
+    while true {
+        let flags = lock(r + R_LOCK)
+        // None is free below this one.
+        let low = Hw.r64(r + R_FILES_FREE)
+        let fd = if from < low { low } else { from }
+        let most = smaller(FILES_MAX, Hw.vr64(Hw.r64(r + R_LIMITS) + LIMIT_FILES * 16))
+        let slot: u64 = 0
+        while fd < most {
+            slot = fd_slot(r, fd)
+            if slot == 0 || Hw.r64(slot) == 0 { break }
+            fd += 1
+        }
+        let done = fd < most && slot != 0
+        if done { fd_put(r, fd, slot, f | (if cloexec { FD_FLAGS } else { 0 })) }
+        if from <= low { Hw.w64(r + R_FILES_FREE, if done { fd + 1 } else { fd }) }
+        unlock(r + R_LOCK, flags)
+        if done { return fd }
+        let room: Result<u64, Errno> = if fd < most { try { fd_room(r, fd)?; 0u64 } } else { .Err(EMFILE) }
+        if room is .Err(e) {
+            file_drop(f)
+            fail e
+        }
+    }
+    0
+}
+
+/// Put `f`, or nothing when it is 0, at exactly `fd`. Returns what was there, for the caller to drop.
+pub fn fd_swap(fd: u64, f: u64, cloexec: bool) -> u64 needs { Hw } fails { Errno } {
+    if fd >= FILES_MAX || (f != 0 && fd >= my_limit(LIMIT_FILES)) { fail EBADF }
+    let r = this_process()
+    if f != 0 { fd_room(r, fd)? }
+    let flags = lock(r + R_LOCK)
+    let slot = fd_slot(r, fd)
+    let was: u64 = if slot == 0 { 0 } else { Hw.r64(slot) & FD_FILE }
+    if slot != 0 && (was != 0 || f != 0) { fd_put(r, fd, slot, if f == 0 { 0 } else { f | (if cloexec { FD_FLAGS } else { 0 }) }) }
+    unlock(r + R_LOCK, flags)
+    was
+}
+
+/// Read or change whether a descriptor closes on `execve`.
+pub fn fd_cloexec(fd: u64, change: bool, on: bool) -> bool needs { Hw } fails { Errno } {
+    let r = this_process()
+    let flags = lock(r + R_LOCK)
+    let slot = fd_slot(r, fd)
+    let was: u64 = if slot == 0 { 0 } else { Hw.r64(slot) }
+    if was != 0 && change { Hw.w64(slot, (was & FD_FILE) | (if on { FD_FLAGS } else { 0 })) }
+    unlock(r + R_LOCK, flags)
+    if was == 0 { fail EBADF }
+    was & FD_FLAGS != 0
+}
+
+/// Give the new process `r` the descriptors of `from`. False without memory. What it has by then is for [[fds_close]].
+fn fds_copy(r: u64, from: u64) -> bool needs { Hw } {
+    let done: u64 = 0
+    while true {
+        // The places first, because the copy is made with the process locked. Another thread may open more meanwhile.
+        let end = fds_end(from)
+        let at = FD_EACH
+        while at < end {
+            if fd_there(from, at) {
+                let made = try { fd_room(r, at)?; true } catch { Errno { .. } => false }
+                if !made { return false }
+            }
+            at += FD_EACH
+        }
+        let flags = lock(from + R_LOCK)
+        end = Hw.r64(from + R_FILES_END)
+        let whole = true
+        done = 0
+        while done < end {
+            let a = fd_slot(from, done)
+            let b = fd_slot(r, done)
+            if a != 0 && b == 0 { whole = false; break }
+            let stop = smaller(end, done + FD_EACH)
+            if a != 0 {
+                for i in 0..stop - done {
+                    let f = Hw.r64(a + i * 8)
+                    if f != 0 {
+                        file_keep(f & FD_FILE)
+                        Hw.w64(b + i * 8, f)
+                    }
+                }
+            }
+            done = stop
+        }
+        Hw.w64(r + R_FILES_END, done)
+        Hw.w64(r + R_FILES_FREE, Hw.r64(from + R_FILES_FREE))
+        unlock(from + R_LOCK, flags)
+        if whole { return true }
+        // Start again with nothing, now that there are more.
+        for fd in 0..done {
+            let slot = fd_slot(r, fd)
+            if slot == 0 || Hw.r64(slot) == 0 { continue }
+            file_drop(Hw.r64(slot) & FD_FILE)
+            Hw.w64(slot, 0)
+        }
+    }
+    true
+}
+
+/// Whether process `r` has a frame for `fd`.
+fn fd_there(r: u64, fd: u64) -> bool needs { Hw } {
+    let flags = lock(r + R_LOCK)
+    let slot = fd_slot(r, fd)
+    unlock(r + R_LOCK, flags)
+    slot != 0
+}
+
+/// Close those that `execve` closes. Only one thread is left.
+fn fds_exec(r: u64) needs { Hw } {
+    for fd in 0..fds_end(r) {
+        let slot = fd_slot(r, fd)
+        if slot == 0 { continue }
+        let f = Hw.r64(slot)
+        if f & FD_FLAGS == 0 { continue }
+        let flags = lock(r + R_LOCK)
+        fd_put(r, fd, slot, 0)
+        unlock(r + R_LOCK, flags)
+        locks_closed(r, f & FD_FILE)
+        file_drop(f & FD_FILE)
+        if fd % FD_EACH == 0 { give_way() }
+    }
+}
+
+/// Close all of a process that ends. `first` is the frame it had, which nobody finds any more.
+fn fds_close(r: u64, first: u64) needs { Hw } {
+    let end = fds_end(r)
+    let at: u64 = 0
+    while at < end {
+        let places = if at == 0 { first } else { fd_slot_far(r, at) }
+        if places != 0 {
+            for i in 0..smaller(end - at, FD_EACH) {
+                let f = Hw.r64(places + i * 8) & FD_FILE
+                if f != 0 {
+                    locks_closed(r, f)
+                    file_drop(f)
+                }
+            }
+            give_way()
+        }
+        at += FD_EACH
+    }
+    frame_free(first - DIRECT)
+    for i in 0..FILES_MAX >> 18 {
+        let list = Hw.r64(r + R_FILES_MORE + i * 8)
+        if list == 0 { continue }
+        for j in 0..512 { if Hw.r64(list + j * 8) != 0 { frame_free(Hw.r64(list + j * 8) - DIRECT) } }
+        frame_free(list - DIRECT)
+        Hw.w64(r + R_FILES_MORE + i * 8, 0)
+    }
+}

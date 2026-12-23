@@ -20,7 +20,7 @@ pub const NO_LIMIT: u64 = 0xffff_ffff_ffff_ffff
 fn limit_first(what: u64, hard: bool) -> u64 {
     match what {
         LIMIT_STACK => if hard { NO_LIMIT } else { 0x80_0000 },
-        LIMIT_FILES => FILES_MAX,
+        LIMIT_FILES => if hard { 4096 } else { 1024 },
         // Nothing dumps its memory when it dies.
         4 => if hard { NO_LIMIT } else { 0 },
         // There are no message queues, and no priorities.
@@ -55,7 +55,7 @@ pub fn limit_change(id: u64, what: u64, new: u64, old: u64) needs { Hw } fails {
         soft = get_user64(new)?
         hard = get_user64(new + 8)?
         if soft > hard { fail EINVAL }
-        // A process can't have more open files than there is room for in its table.
+        // Nobody can have more open files than a table has places.
         if what == LIMIT_FILES && hard > FILES_MAX { fail EPERM }
     }
     let flags = family_lock()

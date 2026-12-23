@@ -912,7 +912,7 @@ fn clock_gettime(clock: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
 fn close_range(first: u64, last: u64, how: u64) -> u64 needs { Hw } fails { Errno } {
     // 2 asks for a table of its own first, which every process has.
     if first > last || how & (6 ^ NONE) != 0 { fail EINVAL }
-    for fd in first..smaller(last, FILES_MAX - 1) + 1 {
+    for fd in first..smaller(smaller(last, FILES_MAX) + 1, fds_end(this_process())) {
         if how & 4 != 0 { let _ = try { fd_cloexec(fd, true, true)? } catch { Errno { .. } => false } } else {
             let f = try { fd_swap(fd, 0, false)? } catch { Errno { .. } => 0 }
             if f != 0 {

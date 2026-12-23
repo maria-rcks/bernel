@@ -20,6 +20,32 @@ mark the rest: 0
 0 1
 backwards: -1 Invalid argument
 strangely: -1 Invalid argument
+at first 1024 4096
+more than there can be: -1 Operation not permitted
+one after another, wrong 0, listed 2997
+a hole: 700 
+the next: 1500 
+then: 3000 
+from 600: 3001 
+from 4000: 4000 
+far: 600000 
+the last: 1048575 
+past it: -1 Bad file descriptor
+nothing there: -1 Bad file descriptor
+nor there: -1 Bad file descriptor
+closed twice: -1 Bad file descriptor
+marked 1 0 1
+poll: 0 
+poll: 1 
+select: 1 
+1
+a child reads 1 x, listed 3001
+not in the parent: -1 Bad file descriptor
+after exec 0 -1 -1 0
+close many: 0 
+listed 97
+the lowest: 100 
+again: 101 
 fits: 4096 
 the rest: 1904 
 nothing: -1 File too large

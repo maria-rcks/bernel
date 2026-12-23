@@ -14,8 +14,9 @@
     shlq $32, %rdx
     orq %rdx, %rax
     subq boot_ticks(%rip), %rax
+    shlq $4, %rax                   // the factor has 60 bits after the point, and now the upper half is the answer
     mulq factor(%rip)
-    shrdq $60, %rdx, %rax
+    movq %rdx, %rax
     .endm
 
 // %rdx = %rax / 1,000,000,000, and %rax = the rest. Changes %rcx.

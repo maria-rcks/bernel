@@ -145,7 +145,7 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 - `/proc` has no counts of page faults, switches or input and output, and network files are missing.
 - Few mitigations for processor bugs. Against Meltdown programs get page tables of their own, tested only by forcing that on processors without the bug. Nothing keeps one program's branches from misleading another's. `DESIGN.md` says what exists.
 - Forgetting page tables waits for every processor of a program, also one the host has paused.
-- Changing a program's memory map takes the whole map alone; only page faults share it. A process has 512 descriptors.
+- Changing a program's memory map takes the whole map alone; only page faults share it.
 - One lock covers the whole family of processes: `fork`, exit, `wait4` and sending signals.
 - Shared anonymous memory is filled in whole at the first `fork`: 2.6 GiB of it take 6 to 7 seconds in a VM. Others run meanwhile.
 - Small objects and thread stacks keep the memory they once took.

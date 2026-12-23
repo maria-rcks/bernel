@@ -8,7 +8,7 @@ const Y_NEXT: u64 = 56
 
 /// `poll(list, count, ...)` until `time`. The list has 8 bytes per file: the descriptor, the events, and the answer.
 pub fn poll(list: u64, count: u64, asked: u64) -> u64 needs { Hw } fails { Errno } {
-    if count > FILES_MAX { fail EINVAL }
+    if count > my_limit(LIMIT_FILES) { fail EINVAL }
     if !user_range(list, count * 8) { fail EFAULT }
     let time = wait_end(asked)
     // Join every queue first, then look, so nothing that happens in between is lost.
@@ -91,11 +91,9 @@ fn poll_leave(mut first: u64) needs { Hw } {
 
 // ---- `select`: the same question with a bit for each descriptor, in a set for each kind of answer
 
-/// Three sets of words in the first part of a frame: to read, to write, and what is out of the ordinary, which nothing
+/// Three sets of words, one after another: to read, to write, and what is out of the ordinary, which nothing
 /// here ever has. The answers go behind them.
 const SETS: u64 = 3
-const SET_BYTES: u64 = FILES_MAX / 8
-const ANSWERS: u64 = SETS * SET_BYTES
 
 /// Wait until one of the first `count` descriptors that has its bit in a set is ready for that, or until `time`. The
 /// sets are at user addresses, or 0, and become the answers. Returns how many bits those have.
@@ -103,9 +101,12 @@ pub fn select(count: u64, read_at: u64, write_at: u64, other_at: u64, end: u64) 
     if count >> 31 != 0 { fail EINVAL }
     let time = wait_end(end)
     // Higher ones can't be open.
-    let n = smaller(count, FILES_MAX)
+    let n = smaller(count, larger(512, fds_end(this_process())))
     let bytes = (n + 63) / 64 * 8
-    let page = frame_try()
+    // A frame is enough for the first 5,376, and a run of them for 87,360.
+    let small = bytes * SETS * 2 <= PAGE
+    if !small && bytes * SETS * 2 > 16 * PAGE { fail ENOMEM }
+    let page = if small { frame_try() } else { run_take() }
     if page == 0 { fail ENOMEM }
     let s = DIRECT + page
     let first: u64 = 0
@@ -113,17 +114,17 @@ pub fn select(count: u64, read_at: u64, write_at: u64, other_at: u64, end: u64) 
     let asked = try {
         for i in 0..SETS {
             let at = match i { 0 => read_at, 1 => write_at, _ => other_at }
-            if at != 0 { copy_in(s + i * SET_BYTES, at, bytes)? }
+            if at != 0 { copy_in(s + i * bytes, at, bytes)? }
         }
         0u64
     }
     if asked is .Err(e) {
-        frame_free(page)
+        if small { frame_free(page) } else { run_give(page) }
         fail e
     }
     while true {
         sleep_prepare()
-        r = try select_look(s, n, mut first)
+        r = try select_look(s, n, bytes, mut first)
         let again = false
         if r is .Ok(ready) && ready == 0 && nanos() < time {
             if signal_waits() { r = .Err(wait_broken(time)) } else { again = true }
@@ -140,26 +141,27 @@ pub fn select(count: u64, read_at: u64, write_at: u64, other_at: u64, end: u64) 
         let told = try {
             for i in 0..SETS {
                 let at = match i { 0 => read_at, 1 => write_at, _ => other_at }
-                if at != 0 { copy_out(at, s + ANSWERS + i * SET_BYTES, bytes)? }
+                if at != 0 { copy_out(at, s + (SETS + i) * bytes, bytes)? }
             }
             0u64
         }
         if told is .Err(e) { r = .Err(e) }
     }
-    frame_free(page)
+    if small { frame_free(page) } else { run_give(page) }
     unpack(r)?
 }
 
-/// Join the queues of what isn't ready, and note what is. Returns how many bits that is.
-fn select_look(s: u64, n: u64, mut first: u64) -> u64 needs { Hw } fails { Errno } {
-    Hw.zero(s + ANSWERS, ANSWERS)
+/// Join the queues of what isn't ready, and note what is. `each` is how many bytes a set has. Returns how many bits that is.
+fn select_look(s: u64, n: u64, each: u64, mut first: u64) -> u64 needs { Hw } fails { Errno } {
+    let answers = s + SETS * each
+    Hw.zero(answers, SETS * each)
     let ready: u64 = 0
     for fd in 0..n {
         let word = fd / 64 * 8
         let bit: u64 = 1 << (fd % 64)
         let reads = Hw.r64(s + word) & bit != 0
-        let writes = Hw.r64(s + SET_BYTES + word) & bit != 0
-        if !reads && !writes && Hw.r64(s + SET_BYTES * 2 + word) & bit == 0 { continue }
+        let writes = Hw.r64(s + each + word) & bit != 0
+        if !reads && !writes && Hw.r64(s + each * 2 + word) & bit == 0 { continue }
         // One that isn't open is an error here, not an answer.
         let f = fd_file(fd)?
         let want = (if reads { IN } else { 0 }) | (if writes { OUT } else { 0 })
@@ -172,11 +174,11 @@ fn select_look(s: u64, n: u64, mut first: u64) -> u64 needs { Hw } fails { Errno
         file_drop(f)
         // The end of a file can be read, and an error is found by trying either.
         if reads && now & (IN | HUP | ERR) != 0 {
-            Hw.w64(s + ANSWERS + word, Hw.r64(s + ANSWERS + word) | bit)
+            Hw.w64(answers + word, Hw.r64(answers + word) | bit)
             ready += 1
         }
         if writes && now & (OUT | ERR) != 0 {
-            Hw.w64(s + ANSWERS + SET_BYTES + word, Hw.r64(s + ANSWERS + SET_BYTES + word) | bit)
+            Hw.w64(answers + each + word, Hw.r64(answers + each + word) | bit)
             ready += 1
         }
     }
