@@ -50,14 +50,15 @@ static void model_put(struct file *m, int slot, u64 step, u64 at, u64 n) {
     if (at + n > m->words) m->words = at + n;
 }
 // One step. With `real` unset only the model takes it, which is how the checker learns what should be there.
-static void step(u64 seed, u64 i, int real, int *a, int *b) {
+static void step(u64 seed, u64 i, int real, int *a, int *b, int *gone) {
+    *gone = -1;
     state = mix(seed) + i * 77777;
     int slot = draw() % SLOTS, other = draw() % SLOTS, what = draw() % 16;
     u64 at = draw() % 4 ? draw() % 300 : draw() % (WORDS / 2), n = 1 + (draw() % 3 ? draw() % 2000 : draw() % (WORDS / 2));
     char p[300], q[300];
     name(p, slot), name(q, other), *a = slot, *b = slot;
     struct file *m = &f[slot];
-    if (what < 6 || (!m->exists && what != 14)) {           // write in place, or make it
+    if (what < 6 || !m->exists) {           // write in place, or make it
         if (real) { int d = open(p, O_CREAT | O_WRONLY, 0644); MUST(d); put(d, slot, i, at, n); MUST(fsync(d)); close(d); }
         model_put(m, slot, i, at, n);
     } else if (what < 9) {                                  // replace it as a whole
@@ -72,13 +73,16 @@ static void step(u64 seed, u64 i, int real, int *a, int *b) {
         if (real) { int d = open(p, O_WRONLY); MUST(d); MUST(ftruncate(d, n * 8)); MUST(fsync(d)); close(d); }
         for (u64 k = m->words; k < n; k++) m->step[k] = 0;
         m->words = n;
-    } else if (what < 13) {                                 // append, data only
+    } else if (what < 12) {                                 // append, data only
         if (n > WORDS - m->words) n = WORDS - m->words;
         if (real) { int d = open(p, O_WRONLY); MUST(d); if (n) put(d, slot, i, m->words, n); MUST(fdatasync(d)); close(d); }
         if (n) model_put(m, slot, i, m->words, n);
-    } else if (what == 13) {                                // delete it
-        if (real) { MUST(unlink(p)); sync_dir(slot); }
-        m->exists = 0;
+    } else if (what < 14 && slot != other) {                // delete it, and let another grow into the blocks that frees
+        at = f[other].exists ? f[other].words : 0, n = m->words + 512;
+        if (n > WORDS - at) n = WORDS - at;
+        if (!n) at = 0, n = 1;
+        if (real) { MUST(unlink(p)); int d = open(q, O_CREAT | O_WRONLY, 0644); MUST(d); put(d, other, i, at, n); MUST(fsync(d)); close(d); sync_dir(slot); }
+        m->exists = 0, model_put(&f[other], other, i, at, n), *b = other, *gone = slot;
     } else if (slot != other && m->exists) {                // move it over another
         if (real) { MUST(rename(p, q)); sync_dir(slot), sync_dir(other); }
         f[other] = *m, m->exists = 0, *b = other;
@@ -96,14 +100,21 @@ static void crash(u64 steps, u64 seed) {
         state = seed ^ 99;
         char n[300]; sprintf(n, "%s/noise", base); mkdir(n, 0755);
         for (u64 i = 0;; i++) {
-            sprintf(n, "%s/noise/a rather long name for a file %lu", base, draw() % 700);
-            if (draw() % 3) { int d = open(n, O_CREAT | O_WRONLY, 0644); if (d >= 0) { (void)!pwrite(d, buf, draw() % 30000, draw() % 100000); close(d); } } else unlink(n);
+            sprintf(n, "%s/noise/a rather long name for a file %lu", base, draw() % 200);
+            if (i % 40 == 0) {              // directories of several blocks come and go, and their blocks become files
+                sprintf(n, "%s/noise/dir", base); mkdir(n, 0755);
+                for (int k = 0; k < 90; k++) { sprintf(n, "%s/noise/dir/%d a name that is as long as names get when they are meant to fill a block fast %d", base, k, k); int d = open(n, O_CREAT, 0600); if (d >= 0) close(d); }
+                for (int k = 0; k < 90; k++) { sprintf(n, "%s/noise/dir/%d a name that is as long as names get when they are meant to fill a block fast %d", base, k, k); unlink(n); }
+                sprintf(n, "%s/noise/dir", base); rmdir(n);
+            }
+            sprintf(n, "%s/noise/a rather long name for a file %lu", base, draw() % 200);
+            if (draw() % 3) { int d = open(n, O_CREAT | O_WRONLY, 0644); if (d >= 0) { (void)!pwrite(d, buf, draw() % 30000, draw() % 100000); if (i % 16 == 0) fsync(d); close(d); } } else unlink(n);
             if (i % 8 == 0) usleep(1000);
         }
     }
     for (u64 i = 1; i <= steps; i++) {
-        int a, b;
-        step(seed, i, 1, &a, &b);
+        int a, b, gone;
+        step(seed, i, 1, &a, &b, &gone);
         mark[0] = 0x6b72616d, mark[1] = i;
         MUST(pwrite(disk, mark, 4096, size - 4096)); MUST(fsync(disk));
     }
@@ -124,11 +135,11 @@ static int same(struct file *m, u64 words) {
     return 1;
 }
 static void check(u64 done, u64 seed) {
-    int a = -1, b = -1;
-    for (u64 i = 1; i <= done; i++) step(seed, i, 0, &a, &b);
+    int a = -1, b = -1, gone;
+    for (u64 i = 1; i <= done; i++) step(seed, i, 0, &a, &b, &gone);
     struct file *before = malloc(sizeof *f * SLOTS); memcpy(before, f, sizeof *f * SLOTS);
     // The step after it may have happened in part, or as a whole.
-    step(seed, done + 1, 0, &a, &b);
+    step(seed, done + 1, 0, &a, &b, &gone);
     for (int k = 0; k < SLOTS; k++) {
         char p[300]; name(p, k);
         int d = open(p, O_RDONLY);
@@ -143,11 +154,14 @@ static void check(u64 done, u64 seed) {
             }
             continue;
         }
+        if (k == gone) printf("in the middle of deleting %s: %s\n", p, d < 0 ? "gone" : "there");
         if (d < 0) { if (before[k].exists && f[k].exists) WRONG("step %lu lost %s", done + 1, p); continue; }
         if (!before[k].exists && !f[k].exists) WRONG("%s came from nowhere", p);
         for (long i = 0; i < r / 8; i++) if (!genuine(buf[i], i, done + 1)) { WRONG("%s has foreign bytes at word %ld: %lx", p, i, buf[i]); break; }
+        // A file being deleted is whole or gone, whoever has its blocks next.
+        if (k == gone && !same(&before[k], r / 8)) WRONG("%s was being deleted after step %lu, and is damaged", p, done);
         // A rename shows the old file or the new one, never something between.
-        if (a != b && !(same(&before[k], r / 8) || same(&f[k], r / 8))) WRONG("%s is neither the old nor the new file after step %lu", p, done);
+        if (a != b && gone < 0 && !(same(&before[k], r / 8) || same(&f[k], r / 8))) WRONG("%s is neither the old nor the new file after step %lu", p, done);
     }
     printf("check after step %lu: wrong %d\n", done, bad);
 }

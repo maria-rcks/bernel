@@ -52,7 +52,7 @@ pub fn names_start() needs { Hw } {
     if pa == 0 { panic("no memory for the table of names") }
     Hw.zero(DIRECT + pa, NAME_CHAINS * 32)
     set_global(V_NAME_TABLE, DIRECT + pa)
-    set_global(V_NAMES_MOST, larger(global(V_FRAMES_FREE) / 8, 1024))
+    set_global(V_NAMES_MOST, larger(global(V_FRAMES_FREE) / 2, 1024))
     set_global(V_SECRET, random64())
 }
 
@@ -245,10 +245,11 @@ fn chain_remove(nm: u64) needs { Hw } {
     unlock(chain, flags)
 }
 
-/// Take about `want` names nobody used lately out of the cache.
+/// Take up to `want` names nobody used lately out of the cache. Looks at a part of it only, since all of the rest may
+/// be in use; the next call goes on from there.
 pub fn names_trim(want: u64) needs { Hw } {
     let done: u64 = 0
-    for _ in 0..NAME_CHAINS * 2 {
+    for _ in 0..want * 4 {
         if done >= want { return }
         let chain = global(V_NAME_TABLE) + Hw.add64(Hw.at_k_vars() + V_NAMES_HAND, 1) % NAME_CHAINS * 32
         if Hw.vr64(chain + 16) == 0 { continue }

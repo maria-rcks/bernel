@@ -54,6 +54,8 @@ fn memory_make(dir: u64, mode: u64, device: u64, target: Bytes) -> u64 needs { H
 /// A name was added to `dir`. The directory holds it.
 pub fn memory_enter(dir: u64, nm: u64) needs { Hw } {
     name_keep(nm)
+    // It can't leave the cache now, so it doesn't count there.
+    tally(TALLY_NAMES, NONE)
     let order = Hw.r64(dir + N_NAMES_NEXT)
     Hw.w64(dir + N_NAMES_NEXT, order + 1)
     let last = Hw.r64(dir + N_NAMES_LAST)
@@ -71,6 +73,7 @@ pub fn memory_leave(dir: u64, nm: u64) needs { Hw } {
     Hw.w64(if before == 0 { dir + N_NAMES } else { before + NM_NEXT }, next)
     Hw.w64(if next == 0 { dir + N_NAMES_LAST } else { next + NM_BEFORE }, before)
     Hw.w64(dir + N_SIZE, Hw.r64(dir + N_SIZE) - 20)
+    tally(TALLY_NAMES, 1)
     name_drop(nm)
 }
 

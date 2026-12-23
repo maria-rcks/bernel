@@ -170,6 +170,12 @@ pub fn node_loaded(n: u64, ok: bool) needs { Hw } {
 pub fn node_drop(n: u64) needs { Hw } {
     let c = Hw.vr64(n + N_COUNT)
     while c > 1 {
+        // A file without a name that only the list still holds has nothing left to write back.
+        if c == 2 && Hw.vr64(n + N_LINKS) == 0 && node_unlist(n) {
+            let _ = Hw.add64(n + N_COUNT, NONE)
+            c = Hw.vr64(n + N_COUNT)
+            continue
+        }
         let was = Hw.cas64(n + N_COUNT, c, c - 1)
         if was == c { return }
         c = was
@@ -211,6 +217,22 @@ pub fn node_list(n: u64) needs { Hw } {
         Hw.w64(fs + FS_DIRTY_LAST, n)
     }
     unlock(fs + FS_LOCK, flags)
+}
+
+/// Take a node out of the list, if it is there. Its reference is the caller's then.
+fn node_unlist(n: u64) -> bool needs { Hw } {
+    if node_flags(n) & NODE_LISTED == 0 { return false }
+    let fs = Hw.r64(n + N_FS)
+    let flags = lock(fs + FS_LOCK)
+    let there = node_unset(n, NODE_LISTED) & NODE_LISTED != 0
+    if there {
+        let next = Hw.r64(n + N_DIRTY_NEXT)
+        let before = Hw.r64(n + N_DIRTY_BEFORE)
+        Hw.w64(if before == 0 { fs + FS_DIRTY } else { before + N_DIRTY_NEXT }, next)
+        Hw.w64(if next == 0 { fs + FS_DIRTY_LAST } else { next + N_DIRTY_BEFORE }, before)
+    }
+    unlock(fs + FS_LOCK, flags)
+    there
 }
 
 /// The node that is in the list for longest, if that is since `before`, taken out of it. The reference is the
