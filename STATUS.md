@@ -33,7 +33,7 @@
 |---|---|
 | `test/boot.sh` | boots 15 machines, with 1 to 16 processors and up to 8 GiB; eight die on purpose, two of them by running a data page |
 | `test/programs.sh` | programs that work, programs that must be stopped for breaking a memory rule, both fuzzers, crowds of processes and threads on up to 16 processors, and output compared with Linux for six programs, one of them a shell script |
-| `test/bench.sh` | times against Linux in the same machine |
+| `test/bench.sh`, `bench/boot.py` | times against Linux in the same machine |
 | `tools/run.sh threads=60 init=hello` | pipes, mutexes and timed sleep between many kernel threads, every byte checked |
 | `tools/run.sh soak=300` with 16 processors | five minutes of contended locks, frames and timers; compares the clocks of the processors |
 | `tools/run.sh fuzz=60 init=hello` | breaks program headers and hammers the memory calls against a model |
@@ -43,6 +43,32 @@ Every run counts frames, files, pipes and processes before and after, so a leak 
 The longest run so far, on 16 processors with 8 GiB: 150 seconds of contended locks and frames, 150 seconds of 144 kernel threads (1 TiB through pipes and 247 million mutex handovers, every byte and count right), then 192 programs with threads, with everything given back.
 
 Not checked: real hardware, other loaders (Firecracker, Cloud Hypervisor), more than 16 processors.
+
+## Boot time against Linux
+
+Milliseconds from starting QEMU to the first line the first program prints, and to the end of a shell script of about 60 processes. The middle of five boots each in turn, and the slowest in brackets, December 23, 2026. Same machine, same archive, direct kernel boot, nested KVM on an AMD EPYC. *Small Linux* is 6.12.63 with Firecracker's guest configuration, plus PCI and a serial console, as an uncompressed image. *Ubuntu* is its 7.0.0-44 as it comes. Both Linux kernels boot with `quiet` and their defenses against processor bugs on.
+
+| | processors | memory | bernel | small Linux | Ubuntu |
+|---|---|---|---|---|---|
+| to the first program | 1 | 512 MiB | 54 (91) | 290 (312) | 840 (927) |
+| | 2 | 512 MiB | 58 (70) | 258 (278) | 821 (882) |
+| | 16 | 512 MiB | 71 (75) | 330 (345) | 929 (1045) |
+| | 1 | 8 GiB | 58 (66) | 345 (463) | 1181 (1545) |
+| | 2 | 8 GiB | 55 (62) | 305 (342) | 911 (1012) |
+| | 16 | 8 GiB | 67 (76) | 343 (390) | 920 (1180) |
+| to the end of a script | 1 | 512 MiB | 68 (73) | 301 (312) | 833 (991) |
+| | 2 | 512 MiB | 67 (81) | 316 (327) | 825 (913) |
+| | 16 | 512 MiB | 79 (84) | 334 (343) | 946 (1088) |
+| | 1 | 8 GiB | 71 (91) | 334 (360) | 974 (1472) |
+| | 2 | 8 GiB | 68 (77) | 328 (368) | 880 (1032) |
+| | 16 | 8 GiB | 78 (87) | 373 (405) | 968 (1105) |
+| MiB in use after it | 2 | 512 MiB | 11.6 | 51.8 | 102.6 |
+| | 16 | 8 GiB | 21.9 | 308.4 | 344.7 |
+| MiB on disk | | | 0.5 | 28.1, or 9.0 compressed | 16.3 compressed |
+
+About 50 ms of every row are QEMU and its firmware. bernel's part is 3 to 4 ms.
+
+Read these with care. bernel has far fewer drivers and features to set up, and no defenses against processor bugs yet. Its other processors join while the first program already runs; Linux waits for them. And a Linux tuned further than Firecracker's configuration would come closer. `bench/boot.py` makes these numbers, and [docs/climb.md](docs/climb.md) says how they came about.
 
 ## Against Linux
 
@@ -93,4 +119,4 @@ Needs Blood 0.0.19, clang, LLVM and lld 18, QEMU, and for the test programs `mus
 
 To compare with Linux, put a kernel image at `out/vmlinuz`. To test blibc too, copy its `out/lib` to `out/blibc/lib` before `tools/archive.sh`.
 
-On the command line: `init=NAME` picks the program, ` -- ` at the end starts its arguments, `runs=N` repeats it, `trace` logs every system call, `everywhere` runs it on every processor, `stay` keeps the machine up, and `die=` with `panic`, `overflow`, `bounds`, `null`, `text`, `data`, `direct` or `stack` ends it that way.
+On the command line: `quiet` prints less, `marks` shows where the boot's time went, `selftest` tests all processors first, `init=NAME` picks the program, ` -- ` at the end starts its arguments, `runs=N` repeats it, `trace` logs every system call, `everywhere` runs it on every processor, `stay` keeps the machine up, and `die=` with `panic`, `overflow`, `bounds`, `null`, `text`, `data`, `direct` or `stack` ends it that way.

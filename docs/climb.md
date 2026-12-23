@@ -22,4 +22,6 @@ What was tried to make bernel faster or smaller, and what came of it, so that no
 
 **What was learned.** In a virtual machine the first touch of a page costs about 13 µs where the host maps 4 KiB pages, which it must below 2 MiB. Higher up it maps 2 MiB at once. So the fastest boot touches little memory, and touches it close together. A `cpuid` costs a trip to the host as well, but only matters on paths taken often: it once made a signal ten times slower.
 
+**Second set.** Shapes never looked at while tuning: 4 processors with 1 GiB 52 ms, 8 with 3 GiB 58 ms, 12 with 2 GiB 59 ms, against 276, 312 and 287 for the small Linux.
+
 **What limits it now.** About 3 to 4 ms are inside bernel, most of that unpacking the archive into files. The other 50 to 60 ms pass before its first instruction, in QEMU and its firmware.
