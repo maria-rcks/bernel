@@ -8,7 +8,7 @@
 - memory map, frame allocator, page tables with 4 KiB, 2 MiB and 1 GiB pages, write or execute but never both
 - exceptions, a 250 Hz timer on every processor, and a panic that names the source line and the callers
 - queued spin locks
-- static programs, fixed or position independent, built with musl or glibc, from the archive the loader passes
+- static programs, fixed or position independent, built with musl, glibc or [blibc](https://github.com/maria-rcks/blibc), from the archive the loader passes
 - areas, demand paging, `mmap`, `munmap`, `mprotect` and `brk` for private and anonymous memory
 - about 30 system calls, enough for the C library to start and print
 
@@ -53,6 +53,7 @@ Read these with care. bernel does far less per call: no signals to look for, no 
 - A space holds 84 areas, and one processor.
 - A frame freed to a list never becomes part of a larger block again.
 - The clock assumes a TSC that runs at one speed on all processors.
+- In the five-minute run one processor of 16 went 424 ms without a tick, once. The cause isn't known; the host pausing it is the likely one.
 - Console output waits for the serial port with the log locked and interrupts off.
 - An NMI only stops a processor for a panic. Any other is a panic itself.
 
@@ -64,6 +65,6 @@ Needs Blood 0.0.19, clang, LLVM and lld 18, QEMU, and for the test programs `mus
     ARCHIVE=out/programs.cpio CPUS=4 tools/run.sh init=/hello
     test/boot.sh && test/programs.sh
 
-To compare with Linux, put a kernel image at `out/vmlinuz`.
+To compare with Linux, put a kernel image at `out/vmlinuz`. To test blibc too, copy its `out/lib` to `out/blibc/lib` before `tools/archive.sh`.
 
 On the command line: `init=NAME` picks the program, `runs=N` repeats it, `everywhere` runs it on every processor, `stay` keeps the machine up, and `die=` with `panic`, `overflow`, `bounds`, `null`, `text`, `data`, `direct` or `stack` ends it that way.
