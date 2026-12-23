@@ -211,7 +211,7 @@ fn put_kind(class: u64) needs { Hw } {
 
 /// Whether a device has a driver here, or needs none. The firmware has set up the graphics.
 fn has_driver(id: u64, class: u64) -> bool {
-    if id & 0xffff == 0x1af4 || (class == 0x02_0000 && card_sort(id) != 0) { return true }
+    if id & 0xffff == 0x1af4 || (class == 0x02_0000 && (card_sort(id) != 0 || rt_is(id))) { return true }
     match class { 0x01_0802 | 0x01_0601 | 0x0c_0330 => true, _ => match class >> 16 { 6 | 5 | 0x11 | 3 => true, _ => class >> 8 == 0x0c05 } }
 }
 
@@ -384,7 +384,7 @@ fn cpu_name_put() needs { Hw } {
     put_hex(v & 0xffff_ffff)
     put(", microcode ")
     put_hex(if is_intel() { metal(M_MICROCODE) >> 32 } else { metal(M_MICROCODE) & 0xffff_ffff })
-    if metal(M_UPDATE) != 0 { put(" (the stick has "); put_hex(metal(M_UPDATE)); put(")") }
+    if metal(M_UPDATE) != 0 { put(if !is_virtual() && metal(M_MICROCODE) >> 32 == metal(M_UPDATE) { " (loaded from the stick, " } else { " (the stick has " }); put_hex(metal(M_UPDATE)); put(")") }
 }
 
 /// USB: how many controllers work, and what is on them.

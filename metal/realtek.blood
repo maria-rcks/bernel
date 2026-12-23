@@ -1,0 +1,205 @@
+/// Realtek's gigabit cards, RTL8168 and RTL8111, which most PCs without an Intel card have. Part of metal/card.blood, which
+/// offers them to the rest.
+///
+/// Written from Realtek's *RTL8111B/RTL8168B Registers Datasheet* 1.0, the only one the maker ever published. Its registers
+/// and entries are still the same in later revisions; what those want besides is taken from FreeBSD's `sys/dev/re/if_re.c`
+/// (Bill Paul and others, BSD). There is no data sheet for the RTL8125 and its relatives, and no driver for them here.
+///
+/// The RTL8139C+ of 2000 has the same rings, with one register elsewhere. It is here because QEMU has that one and none of
+/// the others, so it is the only one this was tried with.
+namespace bernel
+
+const CARD_REALTEK: u64 = 32
+
+const RT_ADDRESS: u64 = 0
+const RT_MANY: u64 = 8
+const RT_OUT: u64 = 0x20
+const RT_COMMAND: u64 = 0x37
+const RT_POLL: u64 = 0x38
+const RT_MASK: u64 = 0x3c
+const RT_WHY: u64 = 0x3e
+const RT_OUT_CONTROL: u64 = 0x40
+const RT_IN_CONTROL: u64 = 0x44
+const RT_LOCK: u64 = 0x50
+const RT_PHY: u64 = 0x60
+const RT_PHY_STATUS: u64 = 0x6c
+const RT_IN_MOST: u64 = 0xda
+const RT_PLUS: u64 = 0xe0
+const RT_IN: u64 = 0xe4
+const RT_OUT_MOST: u64 = 0xec
+const RT_MORE: u64 = 0xf0
+
+// The first word of an entry: the card's, the last of the ring, the first and last piece of a packet.
+const RT_OWN: u64 = 1 << 31
+const RT_END: u64 = 1 << 30
+const RT_WHOLE: u64 = 3 << 28
+const RT_BAD: u64 = 1 << 21
+const RT_BUFFER: u64 = 2048
+
+/// Where the register is that says "there is something to send".
+const CD_POLL: u64 = 176
+
+/// What a revision wants besides, by the bits the card calls itself with.
+@derive(Copy)
+struct Revision { known: bool, old: bool, late: bool, gate: bool, in_more: u64, wake: bool }
+
+fn rt_revision(v: u64) -> Revision {
+    let r = Revision { known: true, old: false, late: false, gate: false, in_more: 0, wake: false }
+    match v {
+        // 8139C+
+        0x7480_0000 => Revision { old: true, ..r },
+        // 8168B, the one with a data sheet
+        0x3000_0000 | 0x3800_0000 | 0x3840_0000 => r,
+        // C, CP, D, DP and E
+        0x3c00_0000 | 0x3c40_0000 | 0x3c80_0000 | 0x2880_0000 => r,
+        0x2800_0000 | 0x2c00_0000 => Revision { wake: true, ..r },
+        // E-VL and F, and the 8411
+        0x2c80_0000 | 0x4800_0000 => Revision { in_more: 0x3800, ..r },
+        0x4880_0000 => r,
+        // G and later: on only after all is set, and a gate for what comes in
+        0x4c00_0000 | 0x5000_0000 | 0x5080_0000 | 0x5400_0000 | 0x5480_0000 | 0x5c80_0000 => Revision { late: true, gate: true, in_more: 0x800, ..r },
+        _ => Revision { known: false, ..r },
+    }
+}
+
+fn rt_is(id: u64) -> bool { match id { 0x8168_10ec | 0x8161_10ec | 0x8139_10ec => true, _ => false } }
+
+fn rt_w8(c: u64, at: u64, v: u64) needs { Hw } { Hw.vw8(Hw.r64(c + CD_REGISTERS) + at, (v & 0xff).to_u8()) }
+
+fn rt_w16(c: u64, at: u64, v: u64) needs { Hw } { Hw.vw16(Hw.r64(c + CD_REGISTERS) + at, (v & 0xffff).to_u16()) }
+
+fn rt_r8(c: u64, at: u64) -> u64 needs { Hw } { Hw.vr8(Hw.r64(c + CD_REGISTERS) + at).to_u64() }
+
+/// Write register `at` of the part that drives the cable.
+fn rt_phy(c: u64, at: u64, v: u64) needs { Hw } {
+    card_w(c, RT_PHY, RT_OWN | (at << 16) | v)
+    let end = micros() + 2000
+    while card_r(c, RT_PHY) & RT_OWN != 0 && micros() < end { Hw.pause() }
+    wait_micros(20)
+}
+
+fn rt_start(dev: u64) needs { Hw } fails { Errno } {
+    pci_w32(dev, 4, (pci_r32(dev, 4) & 0xffff) | 0x406)
+    // Its registers are the first range that is memory and not ports.
+    let bar: u64 = 0
+    while bar < 6 && (pci_r32(dev, 0x10 + bar * 4) & 1 != 0 || pci_r32(dev, 0x10 + bar * 4) == 0) { bar += 1 }
+    let at = pci_map(dev, bar, 0, 0x100)?
+    let c = metal_frame()?
+    Hw.w64(c + CD_REGISTERS, at)
+    Hw.w64(c + CD_SORT, CARD_REALTEK)
+    if card_r(c, RT_OUT_CONTROL) == 0xffff_ffff { fail ENODEV }
+    let v = card_r(c, RT_OUT_CONTROL) & 0x7cc0_0000
+    let r = rt_revision(v)
+    if !r.known {
+        let flags = log_start()
+        put("a Realtek card of an unknown revision: ")
+        put_hex(v)
+        log_end(flags)
+        fail ENOTSUP
+    }
+    Hw.w64(c + CD_POLL, if r.old { 0xd9 } else { RT_POLL })
+    // The old one goes around after 64, whatever its entries say.
+    let size: u64 = if r.old { 64 } else { CARD_ENTRIES }
+    Hw.w64(c + CD_SIZE, size)
+    // Let nothing more in, and reset. Its address stays.
+    rt_w16(c, RT_MASK, 0)
+    card_w(c, RT_IN_CONTROL, card_r(c, RT_IN_CONTROL) & 0xffff_fff0)
+    if r.gate { card_bits(c, RT_MORE, 0, 0x8_0000) }
+    usb_sleep(2)
+    rt_w8(c, RT_COMMAND, 0x10)
+    let end = nanos() + 100_000_000
+    while rt_r8(c, RT_COMMAND) & 0x10 != 0 { if nanos() > end { fail ETIMEDOUT } else { usb_sleep(1) } }
+    let address: u64 = 0
+    for i in 0..6 { address = address | (rt_r8(c, RT_ADDRESS + i) << (i * 8)) }
+    if address == 0 || address & 1 == 1 { fail ENODEV }
+    Hw.w64(c + CD_ADDRESS, address)
+
+    for a in [CD_IN, CD_OUT, CD_IN_FRAMES, CD_OUT_FRAMES] { Hw.w64(c + a, metal_frame()?) }
+    for i in 0..size { rt_give(c, i, metal_frame()? - DIRECT) }
+    Hw.fence()
+
+    rt_w8(c, RT_LOCK, 0xc0)
+    // What the driver for all revisions sets first; bits for checksums and tags stay off.
+    rt_w16(c, RT_PLUS, if r.old { 0x0b } else { 0x89 })
+    // The high half first: the low one takes both over.
+    card_w(c, RT_IN + 4, Hw.r64(c + CD_IN) - DIRECT >> 32)
+    card_w(c, RT_IN, Hw.r64(c + CD_IN) - DIRECT)
+    card_w(c, RT_OUT + 4, Hw.r64(c + CD_OUT) - DIRECT >> 32)
+    card_w(c, RT_OUT, Hw.r64(c + CD_OUT) - DIRECT)
+    if r.gate { card_bits(c, RT_MORE, 0x8_0000, 0) }
+    if !r.late { rt_w8(c, RT_COMMAND, 0x0c) }
+    // The usual gap between packets, and as much at once as the bus takes.
+    card_w(c, RT_OUT_CONTROL, 0x0300_0700)
+    if !r.old {
+        rt_w8(c, RT_OUT_MOST, 16)
+        rt_w16(c, RT_IN_MOST, RT_BUFFER)
+        rt_w16(c, 0xe2, 0)
+    }
+    card_w(c, RT_MANY, 0)
+    card_w(c, RT_MANY + 4, 0)
+    // Whole packets, for us and for everyone.
+    card_w(c, RT_IN_CONTROL, 0xe70a | r.in_more)
+    if r.late { rt_w8(c, RT_COMMAND, 0x0c) }
+    rt_w8(c, RT_LOCK, 0)
+    if r.wake { rt_w8(c, 0x6f, rt_r8(c, 0x6f) | 0x80) }
+    if !r.old {
+        // Awake, and agree on a speed from the start.
+        rt_phy(c, 0x1f, 0)
+        rt_phy(c, 0x0e, 0)
+        rt_phy(c, 0, 0x1200)
+    }
+    rt_w16(c, RT_WHY, 0xffff)
+    let heard = try { message_plain(dev, c, IS_CARD)?; true } catch { Errno { .. } => false }
+    // Packets in and out, errors, no room, and the cable.
+    if heard { rt_w16(c, RT_MASK, 0x3f) } else { note("a network card without message interrupts") }
+    card_enter(c, dev, "Realtek ")
+}
+
+/// Give entry `i` of the ring for packets that come a frame to fill.
+fn rt_give(c: u64, i: u64, pa: u64) needs { Hw } {
+    let e = Hw.r64(c + CD_IN) + i * 16
+    Hw.w64(Hw.r64(c + CD_IN_FRAMES) + i * 8, pa)
+    Hw.vw64(e + 8, pa)
+    Hw.vw32(e + 4, 0)
+    Hw.store_rel32(e, (RT_OWN | RT_BUFFER | (if i + 1 == Hw.r64(c + CD_SIZE) { RT_END } else { 0 })).to_u32())
+}
+
+/// [[card_take]] for these. The lock is held.
+fn rt_take(c: u64) -> (u64, u64) needs { Hw } {
+    for _ in 0..Hw.r64(c + CD_SIZE) {
+        let i = Hw.r64(c + CD_IN_AT)
+        let e = Hw.r64(c + CD_IN) + i * 16
+        let state = Hw.load_acq32(e).to_u64()
+        if state & RT_OWN != 0 { return (0, 0) }
+        // The length counts the checksum at the end.
+        let len = state & 0x3fff
+        let good = state & RT_WHOLE == RT_WHOLE && state & RT_BAD == 0 && len >= 18 && len <= CARD_MOST + 4
+        let pa = Hw.r64(Hw.r64(c + CD_IN_FRAMES) + i * 8)
+        // Without memory for another the packet is lost, and its frame is used again.
+        let other = if good { frame_unclean() } else { 0 }
+        rt_give(c, i, if other != 0 { other } else { pa })
+        Hw.w64(c + CD_IN_AT, (i + 1) % Hw.r64(c + CD_SIZE))
+        if other != 0 {
+            let _ = Hw.add64(c + CD_COUNT_IN, 1)
+            return (pa, len - 4)
+        }
+    }
+    (0, 0)
+}
+
+/// [[card_send]] for these, with the lock held and room for one.
+fn rt_put(c: u64, i: u64, pa: u64, len: u64) needs { Hw } {
+    let e = Hw.r64(c + CD_OUT) + i * 16
+    // Not all revisions fill up a short packet.
+    if len < 60 { Hw.zero(DIRECT + pa + len, 60 - len) }
+    Hw.vw64(e + 8, pa)
+    Hw.vw32(e + 4, 0)
+    Hw.store_rel32(e, (RT_OWN | RT_WHOLE | larger(len, 60) | (if i + 1 == Hw.r64(c + CD_SIZE) { RT_END } else { 0 })).to_u32())
+}
+
+fn rt_link(c: u64) -> u64 needs { Hw } {
+    // The oldest one keeps this elsewhere and only knows one speed.
+    if Hw.r64(c + CD_POLL) == 0xd9 { return if rt_r8(c, 0x58) & 4 == 0 { 100 } else { 0 } }
+    let s = rt_r8(c, RT_PHY_STATUS)
+    if s == 0xff || s & 2 == 0 { 0 } else { if s & 0x10 != 0 { 1000 } else { if s & 8 != 0 { 100 } else { 10 } } }
+}

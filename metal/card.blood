@@ -1,4 +1,4 @@
-/// Intel's network cards: those in chipsets and the 82574 (e1000e), and the 82576, I210, I211, I350, I225 and I226 (igb and
+/// Network cards. Realtek's are in metal/realtek.blood, and here are Intel's: those in chipsets and the 82574 (e1000e), and the 82576, I210, I211, I350, I225 and I226 (igb and
 /// igc). All have the same registers for a pair of rings; they differ in how an entry looks and where interrupts are.
 ///
 /// What a network stack needs: [[card_send]], [[card_take]], [[card_queue]] to wait at, [[card_link]] and [[card_address]].
@@ -23,6 +23,9 @@ const CD_WAITING: u64 = 96
 const CD_COUNT_IN: u64 = 128
 const CD_COUNT_OUT: u64 = 136
 const CD_NUMBER: u64 = 144
+const CD_SORT: u64 = 168
+/// Entries in each of its rings, for sending and on Realtek's cards for both.
+const CD_SIZE: u64 = 184
 /// Two frames with the address behind each entry, 8 bytes each: those to fill, and those to send.
 const CD_IN_FRAMES: u64 = 152
 const CD_OUT_FRAMES: u64 = 160
@@ -46,25 +49,69 @@ const CR_ADDRESS: u64 = 0x5400
 const M_CARDS: u64 = 1552
 const M_CARD_COUNT: u64 = 1560
 
-/// Which sort of card this is: 0 none of ours, 1 the older entries, 2 the newer.
+/// Sorts of cards. Those in chipsets are numbered by generation, because each later one also needs what the ones before do.
+const CARD_82574: u64 = 1
+const CARD_IGB: u64 = 2
+const CARD_IGC: u64 = 3
+const CARD_82579: u64 = 12
+const CARD_I217: u64 = 13
+/// The I219 of Intel's 6th and 7th generation, then of the 8th to 10th, 11th, and 12th and 13th.
+const CARD_I219: u64 = 14
+const CARD_I219_8: u64 = 15
+const CARD_I219_11: u64 = 16
+const CARD_I219_12: u64 = 17
+
+/// Which sort of card this is, or 0 when it is none of ours. Chipsets of 2023 and later are left out: their cards need more.
 fn card_sort(id: u64) -> u64 {
     if id & 0xffff != 0x8086 { return 0 }
     match id >> 16 {
-        0x10d3 | 0x10f6 | 0x150c | 0x1502 | 0x1503 | 0x153a | 0x153b | 0x155a | 0x1559 | 0x15a0 | 0x15a1 | 0x15a2 | 0x15a3 => 1,
-        0x156f | 0x1570 | 0x15b7 | 0x15b8 | 0x15b9 | 0x15d7 | 0x15d8 | 0x15e3 | 0x15d6 | 0x15bd | 0x15be | 0x15bb | 0x15bc => 1,
-        0x15df | 0x15e0 | 0x15e1 | 0x15e2 | 0x0d4e | 0x0d4f | 0x0d4c | 0x0d4d | 0x0d53 | 0x0d55 | 0x15fb | 0x15fc | 0x15f9 | 0x15fa => 1,
-        0x15f4 | 0x15f5 | 0x1a1e | 0x1a1f | 0x1a1c | 0x1a1d | 0x550a | 0x550b | 0x550c | 0x550d | 0x0dc5 | 0x0dc6 | 0x0dc7 | 0x0dc8 => 1,
-        0x10c9 | 0x1521 | 0x1533 | 0x1534 | 0x1535 | 0x157b | 0x1539 => 2,
-        0x15f2 | 0x15f3 | 0x15f7 | 0x15f8 | 0x3100 | 0x3101 | 0x3102 | 0x5502 | 0x5503 | 0x0d9f | 0x125b | 0x125c | 0x125d => 2,
+        0x10d3 | 0x10f6 | 0x150c => CARD_82574,
+        0x1502 | 0x1503 => CARD_82579,
+        0x153a | 0x153b | 0x155a | 0x1559 | 0x15a0 | 0x15a1 | 0x15a2 | 0x15a3 => CARD_I217,
+        0x156f | 0x1570 | 0x15b7 | 0x15b8 | 0x15b9 | 0x15d7 | 0x15d8 | 0x15e3 | 0x15d6 | 0x0d53 | 0x0d55 => CARD_I219,
+        0x15bd | 0x15be | 0x15bb | 0x15bc | 0x15df | 0x15e0 | 0x15e1 | 0x15e2 | 0x0d4e | 0x0d4f | 0x0d4c | 0x0d4d => CARD_I219_8,
+        0x15fb | 0x15fc | 0x15f9 | 0x15fa | 0x15f4 | 0x15f5 => CARD_I219_11,
+        0x1a1e | 0x1a1f | 0x1a1c | 0x1a1d | 0x550c | 0x550d | 0x0dc5 | 0x0dc6 | 0x0dc7 | 0x0dc8 => CARD_I219_12,
+        0x10c9 | 0x1521 | 0x1533 | 0x1534 | 0x1535 | 0x157b | 0x1539 => CARD_IGB,
+        0x15f2 | 0x15f3 | 0x15f7 | 0x15f8 | 0x3100 | 0x3101 | 0x3102 | 0x5502 | 0x5503 | 0x0d9f | 0x125b | 0x125c | 0x125d => CARD_IGC,
         _ => 0,
     }
+}
+
+/// Set `bits` of a register, and clear `not` first.
+fn card_bits(c: u64, at: u64, not: u64, bits: u64) needs { Hw } { card_w(c, at, (card_r(c, at) & (not ^ 0xffff_ffff)) | bits) }
+
+/// Cards in chipsets share themselves with the firmware. Take the lock both know, as a reset wants it; the reset gives it
+/// back. Whoever doesn't get it within a second goes on without, like Intel's own driver.
+fn card_share(c: u64) needs { Hw } {
+    let at = Hw.r64(c + CD_REGISTERS) + 0xf00
+    if !register_until(at, 0x20, 0, 100) { return }
+    card_bits(c, 0xf00, 0, 0x20)
+    if !register_until(at, 0x20, 0x20, 1000) { card_bits(c, 0xf00, 0x20, 0) }
+}
+
+/// What Intel's driver sets on cards in chipsets to go around their faults.
+fn card_repair(c: u64, sort: u64) needs { Hw } {
+    card_bits(c, 0x3004, 0, 0x5_0000)
+    // Order of reads as we make them, and no filters for one old protocol.
+    card_bits(c, 0x18, 0, 0x42_0000)
+    card_bits(c, 0x5008, 0, 0xc0)
+    // How it takes turns between its two rings, of which we use one.
+    card_bits(c, 0x3840, 0, 0x0d80_0000)
+    card_bits(c, 0x3940, 0, 0x5500_0000)
+    if sort >= CARD_I217 {
+        card_bits(c, 0x100c, 0, 0x1_0000)
+        card_bits(c, CR_CONTROL, 0, 0x8_0000)
+    }
+    if sort >= CARD_I219_11 { card_bits(c, 0x5f04, 0, 0x1000) }
 }
 
 /// A network card on PCI: start it, if it is one of ours.
 fn card_found(dev: u64) needs { Hw } {
     let sort = card_sort(pci_r32(dev, 0))
-    if sort == 0 { return }
-    let ok = try { card_start(dev, sort == 2)?; true } catch { Errno { code } => {
+    let realtek = rt_is(pci_r32(dev, 0))
+    if sort == 0 && !realtek { return }
+    let ok = try { if realtek { rt_start(dev)? } else { card_start(dev, sort)? }; true } catch { Errno { code } => {
         log_num("a network card doesn't start: error ", code, "")
         false
     } }
@@ -75,23 +122,47 @@ fn card_w(c: u64, at: u64, v: u64) needs { Hw } { Hw.vw32(Hw.r64(c + CD_REGISTER
 
 fn card_r(c: u64, at: u64) -> u64 needs { Hw } { Hw.vr32(Hw.r64(c + CD_REGISTERS) + at).to_u64() }
 
-fn card_start(dev: u64, new: bool) needs { Hw } fails { Errno } {
+fn card_start(dev: u64, sort: u64) needs { Hw } fails { Errno } {
+    let new = sort == CARD_IGB || sort == CARD_IGC
+    let chipset = sort >= CARD_82579
     pci_w32(dev, 4, (pci_r32(dev, 4) & 0xffff) | 0x406)
     let at = pci_map(dev, 0, 0, 0x2_0000)?
     if Hw.vr32(at + CR_STATUS) == 0xffff_ffff { fail ENODEV }
     let c = metal_frame()?
     Hw.w64(c + CD_REGISTERS, at)
     Hw.w64(c + CD_NEW, if new { 1 } else { 0 })
+    Hw.w64(c + CD_SORT, sort)
+    Hw.w64(c + CD_SIZE, CARD_ENTRIES)
     // Quiet, no more reading or writing of memory, and then a reset. The firmware may have used it to start from.
     card_quiet(c)
     card_w(c, CR_IN_CONTROL, 0)
     card_w(c, CR_OUT_CONTROL, 8)
     card_w(c, CR_CONTROL, card_r(c, CR_CONTROL) | 4)
     let _ = register_until(at + CR_STATUS, 0x8_0000, 0, 100)
-    card_w(c, CR_CONTROL, card_r(c, CR_CONTROL) | (if new && pci_r32(dev, 0) >> 16 != 0x10c9 { 0x2000_0000 } else { 0x400_0000 }))
+    if sort >= CARD_I219 {
+        card_bits(c, 0x5bbc, 0, 0x2000)
+        // The firmware left packets in a ring that is no longer there. A reset would hang the card, and the way around it
+        // writes to that ring.
+        if card_r(c, CR_OUT + 8) != 0 && pci_r16(dev, 0xe4) & 0x100 != 0 {
+            log("a network card was left busy by the firmware. Without power for a moment it works again")
+            fail EBUSY
+        }
+    }
+    if chipset {
+        card_share(c)
+        // Reading its configuration makes it wait until the lock has arrived. The register written can't be written.
+        card_w(c, 0xc, pci_r16(dev, 0))
+    }
+    // The newest only know a reset of the whole card. On cards with several ports that would stop the others too.
+    card_w(c, CR_CONTROL, card_r(c, CR_CONTROL) | (if sort == CARD_IGC { 0x2000_0000 } else { 0x400_0000 }))
+    // Not a single look at it before this is over: some hang then.
     usb_sleep(20)
+    if chipset { card_w(c, 0xc, pci_r16(dev, 0)) }
     if card_r(c, CR_STATUS) == 0xffff_ffff { fail EIO }
+    if !chipset { let _ = register_until(at + 0x10, 0x200, 0x200, 10) }
     card_quiet(c)
+    if chipset { card_repair(c, sort) }
+    if sort == CARD_82574 { card_bits(c, 0x3840, 0, 0x400_0000) }
 
     // The reset fetched its address from the card's own memory.
     let low = card_r(c, CR_ADDRESS)
@@ -99,6 +170,7 @@ fn card_start(dev: u64, new: bool) needs { Hw } fails { Errno } {
     if high >> 31 == 0 || (low == 0 && high & 0xffff == 0) || low & 1 == 1 { fail ENODEV }
     Hw.w64(c + CD_ADDRESS, low | ((high & 0xffff) << 32))
     for i in 0..128 { card_w(c, CR_MANY + i * 4, 0) }
+    if new { for i in 0..128 { card_w(c, 0xa000 + i * 4, 0) } }
 
     Hw.w64(c + CD_IN, metal_frame()?)
     Hw.w64(c + CD_OUT, metal_frame()?)
@@ -114,12 +186,17 @@ fn card_start(dev: u64, new: bool) needs { Hw } fails { Errno } {
     if new && !(register_until(at + CR_IN + 0x28, 0x200_0000, 0x200_0000, 100) && register_until(at + CR_OUT + 0x28, 0x200_0000, 0x200_0000, 100)) { fail ETIMEDOUT }
     if !new { card_w(c, CR_GAPS, 0x60_2008) }
     card_w(c, CR_OUT_CONTROL, 0x0103_f0fa)
+    if sort == CARD_I219 {
+        // Its specification update, 1.5.4.5: fewer packets under way, or some are lost.
+        card_bits(c, 0xf28, 0, 0x1_0000)
+        card_bits(c, 0x3840, 0x3000_0000, 0x2000_0000)
+    }
     // Packets for us and for everyone, without their checksums.
     card_w(c, CR_IN_CONTROL, 0x0400_8002)
     Hw.fence()
     card_w(c, CR_IN + 0x18, CARD_FILLED)
     // Find the cable's speed by itself.
-    card_w(c, CR_CONTROL, (card_r(c, CR_CONTROL) & (0x1800 ^ 0xffff_ffff)) | 0x40)
+    card_w(c, CR_CONTROL, (card_r(c, CR_CONTROL) & (0x1804 ^ 0xffff_ffff)) | 0x40)
 
     // On these the part that drives the cable waits to be told. The others begin after a reset.
     match pci_r32(dev, 0) >> 16 {
@@ -131,21 +208,29 @@ fn card_start(dev: u64, new: bool) needs { Hw } fails { Errno } {
         _ => {},
     }
 
-    Hw.w64(c + CD_NUMBER, metal(M_CARD_COUNT))
-    Hw.w64(c + CD_NEXT, metal(M_CARDS))
     let heard = try { message_plain(dev, c, IS_CARD)?; true } catch { Errno { .. } => false }
     if heard { card_w(c, if new { 0x1508 } else { 0xd0 }, 0x95) } else { log("a network card without message interrupts") }
+    card_enter(c, dev, "Intel ")
+}
+
+/// A card that works joins the list.
+fn card_enter(c: u64, dev: u64, maker: str) needs { Hw } {
+    Hw.w64(c + CD_NUMBER, metal(M_CARD_COUNT))
+    Hw.w64(c + CD_NEXT, metal(M_CARDS))
     set_metal(M_CARDS, c)
     set_metal(M_CARD_COUNT, metal(M_CARD_COUNT) + 1)
-    if global(V_QUIET) == 0 {
-        let flags = log_start()
-        put("network card ")
-        put_dec(Hw.r64(c + CD_NUMBER))
-        put(": Intel ")
-        put_hex4(pci_r32(dev, 0) >> 16)
-        log_end(flags)
-    }
+    if global(V_QUIET) != 0 { return }
+    let flags = log_start()
+    put("network card ")
+    put_dec(Hw.r64(c + CD_NUMBER))
+    put(": ")
+    put(maker)
+    put_hex4(pci_r32(dev, 0) >> 16)
+    log_end(flags)
 }
+
+@inline
+fn is_realtek(c: u64) -> bool needs { Hw } { Hw.r64(c + CD_SORT) == CARD_REALTEK }
 
 /// No interrupts, and forget those that wait.
 fn card_quiet(c: u64) needs { Hw } {
@@ -182,17 +267,23 @@ pub fn card_address(c: u64) -> u64 needs { Hw } { Hw.r64(c + CD_ADDRESS) }
 
 /// Millions of bits a second the cable carries, or 0 when nothing is plugged in.
 pub fn card_link(c: u64) -> u64 needs { Hw } {
+    if is_realtek(c) { return rt_link(c) }
     let s = card_r(c, CR_STATUS)
     if s == 0xffff_ffff || s & 2 == 0 { return 0 }
-    match (s >> 6) & 3 { 0 => 10, 1 => 100, _ => if Hw.r64(c + CD_NEW) == 1 && (s >> 22) & 1 == 1 { 2500 } else { 1000 } }
+    match (s >> 6) & 3 { 0 => 10, 1 => 100, _ => if Hw.r64(c + CD_SORT) == CARD_IGC && (s >> 22) & 1 == 1 { 2500 } else { 1000 } }
 }
 
 /// Wakes, with `IN`, when packets came, room to send came free, or the cable changed.
 pub fn card_queue(c: u64) -> u64 { c + CD_WAITING }
 
 pub fn card_interrupt(c: u64) needs { Hw } {
-    // Reading says that it was seen.
-    let _ = card_r(c, if Hw.r64(c + CD_NEW) == 1 { 0x1500 } else { 0xc0 })
+    if is_realtek(c) {
+        // Here writing it back does.
+        rt_w16(c, RT_WHY, Hw.vr16(Hw.r64(c + CD_REGISTERS) + RT_WHY).to_u64())
+    } else {
+        // Reading says that it was seen.
+        let _ = card_r(c, if Hw.r64(c + CD_NEW) == 1 { 0x1500 } else { 0xc0 })
+    }
     wake(c + CD_WAITING, IN, EVERYONE)
 }
 
@@ -200,6 +291,11 @@ pub fn card_interrupt(c: u64) needs { Hw } {
 /// found damaged are dropped here.
 pub fn card_take(c: u64) -> (u64, u64) needs { Hw } {
     let flags = lock_irq(c + CD_LOCK)
+    if is_realtek(c) {
+        let (f, n) = rt_take(c)
+        unlock(c + CD_LOCK, flags)
+        return (f, n)
+    }
     let got: u64 = 0
     let len: u64 = 0
     for _ in 0..CARD_FILLED {
@@ -239,18 +335,24 @@ pub fn card_send(c: u64, pa: u64, len: u64) -> bool needs { Hw } {
     let flags = lock_irq(c + CD_LOCK)
     card_reap(c)
     let i = Hw.r64(c + CD_OUT_AT)
-    let next = (i + 1) % CARD_ENTRIES
+    let next = (i + 1) % Hw.r64(c + CD_SIZE)
     let room = next != Hw.r64(c + CD_OUT_DONE)
     if room {
-        let e = Hw.r64(c + CD_OUT) + i * 16
         Hw.w64(Hw.r64(c + CD_OUT_FRAMES) + i * 8, pa)
-        Hw.vw64(e, pa)
-        // The end of the packet, add a checksum, and say when it is gone.
-        if Hw.r64(c + CD_NEW) == 1 { Hw.vw64(e + 8, len | 0x2b30_0000 | (len << 46)) } else { Hw.vw64(e + 8, len | (0xb << 24)) }
         Hw.w64(c + CD_OUT_AT, next)
         let _ = Hw.add64(c + CD_COUNT_OUT, 1)
-        Hw.fence()
-        card_w(c, CR_OUT + 0x18, next)
+        if is_realtek(c) {
+            rt_put(c, i, pa, len)
+            Hw.fence()
+            rt_w8(c, Hw.r64(c + CD_POLL), 0x40)
+        } else {
+            let e = Hw.r64(c + CD_OUT) + i * 16
+            Hw.vw64(e, pa)
+            // The end of the packet, add a checksum, and say when it is gone.
+            if Hw.r64(c + CD_NEW) == 1 { Hw.vw64(e + 8, len | 0x2b30_0000 | (len << 46)) } else { Hw.vw64(e + 8, len | (0xb << 24)) }
+            Hw.fence()
+            card_w(c, CR_OUT + 0x18, next)
+        }
     }
     unlock(c + CD_LOCK, flags)
     room
@@ -261,9 +363,9 @@ fn card_reap(c: u64) needs { Hw } {
     let i = Hw.r64(c + CD_OUT_DONE)
     while i != Hw.r64(c + CD_OUT_AT) {
         let e = Hw.r64(c + CD_OUT) + i * 16
-        if Hw.load_acq32(e + 12) & 1 == 0 { break }
+        if (if is_realtek(c) { Hw.load_acq32(e) >> 31 == 1 } else { Hw.load_acq32(e + 12) & 1 == 0 }) { break }
         frame_free(Hw.r64(Hw.r64(c + CD_OUT_FRAMES) + i * 8))
-        i = (i + 1) % CARD_ENTRIES
+        i = (i + 1) % Hw.r64(c + CD_SIZE)
     }
     Hw.w64(c + CD_OUT_DONE, i)
 }
@@ -283,7 +385,8 @@ pub fn card_listen(c: u64, ms: u64) -> u64 needs { Hw } {
     n
 }
 
-/// `test=card`: ask 2000 times who has 10.0.2.2, which QEMU's network answers, and check every answer.
+/// `test=card`: ask 2000 times who has 10.0.2.2, which QEMU's network answers, and check every answer. Every tenth
+/// is as long as a packet may be, and every tenth as short as the question is.
 pub fn cards_test() needs { Hw } {
     let c = metal(M_CARDS)
     while c != 0 {
@@ -303,7 +406,7 @@ pub fn cards_test() needs { Hw } {
                 Hw.w64(p, 0xffff_ffff_ffff | (me << 48))
                 Hw.w32(p + 8, (me >> 16).to_u32())
                 question_fill(p, me)
-                if card_send(c, f, 60) { sent += 1; continue }
+                if card_send(c, f, if sent % 10 == 9 { CARD_MOST } else { if sent % 10 == 8 { 42 } else { 60 } }) { sent += 1; continue }
                 frame_free(f)
             }
             let (f, len) = card_take(c)
