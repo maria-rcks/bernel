@@ -263,8 +263,8 @@ pub fn node_changed(n: u64) needs { Hw } {
 
 // ---- reading
 
-/// How far reading ahead goes at most, in pages.
-const AHEAD_MOST: u64 = 128
+/// How far reading ahead goes at most, in pages: 2 MiB, which are eight requests under way.
+const AHEAD_MOST: u64 = 512
 
 /// The page at `index` with the file's bytes and a reference; 0 past the end. `ahead` is the reader's own state, or 0:
 /// the number after the last page it asked for, how far it reads ahead, and up to where it already has.
