@@ -34,6 +34,21 @@ ends by 9
 new session: 1 
 twice: -1 Operation not permitted
 leads its group 1
+other was started by /process
+ended with 0
+other was started by process
+ended with 0
+other was started by ./process
+ended with 0
+other was started by //process
+ended with 0
+other was started by /a-link
+ended with 0
+/process was started by /a-script
+ended with 0
+/process was started by a-script
+ended with 0
+by name was started by //process
 pause, stopped: -1 Interrupted system call, in time
 pause, a handler: -1 Interrupted system call, early
 poll, stopped: 0 , in time

@@ -951,7 +951,7 @@ fn process_become(file: u64, name: Bytes, words: u64) needs { Hw } fails { Errno
     vfork_done(r)
     let gained = rights_of_file(r, file)
     let sp = match mapped {
-        .Ok(p) => try { elf_stack(p, words, r + R_WORDS, gained)? } catch { Errno { .. } => 0 },
+        .Ok(p) => try { elf_stack(p, name, words, r + R_WORDS, gained)? } catch { Errno { .. } => 0 },
         .Err(_) => 0,
     }
     if sp == 0 { process_exit(SIGKILL) }

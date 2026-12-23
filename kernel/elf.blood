@@ -118,9 +118,13 @@ fn elf_load(space: u64, f: u64, room: u64, second: bool) -> Image needs { Hw } f
 }
 
 /// Fill the stack of a program just mapped into the running space, as the ABI describes: the count and pointers of the
-/// arguments, the environment, and the auxiliary values. Returns the stack pointer.
-pub fn elf_stack(p: Program, words: u64, note_at: u64, gained: bool) -> u64 needs { Hw } fails { Errno } {
-    let text = p.stack - 16 - words_len(words)
+/// arguments, the environment, and the auxiliary values. `path` is what `execve` was given, which the first argument may
+/// not say. Returns the stack pointer.
+pub fn elf_stack(p: Program, path: Bytes, words: u64, note_at: u64, gained: bool) -> u64 needs { Hw } fails { Errno } {
+    let path_at = p.stack - 16 - round_up(path.len + 1, 8)
+    put_user64(p.stack - 24, 0)?
+    copy_out(path_at, path.at, path.len)?
+    let text = path_at - words_len(words)
     let random_at = round_down(text, 16) - 16
     put_user64(random_at, random64())?
     put_user64(random_at + 8, random64())?
@@ -159,7 +163,7 @@ pub fn elf_stack(p: Program, words: u64, note_at: u64, gained: bool) -> u64 need
     at = put_pair(at, 25, random_at)?
     // Bit 1 says a program may set its %fs and %gs bases itself, which is true only where that is turned on.
     at = put_pair(at, 26, if Hw.cr4() & 0x1_0000 != 0 { 2 } else { 0 })?
-    at = put_pair(at, 31, text)?
+    at = put_pair(at, 31, path_at)?
     put_pair(at, 0, 0)?
     sp
 }

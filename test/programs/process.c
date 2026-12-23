@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <setjmp.h>
+#include <sys/auxv.h>
 #include <sys/epoll.h>
 #include <sys/select.h>
 #include <signal.h>
@@ -42,6 +43,7 @@ static void stopped(void) {
     }
 }
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "path")) { printf("%s was started by %s\n", argv[0], (char *)getauxval(AT_EXECFN)); return 0; }
     setvbuf(stdout, 0, _IONBF, 0);
     if (argc > 1 && !strcmp(argv[1], "again")) {
         printf("again with %d arguments, last %s, X is %s, inherited %d, closed %d, ignored %d\n", argc, argv[argc - 1], getenv("X"),
@@ -149,6 +151,10 @@ int main(int argc, char **argv) {
     if (!(pid = fork())) { say("new session", setsid() == getpid()); say("twice", setsid()); _exit(getpgrp() == getpid()); }
     printf("leads its group %d\n", WEXITSTATUS(reap(pid)));
 
+    // A program learns the path it was started by, whatever its first argument says.
+    chdir("/"), symlink("/process", "/a-link"); int script = open("/a-script", O_CREAT | O_WRONLY, 0755); write(script, "#!/process path\n", 16), close(script);
+    const char *paths[] = {"/process", "process", "./process", "//process", "/a-link", "/a-script", "a-script"}; for (int i = 0; i < 7; i++) { fflush(stdout); if (!(pid = fork())) { execl(paths[i], "other", "path", "x", (char *)0), _exit(1); } printf("ended with %d\n", WEXITSTATUS(reap(pid))); }
+    fflush(stdout); if (!(pid = fork())) { putenv("PATH=/nowhere:/"), execlp("process", "by name", "path", (char *)0), _exit(1); } reap(pid), unlink("/a-link"), unlink("/a-script");
     fflush(stdout), stopped();
     signal(SIGHUP, SIG_IGN), set(SIGUSR1, on, 0);
     dup2(1, 20), dup3(1, 21, O_CLOEXEC);
