@@ -80,7 +80,7 @@ Not used yet: disks with sectors of other sizes than 512 bytes or, on NVMe, 4 Ki
 | Intel's 82576, I210, I211, I350, I225, I226 | the same | the 82576 in QEMU |
 | Realtek's RTL8168 and RTL8111, revisions B to H | Realtek's data sheet for revision B; for the later ones, which have none, FreeBSD's driver | the RTL8139C+ in QEMU, an older card with the same rings |
 
-There is no network stack yet to use them. `test/cards.sh` asks QEMU's network 2000 questions through each and checks the answers. The stick only listens for three seconds and **sends nothing**, so it can be tried in any network.
+The network in `io/` only knows virtio cards so far, so programs can't use these yet. `test/cards.sh` asks QEMU's network 2000 questions through each and checks the answers. The stick only listens for three seconds and **sends nothing**, so it can be tried in any network.
 
 Not there: Realtek's RTL8125 and its relatives, because the maker publishes no data sheet and QEMU has none; Intel's chipsets of 2023 and later; the small programs some Realtek cards want for their cable side; and waking a card that the firmware put to deep sleep, which can happen to an I218 or I219 without a cable.
 
