@@ -81,10 +81,15 @@ fn open_place(at: Place, flags: u64, made: bool) -> u64 needs { Hw } fails { Err
         S_IFCHR => open_device(at, n, flags)?,
         S_IFBLK => {
             let device = Hw.r64(n + N_DEVICE)
-            let disk: u64 = if device >> 8 == DISK_MAJOR { disk_at((device & 0xff) / 16) } else { 0 }
-            if disk == 0 { fail ENXIO }
-            if access != 0 && Hw.r64(disk + DISK_READ_ONLY) != 0 { fail EROFS }
-            let bytes = disk_node(disk)?
+            let disk = disk_find(device)?
+            let bytes = try {
+                if access != 0 && Hw.r64(disk + DISK_READ_ONLY) != 0 { fail EROFS }
+                disk_node(disk)?
+            } catch { e => {
+                disk_found(disk)
+                fail e
+            } }
+            disk_found(disk)
             let r: Result<u64, Errno> = try { open_file(KIND_FILE, at, bytes, flags)? }
             node_drop(bytes)
             unpack(r)?
@@ -168,6 +173,12 @@ pub fn open_close(f: u64) needs { Hw } {
     }
     if Hw.r64(o + OP_RUNS) != 0 { let _ = Hw.add64(n + N_USES, NONE << 32) }
     if Hw.r64(o + OP_NEXT) != 0 { name_drop(Hw.r64(o + OP_NEXT)) }
+    if n != 0 && node_kind(n) == S_IFBLK && file_flags(f) & O_ACCESS != 0 {
+        // Whoever looks next may be a file system or the reader of partition tables, which don't see these pages.
+        fs_write_back(n, 0, NONE, true)
+        // With only us and the list left, nobody can make them newer again.
+        if Hw.vr64(n + N_COUNT) == 2 && node_unlist(n) { node_drop(n) }
+    }
     node_drop(Hw.r64(o + OP_NODE))
     place_let_go(Place { mount: Hw.r64(o + OP_MOUNT), name: Hw.r64(o + OP_NAME) })
     object_free(K_OPEN, o)

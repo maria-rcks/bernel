@@ -7,7 +7,7 @@
 cd "$(dirname "$0")/.."
 seconds=${1:-40} seed=${2:-$(date +%s)} first=${3:-0}
 work=$(mktemp -d /dev/shm/fuzzdisk.XXXXXX); trap 'rm -rf "$work"' EXIT
-mkdir "$work/root" "$work/at"; musl-gcc -static -O2 -w -o "$work/root/fuzzdisk" test/programs/fuzzdisk.c
+mkdir "$work/root" "$work/at"; musl-gcc -static -O2 -w -o "$work/root/fuzzdisk" test/programs/fuzzdisk.c || exit 1
 (cd "$work/root" && ls | cpio --quiet -o -H newc) > "$work/root.cpio"
 fill() { # a bit of everything, written by Linux
   sudo sh -c "cd $1 && mkdir -p a/b/c many && for i in \$(seq 400); do echo \$i > \"many/a name of some length \$i\"; done

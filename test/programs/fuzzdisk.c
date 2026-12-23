@@ -1,9 +1,10 @@
 // Damages an ext4 disk in many ways, and does with each what a program might. Nothing it finds there may stop the
 // kernel or make it lose memory. Runs as the first program, with the disk to damage as /dev/vda:
-//   fuzzdisk SECONDS SEED [first] [count] [aim|only]
+//   fuzzdisk SECONDS SEED [first] [count] [aim|only|table]
 // With `aim` each round changes exactly one field, to a value chosen to hurt, and gives everything around it the right
 // checksum. Without, it changes bytes anywhere, which checksums mostly catch. `only` is `aim` without using the disk
-// afterwards, to see what the damage alone looks like to e2fsck.
+// afterwards, to see what the damage alone looks like to e2fsck. `table` writes broken partition tables instead, and what
+// is then written to each partition must be where that partition is and nowhere else.
 // It prints the number of each round, so a panic can be repeated with the same seed, that number as `first` and 1 as
 // `count`. Every round depends only on the seed and its number.
 #define _GNU_SOURCE
@@ -295,6 +296,76 @@ static void look(const char *p, int depth) {
         }
     }
 }
+// ---- partition tables
+
+static u32 crc_ieee(const unsigned char *b, u64 n) { u32 c = -1; while (n--) { c ^= *b++; for (int k = 0; k < 8; k++) c = c & 1 ? c >> 1 ^ 0xedb88320 : c >> 1; } return ~c; }
+static u64 sector(void) { u64 all = size / 512; switch (draw() % 9) { case 0: return 0; case 1: return all - draw() % 9; case 2: return all + draw() % 9; case 3: return -1 - draw() % 3; case 4: return 1ull << draw() % 64; case 5: return draw() % 70; default: return draw() % (all / 8) * 8; } }
+static void old_table(u64 at, int extended) {
+    unsigned char *b = now + at * 512;
+    if (at >= size / 512) return;
+    memset(b, 0, 512), L16(b + 510) = draw() % 20 ? 0xaa55 : draw();
+    for (int i = 0; i < 4; i++) {
+        unsigned char *e = b + 446 + i * 16;
+        if (draw() % 3 == 0) continue;
+        e[0] = draw() % 30 ? draw() % 2 * 128 : draw(), e[4] = draw() % 3 ? 0x83 : extended ? (int[]){5, 15, 133}[draw() % 3] : draw() % 40 ? 0x83 : 0xee;
+        L32(e + 8) = sector(), L32(e + 12) = draw() % 3 ? draw() % 8192 : sector();
+        if (extended && e[4] != 0x83 && draw() % 4) { u64 next = 64 + draw() % (size / 512 - 64); L32(e + 8) = at ? next - at : next; if (draw() % 8) old_table(next, 1); }
+    }
+}
+static void new_table(void) {
+    u64 unit = draw() % 8 ? 512 : 4096, all = size / unit; int wide = draw() % 6 ? 128 : 128 << draw() % 5, count = draw() % 3 ? 128 : 1 + draw() % 200;
+    old_table(0, 0), now[450] = 0xee, now[446] = now[462] = now[478] = now[494] = 0, L16(now + 510) = 0xaa55;
+    for (int copy = 0; copy < 2; copy++) {
+        u64 bytes = (u64)count * wide, at = copy ? all - 1 : 1, table = copy ? all - 1 - (bytes + unit - 1) / unit : 2; unsigned char *h = now + at * unit, *t = now + table * unit;
+        memset(h, 0, unit), memset(t, 0, bytes), memcpy(h, "EFI PART\0\0\1\0\\\0\0", 16);
+        for (int i = 0; i < count && i < 20; i++) if (draw() % 2) { unsigned char *e = t + i * wide; u64 a = sector() / (unit / 512), z = draw() % 3 ? a + draw() % 2000 : sector(); memset(e, 7, 32), memcpy(e + 32, &a, 8), memcpy(e + 40, &z, 8); }
+        u64 v[] = {at, copy ? 1 : all - 1, 34, all - 34}; memcpy(h + 24, v, 32), memcpy(h + 72, &table, 8), L32(h + 80) = count, L32(h + 84) = wide, L32(h + 88) = crc_ieee(t, bytes);
+        // Then one field that is wrong.
+        if (draw() % 2) { width = draw() % 2 ? 4 : 8; int k = (int[]){8, 12, 24, 32, 40, 48, 72, 80, 84, 88}[draw() % 10]; u64 was = 0, n; memcpy(&was, h + k, 4), n = draw() % 2 ? sector() : was + draw() % 3 - 1; memcpy(h + k, &n, width); }
+        L32(h + 16) = 0; u32 len = L32(h + 12); L32(h + 16) = draw() % 20 ? crc_ieee(h, len > unit ? unit : len) : 1;
+    }
+}
+// Write to the start, the end and past the end of every partition, and find it again on the whole disk.
+static int parts_right(void) {
+    static unsigned char mark[B], *whole; char name[20]; struct { u64 size; int mine; } parts[16]; int bad = 0, n;
+    if (!whole) whole = malloc(size);
+    for (n = 1; n < 16; n++) {
+        snprintf(name, sizeof name, "/dev/vda%d", n); int f = open(name, O_RDWR); parts[n].size = 0, parts[n].mine = 0;
+        if (f < 0) continue;
+        ioctl(f, _IOR(0x12, 114, size_t), &parts[n].size); u64 last = parts[n].size / B;
+        // Alone on the disk with its marks, since partitions may overlap.
+        for (u64 at = 0; at < size; at += 1 << 20) if (pwrite(disk, now + at, 1 << 20, at) != 1 << 20) return puts("FAILED to write"), 0;
+        fsync(disk);
+        u64 places[] = {0, last - 1, last, last + 1, last + 1000000, 1ull << 50};
+        for (int k = 0; k < 6; k++) { memset(mark, 0xa0 + k, B), memcpy(mark, "a mark", 6); long w = pwrite(f, mark, B, places[k] * B); if (k > 1 && w > 0 || k == 0 && last && w != B) printf("FAILED: partition %d of %lu bytes, write at %lu gives %ld\n", n, parts[n].size, places[k], w), bad++; }
+        fsync(f), close(f), ioctl(disk, _IO(0x12, 97));
+        close(disk), disk = open("/dev/vda", O_RDWR);
+        for (u64 at = 0; at < size; at += 1 << 20) if (pread(disk, whole + at, 1 << 20, at) != 1 << 20) return puts("FAILED to read"), 0;
+        long from = -1, to = -1, changed = 0;
+        for (u64 at = 0; at < size; at += 512) if (memcmp(whole + at, now + at, 512)) { changed++; if (!memcmp(whole + at, "a mark", 6)) { if (whole[at + 9] == 0xa0) from = at; if (whole[at + 9] == 0xa1) to = at; } }
+        long want = last > 1 ? 16 : last == 1 ? 8 : 0;
+        if (last == 1) from = to;
+        if (changed != want || last && (to < 0 || to - from != (long)(last - 1) * B)) printf("FAILED: partition %d of %lu bytes, %ld sectors changed, from %ld to %ld\n", n, parts[n].size, changed, from, to), bad++;
+        parts[n].mine = 1;
+    }
+    for (n = 1; n < 16; n++) looked += parts[n].mine;
+    return !bad;
+}
+static int tables(u64 seconds, u64 seed, u64 first, u64 count) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); u64 end = t.tv_sec + seconds, i;
+    for (i = first; i - first < count; i++) {
+        clock_gettime(CLOCK_MONOTONIC, &t); if ((u64)t.tv_sec >= end) break;
+        state = mix(seed) + i * 1000003; printf("round %lu\n", i);
+        for (u64 at = 0; at < size; at += 8) *(u64 *)(now + at) = at * 0x9e3779b97f4a7c15u;
+        if (draw() % 2) new_table(); else old_table(0, 1);
+        for (u64 at = 0; at < size; at += 1 << 20) pwrite(disk, now + at, 1 << 20, at);
+        if (fsync(disk) || ioctl(disk, _IO(0x12, 95))) { printf("FAILED to read the table again: %s\n", strerror(errno)); return 5; }
+        if (!parts_right()) return 6;
+    }
+    printf("rounds %lu, mounted %d\n", i - first, looked), tcdrain(1);
+    return 0;
+}
+
 // Make directories split and shrink: what a wrong index or map hurts most.
 static void crowd(const char *dir, int names) {
     char q[4096];
@@ -319,6 +390,7 @@ int main(int argc, char **argv) {
     if (disk < 0 || ioctl(disk, _IOR(0x12, 114, size_t), &size)) { puts("no disk"); return 2; }
     blocks = size / B, good = malloc(size), now = malloc(size);
     if (!good || !now || blocks > 1 << 16) { puts("the disk is too big"); return 2; }
+    if (aims && !strcmp(argv[5], "table")) return tables(seconds, seed, first, count);
     for (u64 at = 0; at < size; at += 1 << 20) if (pread(disk, good + at, 1 << 20, at) != 1 << 20) { puts("can't read the disk"); return 2; }
     for (u64 b = 0; b < blocks; b++) for (int i = 0; i < B; i++) if (good[b * B + i]) { full[fulls++] = b; break; }
     if (aims && (survey(), !seals_right())) { puts("FAILED: checksums"); return 4; }

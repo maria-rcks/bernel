@@ -152,7 +152,7 @@ pub fn node_touched(dir: u64) needs { Hw } {
 /// The node of a disk's bytes.
 pub fn disk_node(disk: u64) -> u64 needs { Hw } fails { Errno } {
     let fresh = false
-    let n = node_get(global(V_DISK_FILES), Hw.r64(disk + DISK_NUMBER) + 1, mut fresh)?
+    let n = node_get(global(V_DISK_FILES), disk_minor(disk) + 1, mut fresh)?
     if fresh {
         Hw.w64(n + N_MODE, S_IFBLK | 0x180)
         Hw.w64(n + N_LINKS, 1)
@@ -162,6 +162,9 @@ pub fn disk_node(disk: u64) -> u64 needs { Hw } fails { Errno } {
     }
     n
 }
+
+/// Whether somebody has a disk's bytes open.
+pub fn disk_is_open(disk: u64) -> bool needs { Hw } { node_is_there(global(V_DISK_FILES), disk_minor(disk) + 1) }
 
 pub const V_DISK_FILES: u64 = V_IO + 440
 

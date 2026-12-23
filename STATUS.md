@@ -37,7 +37,8 @@
 - about 190 system calls
 - ext4 on virtio disks, read and written, with its journal: what `mke2fs` makes today, 4 KiB blocks only. Either system can recover the other's disk
 - a page cache for all files, `tmpfs`, `/dev` with the simple devices, hard and symbolic links, and paths walked without a lock
-- a root on a disk (`root=/dev/vda`, writable with `rw`), `chroot`, `pivot_root`, bind mounts, moving, remounting and lazy unmounting, as Linux 7 does them
+- partitions, from a GPT or an MBR with its chain of logical ones, as `/dev/vda1` and on; `BLKRRPART` reads a changed table
+- a root on a disk or a partition (`root=/dev/vda1` or `root=PARTUUID=...`, writable with `rw`), `chroot`, `pivot_root`, bind mounts, moving, remounting and lazy unmounting, as Linux 7 does them
 - Unix sockets: streams, datagrams and sequenced packets, names in the file system and abstract ones, passing descriptors and credentials, time limits. Sockets that only hold each other in messages are found and freed
 - UDP and TCP over IPv4 and IPv6 within the machine: ports, `SO_REUSEPORT`, lost packets sent again with selective acknowledgment, half-closed connections, keepalive, time limits
 - virtio network cards, with ARP, IPv4, answers to `ping`, UDP and TCP to other machines, and addresses and routes by the old calls (`ifconfig`, `route`)
@@ -64,7 +65,9 @@
 | `test/crash.py` | cuts the power at every write of a run, see below. Needs root for loop mounts |
 | `init=/disk -- stress 8 16 1`, with `DISK=` an ext4 image | 16 processes write, cut, rename and delete for 8 seconds, every byte compared, also after mounting again |
 | `init=/names -- 25`, also with `ext4` and `DISK=` | 16 processes look names up while others rename, make and delete them |
-| `test/root.sh` | boots a shell from an ext4 disk without an archive, changes its root and remounts, compared with Linux; the disk must be clean afterwards |
+| `test/tables.sh` | 44 partition tables, right and broken, compared with Linux; then random broken ones, where everything written to a partition must be found inside of it and nowhere else |
+| `test/fuzzdisk.sh` | damaged ext4 disks, see below |
+| `test/root.sh` | boots a shell from an ext4 disk without an archive, and from a partition of a GPT and of an MBR, changes its root and remounts, compared with Linux; the disk must be clean afterwards |
 | `test/pressure.sh` | a control group with 20 MiB writes, reads, maps and changes a file of 60 MiB, in order and at random, beside one that must not lose anything, and pages are written to through a mapping until they are on the disk; every byte checked, also after mounting again, compared with Linux |
 | `test/exchange.sh` | passes one disk back and forth between Linux and bernel, five kinds of ext4; each changes a good part of some 30,000 names and prints what it leaves, and the other must find the same |
 | `init=/inet net=rough -- rough` | TCP over a line that loses 4% of the packets, doubles 4% and delays 10%, every byte checked |
@@ -126,6 +129,7 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 ## Known gaps
 
 - ext4 refuses blocks of 1 and 2 KiB, encryption, inline data and the bitmap clusters of `bigalloc`. Files without extents (from ext2 and ext3) and disks with an unfinished orphan file can only be read.
+- A disk has 15 partitions at most, more are left out. When a partition's length isn't a multiple of 4 KiB, its last few sectors can't be reached. On NVMe and SATA disks one that doesn't start at a multiple of 4 KiB is left out. Unlike Linux, bernel uses the table at the end of a disk when the first one of a GPT is broken.
 - An indexed directory that grows while a program lists it may show a name twice or not at all.
 - One lock covers all descriptors that wait in messages, and while the search for lost sockets runs, none can be sent or received. It gets at most one part in 32 of the time.
 - TCP has no timestamps, congestion control only as in RFC 5681, and no urgent data. A flood of half-open connections is only limited, without cookies.
@@ -164,4 +168,4 @@ Needs Blood 0.0.20, clang, LLVM and lld 18, QEMU, and for the test programs `mus
 
 To compare with Linux, put a kernel image at `out/vmlinuz`. To test blibc too, copy its `out/lib` to `out/blibc/lib` before `tools/archive.sh`.
 
-On the command line: `quiet` prints less, `marks` shows where the boot's time went, `selftest` tests all processors first, `init=NAME` picks the program, ` -- ` at the end starts its arguments, `root=/dev/vda` takes the root from a disk, read-only unless there is also `rw`, `runs=N` repeats it, `trace` logs every system call, `everywhere` runs it on every processor, `stay` keeps the machine up, and `die=` with `panic`, `overflow`, `bounds`, `null`, `text`, `data`, `direct` or `stack` ends it that way.
+On the command line: `quiet` prints less, `marks` shows where the boot's time went, `selftest` tests all processors first, `init=NAME` picks the program, ` -- ` at the end starts its arguments, `root=/dev/vda`, `root=/dev/vda1` or `root=PARTUUID=...` takes the root from a disk or a partition, read-only unless there is also `rw`, `runs=N` repeats it, `trace` logs every system call, `everywhere` runs it on every processor, `stay` keeps the machine up, and `die=` with `panic`, `overflow`, `bounds`, `null`, `text`, `data`, `direct` or `stack` ends it that way.

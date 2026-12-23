@@ -518,9 +518,13 @@ fn mount_disk(at: u64, read_only: bool) -> u64 needs { Hw } fails { Errno } {
     let block = node_kind(n) == S_IFBLK
     place_let_go(p)
     if !block { fail ENOTBLK }
-    let disk: u64 = if device >> 8 == DISK_MAJOR { disk_at((device & 0xff) / 16) } else { 0 }
-    if disk == 0 { fail ENXIO }
-    ext4_mount(disk, read_only)?
+    let disk = disk_find(device)?
+    let r = try { ext4_mount(disk, read_only)? } catch { e => {
+        disk_found(disk)
+        fail e
+    } }
+    disk_found(disk)
+    r
 }
 
 /// Show what is at `from` at `to` as well, with `all` also what is mounted below it. Takes over the references of `to`.

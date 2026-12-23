@@ -23,14 +23,13 @@ pub fn files_start() needs { Hw } fails { Errno } {
     device_enter(top, "ttyS0", S_IFCHR | 0x180, 0x440)?
 }
 
-/// The root: the disk that `root=/dev/vda` names, read-only unless the command line has `rw`, or a tree in memory with
+/// The root: the disk or partition that `root=` names, see [[root_disk]], read-only unless the command line has `rw`, or a tree in memory with
 /// what the loader's archive holds.
 pub fn root_start() needs { Hw } fails { Errno } {
     let name = option("root=")
     let disk: u64 = 0
     if name.len != 0 {
-        if name.len != 8 || Hw.r32(name.at) != 0x7665_642f || Hw.r8(name.at + 4) != '/' || Hw.r8(name.at + 5) != 'v' || Hw.r8(name.at + 6) != 'd' || Hw.r8(name.at + 7) < 'a' { fail ENXIO }
-        disk = disk_at(Hw.r8(name.at + 7).to_u64() - 97)
+        disk = root_disk(name)
         if disk == 0 { fail ENXIO }
     }
     // Below the root is an empty tree that nobody sees, so the root can be moved and left like any other mount.
@@ -65,14 +64,25 @@ fn dev_mount() needs { Hw } fails { Errno } {
     let _ = mount_add(dev, Hw.r64(dev + FS_ROOT), p, 0)?
 }
 
-/// `/dev/vda` and on, once the disks are found.
+/// `/dev/vda` and on with their partitions, once the disks are found.
 pub fn devices_enter() needs { Hw } {
-    let name = DIRECT + frame()
     for i in 0..global(V_DISKS) {
-        Hw.w32(name, 0x0061_6476 + (i << 16).to_u32())
-        let _ = try { name_enter(Hw.r64(global(V_DEVICE_FILES) + FS_ROOT), Bytes { at: name, len: 3 }, S_IFBLK | 0x180, (DISK_MAJOR << 8) | (i * 16), Bytes { at: 0, len: 0 })?; true } catch { Errno { .. } => false }
+        part_device(disk_at(i), true)
+        let _ = try { parts_read(disk_at(i))?; true } catch { Errno { .. } => false }
     }
-    frame_free(name - DIRECT)
+}
+
+/// The name of a disk or a partition in `/dev` comes, or goes.
+pub fn part_device(disk: u64, comes: bool) needs { Hw } {
+    let page = frame_try()
+    if page == 0 { return }
+    let t = Bytes { at: DIRECT + page, len: disk_name(disk, DIRECT + page) }
+    let top = Hw.r64(global(V_DEVICE_FILES) + FS_ROOT)
+    let _ = try {
+        if comes { name_enter(top, t, S_IFBLK | 0x180, (DISK_MAJOR << 8) | disk_minor(disk), Bytes { at: 0, len: 0 })? } else { name_exit(top, t)? }
+        true
+    } catch { Errno { .. } => false }
+    frame_free(page)
 }
 
 fn device_enter(parent: u64, name: str, mode: u64, device: u64) needs { Hw } fails { Errno } {

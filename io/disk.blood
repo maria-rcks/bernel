@@ -69,6 +69,8 @@ fn disk_start(dev: u64) needs { Hw } fails { Errno } {
     log_end(flags)
 }
 
+pub fn disk_sectors(disk: u64) -> u64 needs { Hw } { Hw.r64(disk + K_SECTORS) }
+
 /// Disk `n`, or 0.
 pub fn disk_at(n: u64) -> u64 needs { Hw } { if n < global(V_DISKS) { global(V_DISK_TABLE + n * 8) } else { 0 } }
 
@@ -171,12 +173,20 @@ pub fn request_send(r: u64) needs { Hw } {
         request_done(r)
         return
     }
+    // What it may touch is settled, so a partition's request goes to its disk now.
+    let whole = Hw.r64(disk + K_WHOLE)
+    let sector = Hw.r64(disk + K_START) + block * 8
+    if whole != 0 {
+        disk = whole
+        Hw.w64(r + R_DISK, whole)
+        Hw.w64(r + R_BLOCK, sector / 8)
+    }
     if Hw.r64(disk + K_DRIVER) != 0 {
         let sent = try { metal_send(disk, r)?; true } catch { Errno { .. } => false }
         if !sent { request_finished(r, false) }
         return
     }
-    Hw.w64(r + R_KIND + 8, block * 8)
+    Hw.w64(r + R_KIND + 8, sector)
     Hw.w8(r + R_RESULT, 0xff)
     piece_put(r + R_TABLE, 0, r + R_KIND - DIRECT, 16, false, false)
     let pieces = Hw.r64(r + R_PIECES)

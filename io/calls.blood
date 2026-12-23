@@ -1077,6 +1077,9 @@ fn seek_to(f: u64, by: u64, from: u64) -> u64 needs { Hw } fails { Errno } {
     }
     let to = base + by
     if to >= 1 << 63 { fail EINVAL }
+    // There is nothing past the end of a disk, and never will be.
+    let n = if file_kind(f) == KIND_FILE { file_node(f) } else { 0 }
+    if n != 0 && node_kind(n) == S_IFBLK && to > kind_size(f) { fail EINVAL }
     to
 }
 
@@ -1179,12 +1182,37 @@ fn call_ioctl(fd: u64, what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
         return 0
     }
     let n = file_node(f)
-    file_drop(f)
-    if n != 0 && node_kind(n) == S_IFBLK && what & 0xffff_ffff == 0x8008_1272 {
-        put_user64(at, Hw.r64(n + N_SIZE))?
-        return 0
+    if n == 0 || node_kind(n) != S_IFBLK {
+        file_drop(f)
+        fail ENOTTY
     }
-    fail ENOTTY
+    let r: Result<u64, Errno> = try { disk_control(n, what & 0xffff_ffff, at)?; 0 }
+    file_drop(f)
+    unpack(r)?
+}
+
+/// What programs that make file systems and tables ask of a disk.
+fn disk_control(n: u64, what: u64, at: u64) needs { Hw } fails { Errno } {
+    let disk = Hw.r64(n + N_OWN)
+    match what {
+        // Its size in bytes, and in sectors.
+        0x8008_1272 => put_user64(at, Hw.r64(n + N_SIZE))?,
+        0x1260 => put_user64(at, Hw.r64(n + N_SIZE) / 512)?,
+        // The bytes of a sector as it is asked for, and as the disk is best written.
+        0x1268 => put_user32(at, 512)?,
+        0x127b => put_user32(at, PAGE.to_u32())?,
+        // Whether it is only read.
+        0x125e => put_user32(at, if Hw.r64(disk + DISK_READ_ONLY) != 0 { 1 } else { 0 })?,
+        // Everything to the disk.
+        0x1261 => fs_sync_node(n, false)?,
+        // Read the table again.
+        0x125f => {
+            if my_uid() != 0 { fail EACCES }
+            fs_sync_node(n, false)?
+            parts_read(disk)?
+        }
+        _ => fail ENOTTY,
+    }
 }
 
 // ---- safe on the disk

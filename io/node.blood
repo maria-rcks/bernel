@@ -112,6 +112,21 @@ pub fn node_unset(n: u64, bits: u64) -> u64 needs { Hw } { Hw.and64(n + N_FLAGS,
 @overflow(wrap)
 fn node_chain(fs: u64, number: u64) -> u64 needs { Hw } { global(V_NODE_TABLE) + mix(number + fs) % NODE_CHAINS * 32 }
 
+/// Whether somebody has the node with this number.
+pub fn node_is_there(fs: u64, number: u64) -> bool needs { Hw } {
+    let chain = node_chain(fs, number)
+    while true {
+        let flags = lock(chain)
+        let n = Hw.r64(chain + 16)
+        while n != 0 && !(Hw.r64(n + N_NUMBER) == number && Hw.r64(n + N_FS) == fs) { n = Hw.r64(n + N_CHAIN) }
+        let leaves = n != 0 && Hw.vr64(n + N_COUNT) == NODE_DEAD
+        unlock(chain, flags)
+        if !leaves { return n != 0 }
+        thread_yield()
+    }
+    false
+}
+
 pub fn node_keep(n: u64) needs { Hw } { let _ = Hw.add64(n + N_COUNT, 1) }
 
 /// Take a reference unless the node is on its way out. For a finder without a lock.
@@ -444,8 +459,10 @@ pub fn node_write(n: u64, mut b: Buf, at: u64, mut place: u64) -> u64 needs { Hw
 }
 
 fn write_locked(n: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {
-    let most = fs_size_most(n)
-    if at >= most { fail EFBIG }
+    // A disk doesn't grow. Pages past its end would never get anywhere, and take the ones before them along.
+    let disk = node_kind(n) == S_IFBLK
+    let most = if disk { Hw.r64(n + N_SIZE) } else { fs_size_most(n) }
+    if at >= most { fail if disk { ENOSPC } else { EFBIG } }
     let left = smaller(b.left, most - at)
     let size = Hw.r64(n + N_SIZE)
     if at > size { node_zero_tail(n, size)? }

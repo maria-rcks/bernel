@@ -893,12 +893,16 @@ fn proc_text(x: u64, n: u64) needs { Hw } fails { Errno } {
         E_PARTITIONS => {
             say(x, "major minor  #blocks  name\n\n")
             for i in 0..global(V_DISKS) {
-                say_right(x, DISK_MAJOR, 4)
-                say_right(x, i * 16, 9)
-                say_right(x, Hw.r64(disk_at(i) + DISK_BLOCKS) * 4, 11)
-                say(x, " vd")
-                out(x, i.to_u8() + 97)
-                out(x, 10)
+                for k in 0..PARTS_MOST + 1 {
+                    let disk = partition_at(i * 16 + k)
+                    if disk == 0 { continue }
+                    say_right(x, DISK_MAJOR, 4)
+                    say_right(x, i * 16 + k, 9)
+                    say_right(x, disk_sectors(disk) / 2, 11)
+                    out(x, 32)
+                    say_disk(x, disk)
+                    out(x, 10)
+                }
             }
         }
         E_CGROUPS => say(x, "#subsys_name\thierarchy\tnum_cgroups\tenabled\n"),
@@ -1502,8 +1506,15 @@ fn fs_source(x: u64, fs: u64) needs { Hw } {
         say_kind(x, fs)
         return
     }
-    say(x, "/dev/vd")
-    out(x, (Hw.r64(Hw.r64(fs + X4_DISK) + DISK_NUMBER) & 15).to_u8() + 97)
+    say(x, "/dev/")
+    say_disk(x, Hw.r64(fs + X4_DISK))
+}
+
+fn say_disk(x: u64, disk: u64) needs { Hw } {
+    let n = Hw.r64(disk + K_PART)
+    say(x, "vd")
+    out(x, Hw.r64(disk + DISK_NUMBER).to_u8() + 97)
+    if n != 0 { say_dec(x, n) }
 }
 
 /// A path, with the bytes that would end a field written as `\\040`.

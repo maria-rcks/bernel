@@ -1,0 +1,347 @@
+/// Partitions: the parts of a disk that a table on it names, GPT after the UEFI specification 2.10, chapter 5, or the older
+/// MBR with its chain of logical ones.
+///
+/// Each is a disk of its own, with the number of its first sector on the whole one. [[request_send]] looks at every
+/// request with the bounds of the disk it was made for, and only then adds that number. So whatever a table says, nothing
+/// made for a partition gets outside of it, and [[part_add]] sees to it that the partition is inside the disk.
+namespace bernel
+
+// ---- behind the rings of a disk
+
+/// The partitions of a whole disk, from number 1 on: 15 pointers, 0 where there is none.
+const K_PARTS: u64 = 1168
+pub const PARTS_MOST: u64 = 15
+/// Held while the table is read, and while somebody looks for a partition and starts to use it.
+const K_PARTS_LOCK: u64 = 1296
+/// Of a partition: its whole disk, its first sector there, its own number, and its id: 16 bytes, or with an MBR the 4 of
+/// the disk.
+pub const K_WHOLE: u64 = 1344
+pub const K_START: u64 = 1352
+const K_PART: u64 = 1360
+const K_ID: u64 = 1368
+/// Whether the id is that of a GPT.
+const K_ID_LONG: u64 = 1384
+
+/// The disk or partition with this device number, or 0.
+fn partition_at(minor: u64) -> u64 needs { Hw } {
+    let disk = disk_at(minor / 16)
+    if disk == 0 || minor % 16 == 0 { return disk }
+    Hw.vr64(disk + K_PARTS + (minor % 16 - 1) * 8)
+}
+
+/// The number of a disk's device, or a partition's.
+pub fn disk_minor(disk: u64) -> u64 needs { Hw } { Hw.r64(disk + DISK_NUMBER) * 16 + Hw.r64(disk + K_PART) }
+
+/// Look for a device to use it. Nobody changes the table of its disk until [[disk_found]].
+pub fn disk_find(device: u64) -> u64 needs { Hw } fails { Errno } {
+    let minor = device & 0xff
+    let whole = if device >> 8 == DISK_MAJOR { disk_at(minor / 16) } else { 0 }
+    if whole == 0 { fail ENXIO }
+    mutex_lock(whole + K_PARTS_LOCK)
+    let disk = partition_at(minor)
+    if disk == 0 {
+        mutex_unlock(whole + K_PARTS_LOCK)
+        fail ENXIO
+    }
+    disk
+}
+
+pub fn disk_found(disk: u64) needs { Hw } {
+    let whole = Hw.r64(disk + K_WHOLE)
+    mutex_unlock((if whole == 0 { disk } else { whole }) + K_PARTS_LOCK)
+}
+
+/// Its name in `/dev`, at `to`. Returns how long it is.
+pub fn disk_name(disk: u64, to: u64) -> u64 needs { Hw } {
+    Hw.w32(to, 0x0061_6476 + (Hw.r64(disk + DISK_NUMBER) << 16).to_u32())
+    let n = Hw.r64(disk + K_PART)
+    if n == 0 { return 3 }
+    if n < 10 {
+        Hw.w8(to + 3, (48 + n).to_u8())
+        return 4
+    }
+    Hw.w8(to + 3, '1')
+    Hw.w8(to + 4, (38 + n).to_u8())
+    5
+}
+
+// ---- reading a table
+
+/// Read the table of a whole disk and make its partitions, instead of those it had. Refused while one of them is used.
+pub fn parts_read(disk: u64) needs { Hw } fails { Errno } {
+    if Hw.r64(disk + K_WHOLE) != 0 { fail EINVAL }
+    mutex_lock(disk + K_PARTS_LOCK)
+    let r: Result<u64, Errno> = try {
+        if disk_is_mounted(disk) { fail EBUSY }
+        for i in 0..PARTS_MOST {
+            let p = Hw.r64(disk + K_PARTS + i * 8)
+            if p != 0 && (disk_is_open(p) || disk_is_mounted(p)) { fail EBUSY }
+        }
+        for i in 0..PARTS_MOST {
+            let p = Hw.r64(disk + K_PARTS + i * 8)
+            if p == 0 { continue }
+            part_device(p, false)
+            Hw.vw64(disk + K_PARTS + i * 8, 0)
+            // Somebody may be listing it.
+            retire(K_DISK, p)
+        }
+        let page = io_frame_new()
+        if page == 0 { fail ENOMEM }
+        let r: Result<u64, Errno> = try { table_read(disk, page)?; 0 }
+        io_frame_free(page)
+        unpack(r)?
+    }
+    mutex_unlock(disk + K_PARTS_LOCK)
+    let _ = unpack(r)?
+}
+
+/// Whether a file system on it is mounted.
+fn disk_is_mounted(p: u64) -> bool needs { Hw } {
+    mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
+    let fs = fs_first()
+    while fs != 0 && !(Hw.r64(fs + FS_KIND) == FS_EXT4 && Hw.r64(fs + X4_DISK) == p) { fs = fs_after(fs) }
+    mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)
+    fs != 0
+}
+
+/// A partition of `count` sectors from `first` on, if it is inside the disk. One that goes past the end stops there.
+fn part_add(disk: u64, number: u64, first: u64, count: u64, id: u64, long: bool) needs { Hw } fails { Errno } {
+    let sectors = Hw.r64(disk + K_SECTORS)
+    if number == 0 || number > PARTS_MOST || count == 0 || first >= sectors { return }
+    // The controllers of `metal/` are asked for whole blocks.
+    if first % 8 != 0 && Hw.r64(disk + K_DRIVER) != 0 {
+        log_num("a partition doesn't start at a multiple of 4 KiB, so it is left out: ", number, "")
+        return
+    }
+    let len = smaller(count, sectors - first)
+    let p = object_new(K_DISK)?
+    Hw.w64(p + K_WHOLE, disk)
+    Hw.w64(p + K_START, first)
+    Hw.w64(p + K_PART, number)
+    Hw.w64(p + K_SECTORS, len)
+    Hw.w64(p + DISK_BLOCKS, len / 8)
+    for field in [DISK_NUMBER, DISK_READ_ONLY, K_CAN_FLUSH, K_PIECES, K_FRAMES] { Hw.w64(p + field, Hw.r64(disk + field)) }
+    Hw.copy(p + K_ID, id, if long { 16 } else { 4 })
+    Hw.w64(p + K_ID_LONG, if long { 1 } else { 0 })
+    let at = disk + K_PARTS + (number - 1) * 8
+    if Hw.r64(at) != 0 {
+        object_free(K_DISK, p)
+        return
+    }
+    Hw.vw64(at, p)
+    part_device(p, true)
+}
+
+/// Sector `n`, somewhere in the frame at `page`.
+fn sector_read(disk: u64, n: u64, page: u64) -> u64 needs { Hw } fails { Errno } {
+    if n / 8 >= Hw.r64(disk + DISK_BLOCKS) { fail EUCLEAN }
+    disk_move(disk, false, n / 8, page, 1)?
+    DIRECT + page + n % 8 * 512
+}
+
+fn table_read(disk: u64, page: u64) needs { Hw } fails { Errno } {
+    let b = sector_read(disk, 0, page)?
+    if le16(b + 510) != 0xaa55 { return }
+    // Code that starts a system ends in the same way. What a table has here is only one of two values.
+    let gpt = false
+    for i in 0..4 {
+        let e = b + 446 + i * 16
+        if Hw.r8(e) & 0x7f != 0 { return }
+        if Hw.r8(e + 4) == 0xee { gpt = true }
+    }
+    if !gpt {
+        chain_read(disk, page, b)?
+        return
+    }
+    let sectors = Hw.r64(disk + K_SECTORS)
+    // The disk's own blocks have 512 bytes or 4 KiB, which nobody told us. The first table counts, or if it is broken the
+    // one at the end.
+    for unit in [1u64, 8] {
+        for last in [false, true] {
+            let at = if last { sectors / unit - 1 } else { 1 }
+            let ok = try { gpt_read(disk, page, unit, at)?; true } catch { Errno { code } => {
+                if code == ENOMEM.code { fail ENOMEM }
+                false
+            } }
+            if ok { return }
+        }
+    }
+    log("the partition table of a disk is broken")
+}
+
+/// The checksum of a GPT: the usual CRC-32.
+fn crc32(start: u64, at: u64, len: u64) -> u64 needs { Hw } {
+    let c = start
+    for i in 0..len {
+        c = c ^ Hw.r8(at + i).to_u64()
+        for _ in 0..8 { c = (c >> 1) ^ (if c & 1 != 0 { 0xedb8_8320 } else { 0 }) }
+    }
+    c
+}
+
+/// A GPT whose header is at block `at`, where a block has `unit` sectors.
+fn gpt_read(disk: u64, page: u64, unit: u64, at: u64) needs { Hw } fails { Errno } {
+    let blocks = Hw.r64(disk + K_SECTORS) / unit
+    if at >= blocks { fail EUCLEAN }
+    let h = sector_read(disk, at * unit, page)?
+    if Hw.r64(h) != 0x5452_4150_2049_4645 { fail EUCLEAN }
+    let size = le32(h + 12)
+    let sum = le32(h + 16)
+    if size < 92 || size > 512 { fail EUCLEAN }
+    Hw.w32(h + 16, 0)
+    if crc32(0xffff_ffff, h, size) ^ 0xffff_ffff != sum || Hw.r64(h + 24) != at { fail EUCLEAN }
+    let low = Hw.r64(h + 40)
+    let high = Hw.r64(h + 48)
+    let table = Hw.r64(h + 72)
+    let count = le32(h + 80)
+    let wide = le32(h + 84)
+    let right = le32(h + 88)
+    if low > high || high >= blocks || table >= blocks || count == 0 { fail EUCLEAN }
+    // Entries of 128 bytes times a power of two, so none lies in two frames, and no more than fit in 1 MiB.
+    if wide < 128 || wide > PAGE || wide & (wide - 1) != 0 || count > (1 << 20) / wide || table * unit * 512 % wide != 0 { fail EUCLEAN }
+    // First the checksum of all of them, then the partitions.
+    let start = table * unit * 512
+    let end = start + count * wide
+    let c: u64 = 0xffff_ffff
+    let byte = start
+    while byte < end {
+        let b = sector_read(disk, byte / 512, page)?
+        let n = smaller(end - byte, PAGE - byte % PAGE)
+        c = crc32(c, b, n)
+        byte += n
+        give_way()
+    }
+    if c ^ 0xffff_ffff != right { fail EUCLEAN }
+    for i in 0..count {
+        let e = sector_read(disk, (start + i * wide) / 512, page)? + (start + i * wide) % 512
+        if Hw.r64(e) | Hw.r64(e + 8) == 0 { continue }
+        if i >= PARTS_MOST {
+            log("only the first 15 partitions of a disk can be used")
+            return
+        }
+        let first = Hw.r64(e + 32)
+        let last = Hw.r64(e + 40)
+        // Outside of what the header calls usable is allowed, as on Linux, but not outside of the disk.
+        if first > last || last >= blocks { continue }
+        part_add(disk, i + 1, first * unit, (last - first + 1) * unit, e + 16, true)?
+    }
+}
+
+fn is_chain(kind: u64) -> bool { kind == 0x05 || kind == 0x0f || kind == 0x85 }
+
+/// An MBR: four partitions, of which one can hold a chain of more, numbered from 5 on. Each link of the chain is a table
+/// with a partition and the place of the next link.
+fn chain_read(disk: u64, page: u64, b: u64) needs { Hw } fails { Errno } {
+    let id = le32(b + 440)
+    let kept: [u64; 4] = [0, 0, 0, 0]
+    let long: [u64; 4] = [0, 0, 0, 0]
+    let chain: [bool; 4] = [false, false, false, false]
+    for i in 0..4 {
+        let e = b + 446 + i * 16
+        kept[i] = le32(e + 8)
+        long[i] = le32(e + 12)
+        chain[i] = is_chain(Hw.r8(e + 4).to_u64())
+    }
+    let ids = page + 440
+    let number: u64 = 5
+    for i in 0..4 {
+        if long[i] == 0 { continue }
+        Hw.w32(DIRECT + ids, id.to_u32())
+        // Of one that holds others only the start can be used, for what loads a system from there.
+        part_add(disk, i + 1, kept[i], if chain[i] { smaller(long[i], 2) } else { long[i] }, DIRECT + ids, false)?
+    }
+    for i in 0..4 {
+        if !chain[i] || long[i] == 0 { continue }
+        let at = kept[i]
+        // A damaged chain can lead in circles, or on without a partition.
+        for _ in 0..64 {
+            if number > PARTS_MOST { return }
+            let t = try { sector_read(disk, at, page)? } catch { Errno { .. } => 0 }
+            if t == 0 || le16(t + 510) != 0xaa55 { break }
+            let next: u64 = 0
+            let more = false
+            let found: [u64; 2] = [0, 0]
+            for k in 0..2 {
+                let e = t + 446 + k * 16
+                let kind = Hw.r8(e + 4).to_u64()
+                if le32(e + 12) == 0 { continue }
+                if is_chain(kind) {
+                    if !more { next = kept[i] + le32(e + 8) }
+                    more = true
+                } else { if found[1] == 0 { found = [at + le32(e + 8), le32(e + 12)] } }
+            }
+            if found[1] != 0 {
+                Hw.w32(DIRECT + ids, id.to_u32())
+                part_add(disk, number, found[0], found[1], DIRECT + ids, false)?
+                number += 1
+            }
+            if !more { break }
+            at = next
+        }
+    }
+}
+
+// ---- finding the root
+
+/// What `root=` names: `/dev/vda`, `/dev/vda1`, or `PARTUUID=` with a partition's id. An MBR has none for each, so there it is
+/// the disk's, a dash and the partition's number, all in hexadecimal digits. 0 when there is no such disk.
+pub fn root_disk(name: Bytes) -> u64 needs { Hw } {
+    let page = frame_try()
+    if page == 0 { return 0 }
+    let t = DIRECT + page
+    let found: u64 = 0
+    for i in 0..global(V_DISKS) {
+        for k in 0..PARTS_MOST + 1 {
+            let disk = partition_at(i * 16 + k)
+            if disk == 0 || found != 0 { continue }
+            let n = disk_name(disk, t + 5)
+            Hw.w32(t, 0x7665_642f)
+            Hw.w8(t + 4, '/')
+            if name.len == n + 5 && text_same(name.at, t, name.len) { found = disk }
+            if k != 0 {
+                let len = id_text(disk, t)
+                if name.len == len && same_letters(name.at, t, len) { found = disk }
+            }
+        }
+    }
+    frame_free(page)
+    found
+}
+
+/// `PARTUUID=` and the id of a partition. Returns how long it is.
+fn id_text(p: u64, to: u64) -> u64 needs { Hw } {
+    let word = "PARTUUID="
+    let len = word.len()
+    for i in 0..len { Hw.w8(to + i, word.byte(i)) }
+    if Hw.r64(p + K_ID_LONG) == 0 {
+        for i in 0..4 { len = byte_text(Hw.r8(p + K_ID + 3 - i), to, len) }
+        Hw.w8(to + len, '-')
+        return byte_text(Hw.r64(p + K_PART).to_u8(), to, len + 1)
+    }
+    // The first three groups are numbers with their lowest byte first, the rest are bytes as they come.
+    for i in [3u64, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15] {
+        if i == 5 || i == 7 || i == 8 || i == 10 {
+            Hw.w8(to + len, '-')
+            len += 1
+        }
+        len = byte_text(Hw.r8(p + K_ID + i), to, len)
+    }
+    len
+}
+
+fn byte_text(b: u8, to: u64, len: u64) -> u64 needs { Hw } {
+    let digits = "0123456789abcdef"
+    Hw.w8(to + len, digits.byte((b >> 4).to_u64()))
+    Hw.w8(to + len + 1, digits.byte((b & 15).to_u64()))
+    len + 2
+}
+
+/// The same text, whether letters are small or not.
+fn same_letters(a: u64, b: u64, len: u64) -> bool needs { Hw } {
+    for i in 0..len {
+        let x = Hw.r8(a + i)
+        let y = Hw.r8(b + i)
+        if x != y && !(x ^ y == 32 && (x | 32) >= 'a' && (x | 32) <= 'z') { return false }
+    }
+    true
+}
