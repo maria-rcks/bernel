@@ -1,12 +1,13 @@
 /// Physical memory in 4 KiB frames.
 ///
 /// Boot doesn't touch free memory: each usable region has a frontier that moves up, and only frames
-/// that were used and freed go on a list. Each processor keeps its own short list and goes to the
-/// shared one, under the lock, for a batch at a time.
+/// that were used and freed go on a list. Each processor keeps its own short list, a few batches
+/// behind it, and goes to the shared list of batches, under the lock, for one at a time.
 namespace bernel
 
 const BATCH: u64 = 32
-const KEEP: u64 = 128
+/// Whole batches a processor keeps besides its short list.
+const KEEP: u64 = 4
 
 fn region_add(from: u64, to: u64) needs { Hw } {
     let start = round_up(from, PAGE)
@@ -50,10 +51,13 @@ pub fn frames_add(from: u64, to: u64) needs { Hw } {
     region_add(low, to)
 }
 
+/// The free frames a processor keeps for itself.
+fn frames_near(cpu: u64) -> u64 needs { Hw } { Hw.r64(cpu + C_FRAMES_LEN) + Hw.r64(cpu + C_BATCHES) * BATCH }
+
 /// The frames nobody uses for anything.
 pub fn frames_free_now() -> u64 needs { Hw } {
     let n = global(V_FRAMES_FREE)
-    for i in 0..global(V_CPUS) { n += Hw.r64(cpu_at(i) + C_FRAMES_LEN) }
+    for i in 0..global(V_CPUS) { n += frames_near(cpu_at(i)) }
     n
 }
 
@@ -61,7 +65,7 @@ pub fn frames_free_now() -> u64 needs { Hw } {
 /// kernel's page tables keep for good, and what files hold. Exact only when nobody allocates.
 pub fn frames_count() -> u64 needs { Hw } {
     let n = global(V_FRAMES_FREE)
-    for i in 0..global(V_CPUS) { n += Hw.r64(Hw.r64(Hw.at_k_vars() + V_CPU_TABLE + i * 8) + C_FRAMES_LEN) }
+    for i in 0..global(V_CPUS) { n += frames_near(Hw.r64(Hw.at_k_vars() + V_CPU_TABLE + i * 8)) }
     n + global(V_TABLE_FRAMES) + global(V_OBJECT_FRAMES) + io_frames()
 }
 
@@ -84,27 +88,50 @@ fn frontier_take(len: u64, align: u64) -> u64 needs { Hw } {
     0
 }
 
+/// Give a processor whose list is empty a batch: one of its own, or one of the shared list.
+///
+/// A free frame's first word is the next frame of its batch, and the first frame's second word is the next batch. So a
+/// batch changes hands with one write, and nobody walks along it. Its frames are in no cache by then.
+@inline(never)
 fn refill(cpu: u64) needs { Hw } {
+    let own = Hw.r64(cpu + C_BATCH)
+    if own != 0 {
+        Hw.w64(cpu + C_BATCH, Hw.r64(DIRECT + own + 8))
+        Hw.w64(cpu + C_BATCHES, Hw.r64(cpu + C_BATCHES) - 1)
+        Hw.w64(cpu + C_FRAMES, own)
+        Hw.w64(cpu + C_FRAMES_LEN, BATCH)
+        return
+    }
     let vars = Hw.at_k_vars()
+    // This brings the word that is needed under the lock closer. It may be out of date: then it was for nothing.
+    let near = Hw.vr64(vars + V_FRAME_LIST)
+    if near != 0 { let _ = Hw.vr64(DIRECT + near + 8) }
     let flags = lock(vars + V_FRAME_LOCK)
-    let head = Hw.r64(cpu + C_FRAMES)
-    let got: u64 = 0
-    while got < BATCH {
-        let frame = Hw.r64(vars + V_FRAME_LIST)
-        if frame != 0 {
-            Hw.w64(vars + V_FRAME_LIST, Hw.r64(DIRECT + frame))
-        } else {
-            frame = frontier_take(PAGE, PAGE)
-            if frame == 0 { break }
+    let head = Hw.r64(vars + V_FRAME_LIST)
+    let got = BATCH
+    let new: u64 = 0
+    if head != 0 { Hw.w64(vars + V_FRAME_LIST, Hw.r64(DIRECT + head + 8)) } else {
+        new = frontier_take(BATCH * PAGE, PAGE)
+        if new == 0 {
+            // The last ones are scattered.
+            got = 0
+            while got < BATCH {
+                let frame = frontier_take(PAGE, PAGE)
+                if frame == 0 { break }
+                Hw.w64(DIRECT + frame, head)
+                head = frame
+                got += 1
+            }
         }
-        Hw.w64(DIRECT + frame, head)
-        head = frame
-        got += 1
     }
     Hw.w64(vars + V_FRAMES_FREE, Hw.r64(vars + V_FRAMES_FREE) - got)
     unlock(vars + V_FRAME_LOCK, flags)
+    if new != 0 {
+        for i in 0..BATCH { Hw.w64(DIRECT + new + i * PAGE, if i + 1 < BATCH { new + (i + 1) * PAGE } else { 0 }) }
+        head = new
+    }
     Hw.w64(cpu + C_FRAMES, head)
-    Hw.w64(cpu + C_FRAMES_LEN, Hw.r64(cpu + C_FRAMES_LEN) + got)
+    Hw.w64(cpu + C_FRAMES_LEN, got)
 }
 
 /// One zeroed frame: its physical address, or 0 when memory is out.
@@ -188,22 +215,31 @@ fn frame_release(frame: u64) needs { Hw } {
     Hw.w64(cpu + C_FRAMES, frame)
     let n = Hw.r64(cpu + C_FRAMES_LEN) + 1
     Hw.w64(cpu + C_FRAMES_LEN, n)
-    if n > KEEP { give_back(cpu) }
+    if n == BATCH { frames_whole(cpu) }
     Hw.irq_restore(flags)
 }
 
-fn give_back(cpu: u64) needs { Hw } {
+/// The short list is a whole batch: put it with the others, and give the one before it away if there are enough.
+@inline(never)
+fn frames_whole(cpu: u64) needs { Hw } {
+    let head = Hw.r64(cpu + C_FRAMES)
+    let before = Hw.r64(cpu + C_BATCH)
+    let n = Hw.r64(cpu + C_BATCHES)
+    Hw.w64(cpu + C_FRAMES, 0)
+    Hw.w64(cpu + C_FRAMES_LEN, 0)
+    Hw.w64(cpu + C_BATCH, head)
+    if n < KEEP {
+        Hw.w64(DIRECT + head + 8, before)
+        Hw.w64(cpu + C_BATCHES, n + 1)
+        return
+    }
+    Hw.w64(DIRECT + head + 8, Hw.r64(DIRECT + before + 8))
     let vars = Hw.at_k_vars()
     let flags = lock(vars + V_FRAME_LOCK)
-    for _ in 0..BATCH {
-        let frame = Hw.r64(cpu + C_FRAMES)
-        Hw.w64(cpu + C_FRAMES, Hw.r64(DIRECT + frame))
-        Hw.w64(DIRECT + frame, Hw.r64(vars + V_FRAME_LIST))
-        Hw.w64(vars + V_FRAME_LIST, frame)
-    }
+    Hw.w64(DIRECT + before + 8, Hw.r64(vars + V_FRAME_LIST))
+    Hw.w64(vars + V_FRAME_LIST, before)
     Hw.w64(vars + V_FRAMES_FREE, Hw.r64(vars + V_FRAMES_FREE) + BATCH)
     unlock(vars + V_FRAME_LOCK, flags)
-    Hw.w64(cpu + C_FRAMES_LEN, Hw.r64(cpu + C_FRAMES_LEN) - BATCH)
 }
 
 /// `count` frames in a row that were never used, not zeroed: the physical address, or 0. Free each with [[frame_free]].

@@ -1,6 +1,6 @@
 /// Memory for small kernel objects, one list per kind and processor.
 ///
-/// An object is named by its address. A kind has a fixed size of 16 to 2048 bytes. The second word of a free object
+/// An object is named by its address. A kind has a fixed size of 32 to 2048 bytes. The second word of a free object
 /// holds a mark, so writing to one after freeing it, or freeing it twice, stops the kernel at the next use.
 namespace bernel
 
@@ -19,7 +19,7 @@ pub const K_LIMITS: u64 = 8
 pub const K_IO: u64 = 32
 pub const KINDS: u64 = 64
 
-/// The size of each kind, a multiple of 16.
+/// The size of each kind: a multiple of 16, and at least 32, because a free one holds up to three words.
 @inline
 fn object_size(kind: u64) -> u64 {
     match kind {
@@ -36,7 +36,7 @@ fn object_size(kind: u64) -> u64 {
     }
 }
 
-const O_BATCH: u64 = 16
+const O_BATCH: u64 = 32
 const O_KEEP: u64 = 64
 
 @inline
@@ -75,47 +75,61 @@ pub fn object_free(kind: u64, at: u64) needs { Hw } {
     Hw.irq_restore(flags)
 }
 
+/// Put a batch on this processor's empty list. The shared list is one of whole batches: the first object of each has
+/// the next batch in its third word. So nobody walks along a batch, which is in no cache by then, with the lock held.
 @inline(never)
 fn object_refill(kind: u64, list: u64) needs { Hw } {
     let shared = Hw.at_k_vars() + V_OBJECTS + kind * 32
+    // Objects are never given back as memory, so looking at one that is taken meanwhile does no harm.
+    let near = Hw.vr64(shared + 16)
+    if near == 0 {
+        object_make(kind, list)
+        return
+    }
+    let _ = Hw.vr64(near + 16)
     let flags = lock(shared)
-    let got: u64 = 0
-    while got < O_BATCH && Hw.r64(shared + 16) != 0 {
-        let at = Hw.r64(shared + 16)
-        Hw.w64(shared + 16, Hw.r64(at))
-        Hw.w64(at, Hw.r64(list))
-        Hw.w64(list, at)
-        got += 1
-    }
+    let head = Hw.r64(shared + 16)
+    if head != 0 { Hw.w64(shared + 16, Hw.r64(head + 16)) }
     unlock(shared, flags)
-    if got == 0 {
-        let f = frame_try()
-        if f == 0 { return }
-        let _ = Hw.add64(Hw.at_k_vars() + V_OBJECT_FRAMES, 1)
-        let size = object_size(kind)
-        got = PAGE / size
-        for i in 0..got {
-            let at = DIRECT + f + i * size
-            Hw.w64(at, Hw.r64(list))
-            Hw.w64(at + 8, free_mark(at))
-            Hw.w64(list, at)
-        }
+    if head == 0 {
+        object_make(kind, list)
+        return
     }
-    Hw.w64(list + 8, Hw.r64(list + 8) + got)
+    Hw.w64(list, head)
+    Hw.w64(list + 8, Hw.r64(list + 8) + O_BATCH)
+}
+
+/// New objects from a fresh frame.
+@inline(never)
+fn object_make(kind: u64, list: u64) needs { Hw } {
+    let f = frame_try()
+    if f == 0 { return }
+    let _ = Hw.add64(Hw.at_k_vars() + V_OBJECT_FRAMES, 1)
+    let size = object_size(kind)
+    if size < 32 { panic("an object too small for the lists of free ones") }
+    let n = PAGE / size
+    for i in 0..n {
+        let at = DIRECT + f + i * size
+        Hw.w64(at, Hw.r64(list))
+        Hw.w64(at + 8, free_mark(at))
+        Hw.w64(list, at)
+    }
+    Hw.w64(list + 8, Hw.r64(list + 8) + n)
 }
 
 @inline(never)
 fn object_give_back(kind: u64, list: u64) needs { Hw } {
     let shared = Hw.at_k_vars() + V_OBJECTS + kind * 32
+    let head = Hw.r64(list)
+    let last = head
+    for _ in 1..O_BATCH { last = Hw.r64(last) }
+    Hw.w64(list, Hw.r64(last))
+    Hw.w64(last, 0)
     let flags = lock(shared)
-    for _ in 0..O_BATCH * 2 {
-        let at = Hw.r64(list)
-        Hw.w64(list, Hw.r64(at))
-        Hw.w64(at, Hw.r64(shared + 16))
-        Hw.w64(shared + 16, at)
-    }
+    Hw.w64(head + 16, Hw.r64(shared + 16))
+    Hw.w64(shared + 16, head)
     unlock(shared, flags)
-    Hw.w64(list + 8, Hw.r64(list + 8) - O_BATCH * 2)
+    Hw.w64(list + 8, Hw.r64(list + 8) - O_BATCH)
 }
 
 /// How many objects of a kind are in use. Exact only when nobody makes or frees one.

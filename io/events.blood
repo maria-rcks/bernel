@@ -17,7 +17,7 @@ pub const EVENT_SIZE: u64 = 96
 /// A `signalfd` has only the signals it reads. Whoever reads gets its own.
 pub const K_SIGNALS: u64 = 59
 const SG_MASK: u64 = 0
-pub const SIGNALS_SIZE: u64 = 16
+pub const SIGNALS_SIZE: u64 = 32
 
 /// The word a read or write of these moves goes through the thread's own.
 fn word_out(mut b: Buf, v: u64) needs { Hw } fails { Errno } {

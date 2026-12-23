@@ -133,6 +133,9 @@ pub const C_APIC: u64 = 16
 pub const C_TICKS: u64 = 24
 pub const C_FRAMES: u64 = 32
 pub const C_FRAMES_LEN: u64 = 40
+/// Whole batches of free frames behind that list: the first one, and how many.
+pub const C_BATCH: u64 = 1776
+pub const C_BATCHES: u64 = 1784
 /// The top of the kernel stack a system call or a trap from user mode starts on. `arch/boot.S` knows this number.
 pub const C_STACK: u64 = 48
 /// Where a system call puts the user's stack pointer for a moment. `arch/boot.S` knows this number.
