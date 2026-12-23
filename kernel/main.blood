@@ -9,7 +9,6 @@ pub fn main(start_info: u64) -> u64 needs { Hw } {
     set_global(V_BOOT_TSC, Hw.rdtsc())
     mark(MARK_BLOOD)
     serial_init()
-    put("bernel\n")
     let info = DIRECT + start_info
     if Hw.r32(info) != PVH_MAGIC || Hw.r32(info + 4) < 1 {
         put("not started through PVH with a memory map\n")
@@ -19,6 +18,8 @@ pub fn main(start_info: u64) -> u64 needs { Hw } {
     let entries = Hw.r32(info + 48).to_u64()
     set_global(V_RSDP, Hw.r64(info + 32))
     keep_cmdline(Hw.r64(info + 24))
+    set_global(V_QUIET, if has_word("quiet") { 1 } else { 0 })
+    if global(V_QUIET) == 0 { put("bernel\n") }
     frames_keep(Hw.at_k_text() - KBASE, Hw.at_k_end() - KBASE)
     if Hw.r32(info + 12) > 0 {
         let module = DIRECT + Hw.r64(info + 16)
@@ -39,7 +40,7 @@ pub fn main(start_info: u64) -> u64 needs { Hw } {
     cpu_start(cpu)
     paging_start(map_at, entries)
     shares_start()
-    put_map(map_at, entries)
+    if global(V_QUIET) == 0 { put_map(map_at, entries) }
     let stack = stack_new(0)
     mark(MARK_TABLES)
     set_this_cpu(C_STACK, stack)
@@ -55,18 +56,18 @@ pub fn run() needs { Hw } {
     kicks_detect()
     clock_measure()
     mark(MARK_CLOCK)
-    log_num("clock at ", global(V_TSC_KHZ) / 1000, " MHz")
+    note_num("clock at ", global(V_TSC_KHZ) / 1000, " MHz")
     cpus_find()
     mark(MARK_FOUND)
     timer_start()
     Hw.sti()
-    log_num("processors running: ", cpus_start(), "")
+    note_num("processors running: ", cpus_start(), "")
     mark(MARK_PROCESSORS)
-    Hw.breakpoint()
+    if global(V_QUIET) == 0 { Hw.breakpoint() }
     let ok = check()
     mark(MARK_TESTED)
     try_death()
-    log(if ok { "boot ok" } else { "boot FAILED" })
+    if ok { note("boot ok") } else { log("boot FAILED") }
     if !ok { finish(false) }
     let main = try { thread_new(RUN_MAIN, 0)? } catch { Errno { .. } => {
         panic("no memory for the first thread")

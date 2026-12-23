@@ -9,7 +9,7 @@ import json, os, select, subprocess, sys, time
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(HERE, "out")
 KERNELS = {
-    "bernel": ("bernel", "{init}"),
+    "bernel": ("bernel", "quiet {init}"),
     "linux-ubuntu": ("vmlinuz", "console=ttyS0 quiet loglevel=0 panic=-1 {rdinit}"),
     "linux-small": ("vmlinux-small", "console=ttyS0 quiet loglevel=0 panic=-1 {rdinit}"),
 }
@@ -47,7 +47,11 @@ def boot(kernel, cpus, mem, script):
 
 def main():
     rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 5
-    kernels = [k for k in KERNELS if os.path.exists(os.path.join(OUT, KERNELS[k][0]))]
+    # KERNELS=a,b picks some. bernel-NAME is out/bernel-NAME, to compare two builds.
+    picked = os.environ.get("KERNELS", "bernel,linux-ubuntu,linux-small").split(",")
+    for k in picked:
+        KERNELS.setdefault(k, (k, "quiet {init}"))
+    kernels = [k for k in picked if os.path.exists(os.path.join(OUT, KERNELS[k][0]))]
     shapes = [(1, "512M"), (2, "512M"), (16, "512M"), (1, "8G"), (2, "8G"), (16, "8G")]
     if len(sys.argv) > 2:
         shapes = [tuple([int(s.split(",")[0]), s.split(",")[1]]) for s in sys.argv[2:]]

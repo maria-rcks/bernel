@@ -103,6 +103,9 @@ pub const V_FRAMES_ALL: u64 = 4952
 /// When each step of the boot was reached, in TSC ticks: see [[mark]].
 pub const V_MARKS: u64 = 4960
 pub const MARKS_MAX: u64 = 18
+/// Bytes the serial port takes before the next look, and 1 for a quiet boot.
+pub const V_SERIAL_ROOM: u64 = 5104
+pub const V_QUIET: u64 = 5112
 /// 1 when every system call is logged.
 pub const V_TRACE: u64 = 4880
 /// The size of the vector registers in memory.
