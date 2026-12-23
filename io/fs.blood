@@ -258,6 +258,16 @@ pub fn listing_add(mut l: Listing, number: u64, kind: u64, next: u64, t: Bytes) 
 pub const RUN_WRITER: u64 = 17
 const WRITE_AFTER: u64 = 5_000_000_000
 
+/// Where it sleeps: a queue, and a word that says somebody asked for it.
+const V_WRITER_QUEUE: u64 = V_IO + 480
+const V_WRITER_ASKED: u64 = V_IO + 512
+
+/// There is enough to write back that it shouldn't wait.
+pub fn writer_wake() needs { Hw } {
+    if global(V_WRITER_ASKED) != 0 || Hw.swap64(Hw.at_k_vars() + V_WRITER_ASKED, 1) != 0 { return }
+    wake(Hw.at_k_vars() + V_WRITER_QUEUE, IN, EVERYONE)
+}
+
 /// Every second: files that were changed five seconds ago, or sooner when many pages are dirty. So a power cut costs
 /// at most about that much of what nobody synced.
 fn writer_run() needs { Hw } {
@@ -265,8 +275,11 @@ fn writer_run() needs { Hw } {
     let _ = Hw.add64(Hw.at_k_vars() + V_THREADS, NONE)
     let next = nanos() + WRITE_AFTER
     while true {
+        wait_add(Hw.at_k_vars() + V_WRITER_QUEUE, thread_waiter(), IN, this_thread())
         sleep_prepare()
-        sleep_until(nanos() + 1_000_000_000)
+        if global(V_WRITER_ASKED) == 0 { wait_sleep(thread_waiter(), nanos() + 1_000_000_000) } else { sleep_cancel() }
+        let _ = wait_remove(thread_waiter())
+        set_global(V_WRITER_ASKED, 0)
         let now = nanos()
         let many = tally_about(TALLY_DIRTY) > global(V_DIRTY_MOST) / 2
         if now < next && !many { continue }

@@ -137,8 +137,10 @@ Each line is old against new, booted in turns on two machines. The factor is the
 2. **A listing in `tmpfs` goes on where it stopped.** It searched the folder from its first name for every 4 KiB of names. Now the open folder holds the name it goes on with. Listing 100,000: 96x and 28x (12 to 120).
 3. **Reading ahead goes 2 MiB, not 512 KiB**, so eight requests are under way instead of two. Reading in order with a cold cache, one process: 1.34x and 1.32x (0.71 to 2.04).
 4. **Pages the disk or a program fills completely aren't zeroed first.** Reading in order with a cold cache: 1.21x and 1.08x with one process (0.84 to 1.53), 1.15x and 1.17x with 16.
+5. **Writing back starts in the background, at 10% of memory, and a writer helps from 20% on.** Those are Linux's limits. Before, a writer wrote everything back itself from 12.5% on, and waited. Writing 512 MiB in order over old data: 3.7x and 4.1x with one process, 3.8x and 3.7x with 16 (3.0 to 4.6). A part of that is only that the file now stays below the limit, as on Linux: how fast data reaches the disk is the row "write a new file, safe", which didn't change.
 
 ## Tried and undone
 
 - **`tmpfs` names in a tree by number** instead of a list. Listing 100,000 names won as much as with change 2, but `mkdir` and `rmdir` lost 30 to 48% on both machines, surely: an empty folder built and dropped levels of the tree each time.
 - **Requests offered in batches with one ring of the bell.** The profile put 23% of a cold read into ringing, which leaves the virtual machine. But reading in order lost 16 and 26%, and no row won: the first request waited until the last was ready, and the disk had nothing to do meanwhile. The device already says when it needn't be rung.
+- **Marking the tree of dirty pages once per write** instead of once per page, before change 5: 1.03x and 1.05x, inside the noise. The writer slept most of the time then.

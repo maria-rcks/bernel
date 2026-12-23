@@ -73,7 +73,7 @@ pub const S_IFSOCK: u64 = 0xc000
 
 const V_NODE_TABLE: u64 = V_IO + 160
 const NODE_CHAINS: u64 = 4096
-/// Dirty pages from which writers must help, and from which writing back starts.
+/// Dirty pages from which writers must help. From half of them on, [[writer_run]] starts early.
 const V_DIRTY_MOST: u64 = V_IO + 168
 /// Pages that files in memory may have together.
 pub const V_MEMORY_MOST: u64 = V_IO + 464
@@ -83,7 +83,7 @@ pub fn nodes_start() needs { Hw } {
     if pa == 0 { panic("no memory for the table of nodes") }
     Hw.zero(DIRECT + pa, NODE_CHAINS * 32)
     set_global(V_NODE_TABLE, DIRECT + pa)
-    set_global(V_DIRTY_MOST, global(V_FRAMES_FREE) / 8 + 64)
+    set_global(V_DIRTY_MOST, global(V_FRAMES_FREE) / 5 + 64)
     set_global(V_MEMORY_MOST, global(V_FRAMES_FREE) / 2)
 }
 
@@ -421,7 +421,11 @@ pub fn node_write(n: u64, mut b: Buf, at: u64, mut place: u64) -> u64 needs { Hw
         node_changed(n)
     }
     mutex_unlock(n + N_LOCK)
-    if node_flags(n) & NODE_IN_MEMORY == 0 && tally_about(TALLY_DIRTY) > global(V_DIRTY_MOST) { fs_write_back(n, 0, NONE, false) }
+    if node_flags(n) & NODE_IN_MEMORY == 0 {
+        let dirty = tally_about(TALLY_DIRTY)
+        if dirty > global(V_DIRTY_MOST) / 2 { writer_wake() }
+        if dirty > global(V_DIRTY_MOST) { fs_write_back(n, 0, NONE, false) }
+    }
     unpack(r)?
 }
 
