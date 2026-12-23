@@ -32,6 +32,27 @@ A virtual machine shares its host. Of 14 fresh ones, 8 lost between 2% and 60% o
 
 **What limits it now.** About 3 to 4 ms are inside bernel, most of that unpacking the archive into files. The other 50 to 60 ms pass before its first instruction, in QEMU and its firmware.
 
+## Waking a thread
+
+In a virtual machine, waking a processor that has nothing to do is a trip to the host and costs about 10 µs. A thread that asks another for something and waits for the answer doesn't need a second processor at all. So bernel watches whether a thread that wakes another sleeps right after, and if it did so the last times, leaves the woken one to this processor.
+
+Nanoseconds, the middle of six boots each in turn, 2 processors, and the range:
+
+| Row | Before | After |
+|---|---|---|
+| pipe, to a thread and back | 11,786 (11,595 to 12,571) | 1,603 (1,570 to 1,642) |
+| `fork`, exit, wait | 33,333 (31,951 to 36,491) | 21,295 (19,936 to 26,862) |
+| thread, start and join | 14,082 (13,710 to 14,961) | 10,967 (10,282 to 11,982) |
+
+The other 12 rows overlap. With 16 processors, `test/netbench.sh`, two runs of two rounds each: a byte there and back through a socket takes 2.4 to 3.2 µs instead of 13.3 to 14.5, and with 16 pairs at once 160 to 215 ns instead of 660 to 1,970. One way through a Unix socket goes from 8.2 to 16.9 GB/s with one pair, in eight runs each.
+
+| Step | What it did | Kept |
+|---|---|---|
+| guess, and correct a wrong guess at the next tick | the woken thread waited up to 4 ms when the other computed instead of sleeping | no |
+| look after 0.2 ms whether the guess was right | a wrong guess costs 0.15 ms at worst with 2 or 4 processors. With one processor that wait even fell from 2.2 to 0.14 ms in the middle | yes |
+| count every late sleep as a wrong guess | the timer itself made threads late, so `fork` lost its gain | no: only a guess that made somebody wait counts |
+| don't guess for threads that wake others less often than every 0.2 ms | `fork` with 64 MiB had gone from 351 to 382 µs because of the extra timer, and is level again | yes |
+
 ## Threads that share a memory map
 
 `bench/churn.c`, thousands a second, 8 processors, middle of five or six boots each, in turn, on one machine that lost about 1% of its time or less. The ranges are wide here, often a third up and down, so only large differences count. Against the small Linux of `bench/boot.py`: 35 for mapping, touching and unmapping a page with 8 threads, 106 without touching, 1820 page faults.

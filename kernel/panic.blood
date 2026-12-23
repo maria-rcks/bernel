@@ -23,6 +23,7 @@ pub const FRAME_SIZE: u64 = 176
 pub fn trap(frame: u64) needs { Hw } {
     let vector = Hw.r64(frame + F_VECTOR)
     if vector >= 32 {
+        set_this_cpu(C_INTERRUPT, 1)
         if vector == VECTOR_TIMER {
             if timer_tick() {
                 account(frame)
@@ -33,6 +34,7 @@ pub fn trap(frame: u64) needs { Hw } {
             if vector == VECTOR_FORGET { forget_now() }
             if vector < VECTOR_IGNORED { apic_done() }
         }
+        set_this_cpu(C_INTERRUPT, 0)
         if Hw.r64(frame + F_CS) & 3 != 0 { before_user(frame) }
         return
     }

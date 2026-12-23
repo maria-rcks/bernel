@@ -57,6 +57,14 @@ pub const T_KERNEL: u64 = 416
 /// Its own name, if it isn't its process's first thread and has one. 16 bytes.
 pub const T_NAME: u64 = 424
 
+/// When it woke another thread, if it hasn't slept since, how often in a row it slept soon after doing so, and how many
+/// more times than usual it takes to expect that again.
+const T_WOKE: u64 = 448
+const T_SOON: u64 = 456
+const T_DOUBT: u64 = 464
+/// When it last woke one.
+const T_WOKE_LAST: u64 = 472
+
 /// Runs, or is ready to.
 const RUNNING: u32 = 0
 /// Is about to sleep but still runs.
@@ -174,7 +182,14 @@ pub fn sleep_until(time: u64) needs { Hw } {
         sleeper_add(t, time)
     }
     let flags = Hw.irq_save()
-    if Hw.cas32(t + T_STATE, DROWSY, ASLEEP) == DROWSY { schedule(false) }
+    if Hw.cas32(t + T_STATE, DROWSY, ASLEEP) == DROWSY {
+        let woke = Hw.r64(t + T_WOKE)
+        if woke != 0 {
+            Hw.w64(t + T_WOKE, 0)
+            slept(t, nanos() < woke + SOON)
+        }
+        schedule(false)
+    }
     Hw.irq_restore(flags)
     if time != NEVER { sleeper_remove(t) }
 }
@@ -266,8 +281,82 @@ fn ready_take(cpu: u64, old: u64) -> u64 needs { Hw } {
     t
 }
 
+/// A thread that sleeps within this time after it woke another did so soon, in ns.
+const SOON: u64 = 10_000
+/// So many times in a row, and it is expected to again.
+const OFTEN: u64 = 2
+const DOUBT_MOST: u64 = 62
+/// How long a thread waits at most, give or take as much again, for one that was expected to sleep and didn't, in ns.
+const LOOK_AFTER: u64 = 200_000
+
+fn expected(t: u64) -> bool needs { Hw } { Hw.r64(t + T_SOON) >= OFTEN + Hw.r64(t + T_DOUBT) }
+
+/// A thread that woke another slept soon after, or didn't. An interrupt can make it late, so once isn't enough to expect
+/// something else of it.
+fn slept(t: u64, soon: bool) needs { Hw } {
+    let n = Hw.r64(t + T_SOON)
+    if !soon { n = n / 4 } else { if n < OFTEN + DOUBT_MOST { n += 1 } else { Hw.w64(t + T_DOUBT, 0) } }
+    Hw.w64(t + T_SOON, n)
+}
+
+/// Whether the running thread, which wakes one, will sleep right after, as it did the last times. Whoever asks another
+/// for something and waits for the answer does. Then the other one gets this processor, with everything it needs still in
+/// the caches, instead of one that has to be woken first. In a virtual machine that is a trip to the host.
+fn sleeps_soon() -> bool needs { Hw } {
+    let me = this_cpu(C_THREAD)
+    if me == 0 || this_cpu(C_INTERRUPT) != 0 || me == this_cpu(C_IDLE) { return false }
+    if Hw.r64(me + T_WOKE) != 0 {
+        // It wakes several, so they should run at the same time.
+        Hw.w64(me + T_SOON, 0)
+        return false
+    }
+    let now = nanos()
+    let last = Hw.r64(me + T_WOKE_LAST)
+    Hw.w64(me + T_WOKE, now)
+    Hw.w64(me + T_WOKE_LAST, now)
+    // Seldom, the timer for [[ready_look]] would cost as much as it saves.
+    now < last + LOOK_AFTER && expected(me) && Hw.vr64(Hw.cpu() + C_READY + 32) == 0
+}
+
+/// Called when the timer goes off. [[threads_tick]] has seen to it that a thread left here runs now. If the one that was
+/// expected to sleep still goes on, another processor that has nothing to do takes one of the two.
+pub fn ready_look() needs { Hw } {
+    let look = this_cpu(C_LOOK)
+    if look == 0 { return }
+    let now = nanos()
+    if now < look { return }
+    let left = this_cpu(C_LEFT)
+    if Hw.vr64(Hw.cpu() + C_READY + 32) != 0 && now > left + SOON * 2 {
+        // The guess was wrong. Each time makes the next one rarer.
+        let t = this_cpu(C_THREAD)
+        Hw.w64(t + T_SOON, 0)
+        Hw.w64(t + T_DOUBT, smaller(Hw.r64(t + T_DOUBT) * 2 + 2, DOUBT_MOST))
+        let other = idle_find()
+        if other < CPUS_MAX { apic_send(Hw.r64(cpu_at(other) + C_APIC), VECTOR_WAKE) }
+    }
+    // Setting the timer costs more than leaving a thread here, so that happens once for many.
+    set_this_cpu(C_LOOK, if left + LOOK_AFTER > now { now + LOOK_AFTER } else { 0 })
+}
+
+/// Leave a thread to this processor, which the running one is expected to free soon.
+fn ready_leave(t: u64) needs { Hw } {
+    let flags = Hw.irq_save()
+    let now = nanos()
+    set_this_cpu(C_LEFT, now)
+    ready_put(Hw.cpu(), t)
+    if this_cpu(C_LOOK) == 0 {
+        set_this_cpu(C_LOOK, now + LOOK_AFTER)
+        if has_deadline() { timer_set_next() }
+    }
+    Hw.irq_restore(flags)
+}
+
 /// Make a thread ready where it last ran, or on a processor that has nothing to do.
 fn ready_add(t: u64) needs { Hw } {
+    if sleeps_soon() {
+        ready_leave(t)
+        return
+    }
     let home = Hw.r64(t + T_CPU)
     let to = home
     if !is_idle(home) {
@@ -278,7 +367,12 @@ fn ready_add(t: u64) needs { Hw } {
     ready_put(cpu, t)
     if to == this_cpu(C_INDEX) { return }
     // The bit is set before that processor looks at its list for the last time, so one of the two is seen.
-    if is_idle(to) { apic_send(Hw.r64(cpu + C_APIC), VECTOR_WAKE) }
+    if is_idle(to) {
+        apic_send(Hw.r64(cpu + C_APIC), VECTOR_WAKE)
+        // What that took doesn't count.
+        let me = this_cpu(C_THREAD)
+        if me != 0 && this_cpu(C_INTERRUPT) == 0 && Hw.r64(me + T_WOKE) != 0 { Hw.w64(me + T_WOKE, nanos()) }
+    }
 }
 
 fn is_idle(index: u64) -> bool needs { Hw } {
