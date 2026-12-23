@@ -275,7 +275,7 @@ pub fn io_interrupt(vector: u64) needs { Hw } {
         0 => {}
         OWNER_SERIAL => serial_interrupt(),
         OWNER_KEYS => keys_interrupt(),
-        _ => disk_interrupt(g),
+        _ => if metal_owns(g) { metal_interrupt(g) } else { disk_interrupt(g) },
     }
 }
 

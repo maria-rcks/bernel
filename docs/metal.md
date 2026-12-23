@@ -23,7 +23,7 @@ It writes nothing to any disk. When something is missing it says what, waits hal
 
 ## Keyboards
 
-One thread, `usb_run`, starts every xHCI controller, finds devices as they come and go, also behind hubs, and listens to keyboards through the simple report that all of them know. It also looks at the old PS/2 controller. For now it asks a few hundred times a second instead of using interrupts. Keys become the bytes a terminal of type `linux` sends, and an interrupt on the first processor hands them to the console. The layout is American.
+One thread, `usb_run`, starts every xHCI controller, finds devices as they come and go, also behind hubs, and listens to keyboards through the simple report that all of them know. A controller's message interrupt wakes it. The old PS/2 controller has none here, so with one of those the thread looks 300 times a second. Keys become the bytes a terminal of type `linux` sends, and an interrupt on the first processor hands them to the console. The layout is American.
 
 ## The machine
 
@@ -31,6 +31,16 @@ One thread, `usb_run`, starts every xHCI controller, finds devices as they come 
 - **Restart and off.** ACPI's reset register, then the chipset's, then the keyboard controller's. Off needs two numbers from the firmware's own program, which is searched for them and not run.
 - **What was printed is kept** in 64 KiB of memory at a fixed place, past the caches. After a restart without a power cut the boot program finds it, and the kernel says how the last run ended, and after a panic also why.
 - **Errors of the hardware** stop the kernel with the processor's own report, instead of switching the machine off.
+
+## Disks
+
+NVMe, with a queue for each processor as far as the disk has enough, and SATA through AHCI, with up to eight commands waiting. Both become ordinary disks, `/dev/vda` and on.
+
+**They are only read.** Writing needs `write=SERIAL` among the kernel's options, with the serial number the kernel prints at start. The drivers check this themselves before every command.
+
+A disk that reports an error passes it on. One that doesn't answer for 20 seconds (SATA: 30) is switched off first, so it can't write to memory any more, and then its requests fail. A finished command whose interrupt got lost is found within a second.
+
+Not used yet: disks with sectors of other sizes than 512 bytes or, on NVMe, 4 KiB; SATA in the old IDE mode; drives behind RAID or Intel's VMD.
 
 ## What isn't Blood, and why
 
@@ -49,6 +59,8 @@ Opened while writing:
 | For | What |
 |---|---|
 | USB controllers | Intel's *eXtensible Host Controller Interface for USB*, revision 1.2; FreeBSD's `sys/dev/usb/controller/xhcireg.h` and the defines of `xhci.h` (BSD-2-Clause, Hans Petter Selasky), for the numbers of bits. No code was taken |
+| NVMe | *NVM Express Base Specification* 2.0c; FreeBSD's `sys/dev/nvme/nvme.h` (BSD-2-Clause, Intel) for numbers |
+| SATA | the register names and numbers in FreeBSD's `sys/dev/ahci/ahci.h` (BSD-2-Clause, Alexander Motin and Søren Schmidt) |
 | ACPI | the layout of the FADT in `actbl.h` of Intel's ACPICA, as FreeBSD has it |
 
-Written from general knowledge of the published documents, without them at hand, and checked against OVMF and QEMU: USB 2.0 and HID 1.11 (descriptors, hubs, the keyboard report), the key numbers of the HID usage tables, the PS/2 controller and its key numbers, ACPI's sleep and reset, Intel's registers for machine checks and the TSC, UEFI (system table, boot services, file, graphics output and memory map), the PE and ELF formats, the memory type table of Intel's manual, and the VT100 and ECMA-48 escape sequences. The letters were drawn for bernel.
+Written from general knowledge of the published documents, without them at hand, and checked against OVMF and QEMU: USB 2.0 and HID 1.11 (descriptors, hubs, the keyboard report), the key numbers of the HID usage tables, the PS/2 controller and its key numbers, ACPI's sleep and reset, Intel's registers for machine checks and the TSC, message interrupts of PCI, the working of AHCI and the ATA commands, UEFI (system table, boot services, file, graphics output and memory map), the PE and ELF formats, the memory type table of Intel's manual, and the VT100 and ECMA-48 escape sequences. The letters were drawn for bernel.

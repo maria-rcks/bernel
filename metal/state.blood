@@ -47,7 +47,7 @@ const M_COPY_LEN: u64 = 256
 /// Where the picture memory is mapped, or 0 without a screen. Text goes there only while this is set.
 pub const M_SCREEN_AT: u64 = 256
 /// 256 to 511 belong to the screen, 512 to 767 to USB and keyboards, 768 to 831 to the kept log and the
-/// processors, 2048 to 2815 to the letters, 2816 to 3071 to what
+/// processors, 832 to 895 to disks and interrupts, 2048 to 2815 to the letters, 2816 to 3071 to what
 /// was typed.
 pub const M_LETTERS: u64 = 2048
 

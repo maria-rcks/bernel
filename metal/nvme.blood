@@ -1,0 +1,361 @@
+/// NVMe disks (NVM Express base specification 2.0c). Each processor has a queue of its own, as far as the disk has enough.
+///
+/// **A disk is only read** unless the kernel's options name it: `write=` and its serial number. That is checked here, where
+/// commands are made, whatever anyone above believes.
+namespace bernel
+
+// ---- a controller: one frame
+
+const NC_REGISTERS: u64 = 0
+/// Bytes between doorbells.
+const NC_STEP: u64 = 8
+const NC_ADMIN: u64 = 16
+const NC_QUEUES: u64 = 24
+const NC_NEXT: u64 = 32
+const NC_BROKEN: u64 = 40
+/// How often a finished command was found without its interrupt.
+const NC_MISSED: u64 = 48
+const NC_FLUSHES: u64 = 56
+/// Most frames one command moves.
+const NC_FRAMES: u64 = 64
+const NC_WRITES: u64 = 72
+const NC_QUEUE_TABLE: u64 = 1024
+const NVME_QUEUES_MAX: u64 = 128
+
+// ---- a queue: one frame, and one each for commands and answers
+
+const NQ_LOCK: u64 = 0
+const NQ_COMMANDS: u64 = 16
+const NQ_ANSWERS: u64 = 24
+const NQ_TAIL: u64 = 32
+const NQ_HEAD: u64 = 40
+/// The mark of answers of this round.
+const NQ_ROUND: u64 = 48
+/// The numbers in use, a bit each, and how many there are.
+const NQ_USED: u64 = 56
+const NQ_SIZE: u64 = 64
+const NQ_BELL: u64 = 72
+const NQ_CONTROLLER: u64 = 80
+/// Who waits for a free number.
+const NQ_WAITING: u64 = 96
+/// For the commands at the start: how the last one ended, plus 1, and its first word.
+const NQ_STATUS: u64 = 128
+const NQ_RESULT: u64 = 136
+/// The request with each number, and when it was sent.
+const NQ_REQUESTS: u64 = 512
+const NQ_SENT: u64 = 1024
+const NVME_DEPTH: u64 = 64
+
+const NVME_STUCK: u64 = 20_000_000_000
+/// The first controller.
+const M_NVME: u64 = 832
+
+/// Entries of a disk's object that are for `metal/`: which driver, its controller, and which of its disks.
+pub const DRIVER_NVME: u64 = 1
+pub const DRIVER_AHCI: u64 = 2
+
+fn nvme_queue(c: u64, size: u64, number: u64) -> u64 needs { Hw } fails { Errno } {
+    let q = metal_frame()?
+    Hw.w64(q + NQ_COMMANDS, metal_frame()?)
+    Hw.w64(q + NQ_ANSWERS, metal_frame()?)
+    Hw.w64(q + NQ_ROUND, 1)
+    Hw.w64(q + NQ_SIZE, size)
+    Hw.w64(q + NQ_BELL, Hw.r64(c + NC_REGISTERS) + 0x1000 + number * 2 * Hw.r64(c + NC_STEP))
+    Hw.w64(q + NQ_CONTROLLER, c)
+    Hw.w64(q + OBJECT_KIND, IS_NVME_QUEUE)
+    q
+}
+
+pub fn nvme_found(dev: u64) needs { Hw } {
+    let ok = try { nvme_start(dev)?; true } catch { Errno { code } => {
+        log_num("an NVMe disk doesn't start: error ", code, "")
+        false
+    } }
+    // It may not touch memory any more.
+    if !ok { pci_w32(dev, 4, pci_r32(dev, 4) & 0xfffb) }
+}
+
+fn nvme_until(at: u64, ready: u64, end: u64) needs { Hw } fails { Errno } {
+    while true {
+        let status = Hw.vr32(at + 0x1c).to_u64()
+        if status == 0xffff_ffff || (ready == 1 && status & 2 != 0) { fail EIO }
+        if status & 1 == ready { return }
+        if nanos() > end { fail ETIMEDOUT }
+        usb_sleep(1)
+    }
+}
+
+fn nvme_start(dev: u64) needs { Hw } fails { Errno } {
+    pci_w32(dev, 4, (pci_r32(dev, 4) & 0xffff) | 0x406)
+    let at = pci_map(dev, 0, 0, 0x2000)?
+    let can = Hw.vr64(at)
+    // Pages of 4 KiB, and the command set for disks.
+    if can == NONE || (can >> 48) & 15 != 0 { fail ENOTSUP }
+    let step = 4 << ((can >> 32) & 15)
+    let patience = larger((can >> 24) & 0xff, 1) * 500_000_000
+    Hw.vw32(at + 0x14, Hw.vr32(at + 0x14) & 0xffff_fffe)
+    nvme_until(at, 0, nanos() + patience)?
+
+    let c = metal_frame()?
+    Hw.w64(c + NC_REGISTERS, at)
+    Hw.w64(c + NC_STEP, step)
+    let depth = smaller((can & 0xffff) + 1, NVME_DEPTH)
+    if depth < 2 { fail ENODEV }
+    let admin = nvme_queue(c, depth, 0)?
+    Hw.w64(c + NC_ADMIN, admin)
+    Hw.vw32(at + 0x24, ((depth - 1) | ((depth - 1) << 16)).to_u32())
+    w64_halves(at + 0x28, Hw.r64(admin + NQ_COMMANDS) - DIRECT)
+    w64_halves(at + 0x30, Hw.r64(admin + NQ_ANSWERS) - DIRECT)
+    // No interrupts until there are vectors for them. Entries of 64 and 16 bytes, and on.
+    let sets: u64 = if (can >> 43) & 1 == 1 { 0x60 } else { 0 }
+    Hw.vw32(at + 0x14, (0x46_0001 | sets).to_u32())
+    nvme_until(at, 1, nanos() + patience)?
+
+    let room = metal_frame()?
+    let _ = nvme_ask(admin, 6, 0, room - DIRECT, 1, 0)?
+    let most = Hw.r8(room + 77).to_u64()
+    Hw.w64(c + NC_FRAMES, if most == 0 || most > 6 { REQUEST_FRAMES } else { 1 << most })
+    Hw.w64(c + NC_FLUSHES, (Hw.r8(room + 525) & 1).to_u64())
+    let count = smaller(Hw.r32(room + 516).to_u64(), 64)
+    let serial = Bytes { at: room + 4, len: 20 }
+    let writes = disk_may_write(serial)
+    Hw.w64(c + NC_WRITES, if writes { 1 } else { 0 })
+    let flags = log_start()
+    put("NVMe ")
+    put_words(Bytes { at: room + 24, len: 40 })
+    put(", serial ")
+    put_words(serial)
+    log_end(flags)
+
+    let (table, vectors) = msix_start(dev)?
+    // The disk says how many queues of each sort it gives, less one.
+    let want = smaller(smaller(global(V_CPUS), vectors), NVME_QUEUES_MAX)
+    let given = nvme_ask(admin, 9, 0, 0, 7, (want - 1) | ((want - 1) << 16))?
+    let queues = smaller(want, smaller(given & 0xffff, given >> 16) + 1)
+    if 0x1000 + (queues * 2 + 2) * step > 0x2000 {
+        Hw.w64(c + NC_REGISTERS, pci_map(dev, 0, 0, 0x1000 + (queues * 2 + 2) * step)?)
+    }
+    for i in 0..queues {
+        let q = nvme_queue(c, depth, i + 1)?
+        msix_route(table, i, i, q + OWNER_METAL)?
+        let shape = (i + 1) | ((depth - 1) << 16)
+        let _ = nvme_ask(admin, 5, 0, Hw.r64(q + NQ_ANSWERS) - DIRECT, shape, 3 | (i << 16))?
+        let _ = nvme_ask(admin, 1, 0, Hw.r64(q + NQ_COMMANDS) - DIRECT, shape, 1 | ((i + 1) << 16))?
+        Hw.w64(c + NC_QUEUE_TABLE + i * 8, q)
+    }
+    Hw.w64(c + NC_QUEUES, queues)
+    Hw.w64(c + NC_NEXT, metal(M_NVME))
+    set_metal(M_NVME, c)
+
+    for name in 1..count + 1 {
+        // A number without a disk behind it reads as all zeros.
+        Hw.zero(room, PAGE)
+        let there = try { let _ = nvme_ask(admin, 6, name, room - DIRECT, 0, 0)?; true } catch { Errno { .. } => false }
+        let size = Hw.r64(room)
+        if !there || size == 0 { continue }
+        let format = Hw.r32(room + 128 + (Hw.r8(room + 26) & 15).to_u64() * 4).to_u64()
+        let shift = (format >> 16) & 0xff
+        if format & 0xffff != 0 || (shift != 9 && shift != 12) || size >= 1 << 54 {
+            log_num("  its blocks have a size bernel can't use: 2 to the power of ", shift, "")
+            continue
+        }
+        let disk = metal_disk(DRIVER_NVME, c, name | (shift << 32), size << (shift - 9), !writes || Hw.r8(room + 99) & 1 != 0, Hw.r64(c + NC_FRAMES))?
+        Hw.w64(disk + K_CAN_FLUSH, Hw.r64(c + NC_FLUSHES))
+    }
+    metal_frame_free(room)
+}
+
+/// One of the commands for setting up, before anything else runs on the disk: wait for it, and return its first word.
+fn nvme_ask(q: u64, what: u64, name: u64, data: u64, ten: u64, eleven: u64) -> u64 needs { Hw } fails { Errno } {
+    Hw.w64(q + NQ_STATUS, 0)
+    if !nvme_put(q, 1, what, name, data, 0, ten, eleven, 0) { fail EIO }
+    let end = nanos() + 5_000_000_000
+    while Hw.r64(q + NQ_STATUS) == 0 {
+        nvme_interrupt(q)
+        if Hw.r64(q + NQ_STATUS) != 0 { break }
+        if nanos() > end { fail ETIMEDOUT }
+        usb_sleep(1)
+    }
+    if Hw.r64(q + NQ_STATUS) != 1 { fail EIO }
+    Hw.r64(q + NQ_RESULT)
+}
+
+/// Put a command in a queue. `r` is its request, or 1 for a command of [[nvme_ask]]. False when there is no room.
+fn nvme_put(q: u64, r: u64, what: u64, name: u64, data: u64, more: u64, ten: u64, eleven: u64, twelve: u64) -> bool needs { Hw } {
+    let flags = lock_irq(q + NQ_LOCK)
+    let used = Hw.r64(q + NQ_USED)
+    let free = used ^ NONE
+    let id = if free == 0 { 64 } else { lowest(free) }
+    // One place stays empty, or a full queue would look like an empty one.
+    if id + 1 >= Hw.r64(q + NQ_SIZE) || Hw.r64(Hw.r64(q + NQ_CONTROLLER) + NC_BROKEN) != 0 {
+        unlock(q + NQ_LOCK, flags)
+        return false
+    }
+    Hw.w64(q + NQ_USED, used | (1 << id))
+    Hw.w64(q + NQ_REQUESTS + id * 8, r)
+    Hw.w64(q + NQ_SENT + id * 8, nanos())
+    let tail = Hw.r64(q + NQ_TAIL)
+    let e = Hw.r64(q + NQ_COMMANDS) + tail * 64
+    Hw.zero(e, 64)
+    Hw.w64(e, what | (id << 16) | (name << 32))
+    Hw.w64(e + 24, data)
+    Hw.w64(e + 32, more)
+    Hw.w64(e + 40, ten | (eleven << 32))
+    Hw.w64(e + 48, twelve)
+    tail = if tail + 1 == Hw.r64(q + NQ_SIZE) { 0 } else { tail + 1 }
+    Hw.w64(q + NQ_TAIL, tail)
+    Hw.fence()
+    Hw.vw32(Hw.r64(q + NQ_BELL), tail.to_u32())
+    unlock(q + NQ_LOCK, flags)
+    true
+}
+
+/// Send a request of `io/`. Waits while the queue is full.
+fn nvme_send(disk: u64, r: u64) needs { Hw } fails { Errno } {
+    let c = Hw.r64(disk + K_CONTROLLER)
+    let which = Hw.r64(disk + K_WHICH)
+    let kind = Hw.r32(r + R_KIND).to_u64()
+    let q = Hw.r64(c + NC_QUEUE_TABLE + this_cpu(C_INDEX) % Hw.r64(c + NC_QUEUES) * 8)
+    let what: u64 = match kind { READ => 2, WRITE => 1, FLUSH => 0, _ => fail EINVAL }
+    // The last look before a write leaves the machine.
+    if kind == WRITE && Hw.r64(c + NC_WRITES) == 0 { fail EROFS }
+    let first: u64 = 0
+    let more: u64 = 0
+    let block: u64 = 0
+    let last: u64 = 0
+    if kind != FLUSH {
+        let list = request_pages(r)
+        let count = Hw.r64(r + R_COUNT)
+        first = Hw.r64(list)
+        more = match count { 1 => 0, 2 => Hw.r64(list + 8), _ => list + 8 - DIRECT }
+        let shift = 12 - (which >> 32)
+        block = Hw.r64(r + R_BLOCK) << shift
+        last = (count << shift) - 1
+    }
+    while !nvme_put(q, r, what, which & 0xffff_ffff, first, more, block & 0xffff_ffff, block >> 32, last) {
+        if Hw.vr64(c + NC_BROKEN) != 0 { fail EIO }
+        wait_add(q + NQ_WAITING, thread_waiter(), OUT, this_thread())
+        sleep_prepare()
+        if nvme_full(q) { wait_sleep(thread_waiter(), NEVER) } else { sleep_cancel() }
+        let _ = wait_remove(thread_waiter())
+    }
+}
+
+fn nvme_full(q: u64) -> bool needs { Hw } {
+    lowest((Hw.vr64(q + NQ_USED) ^ NONE) | (1 << 63)) + 1 >= Hw.r64(q + NQ_SIZE) && Hw.vr64(Hw.r64(q + NQ_CONTROLLER) + NC_BROKEN) == 0
+}
+
+/// The pages of a request as a list of addresses, which is what these disks want. It is made in the request itself, from
+/// the back, where it can't write over a piece that is still to be read.
+fn request_pages(r: u64) -> u64 needs { Hw } {
+    let list = r + 2048 - REQUEST_FRAMES * 8
+    let n = Hw.r64(r + R_COUNT)
+    let piece = Hw.r64(r + R_PIECES)
+    while piece > 0 {
+        let from = Hw.r64(r + R_TABLE + piece * 16)
+        let pages = Hw.r32(r + R_TABLE + piece * 16 + 8).to_u64() / PAGE
+        for i in 0..pages {
+            n -= 1
+            Hw.w64(list + n * 8, from + (pages - 1 - i) * PAGE)
+        }
+        piece -= 1
+    }
+    list
+}
+
+/// Everything a queue has finished. Runs in its interrupt, and now and then without one.
+pub fn nvme_interrupt(q: u64) needs { Hw } {
+    let flags = Hw.irq_save()
+    let any = false
+    while true {
+        let ok = false
+        let r = nvme_take(q, mut ok)
+        if r == 0 { break }
+        any = true
+        if r != 1 { request_finished(r, ok) }
+    }
+    if any { wake(q + NQ_WAITING, OUT, EVERYONE) }
+    Hw.irq_restore(flags)
+}
+
+/// One finished request, or 0.
+fn nvme_take(q: u64, mut ok: bool) -> u64 needs { Hw } {
+    let flags = lock_irq(q + NQ_LOCK)
+    let head = Hw.r64(q + NQ_HEAD)
+    let e = Hw.r64(q + NQ_ANSWERS) + head * 16
+    let last = Hw.load_acq32(e + 12).to_u64()
+    let r: u64 = 0
+    let c = Hw.r64(q + NQ_CONTROLLER)
+    if (last >> 16) & 1 == Hw.r64(q + NQ_ROUND) && Hw.r64(c + NC_BROKEN) == 0 {
+        let id = last & 0xffff
+        if id < NVME_DEPTH && (Hw.r64(q + NQ_USED) >> id) & 1 == 1 {
+            r = Hw.r64(q + NQ_REQUESTS + id * 8)
+            ok = last >> 17 & 0x7ff == 0
+            Hw.w64(q + NQ_RESULT, Hw.vr32(e).to_u64())
+            if r == 1 { Hw.w64(q + NQ_STATUS, if ok { 1 } else { 2 }) }
+            Hw.w64(q + NQ_USED, Hw.r64(q + NQ_USED) & ((1 << id) ^ NONE))
+        } else {
+            // An answer to something nobody asked. What else it writes to memory can't be trusted either.
+            Hw.vw64(c + NC_BROKEN, 1)
+        }
+        if head + 1 == Hw.r64(q + NQ_SIZE) {
+            Hw.w64(q + NQ_HEAD, 0)
+            Hw.w64(q + NQ_ROUND, Hw.r64(q + NQ_ROUND) ^ 1)
+        } else { Hw.w64(q + NQ_HEAD, head + 1) }
+        Hw.vw32(Hw.r64(q + NQ_BELL) + Hw.r64(c + NC_STEP), Hw.r64(q + NQ_HEAD).to_u32())
+    }
+    unlock(q + NQ_LOCK, flags)
+    r
+}
+
+/// Once a second: fetch what came without an interrupt, and give up a disk that hasn't answered for 20 seconds.
+pub fn nvme_look() needs { Hw } {
+    let c = metal(M_NVME)
+    while c != 0 {
+        if Hw.r64(c + NC_BROKEN) < 2 {
+            for i in 0..Hw.r64(c + NC_QUEUES) {
+                let q = Hw.r64(c + NC_QUEUE_TABLE + i * 8)
+                let used = Hw.vr64(q + NQ_USED)
+                while used != 0 {
+                    let id = lowest(used)
+                    used = used & (used - 1)
+                    let sent = Hw.vr64(q + NQ_SENT + id * 8)
+                    let now = nanos()
+                    if now > sent && now - sent > 1_000_000_000 {
+                        nvme_interrupt(q)
+                        if (Hw.vr64(q + NQ_USED) >> id) & 1 == 0 { let _ = Hw.add64(c + NC_MISSED, 1) } else {
+                            if now - sent > NVME_STUCK && Hw.vr64(q + NQ_SENT + id * 8) == sent { Hw.vw64(c + NC_BROKEN, 1) }
+                        }
+                    }
+                }
+            }
+            if Hw.vr64(c + NC_BROKEN) == 1 { nvme_give_up(c) }
+        }
+        c = Hw.r64(c + NC_NEXT)
+    }
+}
+
+/// Switch a disk off that broke the rules or stopped answering, and only then tell those who wait that they failed: until
+/// it is off it may still write to their memory.
+fn nvme_give_up(c: u64) needs { Hw } {
+    log("an NVMe disk stopped working and is switched off")
+    Hw.vw64(c + NC_BROKEN, 2)
+    let at = Hw.r64(c + NC_REGISTERS)
+    Hw.vw32(at + 0x14, Hw.vr32(at + 0x14) & 0xffff_fffe)
+    let off = try { nvme_until(at, 0, nanos() + 5_000_000_000)?; true } catch { Errno { .. } => Hw.vr32(at + 0x1c) == 0xffff_ffff }
+    // One that doesn't even do that keeps its memory, and its requests stay unanswered. Nothing better is safe.
+    if !off { log("  and it doesn't go off"); return }
+    for i in 0..Hw.r64(c + NC_QUEUES) {
+        let q = Hw.r64(c + NC_QUEUE_TABLE + i * 8)
+        while true {
+            let flags = lock_irq(q + NQ_LOCK)
+            let used = Hw.r64(q + NQ_USED)
+            let r: u64 = if used == 0 { 0 } else { Hw.r64(q + NQ_REQUESTS + lowest(used) * 8) }
+            Hw.w64(q + NQ_USED, used & (if used == 0 { 0 } else { used - 1 }))
+            unlock(q + NQ_LOCK, flags)
+            if r == 0 { break }
+            request_finished(r, false)
+        }
+        wake(q + NQ_WAITING, OUT, EVERYONE)
+    }
+}

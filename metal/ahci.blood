@@ -1,0 +1,356 @@
+/// SATA disks behind an AHCI controller (Intel's *Serial ATA AHCI* 1.3.1 and the ATA command set).
+///
+/// Up to eight commands wait in each port, and the controller works through them. After an error the port is stopped, the
+/// one that failed is told so, and the rest are sent again. A thread does that, because it takes time.
+///
+/// **A disk is only read** unless the kernel's options name it, as in metal/nvme.blood.
+namespace bernel
+
+// ---- a controller: one frame
+
+const AH_REGISTERS: u64 = 0
+const AH_NEXT: u64 = 8
+const AH_PORTS: u64 = 16
+const AH_PORT_TABLE: u64 = 1024
+
+// ---- a port with a disk: one frame, one for what the hardware reads and writes, and four for commands
+
+const AP_LOCK: u64 = 0
+const AP_REGISTERS: u64 = 16
+const AP_LISTS: u64 = 24
+/// Numbers in use, and those the controller was told of.
+const AP_USED: u64 = 32
+const AP_BROKEN: u64 = 40
+/// Set in the interrupt when something failed, and errors in a row.
+const AP_ERROR: u64 = 48
+const AP_FAILED: u64 = 56
+const AP_WRITES: u64 = 64
+const AP_WAITING: u64 = 96
+const AP_TABLES: u64 = 128
+const AP_REQUESTS: u64 = 192
+const AP_SENT: u64 = 256
+const AHCI_DEPTH: u64 = 8
+
+const PORT_IS: u64 = 0x10
+const PORT_IE: u64 = 0x14
+const PORT_COMMAND: u64 = 0x18
+const PORT_TASK: u64 = 0x20
+const PORT_LINK: u64 = 0x28
+const PORT_LINK_CONTROL: u64 = 0x2c
+const PORT_ERRORS: u64 = 0x30
+const PORT_ISSUED: u64 = 0x38
+/// What can go wrong: the disk said so, or memory or the cable failed.
+const PORT_WRONG: u64 = 0x7c00_0000
+
+const M_AHCI: u64 = 840
+
+pub fn ahci_found(dev: u64) needs { Hw } {
+    let ok = try { ahci_start(dev)?; true } catch { Errno { code } => {
+        log_num("a SATA controller doesn't start: error ", code, "")
+        false
+    } }
+    if !ok { pci_w32(dev, 4, pci_r32(dev, 4) & 0xfffb) }
+}
+
+fn register_until(at: u64, mask: u64, want: u64, ms: u64) -> bool needs { Hw } {
+    let end = nanos() + ms * 1_000_000
+    while Hw.vr32(at).to_u64() & mask != want {
+        if nanos() > end { return false }
+        usb_sleep(1)
+    }
+    true
+}
+
+fn ahci_start(dev: u64) needs { Hw } fails { Errno } {
+    pci_w32(dev, 4, (pci_r32(dev, 4) & 0xffff) | 0x406)
+    let at = pci_map(dev, 5, 0, 0x1100)?
+    let can = Hw.vr32(at).to_u64()
+    if can == 0xffff_ffff { fail ENODEV }
+    // The firmware may still use it for itself.
+    if Hw.vr32(at + 0x24) & 1 == 1 {
+        Hw.vw32(at + 0x28, Hw.vr32(at + 0x28) | 2)
+        let _ = register_until(at + 0x28, 1, 0, 2000)
+    }
+    Hw.vw32(at + 4, 0x8000_0001)
+    if !register_until(at + 4, 1, 0, 1000) { fail ETIMEDOUT }
+    Hw.vw32(at + 4, 0x8000_0000)
+    let c = metal_frame()?
+    Hw.w64(c + AH_REGISTERS, at)
+    let there = Hw.vr32(at + 0xc).to_u64()
+    for p in 0..32 { if (there >> p) & 1 == 1 { Hw.vw32(at + 0x100 + p * 0x80 + PORT_COMMAND, Hw.vr32(at + 0x100 + p * 0x80 + PORT_COMMAND) | 6) } }
+    // The cables take a few milliseconds to come up, all at the same time.
+    usb_sleep(100)
+    let depth = smaller(((can >> 8) & 31) + 1, AHCI_DEPTH)
+    for p in 0..32 {
+        if (there >> p) & 1 == 0 || Hw.vr32(at + 0x100 + p * 0x80 + PORT_LINK) & 15 != 3 { continue }
+        let ok = try { ahci_port(c, p, can >> 31 == 1, depth)?; true } catch { Errno { .. } => false }
+        if !ok { log_num("a disk doesn't answer on SATA port ", p, "") }
+    }
+    // Without messages the thread looks for itself, which is slower but works.
+    let _ = try { message_start(dev, c, IS_AHCI)?; true } catch { Errno { .. } => {
+        log("a SATA controller without message interrupts")
+        false
+    } }
+    Hw.vw32(at + 8, 0xffff_ffff)
+    Hw.vw32(at + 4, 0x8000_0002)
+    Hw.w64(c + AH_NEXT, metal(M_AHCI))
+    set_metal(M_AHCI, c)
+}
+
+/// Stop a port. Nothing of its memory is touched after that.
+fn port_stop(r: u64) -> bool needs { Hw } {
+    Hw.vw32(r + PORT_COMMAND, Hw.vr32(r + PORT_COMMAND) & 0xffff_fffe)
+    if !register_until(r + PORT_COMMAND, 0x8000, 0, 600) { return false }
+    Hw.vw32(r + PORT_COMMAND, Hw.vr32(r + PORT_COMMAND) & 0xffff_ffef)
+    register_until(r + PORT_COMMAND, 0x4000, 0, 600)
+}
+
+/// Let a stopped port go on, after a reset of the disk's end when it is still busy.
+fn port_go(r: u64) -> bool needs { Hw } {
+    Hw.vw32(r + PORT_ERRORS, 0xffff_ffff)
+    Hw.vw32(r + PORT_IS, 0xffff_ffff)
+    Hw.vw32(r + PORT_COMMAND, Hw.vr32(r + PORT_COMMAND) | 0x16)
+    if Hw.vr32(r + PORT_TASK) & 0x88 != 0 {
+        Hw.vw32(r + PORT_LINK_CONTROL, (Hw.vr32(r + PORT_LINK_CONTROL) & 0xffff_fff0) | 1)
+        usb_sleep(2)
+        Hw.vw32(r + PORT_LINK_CONTROL, Hw.vr32(r + PORT_LINK_CONTROL) & 0xffff_fff0)
+        if !register_until(r + PORT_LINK, 15, 3, 1000) { return false }
+        Hw.vw32(r + PORT_ERRORS, 0xffff_ffff)
+    }
+    // A disk with a motor may need ten seconds to turn.
+    if !register_until(r + PORT_TASK, 0x88, 0, 10_000) { return false }
+    Hw.vw32(r + PORT_COMMAND, (Hw.vr32(r + PORT_COMMAND) & 0x0fff_ffff) | 0x1000_0001)
+    true
+}
+
+fn ahci_port(c: u64, p: u64, far: bool, depth: u64) needs { Hw } fails { Errno } {
+    let r = Hw.r64(c + AH_REGISTERS) + 0x100 + p * 0x80
+    if !port_stop(r) { fail ETIMEDOUT }
+    let q = metal_frame()?
+    let lists = metal_frame()?
+    if !far && lists - DIRECT >= 1 << 32 { fail ENOTSUP }
+    Hw.w64(q + AP_REGISTERS, r)
+    Hw.w64(q + AP_LISTS, lists)
+    for i in 0..AHCI_DEPTH / 2 {
+        let two = metal_frame()?
+        Hw.w64(q + AP_TABLES + i * 16, two)
+        Hw.w64(q + AP_TABLES + i * 16 + 8, two + 2048)
+    }
+    // Numbers this controller doesn't have are in use for ever.
+    Hw.w64(q + AP_USED, NONE ^ ((1 << depth) - 1))
+    Hw.vw32(r, (lists - DIRECT & 0xffff_ffff).to_u32())
+    Hw.vw32(r + 4, (lists - DIRECT >> 32).to_u32())
+    Hw.vw32(r + 8, (lists + 1024 - DIRECT & 0xffff_ffff).to_u32())
+    Hw.vw32(r + 12, (lists - DIRECT >> 32).to_u32())
+    Hw.fence()
+    if !port_go(r) { fail ETIMEDOUT }
+    // Only plain disks: not a drive for discs, nor a box with several disks.
+    if Hw.vr32(r + 0x24) != 0x101 {
+        let _ = port_stop(r)
+        return
+    }
+    let room = metal_frame()?
+    ahci_identify(q, room)?
+    if (Hw.r16(room + 166) >> 10) & 1 == 0 { fail ENOTSUP }
+    let sectors = Hw.r64(room + 200)
+    // Sectors of another size say so in two bits that are only valid under two others.
+    let sizes = Hw.r16(room + 212)
+    if sizes >> 14 == 1 && (sizes >> 12) & 1 == 1 { fail ENOTSUP }
+    if sectors == 0 || sectors >= 1 << 48 { fail ENODEV }
+    // Its texts have the two bytes of each word swapped.
+    for i in 10..47 { Hw.w16(room + i * 2, (Hw.r16(room + i * 2) >> 8) | ((Hw.r16(room + i * 2) & 0xff) << 8)) }
+    let serial = Bytes { at: room + 20, len: 20 }
+    let writes = disk_may_write(serial)
+    Hw.w64(q + AP_WRITES, if writes { 1 } else { 0 })
+    let flags = log_start()
+    put("SATA ")
+    put_words(Bytes { at: room + 54, len: 40 })
+    put(", serial ")
+    put_words(serial)
+    log_end(flags)
+    Hw.w64(c + AH_PORT_TABLE + p * 8, q)
+    Hw.vw32(r + PORT_IS, 0xffff_ffff)
+    Hw.vw32(r + PORT_IE, 0x7c00_000f)
+    // Every disk has had this command for twenty years, with a cache for writes or without.
+    let disk = metal_disk(DRIVER_AHCI, q, 0, sectors, !writes, REQUEST_FRAMES)?
+    Hw.w64(disk + K_CAN_FLUSH, 1)
+    metal_frame_free(room)
+}
+
+/// Fill in command `i`: what the disk is told, and how many pieces of memory it moves.
+fn ahci_fill(q: u64, i: u64, what: u64, block: u64, count: u64, pieces: u64, write: bool) needs { Hw } {
+    let t = Hw.r64(q + AP_TABLES + i * 8)
+    Hw.zero(t, 64)
+    Hw.w32(t, (0x8027 | (what << 16)).to_u32())
+    Hw.w32(t + 4, ((block & 0xff_ffff) | (0x40 << 24)).to_u32())
+    Hw.w32(t + 8, ((block >> 24) & 0xff_ffff).to_u32())
+    Hw.w32(t + 12, (count & 0xffff).to_u32())
+    let h = Hw.r64(q + AP_LISTS) + i * 32
+    let out: u64 = if write { 0x40 } else { 0 }
+    Hw.w32(h, (5 | out | (pieces << 16)).to_u32())
+    Hw.w32(h + 4, 0)
+    Hw.w64(h + 8, t - DIRECT)
+}
+
+fn piece_fill(q: u64, i: u64, n: u64, pa: u64, len: u64) needs { Hw } {
+    let at = Hw.r64(q + AP_TABLES + i * 8) + 128 + n * 16
+    Hw.w64(at, pa)
+    Hw.w32(at + 8, 0)
+    Hw.w32(at + 12, (len - 1).to_u32())
+}
+
+/// What the disk says about itself. Before it has interrupts, so this looks until it is there.
+fn ahci_identify(q: u64, room: u64) needs { Hw } fails { Errno } {
+    let r = Hw.r64(q + AP_REGISTERS)
+    ahci_fill(q, 0, 0xec, 0, 0, 1, false)
+    piece_fill(q, 0, 0, room - DIRECT, 512)
+    Hw.fence()
+    Hw.vw32(r + PORT_ISSUED, 1)
+    let ok = register_until(r + PORT_ISSUED, 1, 0, 5000)
+    if !ok || Hw.vr32(r + PORT_IS).to_u64() & PORT_WRONG != 0 || Hw.vr32(r + PORT_TASK) & 1 != 0 {
+        let _ = port_stop(r)
+        fail EIO
+    }
+}
+
+/// Send a request of `io/`. Waits while the port has no number free.
+fn ahci_send(disk: u64, r: u64) needs { Hw } fails { Errno } {
+    let q = Hw.r64(disk + K_CONTROLLER)
+    let kind = Hw.r32(r + R_KIND).to_u64()
+    let write = kind == WRITE
+    // The last look before a write leaves the machine.
+    if write && Hw.r64(q + AP_WRITES) == 0 { fail EROFS }
+    if kind != READ && !write && kind != FLUSH { fail EINVAL }
+    while !ahci_put(q, r, kind) {
+        if Hw.vr64(q + AP_BROKEN) != 0 { fail EIO }
+        wait_add(q + AP_WAITING, thread_waiter(), OUT, this_thread())
+        sleep_prepare()
+        if Hw.vr64(q + AP_USED) == NONE && Hw.vr64(q + AP_BROKEN) == 0 { wait_sleep(thread_waiter(), NEVER) } else { sleep_cancel() }
+        let _ = wait_remove(thread_waiter())
+    }
+}
+
+fn ahci_put(q: u64, r: u64, kind: u64) -> bool needs { Hw } {
+    let flags = lock_irq(q + AP_LOCK)
+    let free = Hw.r64(q + AP_USED) ^ NONE
+    if free == 0 || Hw.r64(q + AP_BROKEN) != 0 {
+        unlock(q + AP_LOCK, flags)
+        return false
+    }
+    let i = lowest(free)
+    let pieces = Hw.r64(r + R_PIECES)
+    if kind == FLUSH { ahci_fill(q, i, 0xea, 0, 0, 0, false) } else {
+        ahci_fill(q, i, if kind == WRITE { 0x35 } else { 0x25 }, Hw.r64(r + R_BLOCK) * 8, Hw.r64(r + R_COUNT) * 8, pieces, kind == WRITE)
+        for n in 0..pieces { piece_fill(q, i, n, Hw.r64(r + R_TABLE + (n + 1) * 16), Hw.r32(r + R_TABLE + (n + 1) * 16 + 8).to_u64()) }
+    }
+    Hw.w64(q + AP_REQUESTS + i * 8, r)
+    Hw.w64(q + AP_SENT + i * 8, nanos())
+    Hw.w64(q + AP_USED, Hw.r64(q + AP_USED) | (1 << i))
+    Hw.fence()
+    // While an error is being cleared up, the thread sends this one together with the rest.
+    if Hw.r64(q + AP_ERROR) == 0 { Hw.vw32(Hw.r64(q + AP_REGISTERS) + PORT_ISSUED, (1 << i).to_u32()) }
+    unlock(q + AP_LOCK, flags)
+    true
+}
+
+/// Whether number `i` belongs to a request, and not to nobody on a controller with few.
+@inline
+fn ahci_has(q: u64, i: u64) -> bool needs { Hw } { (Hw.r64(q + AP_USED) >> i) & 1 == 1 && Hw.r64(q + AP_REQUESTS + i * 8) != 0 }
+
+/// The controller's interrupt.
+pub fn ahci_interrupt(c: u64) needs { Hw } {
+    let at = Hw.r64(c + AH_REGISTERS)
+    let which = Hw.vr32(at + 8).to_u64()
+    for p in 0..32 {
+        let q = Hw.r64(c + AH_PORT_TABLE + p * 8)
+        if q != 0 && (which >> p) & 1 == 1 { port_done(q) }
+    }
+    Hw.vw32(at + 8, which.to_u32())
+}
+
+/// Finish what a port has done.
+fn port_done(q: u64) needs { Hw } {
+    let r = Hw.r64(q + AP_REGISTERS)
+    let done: [u64; 8] = [0; 8]
+    let n: u64 = 0
+    let flags = lock_irq(q + AP_LOCK)
+    let why = Hw.vr32(r + PORT_IS).to_u64()
+    Hw.vw32(r + PORT_IS, why.to_u32())
+    if why & PORT_WRONG != 0 || Hw.vr32(r + PORT_TASK) & 1 != 0 { Hw.w64(q + AP_ERROR, 1) }
+    if Hw.r64(q + AP_ERROR) == 0 && Hw.r64(q + AP_BROKEN) == 0 {
+        let left = Hw.vr32(r + PORT_ISSUED).to_u64()
+        for i in 0..AHCI_DEPTH {
+            if ahci_has(q, i) && (left >> i) & 1 == 0 {
+                done[n] = Hw.r64(q + AP_REQUESTS + i * 8)
+                n += 1
+                ahci_free(q, i)
+            }
+        }
+        if n != 0 { Hw.w64(q + AP_FAILED, 0) }
+    }
+    unlock(q + AP_LOCK, flags)
+    for i in 0..n { request_finished(done[i], true) }
+    if n != 0 { wake(q + AP_WAITING, OUT, EVERYONE) }
+    // The thread clears up.
+    if Hw.vr64(q + AP_ERROR) != 0 { usb_interrupt() }
+}
+
+fn ahci_free(q: u64, i: u64) needs { Hw } {
+    Hw.w64(q + AP_REQUESTS + i * 8, 0)
+    Hw.w64(q + AP_USED, Hw.r64(q + AP_USED) & ((1 << i) ^ NONE))
+}
+
+/// Called often by the thread: clear up errors at once, and `slow`, once a second, look for commands that never ended.
+pub fn ahci_look(slow: bool) needs { Hw } {
+    let c = metal(M_AHCI)
+    while c != 0 {
+        for p in 0..32 {
+            let q = Hw.r64(c + AH_PORT_TABLE + p * 8)
+            if q == 0 || Hw.r64(q + AP_BROKEN) != 0 { continue }
+            if slow {
+                let late = false
+                for i in 0..AHCI_DEPTH {
+                    let sent = Hw.vr64(q + AP_SENT + i * 8)
+                    if ahci_has(q, i) && nanos() > sent + 1_000_000_000 {
+                        port_done(q)
+                        if ahci_has(q, i) && Hw.vr64(q + AP_SENT + i * 8) == sent && nanos() > sent + 30_000_000_000 { late = true }
+                    }
+                }
+                if late { Hw.vw64(q + AP_ERROR, 1) }
+            }
+            if Hw.vr64(q + AP_ERROR) != 0 { port_repair(q) }
+        }
+        c = Hw.r64(c + AH_NEXT)
+    }
+}
+
+/// Something failed: stop the port, say so to the command it was at, and send the others again (6.2.2).
+fn port_repair(q: u64) needs { Hw } {
+    let r = Hw.r64(q + AP_REGISTERS)
+    // The one it was at.
+    let at = (Hw.vr32(r + PORT_COMMAND) >> 8).to_u64() & 31
+    let stopped = port_stop(r)
+    let tries = Hw.r64(q + AP_FAILED) + 1
+    Hw.w64(q + AP_FAILED, tries)
+    let good = stopped && tries < 16 && port_go(r)
+    let bad: [u64; 8] = [0; 8]
+    let bads: u64 = 0
+    let flags = lock_irq(q + AP_LOCK)
+    if !good { Hw.w64(q + AP_BROKEN, 1) }
+    let again: u64 = 0
+    for i in 0..AHCI_DEPTH {
+        if !ahci_has(q, i) { continue }
+        let request = Hw.r64(q + AP_REQUESTS + i * 8)
+        // Some of the others may have finished, and some never began. All go again: doing the same twice does no harm.
+        if good && i != at { again = again | (1 << i); Hw.w64(q + AP_SENT + i * 8, nanos()) } else {
+            // Without the port stopped its memory isn't ours, and nobody may use it again.
+            if stopped { bad[bads] = request; bads += 1; ahci_free(q, i) }
+        }
+    }
+    Hw.w64(q + AP_ERROR, 0)
+    if good && again != 0 { Hw.fence(); Hw.vw32(r + PORT_ISSUED, again.to_u32()) }
+    unlock(q + AP_LOCK, flags)
+    if !good { log("a SATA disk stopped working and is switched off") }
+    for i in 0..bads { request_finished(bad[i], false) }
+    wake(q + AP_WAITING, OUT, EVERYONE)
+}

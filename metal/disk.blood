@@ -1,0 +1,68 @@
+/// What all real disks share: whether one may be written, and its place among the disks of `io/`.
+namespace bernel
+
+/// Make a disk of `io/` from one of a controller. `sectors` are of 512 bytes, `frames` the most one request moves.
+fn metal_disk(driver: u64, controller: u64, which: u64, sectors: u64, read_only: bool, frames: u64) -> u64 needs { Hw } fails { Errno } {
+    let n = global(V_DISKS)
+    if n >= DISKS_MAX { fail ENOSPC }
+    let disk = object_new(K_DISK)?
+    Hw.w64(disk + K_SECTORS, sectors)
+    Hw.w64(disk + DISK_BLOCKS, sectors / 8)
+    Hw.w64(disk + DISK_READ_ONLY, if read_only { 1 } else { 0 })
+    Hw.w64(disk + K_PIECES, REQUEST_FRAMES)
+    Hw.w64(disk + K_FRAMES, frames)
+    Hw.w64(disk + DISK_NUMBER, n)
+    Hw.w64(disk + K_DRIVER, driver)
+    Hw.w64(disk + K_CONTROLLER, controller)
+    Hw.w64(disk + K_WHICH, which)
+    Hw.w64(Hw.at_k_vars() + V_DISK_TABLE + n * 8, disk)
+    Hw.store_rel64(Hw.at_k_vars() + V_DISKS, n + 1)
+    let flags = log_start()
+    put("disk ")
+    put_dec(n)
+    put(": ")
+    put_dec(sectors / 2048)
+    put(if read_only { " MiB, only read" } else { " MiB, may be written" })
+    log_end(flags)
+    disk
+}
+
+/// Send a request to a disk of `metal/`. Fails when it can't be sent, and then the caller finishes it.
+pub fn metal_send(disk: u64, r: u64) needs { Hw } fails { Errno } {
+    if Hw.r64(disk + K_DRIVER) == DRIVER_NVME { nvme_send(disk, r)? } else { ahci_send(disk, r)? }
+}
+
+/// A disk is done with a request. Says so with interrupts off, as an interrupt would.
+fn request_finished(r: u64, ok: bool) needs { Hw } {
+    let flags = Hw.irq_save()
+    Hw.w8(r + R_RESULT, if ok { 0 } else { 1 })
+    request_done(r)
+    Hw.irq_restore(flags)
+}
+
+/// Text that a device padded with spaces, or filled with anything else.
+fn put_words(t: Bytes) needs { Hw } {
+    let len = t.len
+    while len > 0 && (Hw.r8(t.at + len - 1) == 32 || Hw.r8(t.at + len - 1) == 0) { len -= 1 }
+    let first = true
+    for i in 0..len {
+        let b = Hw.r8(t.at + i)
+        if first && b == 32 { continue }
+        first = false
+        put_byte(if b < 32 || b > 126 { 63 } else { b })
+    }
+}
+
+/// Whether the options name the disk with this serial number: `write=` and the whole number, without its spaces.
+pub fn disk_may_write(serial: Bytes) -> bool needs { Hw } {
+    let name = option("write=")
+    if name.len == 0 { return false }
+    let n: u64 = 0
+    for i in 0..serial.len {
+        let b = Hw.r8(serial.at + i)
+        if b == 32 || b == 0 { continue }
+        if n >= name.len || Hw.r8(name.at + n) != b { return false }
+        n += 1
+    }
+    n == name.len
+}

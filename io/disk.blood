@@ -16,6 +16,12 @@ const K_CAN_FLUSH: u64 = 48
 pub const DISK_NUMBER: u64 = 56
 const K_RING_TABLE: u64 = 64
 const DISK_RINGS_MAX: u64 = 128
+/// The most frames in a request.
+const K_FRAMES: u64 = 1088
+/// Disks of `metal/`: which driver, or 0 for virtio, and two words of its own.
+const K_DRIVER: u64 = 1096
+const K_CONTROLLER: u64 = 1104
+const K_WHICH: u64 = 1112
 
 const F_SEGMENTS: u64 = 1 << 2
 const F_READ_ONLY: u64 = 1 << 5
@@ -40,6 +46,7 @@ fn disk_start(dev: u64) needs { Hw } fails { Errno } {
     Hw.w64(disk + K_CAN_FLUSH, if has & F_FLUSH != 0 { 1 } else { 0 })
     Hw.w64(disk + K_VIRTIO_DEVICE, d)
     Hw.w64(disk + K_PIECES, smaller(pieces, REQUEST_FRAMES))
+    Hw.w64(disk + K_FRAMES, REQUEST_FRAMES)
     Hw.w64(disk + DISK_NUMBER, n)
     // The number of rings is the upper half of the word at 32.
     let offered: u64 = if has & F_RINGS != 0 { smaller(virtio_config32(d, 32) >> 16, virtio_queues(d)) } else { 1 }
@@ -133,7 +140,7 @@ pub fn request_add(r: u64, pa: u64, page: u64) -> bool needs { Hw } {
     let n = Hw.r64(r + R_COUNT)
     let pieces = Hw.r64(r + R_PIECES)
     let joins = n != 0 && Hw.r64(r + R_END) == pa
-    if n >= REQUEST_FRAMES || (!joins && pieces >= Hw.r64(Hw.r64(r + R_DISK) + K_PIECES)) { return false }
+    if n >= Hw.r64(Hw.r64(r + R_DISK) + K_FRAMES) || (!joins && pieces >= Hw.r64(Hw.r64(r + R_DISK) + K_PIECES)) { return false }
     let fill = Hw.r32(r + R_KIND) == 0
     if joins {
         let at = r + R_TABLE + pieces * 16 + 8
@@ -162,6 +169,11 @@ pub fn request_send(r: u64) needs { Hw } {
     if !ok {
         Hw.w8(r + R_RESULT, 1)
         request_done(r)
+        return
+    }
+    if Hw.r64(disk + K_DRIVER) != 0 {
+        let sent = try { metal_send(disk, r)?; true } catch { Errno { .. } => false }
+        if !sent { request_finished(r, false) }
         return
     }
     Hw.w64(r + R_KIND + 8, block * 8)

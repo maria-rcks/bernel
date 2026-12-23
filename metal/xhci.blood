@@ -140,8 +140,8 @@ fn x_until(at: u64, mask: u64, want: u64, ms: u64) needs { Hw } fails { Errno } 
     }
 }
 
-/// Let others run for a moment. The thread that runs this may sleep; at the end of the boot it may not.
-fn usb_pause() needs { Hw } { usb_sleep(1) }
+/// Let others run for a moment, or until a controller has something to say.
+fn usb_pause() needs { Hw } { usb_wait(1) }
 
 pub fn usb_sleep(ms: u64) needs { Hw } {
     sleep_prepare()
@@ -213,6 +213,10 @@ fn xhci_start(dev: u64) -> u64 needs { Hw } fails { Errno } {
     Hw.vw32(r + 8, 1)
     w64_halves(r + 0x18, events - DIRECT)
     w64_halves(r + 0x10, table - DIRECT)
+    let _ = try { message_start(dev, x, IS_USB_CONTROLLER)?; true } catch { Errno { .. } => {
+        set_metal(M_SILENT, 1)
+        false
+    } }
     // At most one interrupt in a millisecond, and nobody types faster.
     Hw.vw32(r + 4, 4000)
     Hw.vw32(r, 3)

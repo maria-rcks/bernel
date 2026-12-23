@@ -53,8 +53,16 @@ const IS_HUB: u64 = 2
 
 /// A device on PCI that `metal/` has a driver for? Called for each, before anything else runs.
 pub fn metal_found(dev: u64) needs { Hw } {
-    // The class: a USB controller of the kind every PC of the last ten years has.
-    if pci_r32(dev, 8) >> 8 != 0x0c_0330 { return }
+    match pci_r32(dev, 8) >> 8 {
+        0x01_0802 => nvme_found(dev),
+        0x01_0601 => ahci_found(dev),
+        // The kind of USB controller every PC of the last ten years has.
+        0x0c_0330 => usb_found(dev),
+        _ => {},
+    }
+}
+
+fn usb_found(dev: u64) needs { Hw } {
     // A list of frames, each with the controller's place on PCI until the thread starts it.
     let ok = try {
         let x = metal_frame()?
@@ -69,7 +77,7 @@ pub fn metal_found(dev: u64) needs { Hw } {
 /// After the last device: start the thread, which starts them. Real machines have keyboards; a virtual one started
 /// without the boot program has none, unless there is a controller.
 pub fn metal_start() needs { Hw } {
-    if metal(M_USB) == 0 && metal(M_MAGIC) == 0 { return }
+    if metal(M_USB) == 0 && metal(M_MAGIC) == 0 && metal(M_NVME) == 0 && metal(M_AHCI) == 0 { return }
     let ok = try { keys_start()?; thread_start(thread_new(RUN_USB, 0)?); true } catch { Errno { .. } => false }
     if !ok { log("no memory for keyboards") }
 }
@@ -96,7 +104,11 @@ pub fn usb_run() needs { Hw } {
         }
         noted = next
     }
+    let looked: u64 = 0
     while true {
+        let slow = nanos() > looked + 1_000_000_000
+        if slow { looked = nanos(); nvme_look() }
+        ahci_look(slow)
         let x = metal(M_USB)
         while x != 0 {
             let _ = xhci_events(x)
@@ -114,8 +126,24 @@ pub fn usb_run() needs { Hw } {
         }
         old_keyboard_look()
         keys_repeat()
-        usb_sleep(3)
+        // Old keyboards and held keys can't call. Everything else does, or can wait.
+        usb_wait(if metal(M_OLD) != 0 || keys_held() != 0 || metal(M_SILENT) != 0 { 3 } else { 50 })
     }
+}
+
+/// 1 when some controller has no interrupt.
+const M_SILENT: u64 = 848
+/// Where the thread waits for one.
+const M_USB_QUEUE: u64 = 856
+
+pub fn usb_interrupt() needs { Hw } { wake(Hw.at_k_metal() + M_USB_QUEUE, IN, EVERYONE) }
+
+/// Wait for a controller's interrupt, at most `ms`. One that comes just before this is only noticed at the end of it.
+fn usb_wait(ms: u64) needs { Hw } {
+    wait_add(Hw.at_k_metal() + M_USB_QUEUE, thread_waiter(), IN, this_thread())
+    sleep_prepare()
+    wait_sleep(thread_waiter(), nanos() + ms * 1_000_000)
+    let _ = wait_remove(thread_waiter())
 }
 
 // ---- ports of the controller itself

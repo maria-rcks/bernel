@@ -1,0 +1,50 @@
+/// Interrupts of real devices: messages (MSI-X or MSI) to a processor, and who gets them.
+///
+/// The object an interrupt belongs to is a frame whose last word says what it is.
+namespace bernel
+
+const OBJECT_KIND: u64 = 4088
+const IS_USB_CONTROLLER: u64 = 1
+const IS_NVME_QUEUE: u64 = 2
+const IS_AHCI: u64 = 3
+/// Added to a frame's address where [[vector_owner]] keeps it, to tell it from the objects of `io/`.
+const OWNER_METAL: u64 = 3
+
+/// Whether [[vector_owner]] named something of ours.
+@inline
+pub fn metal_owns(owner: u64) -> bool { owner & 7 == OWNER_METAL }
+
+/// Its interrupt.
+pub fn metal_interrupt(owner: u64) needs { Hw } {
+    let at = owner - OWNER_METAL
+    match Hw.r64(at + OBJECT_KIND) {
+        IS_USB_CONTROLLER => usb_interrupt(),
+        IS_NVME_QUEUE => nvme_interrupt(at),
+        IS_AHCI => ahci_interrupt(at),
+        _ => {},
+    }
+}
+
+/// Send the one interrupt of a device to the first processor. Fails when it has no messages, and whoever drives it looks
+/// for itself then.
+pub fn message_start(dev: u64, at: u64, kind: u64) needs { Hw } fails { Errno } {
+    Hw.w64(at + OBJECT_KIND, kind)
+    if pci_capability(dev, 0x11, 0) != 0 {
+        let (table, _) = msix_start(dev)?
+        msix_route(table, 0, 0, at + OWNER_METAL)?
+        return
+    }
+    let cap = pci_capability(dev, 5, 0)
+    let apic = Hw.r64(cpu_at(0) + C_APIC)
+    if cap == 0 || apic > 255 { fail ENODEV }
+    let vector = vector_new(at + OWNER_METAL)?
+    let control = pci_r32(dev, cap)
+    pci_w32(dev, cap + 4, 0xfee0_0000 | (apic << 12))
+    let data = if (control >> 23) & 1 == 1 {
+        pci_w32(dev, cap + 8, 0)
+        cap + 12
+    } else { cap + 8 }
+    pci_w32(dev, data, (pci_r32(dev, data) & 0xffff_0000) | vector)
+    // On, and one message of all it could send.
+    pci_w32(dev, cap, (control & 0xff8f_ffff) | 0x1_0000)
+}
