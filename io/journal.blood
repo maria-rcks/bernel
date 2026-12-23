@@ -579,7 +579,10 @@ fn freed_release(fs: u64, list: u64, ok: bool) needs { Hw } {
                             logged_void(j, old)
                         }
                         page_drop(p)
-                        page_forget(Hw.r64(fs + X4_META), first)
+                        if !page_forget(Hw.r64(fs + X4_META), first) {
+                            journal_break(fs, "a freed block stays in use")
+                            continue
+                        }
                     }
                 }
                 space_release(fs, first, count & (FREED_RECORDS ^ NONE))
@@ -819,6 +822,7 @@ pub fn journal_open(fs: u64, number: u64) needs { Hw } fails { Errno } {
 fn journal_runs(fs: u64, j: u64, number: u64) -> u64 needs { Hw } fails { Errno } {
     let n = ext4_node(fs, number)?
     let r: Result<u64, Errno> = try {
+        if node_kind(n) != S_IFREG { fail EUCLEAN }
         let blocks = Hw.r64(n + N_SIZE) / PAGE
         let at: u64 = 0
         let runs: u64 = 0
@@ -948,6 +952,9 @@ fn log_pass(fs: u64, j: u64, start: u64, number: u64, end: u64, pass: u64, v: Re
                     let block = if step == 8 { (be32(b + i) << 32) | be32(b + i + 4) } else { be32(b + i) }
                     if pass == LOOK { count += 1 }
                     if pass == REVOKE {
+                        // The table was made for as many as the first pass saw.
+                        if count == 0 { fail EIO }
+                        count -= 1
                         let to = revokes_place(v, block & 0xffff_ffff_ffff)
                         Hw.w64(to, (block & 0xffff_ffff_ffff) + 1)
                         Hw.w64(to + 8, now)

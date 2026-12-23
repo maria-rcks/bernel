@@ -44,6 +44,8 @@ pub const X4_NEXT_GROUP: u64 = FS_OWN + 240
 pub const X4_FLEX: u64 = FS_OWN + 248
 /// With INCOMPAT_META_GROUPS: the first block of descriptors that doesn't lie behind the superblock.
 pub const X4_FIRST_META: u64 = FS_OWN + 256
+/// Whether the journal's blocks count as the file system's own already, see [[journal_claim]].
+pub const X4_CLAIMED: u64 = FS_OWN + 264
 
 const COMPAT_JOURNAL: u64 = 4
 pub const COMPAT_INDEX: u64 = 0x20
@@ -77,9 +79,51 @@ pub fn record(fs: u64, block: u64) -> u64 needs { Hw } fails { Errno } {
     p
 }
 
+// What a block of records holds. Below it, in the low 32 bits, are the inode or the group it belongs to. On a damaged
+// disk two may claim the same block. Then one would trust counts that the other changes, so the first to use it has it
+// for as long as it is in memory, and everybody else gets an error.
+
+pub const HOLDS_SUPER: u64 = 1 << 32
+pub const HOLDS_GROUPS: u64 = 2 << 32
+pub const HOLDS_BLOCK_MAP: u64 = 3 << 32
+pub const HOLDS_INODE_MAP: u64 = 4 << 32
+pub const HOLDS_INODES: u64 = 5 << 32
+pub const HOLDS_TREE: u64 = 6 << 32
+pub const HOLDS_NAMES: u64 = 7 << 32
+pub const HOLDS_LINK: u64 = 8 << 32
+pub const HOLDS_ATTRIBUTES: u64 = 9 << 32
+
+/// The page of block `block`, with a reference, for one owner.
+pub fn record_of(fs: u64, block: u64, owner: u64) -> u64 needs { Hw } fails { Errno } {
+    let p = record(fs, block)?
+    if !record_claim(p, owner) {
+        page_drop(p)
+        fail EUCLEAN
+    }
+    p
+}
+
+fn record_claim(p: u64, owner: u64) -> bool needs { Hw } {
+    while true {
+        let flags = page_flags_now(p)
+        if flags >> PAGE_OWNER != 0 { return flags >> PAGE_OWNER == owner }
+        if Hw.cas64(p + PG_FLAGS, flags, flags | owner << PAGE_OWNER) == flags { return true }
+    }
+    false
+}
+
+/// Whether somebody else has this block, as far as memory knows.
+pub fn record_taken(fs: u64, block: u64, owner: u64) -> bool needs { Hw } {
+    let p = page_find(Hw.r64(fs + X4_META), block)
+    if p == 0 { return false }
+    let has = page_flags_now(p) >> PAGE_OWNER
+    page_drop(p)
+    has != 0 && has != owner
+}
+
 /// The page of a block that was just taken for records: zeros, whatever the disk has there. Already part of the
 /// running change.
-pub fn record_new(fs: u64, block: u64) -> u64 needs { Hw } fails { Errno } {
+pub fn record_new(fs: u64, block: u64, owner: u64) -> u64 needs { Hw } fails { Errno } {
     let meta = Hw.r64(fs + X4_META)
     if block >= Hw.r64(fs + X4_BLOCKS) { fail EUCLEAN }
     let p = page_new(meta, true, false)?
@@ -89,13 +133,21 @@ pub fn record_new(fs: u64, block: u64) -> u64 needs { Hw } fails { Errno } {
         fail e
     } }
     if !put {
-        // Something read the block while it was free.
+        // Something read the block while it was free, or it isn't free at all.
         page_discard(p)
+        if record_taken(fs, block, 0) {
+            journal_break(fs, "a free block is in use")
+            fail EUCLEAN
+        }
         p = record(fs, block)?
         Hw.zero(page_data(p), PAGE)
         let _ = page_set(p, PAGE_CHECKED)
     }
-    let r: Result<u64, Errno> = try { block_change(fs, p)?; 0 }
+    let r: Result<u64, Errno> = try {
+        if !record_claim(p, owner) { fail EUCLEAN }
+        block_change(fs, p)?
+        0
+    }
     if r is .Err(e) {
         page_drop(p)
         fail e
@@ -153,8 +205,9 @@ fn ext4_open(fs: u64, disk: u64, read_only: bool) needs { Hw } fails { Errno } {
     }
     io_frame_free(page)
     let _ = unpack(r)?
-    Hw.w64(fs + X4_SUPER, record(fs, 0)?)
+    Hw.w64(fs + X4_SUPER, record_of(fs, 0, HOLDS_SUPER)?)
     groups_open(fs)?
+    if journal_of(fs) != 0 { journal_claim(fs)? }
     let root = ext4_node(fs, 2)?
     if node_kind(root) != S_IFDIR {
         node_drop(root)
@@ -308,6 +361,7 @@ pub fn ext4_remount(fs: u64, read_only: bool) needs { Hw } fails { Errno } {
         let allowed = Hw.r64(fs + FS_READ_ONLY) == 0 && Hw.r64(fs + X4_COMPATIBLE) & COMPAT_JOURNAL != 0
         if !allowed { fail EROFS }
         journal_open(fs, le32(DIRECT + page + 1024 + 224))?
+        journal_claim(fs)?
         super_begin(fs)?
         orphans_end(fs)
         0
@@ -380,7 +434,8 @@ fn inode_place(fs: u64, number: u64, mut at: u64) -> u64 needs { Hw } fails { Er
     if number == 0 || number > Hw.r64(fs + X4_INODES) { fail EUCLEAN }
     let per_group = Hw.r64(fs + X4_GROUP_INODES)
     let size = Hw.r64(fs + X4_INODE_SIZE)
-    let table = group_field(fs, (number - 1) / per_group, GROUP_TABLE)?
+    let g = (number - 1) / per_group
+    let table = group_field(fs, g, GROUP_TABLE)?
     let off = (number - 1) % per_group * size
     if table >= Hw.r64(fs + X4_BLOCKS) { fail EUCLEAN }
     // Who asks for one inode soon asks for its neighbors: they are files made at the same time. So a piece of 128 KiB
@@ -391,9 +446,18 @@ fn inode_place(fs: u64, number: u64, mut at: u64) -> u64 needs { Hw } fails { Er
         let blocks = smaller(first + 32, blocks_for(per_group * size, PAGE)) - first
         let _ = page_read(Hw.r64(fs + X4_META), table + first, blocks, false, 0)
     }
-    let p = record(fs, block)?
+    let p = record_of(fs, block, HOLDS_INODES | g)?
     at = page_data(p) + off % PAGE
     p
+}
+
+/// Whether an inode belongs to a file that has a name. One that was deleted keeps its kind, but not that.
+pub fn inode_has_file(fs: u64, number: u64) -> bool needs { Hw } fails { Errno } {
+    let at: u64 = 0
+    let p = inode_place(fs, number, mut at)?
+    let has = le16(at) != 0 && le16(at + 26) != 0
+    page_drop(p)
+    has
 }
 
 fn inode_sum(fs: u64, at: u64, number: u64) -> u64 needs { Hw } {
@@ -468,7 +532,12 @@ fn inode_take(fs: u64, n: u64, number: u64, at: u64) needs { Hw } fails { Errno 
     let what = mode & S_IFMT
     let size = le32(at + 4) | (le32(at + 108) << 32)
     if size > 0xfff_ffff_f000 { fail EUCLEAN }
-    if what == S_IFDIR && size % PAGE != 0 { fail EUCLEAN }
+    match what {
+        S_IFREG | S_IFDIR | S_IFLNK | S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK => {}
+        _ => fail EUCLEAN,
+    }
+    // A directory has no holes, so it can't be longer than the disk.
+    if what == S_IFDIR && (size % PAGE != 0 || size / PAGE > Hw.r64(fs + X4_BLOCKS)) { fail EUCLEAN }
     Hw.w64(n + N_MODE, mode)
     Hw.w64(n + N_LINKS, links)
     Hw.w64(n + N_UID, le16(at + 2) | (le16(at + 120) << 16))

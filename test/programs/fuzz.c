@@ -1,5 +1,6 @@
 // Random system calls with arguments chosen to hurt. The kernel must survive; this program may well not.
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -11,9 +12,11 @@
 #define AF_NETLINK 16
 #endif
 #include <signal.h>
+#include <stdio.h>
 #include <sys/wait.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -80,6 +83,8 @@ int main(int argc, char **argv) {
     sigset_t child;
     sigemptyset(&child), sigaddset(&child, SIGCHLD), sigprocmask(SIG_BLOCK, &child, 0);
     int pid = fork(), status;
+    // Without a child, the kill below would be for everybody.
+    if (pid < 0) { dprintf(2, "fuzz: fork: error %d\n", errno); return 2; }
     if (pid) {
         struct timespec most = {1, 0};
         sigtimedwait(&child, 0, &most), kill(pid, SIGKILL);
@@ -87,6 +92,8 @@ int main(int argc, char **argv) {
         return WIFSIGNALED(status) && WTERMSIG(status) != SIGKILL ? 1 : 0;
     }
     sigprocmask(SIG_UNBLOCK, &child, 0);
+    // One that takes all memory would only end the others.
+    struct rlimit most = {256 << 20, 256 << 20}; setrlimit(RLIMIT_AS, &most);
     // A pseudoterminal to break, with both its sides, instead of the console: nobody types there, and the log is on it.
     if (access("/dev/ptmx", F_OK)) mkdir("/dev", 0755), mount("dev", "/dev", "devtmpfs", 0, 0);
     if (access("/dev/pts/ptmx", F_OK)) mount("pts", "/dev/pts", "devpts", 0, 0);

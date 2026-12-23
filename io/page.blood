@@ -43,6 +43,8 @@ pub const PAGE_CHECKED: u64 = 512
 /// A program may write to it through a mapping, without telling.
 pub const PAGE_SHARED: u64 = 1024
 const PAGE_DEAD: u64 = 0x8000_0000_0000_0000
+/// From this bit of the flags on: for a block of a file system's records, what it holds and for whom, see [[record_of]].
+pub const PAGE_OWNER: u64 = 24
 
 /// Page numbers end here, so byte offsets fit a signed number.
 pub const PAGES_MAX: u64 = 1 << 51
@@ -488,17 +490,21 @@ pub fn pages_cut(n: u64, from: u64) needs { Hw } {
     }
 }
 
-/// Drop one page, once nobody uses it. The caller has no reference.
-pub fn page_forget(n: u64, index: u64) needs { Hw } {
+/// Drop one page, once nobody uses it. The caller has no reference. False when somebody still does after a long while.
+pub fn page_forget(n: u64, index: u64) -> bool needs { Hw } {
+    let end: u64 = 0
     while true {
         let p = tree_get(n, index)
-        if p == 0 { return }
+        if p == 0 { return true }
         if page_flags_now(p) & (PAGE_LOCKED | PAGE_WRITING) == 0 && Hw.cas64(p + PG_COUNT, 0, PAGE_DEAD) == 0 {
             page_bury(p)
-            return
+            return true
         }
+        if end == 0 { end = nanos() + 5_000_000_000 }
+        if nanos() > end { return false }
         thread_yield()
     }
+    false
 }
 
 /// One more reference, for who has one or knows the page stays.

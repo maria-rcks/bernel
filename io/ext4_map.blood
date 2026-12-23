@@ -73,8 +73,8 @@ fn branch_put(e: u64, first: u64, block: u64) needs { Hw } {
 /// The page of a part below the top, with a reference.
 fn part_page(n: u64, block: u64, levels: u64) -> u64 needs { Hw } fails { Errno } {
     let fs = x4(n)
-    if block == 0 { fail EUCLEAN }
-    let p = record(fs, block)?
+    if block == 0 || !blocks_fit(fs, block, 1)? { fail EUCLEAN }
+    let p = record_of(fs, block, HOLDS_TREE | Hw.r64(n + N_NUMBER))?
     let part = page_data(p)
     let ok = try {
         if !part_right(part, 340, levels) { fail EUCLEAN }
@@ -138,7 +138,14 @@ fn path_to(n: u64, index: u64) -> Path needs { Hw } fails { Errno } {
 /// What is at page `index`, and for how many pages. The caller holds `E4_MAP` or `N_WRITING`.
 pub fn map_find(n: u64, index: u64) -> Run needs { Hw } fails { Errno } {
     if index > 0xffff_ffff { fail EFBIG }
-    if Hw.r64(n + E4_FLAGS) & EXTENTS_FLAG == 0 { return map_find_old(n, index)? }
+    let r = if Hw.r64(n + E4_FLAGS) & EXTENTS_FLAG == 0 { map_find_old(n, index)? } else { map_find_run(n, index)? }
+    // Nobody reads or writes the file system's own blocks as a file, but the journal is one.
+    let number = Hw.r64(n + N_NUMBER)
+    if r.what != HOLE && (number == 2 || number >= Hw.r64(x4(n) + X4_FIRST_INODE)) && !blocks_fit(x4(n), r.block, r.count)? { fail EUCLEAN }
+    r
+}
+
+fn map_find_run(n: u64, index: u64) -> Run needs { Hw } fails { Errno } {
     let p = path_to(n, index)?
     let part = part_at(n, p, p.levels)
     let slot = p.slot[p.levels]
@@ -194,7 +201,7 @@ fn map_find_old(n: u64, index: u64) -> Run needs { Hw } fails { Errno } {
         while levels > 0 {
             if block == 0 { return hole }
             covers = covers / 1024
-            let p = record(x4(n), block)?
+            let p = record_of(x4(n), block, HOLDS_TREE | Hw.r64(n + N_NUMBER))?
             block = le32(page_data(p) + i / covers * 4)
             page_drop(p)
             i = i % covers
@@ -304,7 +311,7 @@ fn path_split(n: u64, p: Path, place: u64) needs { Hw } fails { Errno } {
         // Everything is full: the top's entries move to a block of their own.
         if p.levels == LEVELS_MOST { fail EFBIG }
         let block = record_take(fs, near)?
-        let page = record_new(fs, block)?
+        let page = record_new(fs, block, HOLDS_TREE | Hw.r64(n + N_NUMBER))?
         let top = n + E4_TREE
         let new = page_data(page)
         Hw.copy(new, top, 12 + count_of(top) * 12)
@@ -326,7 +333,7 @@ fn path_split(n: u64, p: Path, place: u64) needs { Hw } fails { Errno } {
     part_change(n, p, level)?
     part_change(n, p, level - 1)?
     let block = record_take(fs, near)?
-    let page = record_new(fs, block)?
+    let page = record_new(fs, block, HOLDS_TREE | Hw.r64(n + N_NUMBER))?
     // A file that grows at its end leaves full parts behind it, instead of half-empty ones.
     let at: u64 = if level == p.levels { place } else { p.slot[level] + 1 }
     let from: u64 = if at >= count { count - 1 } else { count / 2 }
@@ -408,7 +415,7 @@ fn map_cut(n: u64, from: u64) -> bool needs { Hw } fails { Errno } {
                 let records = node_kind(n) != S_IFREG
                 if records && len - keep > 16 { keep = len - 16 }
                 for level in 0..low + 1 { part_change(n, p, level)? }
-                if records { for i in keep..len { record_free(fs, block + i)? } } else { space_mark(fs, block + keep, len - keep, false, false)? }
+                if records { for i in keep..len { record_free(fs, block + i, (if node_kind(n) == S_IFDIR { HOLDS_NAMES } else { HOLDS_LINK }) | Hw.r64(n + N_NUMBER))? } } else { space_mark(fs, block + keep, len - keep, false, false)? }
                 blocks_away(n, len - keep)
                 if keep != 0 {
                     run_put(e, first, Run { block, count: keep, what: run_what(e) })
@@ -445,7 +452,7 @@ fn path_remove(n: u64, p: Path) needs { Hw } fails { Errno } {
             return
         }
         if count != 0 { return }
-        record_free(x4(n), Hw.r64(p.page[level] + PG_INDEX))?
+        record_free(x4(n), Hw.r64(p.page[level] + PG_INDEX), HOLDS_TREE | Hw.r64(n + N_NUMBER))?
         blocks_away(n, 1)
         level -= 1
     }
@@ -547,7 +554,7 @@ fn link_read(n: u64, first: u64, count: u64) needs { Hw } {
         let ok = try {
             let run = map_look(n, i)?
             if run.what != WRITTEN { fail EUCLEAN }
-            let from = record(x4(n), run.block)?
+            let from = record_of(x4(n), run.block, HOLDS_LINK | Hw.r64(n + N_NUMBER))?
             Hw.copy(page_data(p), page_data(from), PAGE)
             page_drop(from)
             page_end_zero(p)
