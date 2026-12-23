@@ -8,7 +8,7 @@ pub const OP_NAME: u64 = 8
 /// The file's bytes. For a disk in `/dev` that is the disk's node, not that of its name.
 pub const OP_NODE: u64 = 32
 /// For [[page_ready]]: three words.
-const OP_AHEAD: u64 = 40
+pub const OP_AHEAD: u64 = 40
 /// For a directory in memory: the name a listing goes on with, held, or 0. See [[memory_names]].
 pub const OP_NEXT: u64 = 64
 /// For a named pipe opened without waiting: how often it had been opened for writing by then, or all ones.

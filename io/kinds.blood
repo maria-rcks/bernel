@@ -174,8 +174,11 @@ pub fn kind_size(f: u64) -> u64 needs { Hw } {
 /// The frame of page `index` of a file, for `mmap`, with a share for the caller. Fails with `ENXIO` past the end.
 pub fn kind_page(f: u64, index: u64) -> u64 needs { Hw } fails { Errno } {
     if file_kind(f) != KIND_FILE { fail ENODEV }
-    let p = page_ready(file_node(f), index, 1, 0)?
+    // Whoever goes through a mapping page by page is read ahead for, the same as with `read`.
+    let ahead = open_of(f) + OP_AHEAD
+    let p = page_ready(file_node(f), index, 1, ahead)?
     if p == 0 { fail ENXIO }
+    Hw.w64(ahead, index + 1)
     let frame = Hw.r64(p + PG_FRAME)
     frame_share(frame)
     page_drop(p)
