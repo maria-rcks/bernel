@@ -62,6 +62,40 @@ The other 12 rows overlap. With 16 processors, `test/netbench.sh`, two runs of t
 | count every late sleep as a wrong guess | the timer itself made threads late, so `fork` lost its gain | no: only a guess that made somebody wait counts |
 | don't guess for threads that wake others less often than every 0.2 ms | `fork` with 64 MiB had gone from 351 to 382 µs because of the extra timer, and is level again | yes |
 
+## An idle processor looks before it halts
+
+In a virtual machine halting is a trip to the host, and so is the interrupt that ends it. Many pauses are shorter than those two. So a processor whose last pauses took less than 200 µs on average watches its own list for as long before it halts, with interrupts on. While it does, nobody sends it an interrupt. Only on KVM.
+
+2 processors, 7 boots of each in turn, the middle and the range, in ns.
+
+| Row | Before | Looking alone | Looking, and no interrupt meanwhile |
+|---|---|---|---|
+| thread, start and join | 10,245 (9,550 to 10,994) | 9,973 (9,356 to 12,126) | 3,716 (3,392 to 5,351) |
+| `fork`, exit, wait | 21,193 (19,834 to 22,271) | 39,820 (32,217 to 40,890) | 14,893 (14,588 to 15,271) |
+| `vfork`, `exec`, exit, wait | 35,082 (31,069 to 37,983) | 50,385 (46,482 to 56,051) | 24,601 (23,277 to 28,267) |
+| pipe, to a thread and back | 1,303 (1,260 to 1,320) | 1,299 (1,258 to 1,329) | 1,293 (1,256 to 1,332) |
+
+Looking alone is a loss, because the interrupt then stops a processor that runs. So the two are one change. With 8 processors it is the same, and no other row moves. The start of the machine takes as long as before (149 and 151 ms, 31 boots each).
+
+**A thread that sleeps, from the wake-up to its first instruction,** with pauses of 0 to 300 µs between the wake-ups, 4 processors (`sched two`): from 29.7 to 2.7 µs in the middle, and one in a hundred over 53 before and 34 now.
+
+**Two wake-ups in a row** could find the same idle processor. It took the first, and when that stayed busy the second waited for a tick, though others had nothing to do: 24 of 400 with 4 processors and 111 of 400 with 16, also before this change. Now a second one goes to an idle processor for which nothing waits yet, and one that finds two threads in its list calls another. None of 400 is late. `test/programs/sched.c` fails without it.
+
+**What it costs the host:** processor time of QEMU for 8 seconds with 4 processors, in seconds, the middle of three and for Linux one run. A timer every 150 µs already kept the host looking before.
+
+| | Before | After | Linux |
+|---|---|---|---|
+| nothing to do | 0.78 | 0.67 | 1.42 |
+| a timer every millisecond | 1.06 | 0.99 | 1.91 |
+| a timer every 150 µs | 8.48 | 8.58 | 9.27 |
+| a timer every 50 µs | 8.63 | 8.94 | 9.53 |
+
+| Tried | What came of it | Kept |
+|---|---|---|
+| look at everybody's list, not only the own | took threads that were left with a processor on purpose: a byte there and back within one processor 10% slower | no |
+| 8 or 30 pauses between two looks | nothing | no |
+| leave a woken thread here only if the one that wakes sleeps within 2 or 4 µs, not 10 | nothing | no |
+
 ## Fences
 
 Where one processor writes a word and then looks at another's, it needs a fence in between. LLVM makes `mfence` of that. On this processor that takes about 30 ns, and any instruction with `lock` takes a fourth of it and orders ordinary memory just as well. `mfence` was in every wake-up, every change of a program's memory and every pipe.

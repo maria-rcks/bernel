@@ -221,6 +221,11 @@ pub const C_READY: u64 = 1792
 pub const C_USER_TICKS: u64 = 1992
 pub const C_KERNEL_TICKS: u64 = 2000
 pub const C_IDLE_TICKS: u64 = 2008
+/// 1 while this processor, idle, looks for work by itself, so nobody needs to send it an interrupt. 2 when it should look at
+/// everybody's list.
+pub const C_LOOKS: u64 = 2016
+/// How long its pauses were lately, in ns.
+pub const C_PAUSES: u64 = 2024
 /// 1 while a handler of an interrupt runs, which has nothing to do with the thread it came in.
 pub const C_INTERRUPT: u64 = 1944
 /// How many ticks came since a thread last gave way here.

@@ -344,8 +344,7 @@ pub fn ready_look() needs { Hw } {
         let t = this_cpu(C_THREAD)
         Hw.w64(t + T_SOON, 0)
         Hw.w64(t + T_DOUBT, smaller(Hw.r64(t + T_DOUBT) * 2 + 2, DOUBT_MOST))
-        let other = idle_find()
-        if other < CPUS_MAX { apic_send(Hw.r64(cpu_at(other) + C_APIC), VECTOR_WAKE) }
+        idle_call()
     }
     // Setting the timer costs more than leaving a thread here, so that happens once for many.
     set_this_cpu(C_LOOK, if left + LOOK_AFTER > now { now + LOOK_AFTER } else { 0 })
@@ -372,8 +371,8 @@ fn ready_add(t: u64) needs { Hw } {
     }
     let home = Hw.r64(t + T_CPU)
     let to = home
-    if Hw.vr32(t + T_PINNED) != 0 { to = pinned_place(t, home) } else { if !is_idle(home) {
-        let other = idle_find()
+    if Hw.vr32(t + T_PINNED) != 0 { to = pinned_place(t, home) } else { if !is_idle(home) || Hw.vr64(cpu_at(home) + C_READY + 32) != 0 {
+        let other = idle_free()
         if other < CPUS_MAX { to = other }
     } }
     let cpu = cpu_at(to)
@@ -381,6 +380,8 @@ fn ready_add(t: u64) needs { Hw } {
     if to == this_cpu(C_INDEX) { return }
     // The bit is set before that processor looks at its list for the last time, so one of the two is seen.
     if is_idle(to) {
+        // One that looks by itself sees the list. Or it stops looking, and then looks at the list once more.
+        if Hw.vr64(cpu + C_LOOKS) != 0 { return }
         apic_send(Hw.r64(cpu + C_APIC), VECTOR_WAKE)
         // What that took doesn't count.
         let me = this_cpu(C_THREAD)
@@ -470,6 +471,28 @@ pub fn allowed_set(t: u64, words: [u64; 4]) -> bool needs { Hw } {
     for i in 0..4 { Hw.vw64(t + T_ALLOWED + i * 8, words[i] & processors(i)) }
     Hw.store_rel32(t + T_PINNED, if fewer { 1 } else { 0 })
     true
+}
+
+/// An idle processor for which nothing waits yet, or else any idle one.
+fn idle_free() -> u64 needs { Hw } {
+    for word in 0..4 {
+        let bits = Hw.vr64(Hw.at_k_vars() + V_IDLE + word * 8)
+        while bits != 0 {
+            let i = word * 64 + lowest(bits)
+            if Hw.vr64(cpu_at(i) + C_READY + 32) == 0 { return i }
+            bits = bits & (bits - 1)
+        }
+    }
+    idle_find()
+}
+
+/// Have an idle processor look at everybody's list, however it waits.
+fn idle_call() needs { Hw } {
+    let i = idle_find()
+    if i >= CPUS_MAX { return }
+    let cpu = cpu_at(i)
+    if Hw.cas64(cpu + C_LOOKS, 1, 2) == 1 { return }
+    apic_send(Hw.r64(cpu + C_APIC), VECTOR_WAKE)
 }
 
 /// The number of the lowest set bit.
@@ -662,12 +685,42 @@ pub fn threads_serve() needs { Hw } {
         schedule(true)
         let _ = Hw.or64(word, bit)
         // Look once more: who added a thread before seeing the bit doesn't send an interrupt.
-        if anything_ready() { let _ = Hw.and64(word, bit ^ 0xffff_ffff_ffff_ffff) } else {
-            Hw.sti_hlt()
-            Hw.cli()
-            let _ = Hw.and64(word, bit ^ 0xffff_ffff_ffff_ffff)
+        if !anything_ready() {
+            let since = nanos()
+            if !look_around(since) {
+                Hw.sti_hlt()
+                Hw.cli()
+            }
+            // The next pause is likely as long as the last ones.
+            set_this_cpu(C_PAUSES, (this_cpu(C_PAUSES) * 3 + smaller(nanos() - since, LOOK_LONGEST * 8)) / 4)
         }
+        let _ = Hw.and64(word, bit ^ 0xffff_ffff_ffff_ffff)
+        // Two may have come before the first was taken. This processor runs one of them.
+        if Hw.vr64(Hw.cpu() + C_READY + 32) > 1 { idle_call() }
     }
+}
+
+/// How long an idle processor looks for work before it halts, in ns.
+const LOOK_LONGEST: u64 = 200_000
+
+/// Look for work for a while, if there was some soon the last times. True when there is. In a virtual machine halting is a
+/// trip to the host, and so is the interrupt that ends it. Many pauses are shorter than those two take.
+fn look_around(since: u64) -> bool needs { Hw } {
+    if this_cpu(C_PAUSES) > LOOK_LONGEST || global(V_KICKS) != 1 { return false }
+    let _ = Hw.swap64(Hw.cpu() + C_LOOKS, 1)
+    let n: u64 = 0
+    let found = false
+    Hw.sti()
+    // Only its own list: a thread in another one may have been left there on purpose, see [[sleeps_soon]].
+    while !found && (n % 16 != 0 || nanos() - since < LOOK_LONGEST) {
+        Hw.pause()
+        n += 1
+        found = this_cpu(C_YIELD) != 0 || Hw.vr64(Hw.cpu() + C_READY + 32) != 0 || Hw.vr64(Hw.cpu() + C_LOOKS) == 2
+    }
+    Hw.cli()
+    // Before the last look at the lists: who saw it set didn't send an interrupt.
+    let _ = Hw.swap64(Hw.cpu() + C_LOOKS, 0)
+    found || this_cpu(C_YIELD) != 0 || anything_ready()
 }
 
 fn anything_ready() -> bool needs { Hw } {

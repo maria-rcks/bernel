@@ -43,7 +43,33 @@ static void pins(void) {
     int go[2], back[2]; pipe(go), pipe(back); p = fork(); if (!p) { pin(0, 1ul << last); char c; int wrong = 0; while (read(go[0], &c, 1) == 1 && c) wrong += here() != last, write(back[1], &c, 1); exit(wrong != 0); } pin(0, 1); char c = 1; for (int i = 0; i < 20000; i++) write(go[1], &c, 1), read(back[0], &c, 1); c = 0, write(go[1], &c, 1), waitpid(p, &s, 0), printf("woken elsewhere, wrong %d\n", s);
     p = fork(); if (!p) { setuid(1000), say("another's", pin(1, 1)), say("may look", may(1) != 0), exit(0); } waitpid(p, &s, 0), pin(0, all), printf("everywhere again %d\n", may(0) == all);
 }
+// `sched two` shows the times.
+// Two threads that sleep are woken one right after the other. Each must run soon, also when both wake-ups find the same idle
+// processor. Only a few may be late, for a host that has other things to do.
+static int bells[2]; static volatile long woke[2], rung; static volatile int over, busy;
+static long stamp(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000l + t.tv_nsec; }
+static void *sleeper(void *a) { long i = (long)a; for (int seen_ = 0; !over; ) { syscall(SYS_futex, &bells[i], 0, seen_, 0, 0, 0); int now = __atomic_load_n(&bells[i], __ATOMIC_ACQUIRE); if (now != seen_) { seen_ = now, woke[i] = stamp(); if (!i && busy) while (stamp() - woke[0] < 2000000) {} } } return 0; }
+static int longer(const void *a, const void *b) { long x = *(long *)a, y = *(long *)b; return x < y ? -1 : x > y; }
+static void two(int show) {
+    enum { ROUNDS = 2400 }; static long late[2][ROUNDS]; pthread_t t[2]; pin(0, -1ul), over = 0; for (long i = 0; i < 2; i++) pthread_create(&t[i], 0, sleeper, (void *)i); usleep(20000);
+    // Once both go back to sleep at once, and once the first stays busy: then nobody else will run the second where it waits.
+    for (busy = 0; busy < 2; busy++) {
+        int rounds = busy ? ROUNDS / 6 : ROUNDS, many[2] = {0};
+        for (int k = 0; k < rounds; k++) {
+            woke[0] = woke[1] = 0, rung = stamp(); for (int i = 0; i < 2; i++) __atomic_add_fetch(&bells[i], 1, __ATOMIC_RELEASE), syscall(SYS_futex, &bells[i], 1, 1, 0, 0, 0);
+            while (!woke[0] || !woke[1]) if (stamp() - rung > 100000000) break; for (int i = 0; i < 2; i++) late[i][k] = (woke[i] ? woke[i] : stamp()) - rung, many[i] += late[i][k] > 1000000;
+            // Pauses of all lengths, so idle processors are in every state: looking, halting, halted.
+            long until = stamp() + busy * 2000000 + k * 7919l % 300000; while (stamp() < until) {}
+        }
+        for (int i = 0; i < 2; i++) qsort(late[i], rounds, 8, longer);
+        printf("two woken in a row%s: the first late %d, the second late %d\n", busy ? ", the first stays busy" : "", many[0] > rounds / 50, sysconf(_SC_NPROCESSORS_ONLN) > 2 || !busy ? many[1] > rounds / 50 : 0);
+        if (show) for (int i = 0; i < 2; i++) printf("(%s: middle %ld ns, 1 in 100 over %ld, 1 in 1000 over %ld, over a millisecond %d)\n", i ? "second" : "first", late[i][rounds / 2], late[i][rounds - rounds / 100], late[i][rounds - 1 - rounds / 1000], many[i]);
+    }
+    over = 1; for (int i = 0; i < 2; i++) __atomic_add_fetch(&bells[i], 1, __ATOMIC_RELEASE), syscall(SYS_futex, &bells[i], 1, 1, 0, 0, 0), pthread_join(t[i], 0);
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "two")) { two(1), tcdrain(1); return 0; }
     if (argc > 1) { printf("%s: slack %ld\n", argv[1], slack()); return 0; }
     int s, p; struct sched_param q = {5}; struct timespec t; struct attr a; pthread_t th;
     say("policy", syscall(SYS_sched_getscheduler, 0)), say("of itself by number", syscall(SYS_sched_getscheduler, getpid())), say("of nobody", syscall(SYS_sched_getscheduler, 99999)), say("negative", syscall(SYS_sched_getscheduler, -1));
@@ -63,5 +89,5 @@ int main(int argc, char **argv) {
     double share = (double)t0[0] / (t0[1] + 1); if (share > 2 && share < 4.6) puts("three times as much"); else printf("WRONG: 5 steps gave %.2f times as much\n", share); for (int i = 0; i < 8; i++) kill(kid[i], 9), waitpid(kid[i], &s, 0);
     // The slack stays with a program that starts another, in the same process and through a child, with no environment.
     fflush(stdout), p = fork(); if (!p) { char *none[] = {0}; prctl(PR_SET_TIMERSLACK, 50003); if (!fork()) execle("/proc/self/exe", "sched", "after fork and exec", (char *)0, none), _exit(1); wait(&s), execle("/proc/self/exe", "sched", "after exec", (char *)0, none), _exit(1); } waitpid(p, &s, 0);
-    pins(), puts("done"), tcdrain(1); return 0;
+    two(0), pins(), puts("done"), tcdrain(1); return 0;
 }

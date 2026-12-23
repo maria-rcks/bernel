@@ -59,6 +59,8 @@ nice in /proc 5
 three times as much
 after fork and exec: slack 50003
 after exec: slack 50003
+two woken in a row: the first late 0, the second late 0
+two woken in a row, the first stays busy: the first late 0, the second late 0
 may run everywhere 1
 one after another, wrong 0
 a new thread stays 1
