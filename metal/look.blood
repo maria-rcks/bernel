@@ -210,8 +210,8 @@ fn put_kind(class: u64) needs { Hw } {
 }
 
 /// Whether a device has a driver here, or needs none. The firmware has set up the graphics.
-fn has_driver(vendor: u64, class: u64) -> bool {
-    if vendor == 0x1af4 { return true }
+fn has_driver(id: u64, class: u64) -> bool {
+    if id & 0xffff == 0x1af4 || (class == 0x02_0000 && card_sort(id) != 0) { return true }
     match class { 0x01_0802 | 0x01_0601 | 0x0c_0330 => true, _ => match class >> 16 { 6 | 5 | 0x11 | 3 => true, _ => class >> 8 == 0x0c05 } }
 }
 
@@ -233,7 +233,7 @@ fn devices_put(all: bool) needs { Hw } {
                 device_put(id, class)
                 log_end(flags)
             } else {
-                if has_driver(id & 0xffff, class) || n == 12 { continue }
+                if has_driver(id, class) || n == 12 { continue }
                 if n != 0 { put(", ") }
                 device_put(id, class)
             }
@@ -264,6 +264,11 @@ pub fn look_finish(programs_ok: bool) needs { Hw } {
     set_metal(M_MEMORY_BAD, memory_check())
     log("checking the clock")
     set_metal(M_CLOCK_OFF, clock_check())
+    let heard: [u64; 4] = [0; 4]
+    for i in 0..smaller(metal(M_CARD_COUNT), 4) {
+        log_num("listening to network card ", i, "")
+        heard[i] = card_listen(card_at(i), 3000)
+    }
     let rates: [u64; 8] = [0; 8]
     for i in 0..smaller(global(V_DISKS), 8) {
         log_num("reading disk ", i, "")
@@ -336,6 +341,20 @@ pub fn look_finish(programs_ok: bool) needs { Hw } {
         put(if Hw.r64(disk_at(i) + DISK_READ_ONLY) != 0 { ", never written\n" } else { ", MAY BE WRITTEN\n" })
     }
     if global(V_DISKS) == 0 { put("  --  no disk found\n") }
+    for i in 0..smaller(metal(M_CARD_COUNT), 4) {
+        let link = card_link(card_at(i))
+        // A cable nobody plugged in isn't a fault.
+        if link == 0 { put("  --  ") } else { verdict(true, "") }
+        put("network card ")
+        put_dec(i)
+        if link == 0 { put(": no cable\n") } else {
+            put(": ")
+            put_dec(link)
+            put(" Mbit/s, heard ")
+            put_dec(heard[i])
+            put(" packets, sent none\n")
+        }
+    }
     if metal(M_LAST_LEN) != 0 && metal(M_LAST_END) == END_PANIC { verdict(false, "the last run ended in a panic: the report has it\n") }
     put("\n  without a driver: ")
     devices_put(false)

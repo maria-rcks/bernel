@@ -265,6 +265,7 @@ pub fn io_start() needs { Hw } {
     let writer = try { thread_start(thread_new(RUN_WRITER, 0)?); true } catch { Errno { .. } => false }
     if !writer { panic("no memory for the thread that writes back") }
     metal_start()
+    if has_word("test=card") { cards_test() }
     if has_word("test=disk") { disk_test() }
     if has_word("test=pages") { pages_test() }
 }

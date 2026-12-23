@@ -1,0 +1,341 @@
+/// Intel's network cards: those in chipsets and the 82574 (e1000e), and the 82576, I210, I211, I350, I225 and I226 (igb and
+/// igc). All have the same registers for a pair of rings; they differ in how an entry looks and where interrupts are.
+///
+/// What a network stack needs: [[card_send]], [[card_take]], [[card_queue]] to wait at, [[card_link]] and [[card_address]].
+/// A frame of memory belongs to the card from the time it is given until it comes back.
+namespace bernel
+
+const IS_CARD: u64 = 4
+
+const CD_LOCK: u64 = 0
+const CD_REGISTERS: u64 = 16
+/// 1 for the newer sort of entries.
+const CD_NEW: u64 = 24
+const CD_NEXT: u64 = 32
+/// The rings, each a frame of 256 entries, and the next entry of each to look at and to use.
+const CD_IN: u64 = 40
+const CD_OUT: u64 = 48
+const CD_IN_AT: u64 = 56
+const CD_OUT_AT: u64 = 64
+const CD_OUT_DONE: u64 = 72
+const CD_ADDRESS: u64 = 80
+const CD_WAITING: u64 = 96
+const CD_COUNT_IN: u64 = 128
+const CD_COUNT_OUT: u64 = 136
+const CD_NUMBER: u64 = 144
+/// Two frames with the address behind each entry, 8 bytes each: those to fill, and those to send.
+const CD_IN_FRAMES: u64 = 152
+const CD_OUT_FRAMES: u64 = 160
+
+const CARD_ENTRIES: u64 = 256
+/// Entries that hold a frame to fill. The rest of the ring stays free, so a full one never looks empty.
+const CARD_FILLED: u64 = 224
+/// The longest packet, without its checksum. Larger ones aren't asked for.
+pub const CARD_MOST: u64 = 1514
+
+const CR_CONTROL: u64 = 0
+const CR_STATUS: u64 = 8
+const CR_IN_CONTROL: u64 = 0x100
+const CR_OUT_CONTROL: u64 = 0x400
+const CR_GAPS: u64 = 0x410
+const CR_IN: u64 = 0x2800
+const CR_OUT: u64 = 0x3800
+const CR_MANY: u64 = 0x5200
+const CR_ADDRESS: u64 = 0x5400
+
+const M_CARDS: u64 = 1552
+const M_CARD_COUNT: u64 = 1560
+
+/// Which sort of card this is: 0 none of ours, 1 the older entries, 2 the newer.
+fn card_sort(id: u64) -> u64 {
+    if id & 0xffff != 0x8086 { return 0 }
+    match id >> 16 {
+        0x10d3 | 0x10f6 | 0x150c | 0x1502 | 0x1503 | 0x153a | 0x153b | 0x155a | 0x1559 | 0x15a0 | 0x15a1 | 0x15a2 | 0x15a3 => 1,
+        0x156f | 0x1570 | 0x15b7 | 0x15b8 | 0x15b9 | 0x15d7 | 0x15d8 | 0x15e3 | 0x15d6 | 0x15bd | 0x15be | 0x15bb | 0x15bc => 1,
+        0x15df | 0x15e0 | 0x15e1 | 0x15e2 | 0x0d4e | 0x0d4f | 0x0d4c | 0x0d4d | 0x0d53 | 0x0d55 | 0x15fb | 0x15fc | 0x15f9 | 0x15fa => 1,
+        0x15f4 | 0x15f5 | 0x1a1e | 0x1a1f | 0x1a1c | 0x1a1d | 0x550a | 0x550b | 0x550c | 0x550d | 0x0dc5 | 0x0dc6 | 0x0dc7 | 0x0dc8 => 1,
+        0x10c9 | 0x1521 | 0x1533 | 0x1534 | 0x1535 | 0x157b | 0x1539 => 2,
+        0x15f2 | 0x15f3 | 0x15f7 | 0x15f8 | 0x3100 | 0x3101 | 0x3102 | 0x5502 | 0x5503 | 0x0d9f | 0x125b | 0x125c | 0x125d => 2,
+        _ => 0,
+    }
+}
+
+/// A network card on PCI: start it, if it is one of ours.
+fn card_found(dev: u64) needs { Hw } {
+    let sort = card_sort(pci_r32(dev, 0))
+    if sort == 0 { return }
+    let ok = try { card_start(dev, sort == 2)?; true } catch { Errno { code } => {
+        log_num("a network card doesn't start: error ", code, "")
+        false
+    } }
+    if !ok { pci_w32(dev, 4, pci_r32(dev, 4) & 0xfffb) }
+}
+
+fn card_w(c: u64, at: u64, v: u64) needs { Hw } { Hw.vw32(Hw.r64(c + CD_REGISTERS) + at, (v & 0xffff_ffff).to_u32()) }
+
+fn card_r(c: u64, at: u64) -> u64 needs { Hw } { Hw.vr32(Hw.r64(c + CD_REGISTERS) + at).to_u64() }
+
+fn card_start(dev: u64, new: bool) needs { Hw } fails { Errno } {
+    pci_w32(dev, 4, (pci_r32(dev, 4) & 0xffff) | 0x406)
+    let at = pci_map(dev, 0, 0, 0x2_0000)?
+    if Hw.vr32(at + CR_STATUS) == 0xffff_ffff { fail ENODEV }
+    let c = metal_frame()?
+    Hw.w64(c + CD_REGISTERS, at)
+    Hw.w64(c + CD_NEW, if new { 1 } else { 0 })
+    // Quiet, no more reading or writing of memory, and then a reset. The firmware may have used it to start from.
+    card_quiet(c)
+    card_w(c, CR_IN_CONTROL, 0)
+    card_w(c, CR_OUT_CONTROL, 8)
+    card_w(c, CR_CONTROL, card_r(c, CR_CONTROL) | 4)
+    let _ = register_until(at + CR_STATUS, 0x8_0000, 0, 100)
+    card_w(c, CR_CONTROL, card_r(c, CR_CONTROL) | (if new && pci_r32(dev, 0) >> 16 != 0x10c9 { 0x2000_0000 } else { 0x400_0000 }))
+    usb_sleep(20)
+    if card_r(c, CR_STATUS) == 0xffff_ffff { fail EIO }
+    card_quiet(c)
+
+    // The reset fetched its address from the card's own memory.
+    let low = card_r(c, CR_ADDRESS)
+    let high = card_r(c, CR_ADDRESS + 4)
+    if high >> 31 == 0 || (low == 0 && high & 0xffff == 0) || low & 1 == 1 { fail ENODEV }
+    Hw.w64(c + CD_ADDRESS, low | ((high & 0xffff) << 32))
+    for i in 0..128 { card_w(c, CR_MANY + i * 4, 0) }
+
+    Hw.w64(c + CD_IN, metal_frame()?)
+    Hw.w64(c + CD_OUT, metal_frame()?)
+    Hw.w64(c + CD_IN_FRAMES, metal_frame()?)
+    Hw.w64(c + CD_OUT_FRAMES, metal_frame()?)
+    for i in 0..CARD_FILLED { card_give(c, i, metal_frame()? - DIRECT) }
+    card_ring(c, CR_IN, Hw.r64(c + CD_IN))
+    card_ring(c, CR_OUT, Hw.r64(c + CD_OUT))
+    if new { card_w(c, CR_IN + 0xc, 0x0200_0002) }
+    // On, and entries written back one by one.
+    card_w(c, CR_IN + 0x28, if new { 0x0201_0000 } else { 0x0301_0000 })
+    card_w(c, CR_OUT + 0x28, if new { 0x0201_0000 } else { 0x0341_0000 })
+    if new && !(register_until(at + CR_IN + 0x28, 0x200_0000, 0x200_0000, 100) && register_until(at + CR_OUT + 0x28, 0x200_0000, 0x200_0000, 100)) { fail ETIMEDOUT }
+    if !new { card_w(c, CR_GAPS, 0x60_2008) }
+    card_w(c, CR_OUT_CONTROL, 0x0103_f0fa)
+    // Packets for us and for everyone, without their checksums.
+    card_w(c, CR_IN_CONTROL, 0x0400_8002)
+    Hw.fence()
+    card_w(c, CR_IN + 0x18, CARD_FILLED)
+    // Find the cable's speed by itself.
+    card_w(c, CR_CONTROL, (card_r(c, CR_CONTROL) & (0x1800 ^ 0xffff_ffff)) | 0x40)
+
+    // On these the part that drives the cable waits to be told. The others begin after a reset.
+    match pci_r32(dev, 0) >> 16 {
+        0x10c9 | 0x1521 => {
+            // Write 0x1200 to its register 0: agree on a speed, from the start.
+            card_w(c, 0x20, 0x0420_1200)
+            let _ = register_until(at + 0x20, 0x1000_0000, 0x1000_0000, 50)
+        },
+        _ => {},
+    }
+
+    Hw.w64(c + CD_NUMBER, metal(M_CARD_COUNT))
+    Hw.w64(c + CD_NEXT, metal(M_CARDS))
+    let heard = try { message_plain(dev, c, IS_CARD)?; true } catch { Errno { .. } => false }
+    if heard { card_w(c, if new { 0x1508 } else { 0xd0 }, 0x95) } else { log("a network card without message interrupts") }
+    set_metal(M_CARDS, c)
+    set_metal(M_CARD_COUNT, metal(M_CARD_COUNT) + 1)
+    let flags = log_start()
+    put("network card ")
+    put_dec(Hw.r64(c + CD_NUMBER))
+    put(": Intel ")
+    put_hex4(pci_r32(dev, 0) >> 16)
+    log_end(flags)
+}
+
+/// No interrupts, and forget those that wait.
+fn card_quiet(c: u64) needs { Hw } {
+    let new = Hw.r64(c + CD_NEW) == 1
+    card_w(c, if new { 0x150c } else { 0xd8 }, 0xffff_ffff)
+    let _ = card_r(c, if new { 0x1500 } else { 0xc0 })
+}
+
+fn card_ring(c: u64, at: u64, ring: u64) needs { Hw } {
+    card_w(c, at, ring - DIRECT)
+    card_w(c, at + 4, ring - DIRECT >> 32)
+    card_w(c, at + 8, CARD_ENTRIES * 16)
+    card_w(c, at + 0x10, 0)
+    card_w(c, at + 0x18, 0)
+}
+
+/// Put a frame to fill into entry `i`.
+fn card_give(c: u64, i: u64, pa: u64) needs { Hw } {
+    let e = Hw.r64(c + CD_IN) + i * 16
+    Hw.w64(Hw.r64(c + CD_IN_FRAMES) + i * 8, pa)
+    Hw.vw64(e + 8, 0)
+    Hw.vw64(e, pa)
+}
+
+/// Card `n`, or 0.
+pub fn card_at(n: u64) -> u64 needs { Hw } {
+    let c = metal(M_CARDS)
+    while c != 0 && Hw.r64(c + CD_NUMBER) != n { c = Hw.r64(c + CD_NEXT) }
+    c
+}
+
+/// Its address, the first byte lowest.
+pub fn card_address(c: u64) -> u64 needs { Hw } { Hw.r64(c + CD_ADDRESS) }
+
+/// Millions of bits a second the cable carries, or 0 when nothing is plugged in.
+pub fn card_link(c: u64) -> u64 needs { Hw } {
+    let s = card_r(c, CR_STATUS)
+    if s == 0xffff_ffff || s & 2 == 0 { return 0 }
+    match (s >> 6) & 3 { 0 => 10, 1 => 100, _ => if Hw.r64(c + CD_NEW) == 1 && (s >> 22) & 1 == 1 { 2500 } else { 1000 } }
+}
+
+/// Wakes, with `IN`, when packets came, room to send came free, or the cable changed.
+pub fn card_queue(c: u64) -> u64 { c + CD_WAITING }
+
+pub fn card_interrupt(c: u64) needs { Hw } {
+    // Reading says that it was seen.
+    let _ = card_r(c, if Hw.r64(c + CD_NEW) == 1 { 0x1500 } else { 0xc0 })
+    wake(c + CD_WAITING, IN, EVERYONE)
+}
+
+/// The next packet: its frame, now the caller's to free, and its length. `(0, 0)` when there is none. Packets the card
+/// found damaged are dropped here.
+pub fn card_take(c: u64) -> (u64, u64) needs { Hw } {
+    let flags = lock_irq(c + CD_LOCK)
+    let got: u64 = 0
+    let len: u64 = 0
+    for _ in 0..CARD_FILLED {
+        let i = Hw.r64(c + CD_IN_AT)
+        let e = Hw.r64(c + CD_IN) + i * 16
+        let new = Hw.r64(c + CD_NEW) == 1
+        let state = if new { Hw.load_acq32(e + 8).to_u64() } else { Hw.load_acq32(e + 12).to_u64() }
+        if state & 1 == 0 { break }
+        let size = if new { Hw.vr16(e + 12) } else { Hw.vr16(e + 8) }
+        // Whole, no error, and no longer than what was asked for.
+        let good = state & 2 != 0 && (if new { state >> 31 == 0 } else { (state >> 8) & 0x97 == 0 }) && size >= 14 && size.to_u64() <= CARD_MOST + 4
+        let pa = Hw.r64(Hw.r64(c + CD_IN_FRAMES) + i * 8)
+        // Without memory for another the packet is lost, and its frame is used again.
+        let other = if good { frame_unclean() } else { 0 }
+        if other != 0 {
+            got = pa
+            len = size.to_u64()
+            pa = other
+            let _ = Hw.add64(c + CD_COUNT_IN, 1)
+        }
+        let to = (i + CARD_FILLED) % CARD_ENTRIES
+        Hw.vw64(e, 0)
+        card_give(c, to, pa)
+        Hw.w64(c + CD_IN_AT, (i + 1) % CARD_ENTRIES)
+        Hw.fence()
+        card_w(c, CR_IN + 0x18, (to + 1) % CARD_ENTRIES)
+        if got != 0 { break }
+    }
+    unlock(c + CD_LOCK, flags)
+    (got, len)
+}
+
+/// Send `len` bytes at the start of the frame `pa`, which is the card's from here on. False when there is no room, and then
+/// it still is the caller's.
+pub fn card_send(c: u64, pa: u64, len: u64) -> bool needs { Hw } {
+    if len < 14 || len > CARD_MOST { return false }
+    let flags = lock_irq(c + CD_LOCK)
+    card_reap(c)
+    let i = Hw.r64(c + CD_OUT_AT)
+    let next = (i + 1) % CARD_ENTRIES
+    let room = next != Hw.r64(c + CD_OUT_DONE)
+    if room {
+        let e = Hw.r64(c + CD_OUT) + i * 16
+        Hw.w64(Hw.r64(c + CD_OUT_FRAMES) + i * 8, pa)
+        Hw.vw64(e, pa)
+        // The end of the packet, add a checksum, and say when it is gone.
+        if Hw.r64(c + CD_NEW) == 1 { Hw.vw64(e + 8, len | 0x2b30_0000 | (len << 46)) } else { Hw.vw64(e + 8, len | (0xb << 24)) }
+        Hw.w64(c + CD_OUT_AT, next)
+        let _ = Hw.add64(c + CD_COUNT_OUT, 1)
+        Hw.fence()
+        card_w(c, CR_OUT + 0x18, next)
+    }
+    unlock(c + CD_LOCK, flags)
+    room
+}
+
+/// Free the frames of packets that are gone.
+fn card_reap(c: u64) needs { Hw } {
+    let i = Hw.r64(c + CD_OUT_DONE)
+    while i != Hw.r64(c + CD_OUT_AT) {
+        let e = Hw.r64(c + CD_OUT) + i * 16
+        if Hw.load_acq32(e + 12) & 1 == 0 { break }
+        frame_free(Hw.r64(Hw.r64(c + CD_OUT_FRAMES) + i * 8))
+        i = (i + 1) % CARD_ENTRIES
+    }
+    Hw.w64(c + CD_OUT_DONE, i)
+}
+
+// ---- the stick listens, and a test talks
+
+/// Packets heard in `ms` milliseconds, thrown away.
+pub fn card_listen(c: u64, ms: u64) -> u64 needs { Hw } {
+    let n: u64 = 0
+    let end = nanos() + ms * 1_000_000
+    while nanos() < end {
+        let (f, _) = card_take(c)
+        if f == 0 { usb_sleep(4); continue }
+        frame_free(f)
+        n += 1
+    }
+    n
+}
+
+/// `test=card`: ask 2000 times who has 10.0.2.2, which QEMU's network answers, and check every answer.
+pub fn cards_test() needs { Hw } {
+    let c = metal(M_CARDS)
+    while c != 0 {
+        // Agreeing on a speed takes a few seconds.
+        let patience = nanos() + 5_000_000_000
+        while card_link(c) == 0 && nanos() < patience { usb_sleep(10) }
+        let good: u64 = 0
+        let bad: u64 = 0
+        let me = card_address(c)
+        let sent: u64 = 0
+        let end = nanos() + 10_000_000_000
+        while good + bad < 2000 && nanos() < end {
+            // Forty under way at most, which is what the other side keeps.
+            if sent < 2000 && sent < good + bad + 40 {
+                let f = frame()
+                let p = DIRECT + f
+                Hw.w64(p, 0xffff_ffff_ffff | (me << 48))
+                Hw.w32(p + 8, (me >> 16).to_u32())
+                question_fill(p, me)
+                if card_send(c, f, 60) { sent += 1; continue }
+                frame_free(f)
+            }
+            let (f, len) = card_take(c)
+            if f == 0 { usb_sleep(1); continue }
+            let p = DIRECT + f
+            // An answer, from 10.0.2.2, to us.
+            if Hw.r16(p + 12) == 0x0608 { if len >= 42 && Hw.r16(p + 20) == 0x0200 && Hw.r32(p + 28) == 0x0202_000a && Hw.r32(p + 32) == (me & 0xffff_ffff).to_u32() { good += 1 } else { bad += 1 } }
+            frame_free(f)
+        }
+        let flags = log_start()
+        put("card ")
+        put_dec(Hw.r64(c + CD_NUMBER))
+        put(": sent ")
+        put_dec(sent)
+        put(", answered ")
+        put_dec(good)
+        put(", wrong ")
+        put_dec(bad)
+        put(", link ")
+        put_dec(card_link(c))
+        log_end(flags)
+        c = Hw.r64(c + CD_NEXT)
+    }
+}
+
+/// The question itself: kinds of addresses, who asks, and for whom (RFC 826).
+fn question_fill(p: u64, me: u64) needs { Hw } {
+    Hw.w16(p + 12, 0x0608)
+    Hw.w16(p + 14, 0x0100)
+    Hw.w16(p + 16, 0x0008)
+    Hw.w16(p + 18, 0x0406)
+    Hw.w16(p + 20, 0x0100)
+    Hw.w32(p + 22, (me & 0xffff_ffff).to_u32())
+    Hw.w16(p + 26, (me >> 32).to_u16())
+    Hw.w32(p + 28, 0x0f02_000a)
+    Hw.w32(p + 38, 0x0202_000a)
+}

@@ -21,6 +21,7 @@ pub fn metal_interrupt(owner: u64) needs { Hw } {
         IS_USB_CONTROLLER => usb_interrupt(),
         IS_NVME_QUEUE => nvme_interrupt(at),
         IS_AHCI => ahci_interrupt(at),
+        IS_CARD => card_interrupt(at),
         _ => {},
     }
 }
@@ -34,6 +35,13 @@ pub fn message_start(dev: u64, at: u64, kind: u64) needs { Hw } fails { Errno } 
         msix_route(table, 0, 0, at + OWNER_METAL)?
         return
     }
+    message_plain(dev, at, kind)?
+}
+
+/// The same with the older sort of message only, for devices that need to be told which interrupt goes to which entry of the
+/// newer sort's table.
+pub fn message_plain(dev: u64, at: u64, kind: u64) needs { Hw } fails { Errno } {
+    Hw.w64(at + OBJECT_KIND, kind)
     let cap = pci_capability(dev, 5, 0)
     let apic = Hw.r64(cpu_at(0) + C_APIC)
     if cap == 0 || apic > 255 { fail ENODEV }

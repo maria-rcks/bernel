@@ -63,6 +63,14 @@ A disk that reports an error passes it on. One that doesn't answer for 20 second
 
 Not used yet: disks with sectors of other sizes than 512 bytes or, on NVMe, 4 KiB; SATA in the old IDE mode; drives behind RAID or Intel's VMD.
 
+## Network cards
+
+Intel's: those in chipsets (82579, I217 to I219) and the 82574, and the newer sort (82576, I210, I211, I350, I225, I226). `metal/card.blood` drives both with one pair of rings each. There is no network stack yet to use them. `test=card` asks QEMU's network 2000 questions and checks the answers. Only the 82574 and the 82576 could be tried, because QEMU has no others.
+
+The stick only listens for three seconds and **sends nothing**, so it can be tried in any network.
+
+Not there yet: Realtek's cards. QEMU has none of the kind that PCs have.
+
 Two things that real machines do and QEMU doesn't are handled without having been seen: Intel's chipsets of 2012 to 2014 give their USB ports to an older controller first, and some firmware leaves the protection of memory from devices switched on.
 
 ## What isn't Blood, and why
@@ -84,6 +92,7 @@ Opened while writing:
 | USB controllers | Intel's *eXtensible Host Controller Interface for USB*, revision 1.2; FreeBSD's `sys/dev/usb/controller/xhcireg.h` and the defines of `xhci.h` (BSD-2-Clause, Hans Petter Selasky), for the numbers of bits. No code was taken |
 | NVMe | *NVM Express Base Specification* 2.0c; FreeBSD's `sys/dev/nvme/nvme.h` (BSD-2-Clause, Intel) for numbers |
 | SATA | the register names and numbers in FreeBSD's `sys/dev/ahci/ahci.h` (BSD-2-Clause, Alexander Motin and Søren Schmidt) |
+| Network cards | the register numbers in FreeBSD's `sys/dev/e1000` and `sys/dev/igc` headers (BSD-3-Clause, Intel) |
 | ACPI | the layout of the FADT in `actbl.h` of Intel's ACPICA, as FreeBSD has it |
 
 Written from general knowledge of the published documents, without them at hand, and checked against OVMF and QEMU: USB 2.0 and HID 1.11 (descriptors, hubs, the keyboard report), the key numbers of the HID usage tables, the PS/2 controller and its key numbers, ACPI's sleep and reset, Intel's registers for machine checks and the TSC, message interrupts of PCI, the working of AHCI and the ATA commands, USB storage and its SCSI commands, GPT and FAT32, SMBIOS, the processors' sensors, Intel's DMA remapping, UEFI (system table, boot services, file, graphics output and memory map), the PE and ELF formats, the memory type table of Intel's manual, and the VT100 and ECMA-48 escape sequences. The letters were drawn for bernel.

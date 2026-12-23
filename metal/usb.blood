@@ -56,6 +56,7 @@ pub fn metal_found(dev: u64) needs { Hw } {
     match pci_r32(dev, 8) >> 8 {
         0x01_0802 => nvme_found(dev),
         0x01_0601 => ahci_found(dev),
+        0x02_0000 => card_found(dev),
         // The kind of USB controller every PC of the last ten years has.
         0x0c_0330 => usb_found(dev),
         _ => {},
