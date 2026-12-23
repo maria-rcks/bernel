@@ -1,0 +1,21 @@
+#!/bin/bash
+# Network cards: asks QEMU's network 2000 questions through each and checks every answer. Of Realtek's, QEMU only has the
+# old 8139C+. Run tools/build.sh and tools/archive.sh first.
+cd "$(dirname "$0")/.."
+d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+# name, how many cards, devices
+one() {
+  ARCHIVE=out/programs.cpio QEMU_MORE="$3" CPUS=${CPUS:-2} MEM=512M timeout 50 tools/run.sh settle init=/hello test=card ${MORE:-} > "$d/$1" 2>&1 < /dev/null
+  if [ $? = 33 ] && [ "$(grep -ac 'answered 2000, wrong 0' "$d/$1")" = "$2" ]; then echo "ok   $1"; else echo "FAIL $1"; touch "$d/failed"; grep -a 'card\|panic' "$d/$1"; fi
+}
+card() { echo "-netdev user,id=$1 -device $2,netdev=$1"; }
+one e1000e 1 "$(card a e1000e)" &
+one igb 1 "$(card a igb)" &
+one rtl8139 1 "$(card a rtl8139)" &
+one three 3 "$(card a e1000e) $(card b igb) $(card c rtl8139)" &
+MORE=defend=all one apart 1 "$(card a e1000e)" &
+wait
+for c in e1000e igb rtl8139; do ACCEL=tcg one $c-emulated 1 "$(card a $c)" & done
+CPUS=1 one one-processor 1 "$(card a e1000e)" &
+wait
+[ ! -e "$d/failed" ]
