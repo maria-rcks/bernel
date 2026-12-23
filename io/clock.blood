@@ -14,14 +14,14 @@ fn days_before(year: u64) -> u64 { year * 365 + year / 4 - year / 100 + year / 4
 
 pub fn wall_start() needs { Hw } {
     let end = micros() + 2_000_000
-    let last: u64 = 0
     let time: u64 = 0
-    // Not while it is counting up, and only when two looks agree.
+    // Not while it is counting up, and only when its second is still the same afterwards. Each register is a trip to the
+    // host in a virtual machine.
     while micros() < end {
         if clock_register(10) & 0x80 != 0 { continue }
+        let second = clock_register(0)
         time = clock_look()
-        if time == last && time != 0 { break }
-        last = time
+        if time != 0 && clock_register(0) == second && clock_register(10) & 0x80 == 0 { break }
     }
     set_global(V_WALL, time * 1_000_000_000 - (if time == 0 { 0 } else { nanos() }))
 }

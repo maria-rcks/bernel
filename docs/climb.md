@@ -26,6 +26,15 @@ A virtual machine shares its host. Of 14 fresh ones, 8 lost between 2% and 60% o
 | take memory behind the kernel first, not at 1 MiB (inside bernel) | 7.4 to 2.8 | 10.0 to 5.3 | yes |
 | clear a frame's owner count when it is first used, not all at boot (inside bernel) | 3.2 to 2.9 | 5.5 to 3.9 | yes |
 
+Later, with ext4, the network and more devices to look for, bernel's own part had grown to 3.7 ms (3.3 to 5.4) with 2 processors and 4 GiB. Half of that is asking the PCI bus, two trips to the host for each of some hundred reads, and most of the rest unpacking the archive.
+
+| Change | Own part of the boot | Kept |
+|---|---|---|
+| read the PC's clock once and look again only at its seconds | 0.1 ms less | yes |
+| look at the PCI bus in a thread beside the unpacking | 3.7 to 3.4 ms, with ranges that overlap: the other processors have hardly come by then | no: that is half a percent of the row, for one more thing that can go wrong at boot |
+
+gVisor starts in 55 ms and bernel in 60, and about 55 of bernel's are over before its first instruction. gVisor has no machine to start. So this row can't be won by more than noise with this QEMU.
+
 **What was learned.** In a virtual machine the first touch of a page costs about 13 µs where the host maps 4 KiB pages, which it must below 2 MiB. Higher up it maps 2 MiB at once. So the fastest boot touches little memory, and touches it close together. A `cpuid` costs a trip to the host as well, but only matters on paths taken often: it once made a signal ten times slower.
 
 **Second set.** Shapes never looked at while tuning: 4 processors with 1 GiB 52 ms, 8 with 3 GiB 58 ms, 12 with 2 GiB 59 ms, against 276, 312 and 287 for the small Linux.
