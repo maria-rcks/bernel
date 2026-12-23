@@ -140,7 +140,7 @@ Read these with care. bernel does less per call: no accounting, no memory or pro
 - An indexed directory that grows while a program lists it may show a name twice or not at all.
 - One lock covers all descriptors that wait in messages, and while the search for lost sockets runs, none can be sent or received. It gets at most one part in 32 of the time.
 - TCP has no timestamps, congestion control only as in RFC 5681, and no urgent data. A flood of half-open connections is only limited, without cookies.
-- Over a card: one pair of queues and one thread, IPv4 only, and no datagrams longer than a packet, in or out. With Intel's cards it is untested.
+- Over a card: slower than Linux so far, one pair of queues and one thread, IPv4 only, and no datagrams longer than a packet, in or out. With Intel's cards it is untested. What was sent last keeps its memory until something else is sent or comes in.
 - The options for multicast, for the largest packet on a path, and for errors of a UDP socket are missing or do nothing.
 - A socket has no `SO_PEERPIDFD`, `SO_ATTACH_FILTER` or out-of-band bytes.
 - Renames of folders, and from one folder to another, happen one at a time in the whole system.

@@ -10,6 +10,9 @@ const NC_RING_OUT: u64 = 16
 /// The descriptor of each buffer to fill, 16 bytes each.
 const NC_TABLES: u64 = 24
 const NC_LINK: u64 = 32
+/// Whether its thread is at work, and whether it should stop.
+const NC_AT_WORK: u64 = 40
+const NC_STOP: u64 = 48
 /// Who waits for packets: a queue.
 const NC_WAITING: u64 = 64
 
@@ -47,6 +50,8 @@ pub fn netcard_start(dev: u64) needs { Hw } fails { Errno } {
     if l == 0 { fail ENOSPC }
     Hw.w64(l + LK_CAN, (if has & F_NET_SUM != 0 { CAN_SUM } else { 0 }) | (if has & F_NET_CUT4 != 0 && has & F_NET_SUM != 0 { CAN_CUT4 } else { 0 }) | (if has & F_NET_CUT6 != 0 && has & F_NET_SUM != 0 { CAN_CUT6 } else { 0 }) | (if has & F_NET_CHECK != 0 { CAN_CHECK } else { 0 }))
     Hw.w64(c + NC_LINK, l)
+    // What was sent is let go of at the next send, or by the thread below. No interrupt is worth that.
+    ring_loud(out, false)
     virtio_ready(d)
     for i in 0..ring_size(into) {
         let f = frame_unclean()
@@ -81,8 +86,18 @@ pub fn netcard_run(l: u64) needs { Hw } {
     let queue = if virtio { c + NC_WAITING } else { card_queue(c) }
     let into = if virtio { Hw.r64(c + NC_RING_IN) } else { 0 }
     while true {
+        if virtio {
+            Hw.vw64(c + NC_AT_WORK, 1)
+            // Seen by who asks it to stop before this looks whether it should.
+            Hw.fence()
+            if Hw.vr64(c + NC_STOP) != 0 {
+                Hw.vw64(c + NC_AT_WORK, 0)
+                return
+            }
+        }
         let n = if virtio { netcard_work(l, c) } else { metal_work(l, c) }
         net_run()
+        if virtio { Hw.store_rel64(c + NC_AT_WORK, 0) }
         if n != 0 {
             give_way()
             continue
@@ -91,7 +106,7 @@ pub fn netcard_run(l: u64) needs { Hw } {
         sleep_prepare()
         if virtio { ring_loud(into, true) }
         // A driver of `metal/` doesn't say whether there is more without taking it. So there it is looked at again in a while.
-        if virtio && ring_has(into) { sleep_cancel() } else { wait_sleep(thread_waiter(), if virtio { NEVER } else { nanos() + 10_000_000 }) }
+        if virtio && ring_has(into) { sleep_cancel() } else { wait_sleep(thread_waiter(), if virtio && !ring_busy(Hw.r64(c + NC_RING_OUT)) { NEVER } else { nanos() + 10_000_000 }) }
         let _ = wait_remove(thread_waiter())
         if virtio { ring_loud(into, false) }
     }
@@ -240,12 +255,16 @@ pub fn netcard_send_frame(l: u64, f: u64, len: u64) -> bool needs { Hw } {
     ok
 }
 
-/// At the end of a run: wait a moment for what is still on its way out, so nothing is missing when frames are counted.
+/// At the end of a run: stop taking packets in, and wait a moment for what is still on its way out, so nothing is missing when frames are counted.
 pub fn netcards_settle() needs { Hw } {
     let end = nanos() + 100_000_000
     for i in 1..links_count() {
         if Hw.r64(link_at(i) + LK_KIND) != LINK_VIRTIO { continue }
         let c = Hw.r64(link_at(i) + LK_CARD)
+        // Others may go on sending. From here on nobody takes that in.
+        Hw.vw64(c + NC_STOP, 1)
+        Hw.fence()
+        while Hw.vr64(c + NC_AT_WORK) != 0 && nanos() < end { thread_yield() }
         netcard_sent(c)
         while ring_busy(Hw.r64(c + NC_RING_OUT)) && nanos() < end {
             thread_yield()

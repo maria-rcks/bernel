@@ -284,6 +284,7 @@ pub fn io_start() needs { Hw } {
 /// Do now what is otherwise done a moment later, so that whoever counts sees nothing that only waits to be freed.
 pub fn io_settle() needs { Hw } {
     flying_look()
+    netcards_settle()
     tcp_settle()
     neighbors_settle()
     netcards_settle()

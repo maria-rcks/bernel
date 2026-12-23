@@ -34,6 +34,18 @@ How fast sockets are within one machine, and what was tried. `test/netbench.sh` 
 - **There and back with 16 pairs has two speeds.** In some boots both sides of a pair share a processor, in others each byte wakes another one, which costs an exit from the virtual machine. Linux mostly finds the first.
 - **Bulk with 16 pairs** spends its time copying. The next thing to try is to give a socket's frames back to who sends on it while they are still in a cache.
 
+## Over a card: first numbers
+
+The same day, one guest with 4 processors and a Linux process on its host, over a virtio card with `vhost`, which computes checksums and cuts and joins packets. Four boots each in turn, a second a row, the middle of them and the range. `test/programs/wire.c` makes the rows; the setup needs root on the host and isn't in the repository.
+
+| | bernel | Linux |
+|---|---|---|
+| TCP, a byte there and back | **49 µs** (46 to 54) | 38 µs (33 to 40) |
+| TCP out of the guest, 128 KiB a call | **2.1 GB/s** (1.9 to 2.5) | 6.0 GB/s (4.8 to 6.8) |
+| TCP into the guest | **5.7 GB/s** (5.5 to 6.0) | 6.6 GB/s (6.4 to 11.5) |
+
+All three are lost. What the design asks for isn't there yet: packets are taken in by a thread and not on the way out of the kernel, and there is one pair of queues for all processors.
+
 ## What changed the numbers
 
 | Change | Row | Before | After |
@@ -43,5 +55,8 @@ How fast sockets are within one machine, and what was tried. `test/netbench.sh` 
 | Small objects do the same | Unix, one way, 1 KiB, 16 pairs | 4.2 GB/s | 15 GB/s |
 | | TCP, the same | 4.5 GB/s | 9.2 GB/s |
 | Ports are given in turn, and one that is only resting is used again at once within the machine | TCP, join, 16 pairs | 219 µs, and `connect` failed | 1.8 µs |
+| No interrupts for packets that were sent. They are let go of at the next send | a byte there and back, over a card | 65 µs | 49 µs |
+| | out of the guest | 1.1 GB/s | 2.1 GB/s |
+| | into the guest | 3.9 GB/s | 5.7 GB/s |
 
 The first two were read off single runs under `tools/profile.py`, which slows everything a little, the third off `test/netbench.sh`.

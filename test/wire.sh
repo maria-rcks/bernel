@@ -32,9 +32,10 @@ W
   if sed 's/ *$//' "$log.o" | diff - "$log.w" > "$log.d" && grep -qa '^served' "$log.s" && ! grep -qa 'panic\|WRONG\|not given back\|terminating' "$log.s" "$log.a"; then echo "ok   wire: $name"
   else echo "FAIL wire: $name"; head -20 "$log.d"; grep -a -A12 'panic\|WRONG\|not given back\|terminating' "$log.s" "$log.a" | head -30; return 1; fi
 }
-p=$((20000 + $$ % 20000))
+# Four ports for each run, so two at a time don't meet.
+p=$((20000 + $$ % 10000 * 4))
 if [ "$1" = hostile ]; then
-  port=$p; more=net=hostile
+  port=$((p + 3)); more=net=hostile
   boot Linux listen serve 10.9.0.1 10.9.0.2 1 > "$dir/s" & sleep 1
   boot bernel connect bother 10.9.0.2 10.9.0.1 2 > "$dir/a"
   pkill -f "127.0.0.1:$port"; wait
