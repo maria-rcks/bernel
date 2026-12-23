@@ -264,6 +264,9 @@ fn ready_put(cpu: u64, t: u64) needs { Hw } {
     Hw.w64(if last == 0 { list + 16 } else { last + T_NEXT }, t)
     Hw.w64(list + 24, t)
     Hw.w64(list + 32, Hw.r64(list + 32) + 1)
+    let pinned = Hw.vr32(t + T_PINNED)
+    Hw.w32(t + T_COUNTED, pinned)
+    if pinned != 0 { Hw.w64(list + 40, Hw.r64(list + 40) + 1) }
     unlock(list, flags)
 }
 
@@ -275,7 +278,8 @@ fn ready_take(cpu: u64, old: u64) -> u64 needs { Hw } {
     let flags = lock_irq(list)
     let before: u64 = 0
     let t = Hw.r64(list + 16)
-    while t != 0 && t != old && Hw.load_acq32(t + T_BUSY) != 0 {
+    let mine = cpu == Hw.cpu()
+    while t != 0 && !((t == old || Hw.load_acq32(t + T_BUSY) == 0) && (mine || pinned_here(t))) {
         before = t
         t = Hw.r64(t + T_NEXT)
     }
@@ -284,6 +288,7 @@ fn ready_take(cpu: u64, old: u64) -> u64 needs { Hw } {
         Hw.w64(if before == 0 { list + 16 } else { before + T_NEXT }, next)
         if next == 0 { Hw.w64(list + 24, before) }
         Hw.w64(list + 32, Hw.r64(list + 32) - 1)
+        if Hw.r32(t + T_COUNTED) != 0 { Hw.w64(list + 40, Hw.r64(list + 40) - 1) }
     }
     unlock(list, flags)
     t
@@ -361,16 +366,16 @@ fn ready_leave(t: u64) needs { Hw } {
 
 /// Make a thread ready where it last ran, or on a processor that has nothing to do.
 fn ready_add(t: u64) needs { Hw } {
-    if sleeps_soon() {
+    if sleeps_soon() && pinned_here(t) {
         ready_leave(t)
         return
     }
     let home = Hw.r64(t + T_CPU)
     let to = home
-    if !is_idle(home) {
+    if Hw.vr32(t + T_PINNED) != 0 { to = pinned_place(t, home) } else { if !is_idle(home) {
         let other = idle_find()
         if other < CPUS_MAX { to = other }
-    }
+    } }
     let cpu = cpu_at(to)
     ready_put(cpu, t)
     if to == this_cpu(C_INDEX) { return }
@@ -395,6 +400,78 @@ fn idle_find() -> u64 needs { Hw } {
     CPUS_MAX
 }
 
+// ---- threads that may only run on some processors
+
+/// 1 for such a thread, and whether the list it is in counts it as one. Then a bit for each processor it may run on.
+const T_PINNED: u64 = 8
+const T_COUNTED: u64 = 12
+const T_ALLOWED: u64 = 560
+
+@inline
+fn pinned_here(t: u64) -> bool needs { Hw } { Hw.vr32(t + T_PINNED) == 0 || pinned_to(t, this_cpu(C_INDEX)) }
+
+fn pinned_to(t: u64, cpu: u64) -> bool needs { Hw } { (Hw.vr64(t + T_ALLOWED + cpu / 64 * 8) >> (cpu % 64)) & 1 == 1 }
+
+/// Where such a thread goes when it is ready: to its last processor, to an idle one, or to the one where fewest wait.
+fn pinned_place(t: u64, home: u64) -> u64 needs { Hw } {
+    if pinned_to(t, home) && is_idle(home) { return home }
+    let best = home
+    let fewest = NEVER
+    for i in 0..global(V_CPUS) {
+        if !pinned_to(t, i) { continue }
+        if is_idle(i) { return i }
+        let n = Hw.vr64(cpu_at(i) + C_READY + 32)
+        if n < fewest || (n == fewest && i == home) {
+            fewest = n
+            best = i
+        }
+    }
+    best
+}
+
+/// Whether one of them waits in a list of another processor and may run here.
+@inline(never)
+fn pinned_waits(list: u64) -> bool needs { Hw } {
+    let flags = lock_irq(list)
+    let t = Hw.r64(list + 16)
+    while t != 0 && !(Hw.load_acq32(t + T_BUSY) == 0 && pinned_here(t)) { t = Hw.r64(t + T_NEXT) }
+    unlock(list, flags)
+    t != 0
+}
+
+/// The processors there are, 64 of them in word `i`.
+fn processors(i: u64) -> u64 needs { Hw } {
+    let n = global(V_CPUS)
+    if n <= i * 64 { 0 } else { if n - i * 64 >= 64 { NEVER } else { (1 << (n - i * 64)) - 1 } }
+}
+
+/// Which of them a thread may run on.
+pub fn allowed_get(t: u64, i: u64) -> u64 needs { Hw } {
+    let there = processors(i)
+    if Hw.vr32(t + T_PINNED) == 0 { there } else { there & Hw.vr64(t + T_ALLOWED + i * 8) }
+}
+
+/// A new thread may run where the one that made it may.
+pub fn allowed_copy(t: u64, from: u64) needs { Hw } {
+    Hw.copy(t + T_ALLOWED, from + T_ALLOWED, 32)
+    Hw.w32(t + T_PINNED, Hw.vr32(from + T_PINNED))
+}
+
+/// Change that. False when no processor would be left. A thread that runs on another one leaves it at its next tick.
+pub fn allowed_set(t: u64, words: [u64; 4]) -> bool needs { Hw } {
+    let any: u64 = 0
+    let fewer = false
+    for i in 0..4 {
+        let there = processors(i)
+        any = any | (words[i] & there)
+        if words[i] & there != there { fewer = true }
+    }
+    if any == 0 { return false }
+    for i in 0..4 { Hw.vw64(t + T_ALLOWED + i * 8, words[i] & processors(i)) }
+    Hw.store_rel32(t + T_PINNED, if fewer { 1 } else { 0 })
+    true
+}
+
 /// The number of the lowest set bit.
 pub fn lowest(bits: u64) -> u64 {
     let n: u64 = 0
@@ -415,13 +492,14 @@ fn ready_choose(cpu: u64, old: u64, rival: u64, turns: bool, margin: u64) -> u64
     let list = cpu + C_READY
     if Hw.vr64(list + 32) == 0 { return 0 }
     let flags = lock_irq(list)
+    let mine = cpu == Hw.cpu()
     let best: u64 = 0
     let before_best: u64 = 0
     let before: u64 = 0
     let t = Hw.r64(list + 16)
     let n: u64 = 0
     while t != 0 && n < COMPARED {
-        if (t == old || Hw.load_acq32(t + T_BUSY) == 0) && (best == 0 || goes_first(t, best, 0)) {
+        if (t == old || Hw.load_acq32(t + T_BUSY) == 0) && (mine || pinned_here(t)) && (best == 0 || goes_first(t, best, 0)) {
             best = t
             before_best = before
         }
@@ -435,6 +513,7 @@ fn ready_choose(cpu: u64, old: u64, rival: u64, turns: bool, margin: u64) -> u64
         Hw.w64(if before_best == 0 { list + 16 } else { before_best + T_NEXT }, next)
         if next == 0 { Hw.w64(list + 24, before_best) }
         Hw.w64(list + 32, Hw.r64(list + 32) - 1)
+        if Hw.r32(best + T_COUNTED) != 0 { Hw.w64(list + 40, Hw.r64(list + 40) - 1) }
     }
     unlock(list, flags)
     best
@@ -476,14 +555,16 @@ fn schedule(ready: bool) needs { Hw } {
     set_this_cpu(C_KEPT, 0)
     if this_cpu(C_WAITS) != 0 { panic("a thread gave way while it waited for a spin lock") }
     let goes_on = ready && old != idle
-    let new = next_thread(old, goes_on)
+    // It goes on elsewhere, and only once it is off its stack here: see [[after_switch]].
+    let moves = goes_on && !pinned_here(old)
+    let new = next_thread(old, goes_on && !moves)
     if new == 0 {
-        if goes_on || old == idle { return }
+        if (goes_on && !moves) || old == idle { return }
         new = idle
     }
     // Woken again before it got away.
     if new == old { return }
-    if goes_on { ready_put(Hw.cpu(), old) }
+    if goes_on { if moves { set_this_cpu(C_MOVES, old) } else { ready_put(Hw.cpu(), old) } }
     switch_to(old, new)
 }
 
@@ -511,6 +592,11 @@ fn switch_to(old: u64, new: u64) needs { Hw } {
 
 /// The first thing a thread does when it gets the processor.
 fn after_switch() needs { Hw } {
+    let moved = this_cpu(C_MOVES)
+    if moved != 0 {
+        set_this_cpu(C_MOVES, 0)
+        ready_add(moved)
+    }
     let dead = this_cpu(C_DEAD)
     if dead == 0 { return }
     set_this_cpu(C_DEAD, 0)
@@ -552,7 +638,7 @@ pub fn before_user(frame: u64) needs { Hw } {
 pub fn threads_tick() needs { Hw } {
     if this_cpu(C_THREAD) == 0 { return }
     sleepers_wake()
-    if Hw.vr64(Hw.cpu() + C_READY + 32) != 0 { set_this_cpu(C_YIELD, 1) }
+    if Hw.vr64(Hw.cpu() + C_READY + 32) != 0 || !pinned_here(this_cpu(C_THREAD)) { set_this_cpu(C_YIELD, 1) }
 }
 
 /// Make what runs now this processor's idle thread, and serve threads for good.
@@ -585,7 +671,13 @@ pub fn threads_serve() needs { Hw } {
 }
 
 fn anything_ready() -> bool needs { Hw } {
-    for i in 0..global(V_CPUS) { if Hw.vr64(cpu_at(i) + C_READY + 32) != 0 { return true } }
+    for i in 0..global(V_CPUS) {
+        let list = cpu_at(i) + C_READY
+        let n = Hw.vr64(list + 32)
+        if n == 0 { continue }
+        // Those that may not run here are no reason to stay awake.
+        if list == Hw.cpu() + C_READY || n > Hw.vr64(list + 40) || pinned_waits(list) { return true }
+    }
     false
 }
 

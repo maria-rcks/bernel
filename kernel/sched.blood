@@ -29,6 +29,7 @@ pub fn sched_inherit(t: u64, from: u64) needs { Hw } {
     Hw.w64(t + T_SLACK, Hw.r64(from + T_SLACK))
     Hw.w64(t + T_SLACK_USUAL, Hw.r64(from + T_SLACK))
     Hw.w64(t + T_TIME, Hw.vr64(from + T_TIME))
+    allowed_copy(t, from)
 }
 
 pub fn slack_get() -> u64 needs { Hw } {
@@ -127,6 +128,44 @@ pub fn attributes_get(id: u64, at: u64, size: u64) needs { Hw } fails { Errno } 
     zero_out(at, 48)?
     put_user64(at, 48 | (policy << 32))?
     put_user32(at + 16, (nice & 0xffff_ffff).to_u32())?
+}
+
+// ---- which processors a thread may run on
+
+/// `sched_getaffinity`: a bit for each. Returns how many bytes that takes.
+pub fn affinity_get(id: u64, size: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
+    let n = global(V_CPUS)
+    if size & 7 != 0 || size < (n + 7) / 8 { fail EINVAL }
+    let words: [u64; 4] = [0, 0, 0, 0]
+    let flags = family_lock()
+    let t = sched_thread(id & 0xffff_ffff)
+    if t != 0 { for i in 0..4 { words[i] = allowed_get(t, i) } }
+    family_unlock(flags)
+    if t == 0 { fail ESRCH }
+    let len = smaller(size, (n + 63) / 64 * 8)
+    for i in 0..len / 8 { put_user64(to + i * 8, words[i])? }
+    len
+}
+
+/// `sched_setaffinity`. When the running thread may no longer be here, it is elsewhere when this returns.
+pub fn affinity_set(id: u64, size: u64, from: u64) needs { Hw } fails { Errno } {
+    let words: [u64; 4] = [0, 0, 0, 0]
+    let word = this_thread() + T_WORD
+    for i in 0..(smaller(size, 32) + 7) / 8 {
+        // The last one may be a part.
+        Hw.w64(word, 0)
+        copy_in(word, from + i * 8, smaller(size - i * 8, 8))?
+        words[i] = Hw.r64(word)
+    }
+    let flags = family_lock()
+    let t = sched_thread(id & 0xffff_ffff)
+    let mine = t != 0 && sched_mine(t)
+    let done = mine && allowed_set(t, words)
+    family_unlock(flags)
+    if t == 0 { fail ESRCH }
+    if !mine { fail EPERM }
+    if !done { fail EINVAL }
+    if t == this_thread() { thread_yield() }
 }
 
 // ---- nice values

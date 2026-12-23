@@ -215,7 +215,7 @@ pub const C_FORGET: u64 = 1752
 pub const C_FORGOTTEN: u64 = 1760
 /// What to forget: a page's address and how many pages in its low 12 bits, or all ones for everything, or 0.
 pub const C_FORGET_WHAT: u64 = 1768
-/// Threads ready to run: a lock, first, last and count.
+/// Threads ready to run: a lock, first, last, count, and how many of them may only run on some processors.
 pub const C_READY: u64 = 1792
 /// Ticks that found it with a program, in the kernel, or with nothing to do.
 pub const C_USER_TICKS: u64 = 1992
@@ -232,6 +232,8 @@ pub const C_NEXT_KEPT: u64 = 1928
 /// When a thread was last left to this processor by one expected to sleep, and when to look whether that came true, or 0.
 pub const C_LEFT: u64 = 1952
 pub const C_LOOK: u64 = 1960
+/// A thread that just left this processor because it may not run here, see [[after_switch]].
+pub const C_MOVES: u64 = 1840
 /// The control group this processor paid for in advance, and for how many pages.
 pub const C_PAYER: u64 = 1968
 pub const C_PAID: u64 = 1976

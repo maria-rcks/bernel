@@ -1131,6 +1131,8 @@ const L_GROUPS_MOST: u64 = 700
 const L_LIMITS: u64 = 3600
 /// 20 more than its nice value.
 const L_NICE: u64 = 3592
+/// Which processors its thread may run on.
+const L_ALLOWED: u64 = 3552
 
 /// Copy process `pid` to `to`, and hold its memory, whose address is then [[R_SPACE]] of the copy. With `thread`, state
 /// and name are that thread's.
@@ -1160,6 +1162,7 @@ fn look_at(pid: u64, serial: u64, thread: u64, to: u64) -> bool needs { Hw } {
             Hw.w64(to + L_PENDING, Hw.r64(t + T_PENDING))
             Hw.w64(to + L_BLOCKED, Hw.r64(t + T_MASK))
             Hw.w64(to + L_NICE, nice_shown(t))
+            for i in 0..4 { Hw.w64(to + L_ALLOWED + i * 8, allowed_get(t, i)) }
         }
         Hw.copy(to + L_NAME, if t == 0 { r + R_NAME } else { thread_name(t, false) }, 16)
         let (ignored, caught) = signals_kept(r)
@@ -1406,15 +1409,36 @@ fn process_status(x: u64, r: u64, space: u64, id: u64) needs { Hw } {
     mask_field(x, "CapAmb", 0)
     say_field(x, "NoNewPrivs", Hw.r64(r + R_NO_NEW_RIGHTS))
     say_field(x, "Seccomp", 0)
+    processors_text(x, r + L_ALLOWED)
+    say(x, "\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n")
+}
+
+/// The processors in the mask at `at`: as 32 bits in each group of digits, and as ranges.
+fn processors_text(x: u64, at: u64) needs { Hw } {
     let n = global(V_CPUS)
     say(x, "Cpus_allowed:\t")
-    say_hex(x, if n >= 64 { NONE } else { (1 << n) - 1 }, 1)
-    say(x, "\nCpus_allowed_list:\t0")
-    if n > 1 {
-        out(x, '-')
-        say_dec(x, n - 1)
+    let groups = (n + 31) / 32
+    for i in 0..groups {
+        if i != 0 { out(x, ',') }
+        say_hex(x, Hw.r32(at + (groups - 1 - i) * 4).to_u64(), if n % 32 == 0 || i != 0 { 8 } else { (n % 32 + 3) / 4 })
     }
-    say(x, "\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n")
+    say(x, "\nCpus_allowed_list:\t")
+    let any = false
+    let from: u64 = 0
+    while from < n {
+        let to = from
+        while to < n && Hw.r8(at + to / 8) >> (to % 8).to_u8() & 1 == 1 { to += 1 }
+        if to > from {
+            if any { out(x, ',') }
+            any = true
+            say_dec(x, from)
+            if to - from > 1 {
+                out(x, '-')
+                say_dec(x, to - 1)
+            }
+        }
+        from = to + 1
+    }
 }
 
 fn maps_text(x: u64, space: u64) needs { Hw } fails { Errno } {

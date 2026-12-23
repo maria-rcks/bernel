@@ -266,7 +266,17 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             now
         }
         202 => futex(a, b, c, arg(frame, F_R10), arg(frame, F_R8), arg(frame, F_R9))?,
-        204 => affinity(b, c)?,
+        203 => {
+            affinity_set(a, b, c)?
+            0
+        }
+        204 => affinity_get(a, b, c)?,
+        309 => {
+            // The program may be elsewhere by the time it looks. There is one node of memory.
+            if a != 0 { put_user32(a, this_cpu(C_INDEX).to_u32())? }
+            if b != 0 { put_user32(b, 0)? }
+            0
+        }
         140 | 141 | 142 | 143 | 144 | 145 | 146 | 147 | 315 => sched_call(nr, a, b, c, arg(frame, F_R10))?,
         218 => {
             Hw.w64(this_thread() + T_CLEAR_TID, a)
@@ -623,16 +633,6 @@ fn sched_call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64 needs { Hw } fails
 /// 20 minus a negative number.
 @overflow(wrap)
 fn nice_rank(nice: u64) -> u64 { 20 - nice }
-
-fn affinity(size: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
-    if size < 32 || size & 7 != 0 { fail EINVAL }
-    let n = global(V_CPUS)
-    for word in 0..4 {
-        let from = word * 64
-        put_user64(to + from / 8, if n <= from { 0 } else { if n - from >= 64 { 0xffff_ffff_ffff_ffff } else { (1 << (n - from)) - 1 } })?
-    }
-    32
-}
 
 fn fcntl(fd: u64, what: u64, value: u64) -> u64 needs { Hw } fails { Errno } {
     match what {

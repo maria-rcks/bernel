@@ -57,4 +57,26 @@ may ask: 0
 nice in /proc 0
 nice in /proc 5
 three times as much
+may run everywhere 1
+one after another, wrong 0
+a new thread stays 1
+another thread: 0 
+it went 1
+a child: the same
+ended with 0
+none: -1 Invalid argument
+one that isn't there: -1 Invalid argument
+with one that is: 0 
+only that 1
+nobody: -1 No such process
+half a word: 0 
+too short: -1 Invalid argument
+odd: -1 Invalid argument
+from nowhere: -1 Bad address
+four share one
+more when let go
+woken elsewhere, wrong 0
+another's: -1 Operation not permitted
+may look: 1 
+everywhere again 1
 done

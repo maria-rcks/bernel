@@ -33,6 +33,7 @@
 - control groups (`cgroup2`) with `cpu.weight`, `cpu.max`, `pids.max` and `memory.max`, told of the last process that ends, killed at once, and `clone3` straight into one
 - timers that send signals, to a process or a thread (`timer_create`), with the count of those nobody heard
 - nice values and the policy for idle work, by thread, and what programs ask about their scheduling
+- threads that may only run on some processors (`sched_setaffinity`), and `getcpu`
 - `pidfd_open`, `pidfd_send_signal`, a descriptor from `clone`, and `waitid`
 - about 190 system calls
 - ext4 on virtio disks, read and written, with its journal: what `mke2fs` makes today, 4 KiB blocks only. Either system can recover the other's disk

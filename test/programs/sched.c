@@ -21,6 +21,28 @@ static void say(const char *what, long r) { printf("%s: %ld %s\n", what, r < 0 ?
 struct attr { uint32_t size, policy; uint64_t flags; int32_t nice; uint32_t priority; uint64_t runtime, deadline, period; uint32_t low, high; };
 static long slack(void) { return prctl(PR_GET_TIMERSLACK); }
 static void *thread(void *a) { printf("a thread's slack %ld, policy %ld, nice %d\n", slack(), syscall(SYS_sched_getscheduler, 0), getpriority(PRIO_PROCESS, 0)); prctl(PR_SET_TIMERSLACK, 777); setpriority(PRIO_PROCESS, 0, 7); return 0; }
+// Which processors a thread may run on. Works on as many as there are, and prints the same for each.
+static int n; static volatile int stop; static volatile unsigned long seen; static volatile int number;
+static long pin(int id, unsigned long mask) { return syscall(SYS_sched_setaffinity, id, sizeof mask, &mask); }
+static unsigned long may(int id) { unsigned long m[16] = {0}; long r = syscall(SYS_sched_getaffinity, id, sizeof m, m); return r < 0 ? 0 : m[0]; }
+static int here(void) { unsigned c = 99, node = 99; syscall(SYS_getcpu, &c, &node, 0); return node ? 99 : c; }
+static unsigned long where(int ms) { struct timespec a, b; unsigned long w = 0; clock_gettime(CLOCK_MONOTONIC, &a); do { w |= 1ul << here(); if (rand() % 64 == 0) usleep(100); clock_gettime(CLOCK_MONOTONIC, &b); } while ((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000 < ms); return w; }
+static void *roams(void *a) { number = syscall(SYS_gettid); while (!stop) seen |= 1ul << here(); return 0; }
+static long used(int pid) { char f[64], b[512] = ""; long u = 0, k = 0; snprintf(f, 64, "/proc/%d/stat", pid); int d = open(f, O_RDONLY); read(d, b, 511), close(d); sscanf(strrchr(b, ')') + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %ld %ld", &u, &k); return u + k; }
+static void pins(void) {
+    unsigned long all = may(0); n = __builtin_popcountl(all); int bad = 0, s, last = n - 1; printf("may run everywhere %d\n", n > 1 && all == (1ul << n) - 1);
+    for (int k = 0; k < 40; k++) { int c = k % n; bad += pin(0, 1ul << c) != 0 || here() != c || may(0) != 1ul << c || (k < n && where(20) != 1ul << c); } printf("one after another, wrong %d\n", bad);
+    pthread_t t; stop = 0, seen = 0, pthread_create(&t, 0, roams, 0); while (!number) usleep(1000); usleep(20000), printf("a new thread stays %d\n", seen == 1ul << (39 % n)); say("another thread", pin(number, 1)), usleep(20000), seen = 0, usleep(20000), printf("it went %d\n", seen == 1), stop = 1, pthread_join(t, 0);
+    fflush(stdout); int p = fork(); if (!p) { char l[200]; FILE *f = fopen("/proc/self/status", "r"); while (fgets(l, 200, f)) if (!strncmp(l, "Cpus_allowed_list", 17)) printf("a child: %s", atoi(l + 18) == 39 % n ? "the same\n" : l); exit(may(0) != 1ul << (39 % n)); } waitpid(p, &s, 0), printf("ended with %d\n", s);
+    say("none", pin(0, 0)), say("one that isn't there", pin(0, 1ul << 60)), say("with one that is", pin(0, 1ul << 60 | 1)), printf("only that %d\n", may(0) == 1), say("nobody", pin(99999, 1)), say("half a word", syscall(SYS_sched_setaffinity, 0, 1, &all)), say("too short", syscall(SYS_sched_getaffinity, 0, 1, &all)), say("odd", syscall(SYS_sched_getaffinity, 0, 9, &all)), say("from nowhere", syscall(SYS_sched_setaffinity, 0, 8, 8));
+    // Four that never sleep, all on the last processor: they share it, and the others stay free.
+    int kid[4]; long t0[4], sum = 0, least = 1 << 30; pin(0, 1); for (int i = 0; i < 4; i++) { kid[i] = fork(); if (!kid[i]) { pin(0, 1ul << last); for (;;); } } usleep(100000); for (int i = 0; i < 4; i++) t0[i] = used(kid[i]); usleep(1000000); for (int i = 0; i < 4; i++) { long u = used(kid[i]) - t0[i]; sum += u, least = u < least ? u : least; } if (sum > 70 && sum < 115 && least > 10) puts("four share one"); else printf("WRONG: all %ld, the least %ld\n", sum, least);
+    // Let them go, and they use what there is.
+    for (int i = 0; i < 4; i++) pin(kid[i], all), t0[i] = used(kid[i]); usleep(500000), sum = 0; for (int i = 0; i < 4; i++) sum += used(kid[i]) - t0[i], kill(kid[i], 9), waitpid(kid[i], &s, 0); if (sum > 65) puts("more when let go"); else printf("WRONG: %ld when let go\n", sum);
+    // Woken from another processor, again and again.
+    int go[2], back[2]; pipe(go), pipe(back); p = fork(); if (!p) { pin(0, 1ul << last); char c; int wrong = 0; while (read(go[0], &c, 1) == 1 && c) wrong += here() != last, write(back[1], &c, 1); exit(wrong != 0); } pin(0, 1); char c = 1; for (int i = 0; i < 20000; i++) write(go[1], &c, 1), read(back[0], &c, 1); c = 0, write(go[1], &c, 1), waitpid(p, &s, 0), printf("woken elsewhere, wrong %d\n", s);
+    p = fork(); if (!p) { setuid(1000), say("another's", pin(1, 1)), say("may look", may(1) != 0), exit(0); } waitpid(p, &s, 0), pin(0, all), printf("everywhere again %d\n", may(0) == all);
+}
 int main(void) {
     int s, p; struct sched_param q = {5}; struct timespec t; struct attr a; pthread_t th;
     say("policy", syscall(SYS_sched_getscheduler, 0)), say("of itself by number", syscall(SYS_sched_getscheduler, getpid())), say("of nobody", syscall(SYS_sched_getscheduler, 99999)), say("negative", syscall(SYS_sched_getscheduler, -1));
@@ -38,5 +60,5 @@ int main(void) {
     int kid[8]; mkdir("/proc", 0755); long t0[2] = {0}, tck = sysconf(_SC_CLK_TCK); mount("proc", "/proc", "proc", 0, 0), setpriority(PRIO_PROCESS, 0, 0); for (int i = 0; i < 8; i++) { kid[i] = fork(); if (!kid[i]) { setpriority(PRIO_PROCESS, 0, i % 2 ? 5 : 0); for (;;); } } usleep(200000);
     for (int round = 0; round < 2; round++) { for (int i = 0; i < 8; i++) { char f[64], b[512] = ""; long u = 0, k = 0, n = 0; snprintf(f, 64, "/proc/%d/stat", kid[i]); int d = open(f, O_RDONLY); read(d, b, 511), close(d); char *c = strrchr(b, ')'); sscanf(c + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %ld %ld %*d %*d %*d %ld", &u, &k, &n); t0[i % 2] += round ? u + k : -(u + k); if (round && i < 2) printf("nice in /proc %ld\n", n); } if (!round) usleep(2500000); }
     double share = (double)t0[0] / (t0[1] + 1); if (share > 2 && share < 4.6) puts("three times as much"); else printf("WRONG: 5 steps gave %.2f times as much\n", share); for (int i = 0; i < 8; i++) kill(kid[i], 9), waitpid(kid[i], &s, 0);
-    puts("done"), tcdrain(1); return 0;
+    pins(), puts("done"), tcdrain(1); return 0;
 }
