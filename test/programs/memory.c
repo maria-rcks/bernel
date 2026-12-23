@@ -96,6 +96,11 @@ int main(void) {
     say("64 MiB", sum);
     say("unmap it", munmap(big, 64 << 20));
     forks();
+    // There before it is touched.
+    unsigned char in[8]; char *k = mmap(0, 32768, rw, pa, -1, 0); say("lock", mlock(k, 32768)), mincore(k, 32768, in), say("all there", in[0] & in[3] & in[7] & 1), say("zero", k[100] + k[32767]), say("unlock", munlock(k + 100, 5000)), say("lock nothing", mlock(k, 0)); munmap(k + 8192, 4096); say("with a hole", mlock(k, 32768)), say("unlock a hole", munlock(k, 32768)), mprotect(k, 4096, PROT_NONE), say("no rights", mlock(k, 4096)), say("beyond the end", mlock((void *)-4096l, 8192));
+    say("locked later", syscall(SYS_mlock2, k + 4096, 4096, 1)), say("mlock2 strangely", syscall(SYS_mlock2, k + 4096, 4096, 6)), say("everything", mlockall(MCL_CURRENT)), say("nothing", mlockall(0)), say("strangely", mlockall(99)), say("and back", munlockall());
+    k = mmap(0, 20480, rw, pa, -1, 0), k[4096] = 1, in[0] = in[1] = in[2] = 9, say("look", mincore(k, 9000, in)), printf("%d%d%d\n", in[0], in[1], in[2]), say("not at a page", mincore(k + 1, 4096, in)), say("nowhere to say it", mincore(k, 4096, (void *)8)), munmap(k + 8192, 4096), say("look at a hole", mincore(k, 20480, in)), munmap(k, 20480), say("look at nothing", mincore(k, 4096, in));
+    k = mmap(0, 16384, rw, pa, -1, 0), say("fill", madvise(k, 16384, 23)), mincore(k, 16384, in), say("there", in[0] & in[3] & 1), mprotect(k, 4096, PROT_READ), say("fill to read", madvise(k, 16384, 22)), say("to write", madvise(k, 16384, 23) != 0), say("not at a page", madvise(k + 1, 4096, 22)), munmap(k, 16384), say("where nothing is", madvise(k, 4096, 22));
     say("no such call", syscall(999));
     say("arch_prctl", syscall(SYS_arch_prctl, 0x7777, 0));
     // Linux drops what the serial port still holds when its first program ends.

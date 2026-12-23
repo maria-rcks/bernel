@@ -5,6 +5,9 @@
 #include <poll.h>
 #include <setjmp.h>
 #include <sys/auxv.h>
+#include <sys/personality.h>
+#include <sys/uio.h>
+#include <sys/mman.h>
 #include <sys/epoll.h>
 #include <sys/select.h>
 #include <signal.h>
@@ -41,6 +44,19 @@ static void stopped(void) {
         int pid = fork(); if (!pid) { signal(SIGUSR1, beep), signal(SIGALRM, beep); struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a); if (!hit && (how == 0 || how == 5)) ualarm(300000, 0); long r = waits(how); int e = errno; clock_gettime(CLOCK_MONOTONIC, &b); long ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000; printf("%s, %s: %ld %s, %s\n", name[how], hit ? "a handler" : "stopped", r, r < 0 ? strerror(e) : "", ms < 290 ? "early" : ms < 400 ? "in time" : "late"); fflush(stdout), _exit(0); }
         usleep(60000); if (hit) kill(pid, SIGUSR1); else { kill(pid, SIGSTOP), waitpid(pid, &st, WUNTRACED), usleep(50000), kill(pid, SIGCONT); } waitpid(pid, &st, 0);
     }
+}
+static int heard, its_code; static long word; static void hears(int s, siginfo_t *i, void *u) { heard++, its_code = i->si_code, word = (long)i->si_value.sival_ptr; }
+static void others(void) { // Another process's memory, signals with a word along, and what a personality is.
+    char *a = mmap(0, 12288, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), b[9000], c[9000]; int s, i, bad = 0, go[2]; for (i = 0; i < 12288; i++) a[i] = i * 7; mprotect(a + 8192, 4096, PROT_READ), pipe(go);
+    fflush(stdout); int pid = fork(); if (!pid) { char x; read(go[0], &x, 1); int changed = 0; for (int k = 0; k < 8192; k++) changed += a[k] != (char)(k * 7); printf("changed for the child: %d, %d\n", changed, a[100] == 'z'); fflush(stdout), _exit(0); }
+    struct iovec l[2] = {{b, 5000}, {c, 100}}, r[2] = {{a + 10, 3000}, {a + 6000, 2100}}; memset(b, 0, 9000), memset(c, 0, 9000);
+    say("read", process_vm_readv(pid, l, 2, r, 2, 0)); for (i = 0; i < 3000; i++) bad += b[i] != (char)((i + 10) * 7); for (i = 3000; i < 5000; i++) bad += b[i] != (char)((i + 3000) * 7); for (i = 0; i < 100; i++) bad += c[i] != (char)((i + 8000) * 7); printf("wrong %d\n", bad);
+    memset(b, 'z', 9000), l[0] = (struct iovec){b, 50}, r[0] = (struct iovec){a + 90, 50}; say("write", process_vm_writev(pid, l, 1, r, 1, 0)), printf("ours is as it was %d\n", a[100] == (char)700); l[0].iov_len = 10, r[0] = (struct iovec){a + 8192, 10}; say("where it may not", process_vm_writev(pid, l, 1, r, 1, 0)), r[0].iov_base = (void *)4096, say("where nothing is", process_vm_readv(pid, l, 1, r, 1, 0)), say("flags", process_vm_readv(pid, l, 1, r, 1, 1)), say("nobody", process_vm_readv(99999, l, 1, r, 1, 0));
+    r[0].iov_base = a; int q; if (!(q = fork())) { setuid(1000), say("another's", process_vm_readv(pid, l, 1, r, 1, 0)), fflush(stdout), _exit(0); } waitpid(q, &s, 0), write(go[1], "x", 1), waitpid(pid, &s, 0), close(go[0]), close(go[1]), munmap(a, 12288);
+    struct sigaction h = {.sa_sigaction = hears, .sa_flags = SA_SIGINFO}, was; sigaction(SIGUSR1, &h, &was); say("with a word", sigqueue(getpid(), SIGUSR1, (union sigval){.sival_ptr = (void *)0x123456789abcl})), printf("told %d, code %d, word %lx\n", heard, its_code, word);
+    siginfo_t n = {.si_signo = SIGUSR1, .si_code = -7}; n.si_value.sival_int = 5; say("to a thread", syscall(SYS_rt_tgsigqueueinfo, getpid(), getpid(), SIGUSR1, &n)), printf("told %d, code %d, word %d\n", heard, its_code, (int)word), say("asks only", sigqueue(getpid(), 0, (union sigval){0})), say("nobody", sigqueue(99999, SIGUSR1, (union sigval){0}));
+    if (!(q = fork())) { n.si_code = SI_USER, say("a lie", syscall(SYS_rt_sigqueueinfo, getppid(), SIGUSR1, &n)), n.si_code = SI_TKILL, say("another", syscall(SYS_rt_sigqueueinfo, getppid(), SIGUSR1, &n)), fflush(stdout), _exit(0); } waitpid(q, &s, 0), sigaction(SIGUSR1, &was, 0);
+    say("personality", personality(0xffffffff)), say("no random places", personality(ADDR_NO_RANDOMIZE)), say("now", personality(0xffffffff)); if (!(q = fork())) { say("a child's", personality(0xffffffff)), fflush(stdout), _exit(0); } waitpid(q, &s, 0), say("back", personality(0)); struct timespec t = {9, 0}; say("its turn", syscall(SYS_sched_rr_get_interval, 0, &t)), printf("%d\n", t.tv_sec == 0);
 }
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "path")) { printf("%s was started by %s\n", argv[0], (char *)getauxval(AT_EXECFN)); return 0; }
@@ -155,7 +171,7 @@ int main(int argc, char **argv) {
     chdir("/"), symlink("/process", "/a-link"); int script = open("/a-script", O_CREAT | O_WRONLY, 0755); write(script, "#!/process path\n", 16), close(script);
     const char *paths[] = {"/process", "process", "./process", "//process", "/a-link", "/a-script", "a-script"}; for (int i = 0; i < 7; i++) { fflush(stdout); if (!(pid = fork())) { execl(paths[i], "other", "path", "x", (char *)0), _exit(1); } printf("ended with %d\n", WEXITSTATUS(reap(pid))); }
     fflush(stdout); if (!(pid = fork())) { putenv("PATH=/nowhere:/"), execlp("process", "by name", "path", (char *)0), _exit(1); } reap(pid), unlink("/a-link"), unlink("/a-script");
-    fflush(stdout), stopped();
+    others(), fflush(stdout), stopped();
     signal(SIGHUP, SIG_IGN), set(SIGUSR1, on, 0);
     dup2(1, 20), dup3(1, 21, O_CLOEXEC);
     if (!(pid = fork())) { char *env[] = {"X=yes", 0}; execle(argv[0], "me", "again", "", "last one", (char *)0, env); _exit(1); }

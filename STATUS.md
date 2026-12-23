@@ -35,7 +35,8 @@
 - nice values and the policy for idle work, by thread, and what programs ask about their scheduling
 - threads that may only run on some processors (`sched_setaffinity`), and `getcpu`
 - `pidfd_open`, `pidfd_send_signal`, a descriptor from `clone`, and `waitid`
-- about 190 system calls
+- `membarrier`, `mlock`, `mincore`, and another process's memory with `process_vm_readv` and `process_vm_writev`
+- about 230 system calls
 - ext4 on virtio disks, read and written, with its journal: what `mke2fs` makes today, 4 KiB blocks only. Either system can recover the other's disk
 - a page cache for all files, `tmpfs`, `/dev` with the simple devices, hard and symbolic links, and paths walked without a lock
 - partitions, from a GPT or an MBR with its chain of logical ones, as `/dev/vda1` and on; `BLKRRPART` reads a changed table
@@ -150,6 +151,7 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 - One lock covers the whole family of processes: `fork`, exit, `wait4` and sending signals.
 - Shared anonymous memory is filled in whole at the first `fork`: 2.6 GiB of it take 6 to 7 seconds in a VM. Others run meanwhile.
 - Small objects and thread stacks keep the memory they once took.
+- `mlock` brings pages in, and a program's own stay, but pages of files can still go when memory is short. `mlockall` for what is mapped later does nothing. `personality` is remembered, but changes nothing.
 - On a processor without a deadline timer, timed sleep ends at the next tick, so up to 4 ms late.
 - Every change of what an `epoll` watches takes one lock for the whole system.
 - A frame freed to a list never becomes part of a larger block again.

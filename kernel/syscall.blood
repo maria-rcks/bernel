@@ -94,6 +94,10 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         }
         25 => mremap(a, b, c, arg(frame, F_R10), arg(frame, F_R8))?,
         26 => msync(a, b)?,
+        27 => {
+            memory_look(a, b, c)?
+            0
+        }
         28 => madvise(a, b, c)?,
         32 => dup(a, 0, false)?,
         33 => dup_to(a, b, false)?,
@@ -266,6 +270,39 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             now
         }
         202 => futex(a, b, c, arg(frame, F_R10), arg(frame, F_R8), arg(frame, F_R9))?,
+        129 => {
+            signal_told(a & 0xffff_ffff, 0, b & 0xffff_ffff, c)?
+            0
+        }
+        297 => {
+            if b & 0xffff_ffff == 0 { fail EINVAL }
+            signal_told(a & 0xffff_ffff, b & 0xffff_ffff, c & 0xffff_ffff, arg(frame, F_R10))?
+            0
+        }
+        135 => {
+            let r = this_process()
+            let was = Hw.r64(r + R_PERSONA)
+            if a & 0xffff_ffff != 0xffff_ffff { Hw.w64(r + R_PERSONA, a & 0xffff_ffff) }
+            was
+        }
+        148 => {
+            let _ = policy_get(a & 0xffff_ffff)?
+            put_user64(b, 0)?
+            put_user64(b + 8, TICK_NANOS)?
+            0
+        }
+        149 | 150 | 325 => {
+            if nr == 325 && c > 1 { fail EINVAL }
+            memory_keep(a, b, nr == 149 || (nr == 325 && c == 0))?
+            0
+        }
+        151 => {
+            memory_keep_all(a & 0xffff_ffff)?
+            0
+        }
+        152 => 0,
+        310 | 311 => memory_of(a, b, c, arg(frame, F_R10), arg(frame, F_R8), arg(frame, F_R9), nr == 311)?,
+        324 => barrier(a & 0xffff_ffff, b & 0xffff_ffff)?,
         203 => {
             affinity_set(a, b, c)?
             0
@@ -837,6 +874,10 @@ fn madvise(at: u64, len: u64, what: u64) -> u64 needs { Hw } fails { Errno } {
     match what {
         4 | 8 => {
             space_forget(this_space(), at, len)?
+            0
+        }
+        22 | 23 => {
+            memory_populate(at, len, what == 23)?
             0
         }
         // Advice about speed and size, all of it free to ignore.

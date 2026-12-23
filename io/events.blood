@@ -571,7 +571,13 @@ pub fn signals_read(s: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
                 Hw.w32(at + 32, (n.who >> 32).to_u32())
                 Hw.w32(at + 44, (n.value & 0xffff_ffff).to_u32())
                 Hw.w64(at + 48, n.value)
-            } else { Hw.w32(at + 12, (n.who & 0xffff_ffff).to_u32()) }
+            } else {
+                Hw.w32(at + 12, (n.who & 0xffff_ffff).to_u32())
+                if n.code >= 0x8000_0000 {
+                    Hw.w32(at + 44, (n.value & 0xffff_ffff).to_u32())
+                    Hw.w64(at + 48, n.value)
+                }
+            }
             if n.sig == SIGCHLD { Hw.w32(at + 40, child_status(n.value).to_u32()) }
             buf_put(mut b, at, 128)?
             done += 128

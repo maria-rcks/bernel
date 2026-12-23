@@ -45,5 +45,32 @@ a child with much memory, 5: 0, its maker's: 0
 a child with much memory, 6: 0, its maker's: 0
 a child with much memory, 7: 0, its maker's: 0
 the maker writes: 0
+lock: 0 
+all there: 1 
+zero: 0 
+unlock: 0 
+lock nothing: 0 
+with a hole: -1 Out of memory
+unlock a hole: -1 Out of memory
+no rights: -1 Out of memory
+beyond the end: -1 Invalid argument
+locked later: 0 
+mlock2 strangely: -1 Invalid argument
+everything: 0 
+nothing: -1 Invalid argument
+strangely: -1 Invalid argument
+and back: 0 
+look: 0 
+010
+not at a page: -1 Invalid argument
+nowhere to say it: -1 Bad address
+look at a hole: -1 Out of memory
+look at nothing: -1 Out of memory
+fill: 0 
+there: 1 
+fill to read: 0 
+to write: 1 
+not at a page: -1 Invalid argument
+where nothing is: -1 Out of memory
 no such call: -1 Function not implemented
 arch_prctl: -1 Invalid argument

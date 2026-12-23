@@ -49,6 +49,31 @@ ended with 0
 /process was started by a-script
 ended with 0
 by name was started by //process
+read: 5100 
+wrong 0
+write: 50 
+ours is as it was 1
+where it may not: -1 Bad address
+where nothing is: -1 Bad address
+flags: -1 Invalid argument
+nobody: -1 No such process
+another's: -1 Operation not permitted
+changed for the child: 50, 1
+with a word: 0 
+told 1, code -1, word 123456789abc
+to a thread: 0 
+told 2, code -7, word 5
+asks only: 0 
+nobody: -1 No such process
+a lie: -1 Operation not permitted
+another: -1 Operation not permitted
+personality: 0 
+no random places: 0 
+now: 262144 
+a child's: 262144 
+back: 262144 
+its turn: 0 
+1
 pause, stopped: -1 Interrupted system call, in time
 pause, a handler: -1 Interrupted system call, early
 poll, stopped: 0 , in time

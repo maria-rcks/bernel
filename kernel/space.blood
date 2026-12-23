@@ -225,6 +225,27 @@ fn table_free(entry: u64, level: u64) needs { Hw } {
 /// Up to so many pages are forgotten one by one, and more by forgetting all.
 const FEW_PAGES: u64 = 32
 
+/// Every other processor that runs in the space passes a fence.
+pub fn space_barrier(space: u64) needs { Hw } { forget_pages(space, 0, 0) }
+
+/// And every other one there is.
+pub fn barrier_everywhere() needs { Hw } {
+    Hw.fence()
+    for round in 0..2 {
+        for i in 0..global(V_CPUS) {
+            if i == this_cpu(C_INDEX) { continue }
+            let cpu = cpu_at(i)
+            if round == 0 {
+                let _ = Hw.add64(cpu + C_FORGET, 1)
+                apic_send(Hw.r64(cpu + C_APIC), VECTOR_FORGET)
+            } else {
+                let ticket = Hw.load_acq64(cpu + C_FORGET)
+                while Hw.load_acq64(cpu + C_FORGOTTEN) < ticket { Hw.pause() }
+            }
+        }
+    }
+}
+
 /// Every processor that runs in the space forgets its translations. Returns when all have.
 fn forget(space: u64) needs { Hw } { forget_pages(space, 0, NONE) }
 
@@ -1192,6 +1213,35 @@ pub fn space_peek(space: u64, va: u64, to: u64, n: u64) -> u64 needs { Hw } {
         space_unlock(space)
         if !allowed { return done }
         if e & PTE_P != 0 { done += k } else { if space_fault(space, at, false, false) != .Served { return done } }
+    }
+    done
+}
+
+/// Whether the page at `va` is in the tables now.
+pub fn space_there(space: u64, va: u64) -> bool needs { Hw } {
+    space_lock(space)
+    let slot = page_slot(space, va, false)
+    let there = slot != 0 && Hw.r64(slot) != 0
+    space_unlock(space)
+    there
+}
+
+/// The other way round: copy up to `n` bytes from the kernel's `from` to `va` in that space, where its program may write.
+pub fn space_poke(space: u64, va: u64, from: u64, n: u64) -> u64 needs { Hw } {
+    let done: u64 = 0
+    while done < n && va + done < USER_END {
+        let at = va + done
+        let k = smaller(PAGE - at % PAGE, n - done)
+        space_lock(space)
+        let x = area_at(space, at)
+        let allowed = x != 0 && area_read(x).prot & PROT_WRITE != 0
+        let slot: u64 = if allowed { page_slot(space, at, false) } else { 0 }
+        let e: u64 = if slot != 0 { Hw.r64(slot) } else { 0 }
+        let there = e & PTE_P != 0 && e & PTE_W != 0
+        if there { Hw.copy(DIRECT + (e & PTE_ADDR) + at % PAGE, from + done, k) }
+        space_unlock(space)
+        if !allowed { return done }
+        if there { done += k } else { if space_fault(space, at, true, false) != .Served { return done } }
     }
     done
 }

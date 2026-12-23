@@ -4,4 +4,9 @@ memory, bad 0
 forks, bad 0
 all noticed: 4
 timed wait: Operation timed out
+asked too early: -1 1
+there are 1
+strange ones -1 -1
+say so 0 0 0
+both missed it 0, failed 0, all of them 0
 exit with a busy thread: 9

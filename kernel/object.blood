@@ -24,7 +24,7 @@ pub const KINDS: u64 = 64
 fn object_size(kind: u64) -> u64 {
     match kind {
         K_THREAD => 592,
-        K_PROCESS => 608,
+        K_PROCESS => 624,
         K_FILE => 128,
         K_PIPE => 320,
         K_POLL => 64,

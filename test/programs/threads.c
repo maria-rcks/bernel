@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -68,6 +69,16 @@ static void all(void *(*f)(void *), int n) {
     for (long i = 0; i < n; i++) if (pthread_create(t + i, 0, f, (void *)i)) bad++;
     for (int i = 0; i < n; i++) pthread_join(t[i], 0);
 }
+// One side has only a compiler's fence, and the other has the kernel put a real one into it. Never may both miss the other.
+static volatile int f_mine, f_its, f_ready, f_done, round_, f_one, f_two;
+static void *f_light(void *a) { int seen = 0; for (;;) { while (round_ == seen) if (f_done) return 0; seen = round_; f_mine = 1; __asm__ volatile("" ::: "memory"); f_one = f_its; __atomic_store_n(&f_ready, seen, __ATOMIC_RELEASE); } }
+static void fences(void) {
+    #define FENCE(what) syscall(SYS_membarrier, what, 0, 0)
+    errno = 0; long early = FENCE(8); printf("asked too early: %ld %d\n", early, errno == EPERM), printf("there are %d\n", (FENCE(0) & 0x7f) == 0x7f), printf("strange ones %ld %ld\n", FENCE(1 << 20), syscall(SYS_membarrier, 0, 5, 0)), printf("say so %ld %ld %ld\n", FENCE(16), FENCE(64), FENCE(4));
+    pthread_t l; pthread_create(&l, 0, f_light, 0); int kinds[] = {8, 32, 2}; long both = 0, failed = 0;
+    for (int i = 1; i <= 6000; i++) { f_mine = f_its = 0, __atomic_store_n(&round_, i, __ATOMIC_SEQ_CST); for (volatile int w = 0; w < i % 50; w++); f_its = 1; failed += FENCE(kinds[i % 3]) != 0; f_two = f_mine; while (__atomic_load_n(&f_ready, __ATOMIC_ACQUIRE) != i); both += !f_one && !f_two; }
+    f_done = 1, pthread_join(l, 0), printf("both missed it %ld, failed %ld, all of them %ld\n", both, failed, FENCE(1));
+}
 int main(void) {
     setvbuf(stdout, 0, _IONBF, 0);
     all(add, N), printf("counter %ld, bad %ld\n", count, (long)bad);
@@ -92,6 +103,7 @@ int main(void) {
     if (ts.tv_nsec >= 1000000000) ts.tv_sec++, ts.tv_nsec -= 1000000000;
     pthread_mutex_lock(&m);
     printf("timed wait: %s\n", strerror(pthread_cond_timedwait(&full, &m, &ts)));
+    fences();
     int st, pid = fork();
     if (!pid) { pthread_create(t, 0, watch, (page = malloc(1), *page = 1, (void *)0)); usleep(5000); exit(9); }
     waitpid(pid, &st, 0), printf("exit with a busy thread: %d\n", WEXITSTATUS(st));

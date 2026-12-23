@@ -85,6 +85,9 @@ pub const R_TIMER_NEXT: u64 = 544
 pub const R_FILES_END: u64 = 552
 pub const R_FILES_FREE: u64 = 560
 pub const R_FILES_MORE: u64 = 568
+/// Which kinds of `membarrier` it said it would use, and what `personality` was last told. The kernel makes no use of that.
+pub const R_BARRIERS: u64 = 600
+pub const R_PERSONA: u64 = 608
 /// Real and effective user and group.
 pub const R_UID: u64 = 280
 pub const R_EUID: u64 = 288
@@ -203,6 +206,7 @@ fn process_new(from: u64, space: u64) -> u64 needs { Hw } fails { Errno } {
     if Hw.r64(r + R_PROGRAM) != 0 { file_keep(Hw.r64(r + R_PROGRAM)) }
     Hw.w64(r + R_NO_NEW_RIGHTS, Hw.r64(from + R_NO_NEW_RIGHTS))
     Hw.copy(r + R_WORDS, from + R_WORDS, 40)
+    Hw.copy(r + R_BARRIERS, from + R_BARRIERS, 16)
     if !grouped || !copied {
         process_empty(r)
         signals_let_go(queue)
@@ -875,6 +879,7 @@ fn process_become(file: u64, name: Bytes, words: u64) needs { Hw } fails { Errno
     }
     if sp == 0 { process_exit(SIGKILL) }
     fds_exec(r)
+    Hw.w64(r + R_BARRIERS, 0)
     signals_reset(r)
     timers_end(r)
     Hw.zero(t + T_ALT_SP, 24)

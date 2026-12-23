@@ -477,9 +477,10 @@ pub fn signal_wait(set: u64, info: u64, time: u64) -> u64 needs { Hw } fails { E
 
 /// `siginfo_t`, in zeroed memory: a program's, or the kernel's if not `user`.
 fn info_out(at: u64, what: News, user: bool) needs { Hw } fails { Errno } {
-    let timed = what.code == FROM_TIMER
-    let third = if what.who != 0 || timed { what.who } else { what.value }
-    let last = if timed { what.value } else { if what.who != 0 { child_status(what.value) } else { 0 } }
+    // Negative codes are a program's own, with a word that goes along as it is.
+    let told = what.code >= 0x8000_0000
+    let third = if what.who != 0 || told { what.who } else { what.value }
+    let last = if told { what.value } else { if what.who != 0 { child_status(what.value) } else { 0 } }
     if user {
         put_user64(at, what.sig)?
         put_user64(at + 8, what.code)?

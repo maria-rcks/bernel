@@ -1,0 +1,213 @@
+/// Calls that few programs make, and that need little of their own: fences on other processors, memory that is there
+/// before it is touched, the memory of other processes, and signals with a word along.
+namespace bernel
+
+// ---- `membarrier`
+
+const B_GLOBAL: u64 = 1
+const B_GLOBAL_FAST: u64 = 2
+const B_GLOBAL_JOIN: u64 = 4
+const B_PRIVATE: u64 = 8
+const B_PRIVATE_JOIN: u64 = 16
+/// The same, and what other threads run next is read anew. An interrupt does that anyway.
+const B_CODE: u64 = 32
+const B_CODE_JOIN: u64 = 64
+const B_KNOWN: u64 = 127
+
+/// Have other threads that run now pass a full fence before this returns: those of the process, or all there are.
+pub fn barrier(what: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if flags != 0 { fail EINVAL }
+    let r = this_process()
+    match what {
+        0 => return B_KNOWN,
+        B_GLOBAL | B_GLOBAL_FAST => barrier_everywhere(),
+        B_GLOBAL_JOIN | B_PRIVATE_JOIN | B_CODE_JOIN => { let _ = Hw.or64(r + R_BARRIERS, what) }
+        B_PRIVATE | B_CODE => {
+            // Only for who said before that it would ask.
+            if Hw.vr64(r + R_BARRIERS) & (what * 2) == 0 { fail EPERM }
+            space_barrier(this_space())
+        }
+        _ => fail EINVAL,
+    }
+    0
+}
+
+// ---- memory that is there before it is touched
+
+/// Bring in all pages of `from..to`. For memory of its own that a program may write to, each gets its own page now, so
+/// that writing finds it. `write_too` asks for that everywhere. Fails with `refused` where a right is missing.
+fn memory_fill(from: u64, to: u64, write_too: bool, refused: Errno) needs { Hw } fails { Errno } {
+    let space = this_space()
+    let at = from
+    let a = Area { from: 0, to: 0, prot: 0, shared: 0, file: 0, offset: 0, len: 0 }
+    while at < to {
+        if !space_area_after(space, at, mut a) { fail ENOMEM }
+        if a.file != 0 { file_drop(a.file) }
+        if a.from > at { fail ENOMEM }
+        let write = write_too || (a.prot & PROT_WRITE != 0 && a.shared == 0)
+        let end = smaller(a.to, to)
+        while at < end {
+            match space_fault(space, at, write, false) {
+                .Served => {}
+                .NoRight => fail refused,
+                _ => fail ENOMEM,
+            }
+            at += PAGE
+            give_way()
+            if signal_waits() { fail EINTR }
+        }
+    }
+}
+
+/// Whether all of `from..to` is mapped.
+fn memory_there(from: u64, to: u64) -> bool needs { Hw } {
+    let at = from
+    let a = Area { from: 0, to: 0, prot: 0, shared: 0, file: 0, offset: 0, len: 0 }
+    while at < to {
+        if !space_area_after(this_space(), at, mut a) { return false }
+        if a.file != 0 { file_drop(a.file) }
+        if a.from > at { return false }
+        at = a.to
+    }
+    true
+}
+
+/// `mlock`, `mlock2` and `munlock`. Nothing is ever written out to a disk to make room here, so a page of a program's own
+/// stays once it is there. Pages of files may still go when memory is short, and come back.
+pub fn memory_keep(from: u64, len: u64, fill: bool) needs { Hw } fails { Errno } {
+    let start = round_down(from, PAGE)
+    if len > NONE - PAGE || start > NONE - PAGE - len { fail EINVAL }
+    let to = round_up(from + len, PAGE)
+    if to > USER_END { fail ENOMEM }
+    if fill { memory_fill(start, to, false, ENOMEM)? } else { if !memory_there(start, to) { fail ENOMEM } }
+}
+
+/// `mlockall`: all there is now, if `what` asks for that. What is mapped later comes when it is touched.
+pub fn memory_keep_all(what: u64) needs { Hw } fails { Errno } {
+    if what == 0 || what > 7 || what == 4 { fail EINVAL }
+    if what & 1 == 0 || what & 4 != 0 { return }
+    let at: u64 = 0
+    let a = Area { from: 0, to: 0, prot: 0, shared: 0, file: 0, offset: 0, len: 0 }
+    while space_area_after(this_space(), at, mut a) {
+        if a.file != 0 { file_drop(a.file) }
+        // Of the stack only what is in use. It is mapped as large as it may ever get.
+        if a.to != STACK_END { let _ = try { memory_fill(a.from, a.to, false, ENOMEM)?; 0u64 } }
+        at = a.to
+        if signal_waits() { return }
+    }
+}
+
+/// `madvise` with `MADV_POPULATE_READ` or `MADV_POPULATE_WRITE`.
+pub fn memory_populate(from: u64, len: u64, write: bool) needs { Hw } fails { Errno } {
+    if from & (PAGE - 1) != 0 { fail EINVAL }
+    if !user_range(from, len) { fail ENOMEM }
+    memory_fill(from, from + round_up(len, PAGE), write, EINVAL)?
+}
+
+/// `mincore`: a byte for each page, 1 when touching it wouldn't wait for a disk or for a new page.
+pub fn memory_look(from: u64, len: u64, to: u64) needs { Hw } fails { Errno } {
+    if from & (PAGE - 1) != 0 { fail EINVAL }
+    if !user_range(from, len) { fail ENOMEM }
+    let end = from + round_up(len, PAGE)
+    if !user_range(to, (end - from) / PAGE) { fail EFAULT }
+    let space = this_space()
+    let word = this_thread() + T_WORD
+    let at = from
+    let a = Area { from: 0, to: 0, prot: 0, shared: 0, file: 0, offset: 0, len: 0 }
+    while at < end {
+        if !space_area_after(space, at, mut a) { fail ENOMEM }
+        let told: Result<u64, Errno> = try {
+            if a.from > at { fail ENOMEM }
+            while at < smaller(a.to, end) {
+                let off = at - a.from
+                let there = space_there(space, at) || (a.file != 0 && off < a.len && kind_page_there(a.file, (a.offset + off) / PAGE))
+                Hw.w8(word, if there { 1 } else { 0 })
+                copy_out(to + (at - from) / PAGE, word, 1)?
+                at += PAGE
+                give_way()
+            }
+            0
+        }
+        if a.file != 0 { file_drop(a.file) }
+        let _ = unpack(told)?
+    }
+}
+
+// ---- `process_vm_readv` and `process_vm_writev`
+
+/// Copy between the running program's pieces `list` and those of process `id`, without either going through a file.
+/// Returns how many bytes it was.
+pub fn memory_of(id: u64, list: u64, count: u64, its: u64, its_count: u64, flags: u64, write: bool) -> u64 needs { Hw } fails { Errno } {
+    if flags != 0 || count > 1024 || its_count > 1024 { fail EINVAL }
+    let mine = pieces_many(list, count)?
+    let there = pieces_many(its, its_count)?
+    let family = family_lock()
+    let r = process_find(id & 0xffff_ffff)
+    let space: u64 = if r == 0 { 0 } else { Hw.r64(r + R_SPACE) }
+    let may = r != 0 && may_reach(r)
+    if may && space != 0 { space_keep(space) }
+    family_unlock(family)
+    if r == 0 { fail ESRCH }
+    if !may { fail EPERM }
+    if space == 0 { fail ESRCH }
+    let page = frame_try()
+    let done: u64 = 0
+    let ended: Result<u64, Errno> = if page == 0 { .Err(ENOMEM) } else { try {
+        while mine.left != 0 && there.left != 0 {
+            pieces_next(mut there)?
+            let k = smaller(smaller(PAGE, there.now.left), mine.left)
+            let got: u64 = 0
+            if write {
+                pieces_get(mut mine, DIRECT + page, k)?
+                got = space_poke(space, there.now.at, DIRECT + page, k)
+            } else {
+                got = space_peek(space, there.now.at, DIRECT + page, k)
+                pieces_put(mut mine, DIRECT + page, got)?
+            }
+            done += got
+            if got < k { fail EFAULT }
+            there.now.at += k
+            there.now.left -= k
+            there.left -= k
+            give_way()
+        }
+        0u64
+    } }
+    if page != 0 { frame_free(page) }
+    space_drop(space)
+    if ended is .Err(e) && done == 0 { fail e }
+    done
+}
+
+/// Whether the running program may look into and change process `r`: it is root's, its own, or in every way the same
+/// user's.
+fn may_reach(r: u64) -> bool needs { Hw } {
+    let me = this_process()
+    if r == me || is_root() { return true }
+    let uid = Hw.r64(me + R_UID)
+    let gid = Hw.r64(me + R_GID)
+    uid == Hw.r64(r + R_UID) && uid == Hw.r64(r + R_EUID) && uid == Hw.r64(r + R_SUID) && gid == Hw.r64(r + R_GID) && gid == Hw.r64(r + R_EGID) && gid == Hw.r64(r + R_SGID)
+}
+
+// ---- `rt_sigqueueinfo` and `rt_tgsigqueueinfo`
+
+/// Send a signal with a description the program wrote itself. `id` is a thread of `group`, or 0 for any.
+pub fn signal_told(group: u64, id: u64, sig: u64, at: u64) needs { Hw } fails { Errno } {
+    let code = get_user32(at + 8)?.to_u64()
+    let who = get_user32(at + 16)?.to_u64()
+    let value = get_user64(at + 24)?
+    if sig > 64 || group >> 31 != 0 || group == 0 || id >> 31 != 0 { fail EINVAL }
+    // Only to itself may it say that the kernel sent it, or `kill`.
+    let family = family_lock()
+    let r = process_find(group)
+    let t: u64 = if id == 0 { 0 } else { thread_find(id) }
+    let there = r != 0 && (id == 0 || (t != 0 && Hw.r64(t + T_PROCESS) == r))
+    let lies = (code < 0x8000_0000 || code == 0xffff_fffa) && r != this_process()
+    let may = there && !lies && may_signal(r, sig)
+    // The kernel's own timers are known by their code.
+    if may && sig != 0 { signal_post(r, t, sig, if code == FROM_TIMER { 0xffff_ffff } else { code }, who, value) }
+    family_unlock(family)
+    if lies { fail EPERM }
+    if !there { fail ESRCH }
+    if !may { fail EPERM }
+}
