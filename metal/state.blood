@@ -46,6 +46,7 @@ pub const M_LAST_END: u64 = 136
 pub const M_STICK: u64 = 144
 /// An older table about the machine, for firmware without the newer one.
 pub const M_SMBIOS_OLD: u64 = 160
+// 168 and 176: a file with microcode, and its length; see metal/defend.blood.
 const M_COPY_LEN: u64 = 256
 
 /// Where the picture memory is mapped, or 0 without a screen. Text goes there only while this is set.
@@ -78,6 +79,7 @@ pub fn metal_first(from: u64) needs { Hw } {
     Hw.copy(Hw.at_k_metal(), DIRECT + from, M_COPY_LEN)
     frames_keep(metal(M_BLOCK), metal(M_BLOCK) + metal(M_BLOCK_LEN))
     kept_first()
+    microcode_update()
     if metal(M_SCREEN) != 0 {
         set_metal(M_SCREEN_AT, DIRECT + metal(M_SCREEN))
         screen_start()
@@ -87,6 +89,7 @@ pub fn metal_first(from: u64) needs { Hw } {
 /// The kernel's own page tables are in use from here on, and they don't have the picture memory yet.
 pub fn metal_mapped() needs { Hw } {
     kept_mapped()
+    if metal(M_MICROCODE_FILE) != 0 { let _ = reach(metal(M_MICROCODE_FILE), metal(M_MICROCODE_LEN)) }
     let screen = metal(M_SCREEN)
     if screen == 0 { return }
     let from = round_down(screen, PAGE_2M)

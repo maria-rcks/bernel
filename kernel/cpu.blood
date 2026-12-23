@@ -96,13 +96,3 @@ pub fn cpu_start(cpu: u64) needs { Hw } {
     Hw.w64(cpu + C_HAS_DEADLINE, (Hw.cpuid_cd(1, 0) >> 24) & 1)
     steal_start()
 }
-
-/// Write `stac` and `clac` over the no-ops that stand for them. Runs while the kernel's text can still be written.
-pub fn smap_patch() needs { Hw } {
-    if (Hw.cpuid_ab(7, 0) >> 52) & 1 == 0 { return }
-    let at = Hw.at_k_smap_sites()
-    while at < Hw.at_k_smap_sites_end() {
-        Hw.copy(Hw.r64(at), at + 8, 3)
-        at += 16
-    }
-}

@@ -137,7 +137,7 @@ Read these with care. bernel does less per call: no accounting, no memory or pro
 
 - Root may do everything and nobody else anything special: there are no single capabilities, and calls that would give one up fail.
 - `/proc` has no counts of page faults, switches or input and output, and network files are missing.
-- No mitigations for processor bugs such as Spectre and Meltdown.
+- Few mitigations for processor bugs, and none for Meltdown: on Intel processors up to about 2018 a program can read the kernel's memory. `DESIGN.md` says what exists.
 - Forgetting page tables waits for every processor of a program, also one the host has paused.
 - A program's memory has one mutex for all its areas. A process has 512 descriptors.
 - One lock covers the whole family of processes: `fork`, exit, `wait4` and sending signals.

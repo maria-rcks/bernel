@@ -18,8 +18,11 @@ pub fn is_virtual() -> bool needs { Hw } { (Hw.cpuid_cd(1, 0) >> 31) & 1 == 1 }
 /// How a processor treats memory that is written to a screen: collect writes and send them in one piece. That is entry 1
 /// of its table (12.12), which [[PTE_COMBINE]] picks. Every processor must have the same table.
 pub fn metal_cpu_start() needs { Hw } {
-    Hw.wrmsr(0x277, 0x0007_0406_0007_0106)
+    // The first processor had it before it was asked anything.
+    if this_cpu(C_INDEX) != 0 { microcode_update() }
+    defend_cpu_start()
     if metal(M_MAGIC) == 0 { return }
+    Hw.wrmsr(0x277, 0x0007_0406_0007_0106)
     // Some firmware starts the processors' clocks at different times, which this register undoes.
     if (Hw.cpuid_ab(7, 0) >> 33) & 1 == 1 {
         let shifted = Hw.rdmsr(MSR_TSC_ADJUST)

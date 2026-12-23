@@ -44,7 +44,7 @@ pub fn main(start_info: u64, metal: u64) -> u64 needs { Hw } {
     let cpu = cpu_new(0, 0, frame_first())
     set_global(V_CPUS, 1)
     cpu_adopt(cpu)
-    smap_patch()
+    sites_patch()
     idt_new()
     cpu_start(cpu)
     paging_start(map_at, entries)

@@ -211,7 +211,8 @@ k_vectors:                          // 256 entries, 16 bytes each
     .set v, v + 1
     .endr
 
-// Bytes a processor without SMAP must not run. Boot writes the instruction over each no-op.
+// Bytes a processor without SMAP must not run. Boot writes the instruction over each no-op. An entry of the table is an
+// address, up to seven bytes for it, and what they are for: 0 SMAP, 1 and 2 as below. See metal/defend.blood.
     .macro smap_site bytes:vararg
 8:  .byte 0x0f, 0x1f, 0x00
     .pushsection .rodata.smap, "a"
@@ -226,12 +227,27 @@ k_vectors:                          // 256 entries, 16 bytes each
     smap_site 0x0f, 0x01, 0xca      // clac
     .endm
 
-// Where defenses against processor bugs go; DESIGN.md says which. Empty until they exist.
+// Where defenses against processor bugs go; DESIGN.md says which.
+// entry_fence: after the branch that decides about swapgs, before the first use of %gs.
+    .macro entry_fence
+8:  .byte 0x0f, 0x1f, 0x00
+    .pushsection .rodata.smap, "a"
+    .quad 8b
+    .byte 0x0f, 0xae, 0xe8, 0, 0, 0, 0, 2           // lfence
+    .popsection
+    .endm
 // after_entry: on the kernel's stack, all registers saved, before the first return or branch that could be misled.
     .macro after_entry
     .endm
 // before_exit: registers still hold the kernel's values, interrupts are off, nothing secret is loaded after it.
     .macro before_exit
+8:  .byte 0x0f, 0x1f, 0x80, 0, 0, 0, 0
+    .pushsection .rodata.smap, "a"
+    .quad 8b
+    .byte 0x0f, 0x00, 0x2d                          // verw k_data_selector(%rip), which clears the buffers
+    .long k_data_selector - 8b - 7
+    .byte 1
+    .popsection
     .endm
 
     .macro push_registers
@@ -269,12 +285,15 @@ k_vectors:                          // 256 entries, 16 bytes each
     popq %rdi
     .endm
 
+k_data_selector:
+    .word 16
     .balign 16
 trap_entry:
     testb $3, 24(%rsp)
     jz trap_on_stack
     swapgs
 trap_on_stack:
+    entry_fence
     push_registers
     after_entry
     cld
@@ -302,6 +321,7 @@ trap_entry_own_stack:
     jz 2f
     // From a program: the thread's own stack is free, so move there and go on like any other trap.
     swapgs
+    entry_fence
     movq %rax, %gs:56
     movq %rsp, %rax
     movq %gs:48, %rsp

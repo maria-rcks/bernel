@@ -1,0 +1,141 @@
+/// Defenses against bugs of the processor, only on those that have them, and updates of the processor's own program.
+///
+/// The places in arch/boot.S are no-ops until [[sites_patch]] writes an instruction over them, so a processor without a bug
+/// pays nothing. `defend=all` writes all of them and `defend=none` none, to test and to measure.
+///
+/// Written from Intel's and AMD's guidance for software. **What is still missing** is in [[defenses_put]].
+namespace bernel
+
+/// Kinds of places, the last byte of each entry of the table.
+const SITE_SMAP: u8 = 0
+const SITE_CLEAR: u8 = 1
+const SITE_FENCE: u8 = 2
+
+/// Bits of what is switched on.
+const M_DEFENSES: u64 = 1568
+const D_CLEAR: u64 = 1
+const D_FENCE: u64 = 2
+const D_BRANCHES: u64 = 4
+/// The switch for it is where AMD has it.
+const D_BRANCHES_AMD: u64 = 8
+const M_MICROCODE_FILE: u64 = 168
+const M_MICROCODE_LEN: u64 = 176
+
+/// What the processor says it doesn't suffer from, or 0 when it says nothing.
+fn immune() -> u64 needs { Hw } { if Hw.cpuid_ab(0, 0) & 0xffff_ffff >= 7 && (Hw.cpuid_cd(7, 0) >> 61) & 1 == 1 { Hw.rdmsr(0x10a) } else { 0 } }
+
+/// Whether what programs left in the processor's buffers, or the kernel did, can be read by the next one: MDS and what was
+/// found after it. The microcode that has the bug's cure says so in a bit of its own.
+fn buffers_leak() -> bool needs { Hw } {
+    if !is_intel() { return false }
+    let has = Hw.cpuid_cd(7, 0) >> 32
+    let not = immune()
+    let old = (has >> 10) & 1 == 1 && (not >> 5) & 1 == 0
+    // The same through transactions, and on the frugal processors through their registers.
+    let transactions = (has >> 10) & 1 == 1 && (Hw.cpuid_ab(7, 0) >> 43) & 1 == 1 && (not >> 8) & 1 == 0
+    old || transactions || ((not >> 28) & 1 == 1 && (not >> 27) & 1 == 0)
+}
+
+fn wanted(needed: bool) -> bool needs { Hw } {
+    let how = option("defend=")
+    if bytes_are(how, "all") { true } else { if bytes_are(how, "none") { false } else { needed } }
+}
+
+/// Write the instructions this processor needs over their no-ops. Runs while the kernel's text can still be written.
+pub fn sites_patch() needs { Hw } {
+    let smap = (Hw.cpuid_ab(7, 0) >> 52) & 1 == 1
+    let clear = wanted(buffers_leak())
+    // A guess about where a trap came from may be wrong, and what follows would use the program's %gs (CVE-2019-1125).
+    let fence = wanted(is_intel())
+    set_metal(M_DEFENSES, metal(M_DEFENSES) | (if clear { D_CLEAR } else { 0 }) | (if fence { D_FENCE } else { 0 }))
+    let at = Hw.at_k_smap_sites()
+    while at < Hw.at_k_smap_sites_end() {
+        let (yes, len): (bool, u64) = match Hw.r8(at + 15) { SITE_SMAP => (smap, 3), SITE_CLEAR => (clear, 7), _ => (fence, 3) }
+        if yes { Hw.copy(Hw.r64(at), at + 8, len) }
+        at += 16
+    }
+}
+
+/// On each processor: keep what programs teach its branch prediction away from the kernel, where one switch does that. The
+/// first one finds out for all, because asking is slow in a virtual machine.
+fn defend_cpu_start() needs { Hw } {
+    if this_cpu(C_INDEX) == 0 {
+        if bytes_are(option("defend="), "none") { return }
+        let intel = is_intel()
+        let yes = if intel { (immune() >> 1) & 1 == 1 } else { Hw.cpuid_ab(0x8000_0000, 0) & 0xffff_ffff >= 0x8000_0021 && (Hw.cpuid_ab(0x8000_0021, 0) >> 8) & 1 == 1 }
+        if yes { set_metal(M_DEFENSES, metal(M_DEFENSES) | (if intel { D_BRANCHES } else { D_BRANCHES | D_BRANCHES_AMD })) }
+    }
+    let on = metal(M_DEFENSES)
+    if on & D_BRANCHES == 0 { return }
+    if on & D_BRANCHES_AMD == 0 { Hw.wrmsr(0x48, 1) } else { Hw.wrmsr(0xc000_0080, Hw.rdmsr(0xc000_0080) | (1 << 21)) }
+}
+
+/// For the stick: what is on, and what this kernel can't do yet for this processor.
+fn defenses_put() needs { Hw } {
+    let on = metal(M_DEFENSES)
+    put("  defenses: ")
+    if on & D_CLEAR != 0 { put("buffers cleared, ") }
+    if on & D_FENCE != 0 { put("entry fenced, ") }
+    put(if on & D_BRANCHES != 0 { "kernel's branches apart" } else { "nothing for branches" })
+    put("\n  still missing: ")
+    if is_intel() && immune() & 1 == 0 { put("Meltdown (programs may read the kernel's memory), ") }
+    if is_intel() && metal(M_DEFENSES) & D_CLEAR == 0 && immune() & 0x20 == 0 { put("a microcode update against MDS, ") }
+    put("branches between programs\n")
+}
+
+// ---- microcode, from a file on the stick (Intel's manual, volume 3, 10.11). It is never part of bernel
+
+/// Give this processor the newest update in the file that is for it. Before anything asks what the processor can do. Under
+/// a virtual machine only say which it would be.
+fn microcode_update() needs { Hw } {
+    let file = metal(M_MICROCODE_FILE)
+    if file == 0 || !is_intel() { return }
+    let size = metal(M_MICROCODE_LEN)
+    let me = Hw.cpuid_ab(1, 0) & 0xffff_ffff
+    let virtual = is_virtual()
+    // Which socket it is for, as one bit.
+    let place = if virtual { 0xff } else { 1 << ((Hw.rdmsr(0x17) >> 50) & 7) }
+    if !virtual { Hw.wrmsr(0x8b, 0); let _ = Hw.cpuid_ab(1, 0) }
+    let newest = if virtual { 0 } else { Hw.rdmsr(0x8b) >> 32 }
+    let best: u64 = 0
+    let at: u64 = 0
+    while at + 48 <= size {
+        let h = DIRECT + file + at
+        let data = if Hw.r32(h + 28) == 0 { 2000 } else { Hw.r32(h + 28).to_u64() }
+        let all = if Hw.r32(h + 32) == 0 { 2048 } else { Hw.r32(h + 32).to_u64() }
+        if Hw.r32(h) != 1 || data + 48 > all || all > size - at || all % 4 != 0 { break }
+        let revision = Hw.r32(h + 4).to_u64()
+        if update_fits(h, data, all, me, place) && revision > newest && sum32(h, all) == 0 { best = h; newest = revision }
+        at += all
+    }
+    if best == 0 { return }
+    if !virtual {
+        Hw.wrmsr(0x79, best + 48)
+        Hw.wrmsr(0x8b, 0)
+        let _ = Hw.cpuid_ab(1, 0)
+    }
+    set_metal(M_UPDATE, newest)
+}
+
+/// The update that was chosen, for the stick to show.
+const M_UPDATE: u64 = 1576
+
+/// Whether an update names this processor, in its head or in the table behind its data.
+fn update_fits(h: u64, data: u64, all: u64, me: u64, place: u64) -> bool needs { Hw } {
+    if Hw.r32(h + 12).to_u64() == me && Hw.r32(h + 24).to_u64() & place != 0 { return true }
+    let more = 48 + data
+    if more + 20 > all { return false }
+    let count = Hw.r32(h + more).to_u64()
+    if count > 64 || more + 20 + count * 12 > all { return false }
+    for i in 0..count {
+        let e = h + more + 20 + i * 12
+        if Hw.r32(e).to_u64() == me && Hw.r32(e + 4).to_u64() & place != 0 { return true }
+    }
+    false
+}
+
+fn sum32(at: u64, len: u64) -> u64 needs { Hw } {
+    let sum: u64 = 0
+    for i in 0..len / 4 { sum += Hw.r32(at + i * 4).to_u64() }
+    sum & 0xffff_ffff
+}

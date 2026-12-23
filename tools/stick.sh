@@ -3,6 +3,7 @@
 # partition with the boot program, the kernel, its options and its first files. Run tools/build.sh first.
 #   ARCHIVE=file.cpio   the first files (default: none)
 #   OPTIONS='...'       the kernel's options (default: look at the machine, check it, and save a report on the stick)
+#   MICROCODE=file      an update for the processor, as Intel publishes them. Never part of bernel
 #   IMAGE=file          where to write the image (default: out/stick.img)
 #
 # The boot program comes from the same LLVM bitcode as the kernel, compiled for UEFI's target instead.
@@ -49,5 +50,6 @@ mcopy -i "$part" out/bernel ::/bernel/kernel
 mcopy -i "$part" $img.options ::/bernel/options
 mcopy -i "$part" $img.report ::/bernel/report.txt
 [ -z "${ARCHIVE:-}" ] || mcopy -i "$part" "$ARCHIVE" ::/bernel/files
+[ -z "${MICROCODE:-}" ] || mcopy -i "$part" "$MICROCODE" ::/bernel/microcode
 mv $img "$to"
 ls -l out/BOOTX64.EFI "$to"

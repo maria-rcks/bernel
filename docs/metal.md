@@ -71,6 +71,14 @@ The stick only listens for three seconds and **sends nothing**, so it can be tri
 
 Not there yet: Realtek's cards. QEMU has none of the kind that PCs have.
 
+## Processor bugs and microcode
+
+`metal/defend.blood` decides at boot what this processor needs. `defend=all` and `defend=none` force it. The stick's screen says what is on and what is missing.
+
+An update of the processor's microcode is applied before the kernel asks what the processor can do, if the stick has one: `MICROCODE=file tools/stick.sh`, with a file as Intel publishes them. bernel doesn't contain any. The choice of the right update was checked with Intel's files; loading one was not, because a virtual machine can't. AMD's format isn't read yet.
+
+`panic=60` restarts a machine a minute after a panic, for one that nobody watches.
+
 Two things that real machines do and QEMU doesn't are handled without having been seen: Intel's chipsets of 2012 to 2014 give their USB ports to an older controller first, and some firmware leaves the protection of memory from devices switched on.
 
 ## What isn't Blood, and why
@@ -93,6 +101,7 @@ Opened while writing:
 | NVMe | *NVM Express Base Specification* 2.0c; FreeBSD's `sys/dev/nvme/nvme.h` (BSD-2-Clause, Intel) for numbers |
 | SATA | the register names and numbers in FreeBSD's `sys/dev/ahci/ahci.h` (BSD-2-Clause, Alexander Motin and Søren Schmidt) |
 | Network cards | the register numbers in FreeBSD's `sys/dev/e1000` and `sys/dev/igc` headers (BSD-3-Clause, Intel) |
+| Defenses | the names and bits in FreeBSD's `sys/x86/include/specialreg.h` (BSD-3-Clause); Intel's published microcode files, as data to test with |
 | ACPI | the layout of the FADT in `actbl.h` of Intel's ACPICA, as FreeBSD has it |
 
-Written from general knowledge of the published documents, without them at hand, and checked against OVMF and QEMU: USB 2.0 and HID 1.11 (descriptors, hubs, the keyboard report), the key numbers of the HID usage tables, the PS/2 controller and its key numbers, ACPI's sleep and reset, Intel's registers for machine checks and the TSC, message interrupts of PCI, the working of AHCI and the ATA commands, USB storage and its SCSI commands, GPT and FAT32, SMBIOS, the processors' sensors, Intel's DMA remapping, UEFI (system table, boot services, file, graphics output and memory map), the PE and ELF formats, the memory type table of Intel's manual, and the VT100 and ECMA-48 escape sequences. The letters were drawn for bernel.
+Written from general knowledge of the published documents, without them at hand, and checked against OVMF and QEMU: USB 2.0 and HID 1.11 (descriptors, hubs, the keyboard report), the key numbers of the HID usage tables, the PS/2 controller and its key numbers, ACPI's sleep and reset, Intel's registers for machine checks and the TSC, message interrupts of PCI, the working of AHCI and the ATA commands, USB storage and its SCSI commands, GPT and FAT32, SMBIOS, the processors' sensors, Intel's DMA remapping, the format of microcode files, Intel's and AMD's guidance on speculative execution, UEFI (system table, boot services, file, graphics output and memory map), the PE and ELF formats, the memory type table of Intel's manual, and the VT100 and ECMA-48 escape sequences. The letters were drawn for bernel.

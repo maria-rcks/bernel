@@ -49,9 +49,9 @@ A PVH loader (`qemu -kernel`) enters `arch/boot.S` in 32-bit mode. That sets up 
 
 Sources: opened while writing this were Linux's interface headers for virtio, the man pages' structures as the C library's headers have them, and FreeBSD's `sys/fs/ext2fs` (BSD): its headers, checksum and hash files. The directory hash is a translation of the last, with its notices kept. PCI, virtio's behavior, ext4's extents and index, and the journal's format were written from general knowledge of those published formats, without a document at hand, and settled by what QEMU, `e2fsck` and Linux accept. No source of Linux, e2fsprogs or other copyleft code was opened.
 
-## Processor bugs *(planned)*
+## Processor bugs
 
-None of this exists yet. The places do: `after_entry` and `before_exit` in `arch/boot.S`, and `switch_to`. As with SMAP, each is written as no-ops that boot replaces on processors that need it, so others pay nothing.
+The places are in the entry code and in `switch_to`. As with SMAP, each is written as no-ops that boot replaces on processors that need it, so others pay nothing. Three defenses exist, in `metal/defend.blood`: a fence after the entry's `swapgs`, clearing the processor's buffers on the way out, and the one switch that newer processors have to keep a program's branch history away from the kernel. The rest of the table is *(planned)*, most of all the separate tables against Meltdown.
 
 | Where | What | Against |
 |---|---|---|

@@ -212,6 +212,12 @@ pub fn power_off(code: u32) needs { Hw } {
     kept_save()
     if is_virtual() { Hw.out32(0xf4, code) }
     if code == 0x10 { machine_off() }
+    // `panic=60` starts a machine again that nobody watches. The next run says what happened.
+    let wait = option_number("panic=", 0)
+    if code != 0x10 && wait != 0 && metal(M_MAGIC) != 0 {
+        for _ in 0..wait { wait_micros(1_000_000) }
+        machine_restart()
+    }
     while true { Hw.cli(); Hw.hlt() }
 }
 

@@ -183,6 +183,11 @@ fn load(image: u64, system: u64) needs { Hw } fails { Stop } {
     Hw.w64(metal + M_SMBIOS_OLD, table_find(system, 0x11d3_2d88_eb9d_2d31, 0x4dc1_3f27_9000_169a))
     let report = file_load(volume, "\\bernel\\report.txt")
     if report.at != 0 && report.len >= 4096 { Hw.copy(metal + M_STICK, report.at + 14, 16) }
+    let update = file_load_as(volume, "\\bernel\\microcode", 0)
+    if update.at != 0 {
+        Hw.w64(metal + M_MICROCODE_FILE, update.at)
+        Hw.w64(metal + M_MICROCODE_LEN, update.len)
+    }
     Hw.w64(metal + M_SCREEN, screen.at)
     Hw.w64(metal + M_SCREEN_LEN, screen.len)
     Hw.w64(metal + M_WIDTH, screen.width)
@@ -262,7 +267,10 @@ fn volume_open(image: u64) -> u64 needs { Hw } fails { Stop } {
 }
 
 /// A whole file in memory. Without one, address and length are 0; when it is there but can't be read, only the address is.
-fn file_load(volume: u64, name: str) -> Bytes needs { Hw } {
+fn file_load(volume: u64, name: str) -> Bytes needs { Hw } { file_load_as(volume, name, LOADER_DATA) }
+
+/// The same in memory of kind `kind`: 0 is memory the kernel hands to nobody.
+fn file_load_as(volume: u64, name: str, kind: u64) -> Bytes needs { Hw } {
     let answer = page(LP_ANSWER)
     if method(volume, 8, answer, wide(name), 1, 0) != 0 { return Bytes { at: 0, len: 0 } }
     let file = Hw.r64(answer)
@@ -270,7 +278,7 @@ fn file_load(volume: u64, name: str) -> Bytes needs { Hw } {
     if method(file, 56, 0xffff_ffff_ffff_ffff, 0, 0, 0) != 0 || method(file, 48, answer, 0, 0, 0) != 0 { return Bytes { at: 0, len: 1 } }
     let len = Hw.r64(answer)
     if len == 0 || len > 1 << 32 || method(file, 56, 0, 0, 0, 0) != 0 { return Bytes { at: 0, len: 1 } }
-    let at = try { allocate(ANY, 0, len)? } catch { Stop { .. } => 0 }
+    let at: u64 = if firmware(BOOT_ALLOCATE, ANY, kind, round_up(len, PAGE) / PAGE, answer, 0) == 0 { Hw.r64(answer) } else { 0 }
     if at == 0 { return Bytes { at: 0, len } }
     let done: u64 = 0
     while done < len {

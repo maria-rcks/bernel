@@ -356,7 +356,9 @@ pub fn look_finish(programs_ok: bool) needs { Hw } {
         }
     }
     if metal(M_LAST_LEN) != 0 && metal(M_LAST_END) == END_PANIC { verdict(false, "the last run ended in a panic: the report has it\n") }
-    put("\n  without a driver: ")
+    put("\n")
+    defenses_put()
+    put("  without a driver: ")
     devices_put(false)
     put("\n\n")
     let saved = report_write()
@@ -382,6 +384,7 @@ fn cpu_name_put() needs { Hw } {
     put_hex(v & 0xffff_ffff)
     put(", microcode ")
     put_hex(if is_intel() { metal(M_MICROCODE) >> 32 } else { metal(M_MICROCODE) & 0xffff_ffff })
+    if metal(M_UPDATE) != 0 { put(" (the stick has "); put_hex(metal(M_UPDATE)); put(")") }
 }
 
 /// USB: how many controllers work, and what is on them.
