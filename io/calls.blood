@@ -76,6 +76,51 @@ pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
 
 // ---- paths
 
+/// The first piece of a path to copy. Nearly every path is shorter.
+const PATH_PIECE: u64 = 128
+
+/// The path at user address `at`, in a frame of its own, which the caller frees: `at - DIRECT` of the result. Most of
+/// the frame has old bytes in it, so nothing past the path may be read.
+fn path_take(at: u64) -> Bytes needs { Hw } fails { Errno } {
+    let page = frame_unclean()
+    if page == 0 { fail ENOMEM }
+    let to = DIRECT + page
+    let len: u64 = 0
+    let r = try {
+        while len < PAGE {
+            // Up to the end of the user's page, so a path that ends before a hole works.
+            let room = PAGE - (at % PAGE + len) % PAGE
+            let n = smaller(smaller(PAGE - len, room), if len == 0 { PATH_PIECE } else { PAGE })
+            if !user_range(at, len + n) { fail EFAULT }
+            copy_in(to + len, at + len, n)?
+            let end = text_end(to, len, len + n)
+            if end != NONE { return Bytes { at: to, len: end } }
+            len += n
+        }
+        ENAMETOOLONG
+    } catch { e => e }
+    frame_free(page)
+    fail r
+}
+
+/// The place of the first zero byte in `from..to` of the text at `at`, or [[NONE]].
+@overflow(wrap)
+fn text_end(at: u64, from: u64, to: u64) -> u64 needs { Hw } {
+    let i = from
+    while i + 8 <= to {
+        let w = Hw.r64(at + i)
+        // The top bit of every byte that is zero, and maybe of some above it.
+        let zero = (w - 0x0101_0101_0101_0101) & (w ^ NONE) & 0x8080_8080_8080_8080
+        if zero != 0 { return i + lowest(zero) / 8 }
+        i += 8
+    }
+    while i < to {
+        if Hw.r8(at + i) == 0 { return i }
+        i += 1
+    }
+    NONE
+}
+
 /// The open directory a call's descriptor names, held, or 0 for the working directory. It only counts for a path that
 /// doesn't start at the root.
 fn from_file(fd: u64, path: Bytes) -> u64 needs { Hw } fails { Errno } {
@@ -85,7 +130,7 @@ fn from_file(fd: u64, path: Bytes) -> u64 needs { Hw } fails { Errno } {
 
 /// Where the path at user address `at` leads, with references.
 fn place_of(fd: u64, at: u64, flags: u64) -> Place needs { Hw } fails { Errno } {
-    let path = path_in(at)?
+    let path = path_take(at)?
     let frame = path.at - DIRECT
     let last = path
     let slash = false
@@ -108,7 +153,7 @@ fn place_of(fd: u64, at: u64, flags: u64) -> Place needs { Hw } fails { Errno } 
 struct Spot { dir: Place, name: Bytes, slash: bool, frame: u64 }
 
 fn spot_of(fd: u64, at: u64) -> Spot needs { Hw } fails { Errno } {
-    let path = path_in(at)?
+    let path = path_take(at)?
     let frame = path.at - DIRECT
     let last = path
     let slash = false
@@ -140,7 +185,7 @@ fn is_dots(t: Bytes) -> bool needs { Hw } {
 fn place_or_file(fd: u64, at: u64, flags: u64, mut file: u64) -> Place needs { Hw } fails { Errno } {
     file = 0
     if flags & AT_EMPTY_PATH != 0 {
-        let page = path_in(at)?
+        let page = path_take(at)?
         frame_free(page.at - DIRECT)
         if page.len == 0 {
             if fd & 0xffff_ffff == AT_HERE { return place_dot()? }
@@ -172,7 +217,7 @@ fn node_of(p: Place) -> u64 needs { Hw } { Hw.r64(p.name + NM_NODE) }
 // ---- opening
 
 fn call_open(fd: u64, at: u64, flags: u64, mode: u64) -> u64 needs { Hw } fails { Errno } {
-    let path = path_in(at)?
+    let path = path_take(at)?
     let from: u64 = 0
     let r: Result<u64, Errno> = try {
         from = from_file(fd, path)?
@@ -311,7 +356,7 @@ fn name_make(s: Spot, mode: u64, device: u64, target: Bytes) needs { Hw } fails 
 }
 
 fn call_symlink(target: u64, fd: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
-    let text = path_in(target)?
+    let text = path_take(target)?
     let r: Result<u64, Errno> = try {
         if text.len == 0 { fail ENOENT }
         let s = spot_of(fd, at)?
@@ -1076,7 +1121,7 @@ fn call_mount(source: u64, at: u64, kind: u64, flags: u64) -> u64 needs { Hw } f
     if my_uid() != 0 { fail EPERM }
     // Remounting, binding and moving come later.
     if flags & 0x7_3020 != 0 { fail EINVAL }
-    let name = path_in(kind)?
+    let name = path_take(kind)?
     let which: u64 = if bytes_are(name, "ext4") { FS_EXT4 } else { if bytes_are(name, "tmpfs") { FS_MEMORY } else { if bytes_are(name, "devtmpfs") { FS_DEVICES } else { 0 } } }
     frame_free(name.at - DIRECT)
     if which == 0 { fail ENODEV }
