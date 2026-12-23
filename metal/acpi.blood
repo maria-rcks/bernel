@@ -74,7 +74,11 @@ pub fn machine_restart() needs { Hw } {
         match Hw.r8(t.at + FA_RESET) {
             0 => Hw.vw8(reach_device(at), v),
             1 => if at < 0x1_0000 { Hw.out8(at.to_u16(), v) },
-            2 => pci_w8(((at >> 32) << 3) | ((at >> 16) & 7), at & 0xfff, v),
+            2 => {
+                // By the ports themselves: a processor that died may still hold their lock. The register is always on bus 0.
+                Hw.out32(0xcf8, (0x8000_0000 | (((at >> 32) & 31) << 11) | (((at >> 16) & 7) << 8) | (at & 0xfc)).to_u32())
+                Hw.out8((0xcfc + (at & 3)).to_u16(), v)
+            }
             _ => {},
         }
         wait_micros(100_000)
@@ -94,11 +98,6 @@ pub fn machine_reset() needs { Hw } {
     Hw.lidt(DIRECT + frame_try())
     Hw.breakpoint()
     while true { Hw.hlt() }
-}
-
-fn pci_w8(dev: u64, at: u64, v: u8) needs { Hw } {
-    let shift = (at & 3) * 8
-    pci_w32(dev, at, (pci_r32(dev, at) & ((0xff << shift) ^ 0xffff_ffff)) | (v.to_u64() << shift))
 }
 
 /// Switch the machine off. Returns when it can't.
