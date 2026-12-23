@@ -118,7 +118,6 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 ## Known gaps
 
 - ext4 refuses blocks of 1 and 2 KiB, encryption, inline data and the bitmap clusters of `bigalloc`. Files without extents (from ext2 and ext3) and disks with an unfinished orphan file can only be read.
-- A signal to a whole group that arrives while one of its processes forks with signals blocked, as C libraries do, doesn't reach the new child. `SIGKILL` can't be blocked and always reaches all.
 - An indexed directory that grows while a program lists it may show a name twice or not at all.
 - One lock covers all descriptors that wait in messages, and while the search for lost sockets runs, none can be sent or received. It gets at most one part in 32 of the time.
 - TCP has no timestamps, congestion control only as in RFC 5681, and no urgent data. A flood of half-open connections is only limited, without cookies.

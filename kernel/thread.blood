@@ -66,6 +66,10 @@ const T_DOUBT: u64 = 464
 const T_WOKE_LAST: u64 = 472
 /// The control group whose limit kept it from a page.
 pub const T_CROWDED: u64 = 480
+/// 1 while it makes a process, and which signals were sent to its whole group meanwhile. The child must get those as
+/// well, or it would be the only one of the group without.
+pub const T_FORKS: u64 = 488
+pub const T_SENT: u64 = 496
 
 /// Runs, or is ready to.
 const RUNNING: u32 = 0

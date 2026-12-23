@@ -164,6 +164,27 @@ pub fn process_signal(id: u64, sig: u64) needs { Hw } {
     family_unlock(flags)
 }
 
+/// A signal for a whole group reached `r`, which may be making a process just now. With the family locked.
+fn signal_noted(r: u64, sig: u64) needs { Hw } {
+    let t = Hw.r64(r + R_THREAD)
+    while t != 0 {
+        if Hw.vr64(t + T_FORKS) != 0 { Hw.w64(t + T_SENT, Hw.r64(t + T_SENT) | bit(sig)) }
+        t = Hw.r64(t + T_SIBLING_NEXT)
+    }
+}
+
+/// What was sent to the group since the running thread of `maker` began to make `r`. It blocks these, or it would have
+/// started over. So the child blocks them, too, and finds them when it stops doing so. With the family locked.
+pub fn signals_pass_on(maker: u64, r: u64) needs { Hw } {
+    let left = Hw.r64(this_thread() + T_SENT)
+    while left != 0 {
+        let sig = lowest(left) + 1
+        left = left & (left - 1)
+        Hw.copy(news_at(r, sig), news_at(maker, sig), 32)
+        let _ = Hw.or64(r + R_PENDING, bit(sig))
+    }
+}
+
 /// `asks` is true for a program, which needs the right to. `refused` tells whether it had none for any of them.
 fn post_to_group(group: u64, sig: u64, code: u64, asks: bool, mut refused: bool) -> u64 needs { Hw } {
     let n: u64 = 0
@@ -172,7 +193,10 @@ fn post_to_group(group: u64, sig: u64, code: u64, asks: bool, mut refused: bool)
     while r != 0 {
         if Hw.r64(r + R_GROUP) == group {
             if !asks || may_signal(r, sig) {
-                if sig != 0 { signal_post(r, 0, sig, code, if asks { Hw.r64(this_process() + R_ID) } else { 0 }, 0) }
+                if sig != 0 {
+                    signal_post(r, 0, sig, code, if asks { Hw.r64(this_process() + R_ID) } else { 0 }, 0)
+                    signal_noted(r, sig)
+                }
                 sent = true
             }
             n += 1
@@ -204,7 +228,10 @@ pub fn signal_kill(who: u64, sig: u64) needs { Hw } fails { Errno } {
             let r = process_first()
             while r != 0 {
                 if r != me && Hw.r64(r + R_ID) != 1 && may_signal(r, sig) {
-                    if sig != 0 { signal_post(r, 0, sig, 0, my_id, 0) }
+                    if sig != 0 {
+                        signal_post(r, 0, sig, 0, my_id, 0)
+                        signal_noted(r, sig)
+                    }
                     n += 1
                 }
                 r = process_after(r)
