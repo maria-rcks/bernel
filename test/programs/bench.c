@@ -50,8 +50,6 @@ int main(int argc, char **argv) {
     struct timespec ts;
     MEASURE("getppid", 20000, MUST(syscall(SYS_getppid) >= 0));
     MEASURE("clock_gettime call", 20000, MUST(syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts) == 0));
-    for (int k = 0; k < 5; k++) bad |= goes_back() > 0;
-    MEASURE("clock_gettime of the C library", 20000, MUST(clock_gettime(CLOCK_MONOTONIC, &ts) == 0));
     MEASURE("unknown call", 20000, MUST(syscall(999) == -1));
     MEASURE("mmap and munmap a page", 2000, MUST(munmap(mmap(0, 4096, 3, pa, -1, 0), 4096) == 0));
     MEASURE("same, touching it", 2000, char *p = mmap(0, 4096, 3, pa, -1, 0); *p = 1; MUST(p[1] == 0); MUST(munmap(p, 4096) == 0));
@@ -88,6 +86,9 @@ int main(int argc, char **argv) {
     madvise(much, 64 << 20, MADV_NOHUGEPAGE);
     for (long i = 0; i < 64 << 20; i += 4096) much[i] = 1;
     MEASURE("fork with 64 MiB, exit, wait", 5, int p = fork(); if (!p) _exit(0); MUST(waitpid(p, &st, 0) == p && fine(p, st)));
+    // Last, because a program that ran on two processors pays more for unmapping from then on, on some kernels.
+    for (int k = 0; k < 5; k++) bad |= goes_back() > 0;
+    MEASURE("clock_gettime of the C library", 20000, MUST(clock_gettime(CLOCK_MONOTONIC, &ts) == 0));
     fflush(stdout);
     usleep(50000);
     // As the first program on Linux this must stop the machine itself.
