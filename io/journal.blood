@@ -1,0 +1,991 @@
+/// The journal of an ext4 file system, in the format of Linux's jbd2, so either system can recover the other's disk.
+///
+/// The file system's own blocks are pages of one hidden file. A change happens inside [[change_start]] and
+/// [[change_end]] and touches pages after [[block_change]]. All changes of a while form one transaction, which is saved
+/// as a whole:
+///
+/// 1. Wait until no change is under way, and copy every touched block. New changes go into the next transaction.
+/// 2. Write the copies to the journal, wait, flush.
+/// 3. Write the commit block, wait, flush. From here on the transaction survives a power cut.
+/// 4. Later, write the copies to their real places, flush, and only then give their part of the journal free.
+///
+/// Only copies are written, never the pages themselves, so nothing uncommitted can reach the disk. The first flush also
+/// covers file data: the file system adds blocks to a file only after the data in them was written.
+///
+/// A block that was freed may be used again only when the transaction that freed it is committed. Before that, a power
+/// cut brings the old owner back. If it held records, the journal says so ("revoke"), so recovery doesn't write old
+/// records over new data.
+namespace bernel
+
+// ---- the journal: a frame
+
+const J_LOCK: u64 = 0
+/// Who waits for a transaction to open, or for changes to end.
+const J_QUEUE: u64 = 16
+/// Held while saving a transaction or writing blocks home.
+const J_MUTEX: u64 = 64
+/// The running transaction: its number, changes under way, blocks touched, and blocks those changes may still touch.
+const J_NUMBER: u64 = 128
+const J_CHANGES: u64 = 136
+const J_BLOCKS: u64 = 144
+const J_ROOM_TAKEN: u64 = 152
+/// Set while the transaction closes: no new changes.
+const J_CLOSING: u64 = 160
+/// Its touched blocks, its list of freed ranges, and how many of those held records.
+const J_LIST: u64 = 168
+const J_FREED: u64 = 176
+const J_REVOKED: u64 = 184
+/// The latest transaction that is safe on the disk.
+const J_SAFE: u64 = 192
+/// Transactions not yet written home, oldest first, and how many blocks they hold.
+const J_OLDEST: u64 = 200
+const J_NEWEST: u64 = 208
+const J_HELD: u64 = 216
+/// The journal's own blocks: first and one past the last usable one, where the next goes, and how many are free.
+const J_FIRST: u64 = 224
+const J_END: u64 = 232
+const J_NEXT: u64 = 240
+const J_FREE: u64 = 248
+const J_DISK: u64 = 256
+const J_FS: u64 = 264
+const J_FEATURES: u64 = 272
+const J_SEED: u64 = 280
+/// Not 0 when something went wrong for good. Nothing is written any more.
+const J_BROKEN: u64 = 288
+/// The copy of the journal's superblock.
+const J_SUPER: u64 = 296
+/// The most blocks one transaction may touch.
+const J_MOST: u64 = 304
+/// The runs of the journal file on the disk: how many, then (first, block, count) each.
+const J_RUNS: u64 = 512
+const J_RUN_TABLE: u64 = 520
+const J_RUNS_MOST: u64 = 148
+
+const MAGIC: u64 = 0xc03b_3998
+const LOG_DESCRIPTOR: u64 = 1
+const LOG_COMMIT: u64 = 2
+const LOG_REVOKE: u64 = 5
+const HAS_REVOKE: u64 = 1
+const HAS_64BIT: u64 = 2
+const HAS_CSUM_2: u64 = 8
+const HAS_CSUM_3: u64 = 16
+
+// ---- a touched block in a transaction: 64 bytes
+
+const E_NEXT: u64 = 0
+const E_BLOCK: u64 = 8
+const E_PAGE: u64 = 16
+/// The frame for its copy, taken early so that saving can't run out of memory.
+const E_COPY: u64 = 24
+/// The block was freed, or a later transaction has a newer copy.
+const E_VOID: u64 = 32
+/// The copy lost its first word on the way to the journal, see [[transaction_send]].
+const E_ESCAPED: u64 = 40
+
+// ---- a transaction that is saved: 64 bytes
+
+const TX_NEXT: u64 = 0
+const TX_NUMBER: u64 = 8
+const TX_START: u64 = 16
+const TX_LENGTH: u64 = 24
+const TX_LIST: u64 = 32
+
+/// A frame of freed ranges: the next frame, a count, then (first, count) pairs from byte 16 on. The top bit of a count
+/// says the block held records.
+const FREED_MOST: u64 = 255
+const FREED_RECORDS: u64 = 0x8000_0000_0000_0000
+
+@inline
+fn journal_of(fs: u64) -> u64 needs { Hw } { Hw.r64(fs + X4_JOURNAL) }
+
+/// The disk said no, or holds nonsense: stop changing it. What is committed stays safe.
+pub fn journal_break(fs: u64, why: str) needs { Hw } {
+    let j = journal_of(fs)
+    if j != 0 && Hw.swap64(j + J_BROKEN, 1) != 0 { return }
+    let flags = log_start()
+    put("ext4: ")
+    put(why)
+    put("; the file system is read-only now")
+    log_end(flags)
+    Hw.store_rel64(fs + FS_READ_ONLY, 1)
+    if j != 0 { wake(j + J_QUEUE, IN, EVERYONE) }
+}
+
+pub fn journal_broken(fs: u64) -> bool needs { Hw } { Hw.vr64(journal_of(fs) + J_BROKEN) != 0 }
+
+// ---- changes
+
+/// Start a change that touches at most `room` blocks. It must not wait for another change until [[change_end]], nor
+/// take a file's `N_LOCK` or `N_WRITING`.
+pub fn change_start(fs: u64, room: u64) needs { Hw } fails { Errno } {
+    let j = journal_of(fs)
+    if j == 0 { fail EROFS }
+    if room > Hw.r64(j + J_MOST) { fail ENOSPC }
+    while true {
+        if Hw.vr64(j + J_BROKEN) != 0 { fail EROFS }
+        let flags = lock_irq(j + J_LOCK)
+        let closing = Hw.r64(j + J_CLOSING) != 0
+        let full = Hw.r64(j + J_BLOCKS) + Hw.r64(j + J_ROOM_TAKEN) + room > Hw.r64(j + J_MOST)
+        if !closing && !full {
+            Hw.w64(j + J_CHANGES, Hw.r64(j + J_CHANGES) + 1)
+            Hw.w64(j + J_ROOM_TAKEN, Hw.r64(j + J_ROOM_TAKEN) + room)
+        }
+        let number = Hw.r64(j + J_NUMBER)
+        unlock(j + J_LOCK, flags)
+        if !closing && !full { return }
+        if !closing {
+            journal_save(fs, number)?
+            continue
+        }
+        wait_add(j + J_QUEUE, thread_waiter(), IN, this_thread())
+        sleep_prepare()
+        if Hw.vr64(j + J_CLOSING) != 0 && Hw.vr64(j + J_BROKEN) == 0 { wait_sleep(thread_waiter(), NEVER) } else { sleep_cancel() }
+        let _ = wait_remove(thread_waiter())
+    }
+}
+
+/// End it, with the `room` it began with. Returns the number of the transaction it is part of.
+pub fn change_end(fs: u64, room: u64) -> u64 needs { Hw } {
+    let j = journal_of(fs)
+    let flags = lock_irq(j + J_LOCK)
+    let left = Hw.r64(j + J_CHANGES) - 1
+    Hw.w64(j + J_CHANGES, left)
+    Hw.w64(j + J_ROOM_TAKEN, Hw.r64(j + J_ROOM_TAKEN) - room)
+    let number = Hw.r64(j + J_NUMBER)
+    let waits = left == 0 && Hw.r64(j + J_CLOSING) != 0
+    unlock(j + J_LOCK, flags)
+    if waits { wake(j + J_QUEUE, IN, EVERYONE) }
+    number
+}
+
+/// Before the first write to a page of records in a change. Fails without having done anything.
+pub fn block_change(fs: u64, p: u64) needs { Hw } fails { Errno } {
+    if Hw.vr64(p + PG_RUNNING) != 0 { return }
+    let e = object_new(K_LOGGED)?
+    let copy = io_frame_new()
+    if copy == 0 {
+        object_free(K_LOGGED, e)
+        fail ENOMEM
+    }
+    Hw.w64(e + E_COPY, copy)
+    Hw.w64(e + E_PAGE, p)
+    Hw.w64(e + E_BLOCK, Hw.r64(p + PG_INDEX))
+    let j = journal_of(fs)
+    let flags = lock_irq(j + J_LOCK)
+    let ours = Hw.r64(p + PG_RUNNING) == 0
+    if ours {
+        Hw.w64(e + E_NEXT, Hw.r64(j + J_LIST))
+        Hw.w64(j + J_LIST, e)
+        Hw.w64(j + J_BLOCKS, Hw.r64(j + J_BLOCKS) + 1)
+        Hw.vw64(p + PG_RUNNING, e)
+        // The page stays until its newest copy is home: the disk has old bytes there.
+        page_again(p)
+    }
+    unlock(j + J_LOCK, flags)
+    if !ours {
+        io_frame_free(copy)
+        object_free(K_LOGGED, e)
+    }
+}
+
+/// Note that blocks are free once this transaction is safe. `records` says they held some, and then `count` is 1.
+pub fn blocks_freed(fs: u64, first: u64, count: u64, records: bool) needs { Hw } fails { Errno } {
+    let j = journal_of(fs)
+    let spare: u64 = 0
+    while true {
+        let flags = lock_irq(j + J_LOCK)
+        let f = Hw.r64(j + J_FREED)
+        if (f == 0 || Hw.r64(f + 8) == FREED_MOST) && spare != 0 {
+            Hw.w64(spare, f)
+            Hw.w64(j + J_FREED, spare)
+            f = spare
+            spare = 0
+        }
+        let fits = f != 0 && Hw.r64(f + 8) < FREED_MOST
+        if fits {
+            let n = Hw.r64(f + 8)
+            Hw.w64(f + 16 + n * 16, first)
+            Hw.w64(f + 24 + n * 16, count | (if records { FREED_RECORDS } else { 0 }))
+            Hw.w64(f + 8, n + 1)
+            if records { Hw.w64(j + J_REVOKED, Hw.r64(j + J_REVOKED) + 1) }
+        }
+        unlock(j + J_LOCK, flags)
+        if fits {
+            if spare != 0 { io_frame_free(spare - DIRECT) }
+            return
+        }
+        let page = io_frame_new()
+        if page == 0 { fail ENOMEM }
+        spare = DIRECT + page
+    }
+}
+
+/// Whether the running transaction has freed anything that saving it would make usable.
+pub fn frees_wait(fs: u64) -> bool needs { Hw } { Hw.vr64(journal_of(fs) + J_FREED) != 0 }
+
+// ---- saving a transaction
+
+/// Come back when transaction `number` is safe on the disk.
+pub fn journal_save(fs: u64, number: u64) needs { Hw } fails { Errno } {
+    let j = journal_of(fs)
+    if Hw.vr64(j + J_SAFE) >= number { return }
+    mutex_lock(j + J_MUTEX)
+    // Whoever waited here meanwhile finds its transaction saved with the last one's.
+    let r: Result<u64, Errno> = try {
+        if Hw.r64(j + J_BROKEN) != 0 { fail EIO }
+        if Hw.vr64(j + J_SAFE) < number { transaction_save(fs, j)? }
+        0
+    }
+    mutex_unlock(j + J_MUTEX)
+    let _ = unpack(r)?
+}
+
+/// The number of the running transaction.
+pub fn journal_now(fs: u64) -> u64 needs { Hw } { Hw.vr64(journal_of(fs) + J_NUMBER) }
+
+/// Save what is running, if there is anything in it.
+pub fn journal_save_all(fs: u64) needs { Hw } fails { Errno } {
+    let j = journal_of(fs)
+    let flags = lock_irq(j + J_LOCK)
+    let number = Hw.r64(j + J_NUMBER)
+    let empty = Hw.r64(j + J_LIST) == 0 && Hw.r64(j + J_FREED) == 0 && Hw.r64(j + J_CHANGES) == 0
+    unlock(j + J_LOCK, flags)
+    journal_save(fs, if empty { number - 1 } else { number })?
+}
+
+fn transaction_save(fs: u64, j: u64) needs { Hw } fails { Errno } {
+    let x = object_new(K_TRANSACTION)?
+    // Close it, and wait until nobody is in the middle of something.
+    let flags = lock_irq(j + J_LOCK)
+    Hw.w64(j + J_CLOSING, 1)
+    unlock(j + J_LOCK, flags)
+    while Hw.vr64(j + J_CHANGES) != 0 {
+        wait_add(j + J_QUEUE, thread_waiter(), IN, this_thread())
+        sleep_prepare()
+        if Hw.vr64(j + J_CHANGES) != 0 { wait_sleep(thread_waiter(), NEVER) } else { sleep_cancel() }
+        let _ = wait_remove(thread_waiter())
+    }
+    let list = Hw.r64(j + J_LIST)
+    let freed = Hw.r64(j + J_FREED)
+    let revoked = Hw.r64(j + J_REVOKED)
+    let number = Hw.r64(j + J_NUMBER)
+    let blocks: u64 = 0
+    let e = list
+    while e != 0 {
+        if Hw.r64(e + E_VOID) == 0 {
+            Hw.copy(DIRECT + Hw.r64(e + E_COPY), page_data(Hw.r64(e + E_PAGE)), PAGE)
+            blocks += 1
+        }
+        Hw.vw64(Hw.r64(e + E_PAGE) + PG_RUNNING, 0)
+        e = Hw.r64(e + E_NEXT)
+    }
+    flags = lock_irq(j + J_LOCK)
+    Hw.w64(j + J_LIST, 0)
+    Hw.w64(j + J_FREED, 0)
+    Hw.w64(j + J_REVOKED, 0)
+    Hw.w64(j + J_BLOCKS, 0)
+    Hw.w64(j + J_NUMBER, number + 1)
+    Hw.w64(j + J_CLOSING, 0)
+    unlock(j + J_LOCK, flags)
+    wake(j + J_QUEUE, IN, EVERYONE)
+
+    Hw.w64(x + TX_NUMBER, number)
+    Hw.w64(x + TX_LIST, list)
+    let ok = try {
+        transaction_write(j, x, blocks, freed, revoked)?
+        true
+    } catch { Errno { .. } => false }
+    if !ok { journal_break(fs, "the journal can't be written") }
+    // Broken or not, the lists are taken apart the same way. A broken one only never becomes safe.
+    transaction_settle(j, x, ok)
+    freed_release(fs, freed, ok)
+    if !ok { fail EIO }
+    Hw.store_rel64(j + J_SAFE, number)
+    if Hw.r64(j + J_HELD) > Hw.r64(j + J_MOST) || Hw.r64(j + J_FREE) < (Hw.r64(j + J_END) - Hw.r64(j + J_FIRST)) / 2 { journal_home(fs, j)? }
+}
+
+/// How many blocks of the journal hold `n` items, `per` to a block.
+fn blocks_for(n: u64, per: u64) -> u64 { (n + per - 1) / per }
+
+fn tag_size(features: u64) -> u64 {
+    if features & HAS_CSUM_3 != 0 { return 16 }
+    let base: u64 = if features & HAS_CSUM_2 != 0 { 10 } else { 8 }
+    base + (if features & HAS_64BIT != 0 { 4 } else { 0 })
+}
+
+/// Bytes at the end of a descriptor or revoke block that hold its checksum.
+fn tail_size(features: u64) -> u64 { if features & (HAS_CSUM_2 | HAS_CSUM_3) != 0 { 4 } else { 0 } }
+
+fn transaction_write(j: u64, x: u64, blocks: u64, freed: u64, revoked: u64) needs { Hw } fails { Errno } {
+    let features = Hw.r64(j + J_FEATURES)
+    let disk = Hw.r64(j + J_DISK)
+    let number = Hw.r64(x + TX_NUMBER) & 0xffff_ffff
+    let tags = (PAGE - 12 - 16 - tail_size(features)) / tag_size(features)
+    let revokes = (PAGE - 16 - tail_size(features)) / (if features & HAS_64BIT != 0 { 8 } else { 4 })
+    let length = blocks + blocks_for(blocks, tags) + blocks_for(revoked, revokes) + 1
+    if Hw.r64(j + J_FREE) <= length { journal_home(Hw.r64(j + J_FS), j)? }
+    if Hw.r64(j + J_FREE) <= length { fail ENOSPC }
+    let start = Hw.r64(j + J_NEXT)
+    // The journal's superblock must point at the oldest transaction before that one is worth anything.
+    if Hw.r64(j + J_OLDEST) == 0 { journal_point(j, start, number)? }
+    Hw.w64(x + TX_START, start)
+    Hw.w64(x + TX_LENGTH, length)
+    Hw.w64(j + J_FREE, Hw.r64(j + J_FREE) - length)
+
+    // Every block of our own is a frame of its own until all is written.
+    let frames = blocks_for(blocks, tags) + blocks_for(revoked, revokes) + 1
+    let own = io_frame_new()
+    if own == 0 { fail ENOMEM }
+    let r: Result<u64, Errno> = try {
+        if frames > 512 { fail ENOSPC }
+        for i in 0..frames {
+            let f = io_frame_new()
+            if f == 0 { fail ENOMEM }
+            Hw.w64(DIRECT + own + i * 8, DIRECT + f)
+        }
+        let b = batch_new()?
+        let done: Result<u64, Errno> = try { transaction_send(j, x, b, DIRECT + own, tags, revokes, freed, start)? }
+        if !batch_wait(b) { fail EIO }
+        let at = unpack(done)?
+        // Everything the commit block vouches for is on the disk first, and so is all file data written until now.
+        disk_flush(disk)?
+        let c = Hw.r64(DIRECT + own + (frames - 1) * 8)
+        log_header(c, LOG_COMMIT, number)
+        let now = wall_nanos()
+        put_be64(c + 48, now / 1_000_000_000)
+        put_be32(c + 56, now % 1_000_000_000)
+        if tail_size(features) != 0 { put_be32(c + 16, crc(Hw.r64(j + J_SEED), c, PAGE)) }
+        disk_move(disk, true, log_place(j, at)?, c - DIRECT, 1)?
+        disk_flush(disk)?
+        Hw.w64(j + J_NEXT, log_after(j, at))
+        0
+    }
+    for i in 0..smaller(frames, 512) {
+        let f = Hw.r64(DIRECT + own + i * 8)
+        if f != 0 { io_frame_free(f - DIRECT) }
+    }
+    io_frame_free(own)
+    let _ = unpack(r)?
+}
+
+fn log_header(at: u64, kind: u64, number: u64) needs { Hw } {
+    put_be32(at, MAGIC)
+    put_be32(at + 4, kind)
+    put_be32(at + 8, number)
+}
+
+fn log_after(j: u64, at: u64) -> u64 needs { Hw } { if at + 1 == Hw.r64(j + J_END) { Hw.r64(j + J_FIRST) } else { at + 1 } }
+
+/// Where block `at` of the journal file is on the disk.
+fn log_place(j: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
+    for i in 0..Hw.r64(j + J_RUNS) {
+        let run = j + J_RUN_TABLE + i * 24
+        let first = Hw.r64(run)
+        if at >= first && at - first < Hw.r64(run + 16) { return Hw.r64(run + 8) + (at - first) }
+    }
+    fail EUCLEAN
+}
+
+/// One frame at a time to places in a row, joined to long requests.
+@derive(Copy)
+struct Sender { disk: u64, batch: u64, request: u64, next: u64 }
+
+fn sender_add(mut s: Sender, block: u64, pa: u64) needs { Hw } fails { Errno } {
+    if s.request != 0 && block == s.next && request_add(s.request, pa, 0) {
+        s.next += 1
+        return
+    }
+    sender_end(mut s)
+    s.request = request_new(s.disk, true, block, s.batch)?
+    let _ = request_add(s.request, pa, 0)
+    s.next = block + 1
+}
+
+fn sender_end(mut s: Sender) needs { Hw } {
+    if s.request != 0 { request_send(s.request) }
+    s.request = 0
+}
+
+/// Send all but the commit block. Returns the place for that one.
+fn transaction_send(j: u64, x: u64, b: u64, own: u64, tags: u64, revokes: u64, freed: u64, start: u64) -> u64 needs { Hw } fails { Errno } {
+    let features = Hw.r64(j + J_FEATURES)
+    let seed = Hw.r64(j + J_SEED)
+    let number = Hw.r64(x + TX_NUMBER) & 0xffff_ffff
+    let s = Sender { disk: Hw.r64(j + J_DISK), batch: b, request: 0, next: 0 }
+    let at = start
+    let used: u64 = 0
+    let r: Result<u64, Errno> = try {
+        // Revoked blocks first.
+        let block: u64 = 0
+        let n: u64 = 0
+        let size: u64 = if features & HAS_64BIT != 0 { 8 } else { 4 }
+        let f = freed
+        while f != 0 {
+            for i in 0..Hw.r64(f + 8) {
+                if Hw.r64(f + 24 + i * 16) & FREED_RECORDS == 0 { continue }
+                if block == 0 {
+                    block = Hw.r64(own + used * 8)
+                    used += 1
+                    n = 0
+                    log_header(block, LOG_REVOKE, number)
+                }
+                if size == 8 { put_be64(block + 16 + n * 8, Hw.r64(f + 16 + i * 16)) } else { put_be32(block + 16 + n * 4, Hw.r64(f + 16 + i * 16)) }
+                n += 1
+                put_be32(block + 12, 16 + n * size)
+                if n == revokes {
+                    log_seal(block, features, seed)
+                    sender_add(mut s, log_place(j, at)?, block - DIRECT)?
+                    at = log_after(j, at)
+                    block = 0
+                }
+            }
+            f = Hw.r64(f)
+        }
+        if block != 0 {
+            log_seal(block, features, seed)
+            sender_add(mut s, log_place(j, at)?, block - DIRECT)?
+            at = log_after(j, at)
+        }
+        // Then descriptors, each followed by the blocks it names.
+        let e = next_logged(Hw.r64(x + TX_LIST))
+        while e != 0 {
+            let d = Hw.r64(own + used * 8)
+            used += 1
+            log_header(d, LOG_DESCRIPTOR, number)
+            // How many blocks this one names decides nothing but the last tag, so fill it before sending any.
+            let first = e
+            let k: u64 = 0
+            let place = d + 12
+            while e != 0 && k < tags {
+                let copy = DIRECT + Hw.r64(e + E_COPY)
+                let flags: u64 = if k != 0 { 2 } else { 0 }
+                // A block that begins like one of the journal's own is written without that beginning.
+                if be32(copy) == MAGIC {
+                    flags = flags | 1
+                    Hw.w32(copy, 0)
+                    Hw.w64(e + E_ESCAPED, 1)
+                }
+                let next = next_logged(Hw.r64(e + E_NEXT))
+                if next == 0 || k + 1 == tags { flags = flags | 8 }
+                let sum: u64 = if tail_size(features) != 0 { crc(crc_number(seed, swap4(number)), copy, PAGE) } else { 0 }
+                tag_put(place, features, Hw.r64(e + E_BLOCK), flags, sum)
+                place += tag_size(features)
+                if k == 0 {
+                    // The first tag is followed by an id of the file system, which nobody reads. It stays zero.
+                    place += 16
+                }
+                k += 1
+                e = next
+            }
+            log_seal(d, features, seed)
+            sender_add(mut s, log_place(j, at)?, d - DIRECT)?
+            at = log_after(j, at)
+            let back = first
+            for _ in 0..k {
+                sender_add(mut s, log_place(j, at)?, Hw.r64(back + E_COPY))?
+                at = log_after(j, at)
+                back = next_logged(Hw.r64(back + E_NEXT))
+            }
+        }
+        at
+    }
+    sender_end(mut s)
+    unpack(r)?
+}
+
+/// The first of a list from `e` on that still counts.
+fn next_logged(e: u64) -> u64 needs { Hw } {
+    let at = e
+    while at != 0 && Hw.r64(at + E_VOID) != 0 { at = Hw.r64(at + E_NEXT) }
+    at
+}
+
+fn tag_put(at: u64, features: u64, block: u64, flags: u64, sum: u64) needs { Hw } {
+    put_be32(at, block & 0xffff_ffff)
+    if features & HAS_CSUM_3 != 0 {
+        put_be32(at + 4, flags)
+        put_be32(at + 8, block >> 32)
+        put_be32(at + 12, sum)
+        return
+    }
+    // The low half of the checksum and the flags share a word.
+    put_be32(at + 4, ((sum & 0xffff) << 16) | flags)
+    if features & HAS_64BIT != 0 { put_be32(at + 8, block >> 32) }
+}
+
+fn log_seal(at: u64, features: u64, seed: u64) needs { Hw } {
+    if tail_size(features) != 0 { put_be32(at + PAGE - 4, crc(seed, at, PAGE)) }
+}
+
+/// After saving: each block's newest copy replaces the older one that waited to go home.
+fn transaction_settle(j: u64, x: u64, ok: bool) needs { Hw } {
+    let e = Hw.r64(x + TX_LIST)
+    let kept: u64 = 0
+    let count: u64 = 0
+    while e != 0 {
+        let next = Hw.r64(e + E_NEXT)
+        let p = Hw.r64(e + E_PAGE)
+        if ok && Hw.r64(e + E_VOID) == 0 {
+            // Its real place gets the real first word.
+            if Hw.r64(e + E_ESCAPED) != 0 { put_be32(DIRECT + Hw.r64(e + E_COPY), MAGIC) }
+            let old = Hw.r64(p + PG_COMMITTED)
+            if old != 0 { logged_void(j, old) }
+            Hw.w64(p + PG_COMMITTED, e)
+            Hw.w64(e + E_NEXT, kept)
+            kept = e
+            count += 1
+        } else {
+            page_drop(p)
+            io_frame_free(Hw.r64(e + E_COPY))
+            object_free(K_LOGGED, e)
+        }
+        e = next
+    }
+    Hw.w64(x + TX_LIST, kept)
+    if !ok {
+        object_free(K_TRANSACTION, x)
+        return
+    }
+    Hw.w64(j + J_HELD, Hw.r64(j + J_HELD) + count)
+    let last = Hw.r64(j + J_NEWEST)
+    Hw.w64(if last == 0 { j + J_OLDEST } else { last + TX_NEXT }, x)
+    Hw.w64(j + J_NEWEST, x)
+}
+
+/// A saved copy that needn't go home any more. It stays in its list, empty.
+fn logged_void(j: u64, e: u64) needs { Hw } {
+    Hw.w64(e + E_VOID, 1)
+    io_frame_free(Hw.r64(e + E_COPY))
+    page_drop(Hw.r64(e + E_PAGE))
+    Hw.w64(j + J_HELD, Hw.r64(j + J_HELD) - 1)
+}
+
+/// The transaction that freed these is safe: they may be used again.
+fn freed_release(fs: u64, list: u64, ok: bool) needs { Hw } {
+    let j = journal_of(fs)
+    let f = list
+    while f != 0 {
+        if ok {
+            for i in 0..Hw.r64(f + 8) {
+                let first = Hw.r64(f + 16 + i * 16)
+                let count = Hw.r64(f + 24 + i * 16)
+                if count & FREED_RECORDS != 0 {
+                    // Its old copy must not go home over what comes there next, and the cache must forget it.
+                    let p = page_find(Hw.r64(fs + X4_META), first)
+                    if p != 0 {
+                        let old = Hw.r64(p + PG_COMMITTED)
+                        if old != 0 {
+                            Hw.w64(p + PG_COMMITTED, 0)
+                            logged_void(j, old)
+                        }
+                        page_drop(p)
+                        page_forget(Hw.r64(fs + X4_META), first)
+                    }
+                }
+                space_release(fs, first, count & (FREED_RECORDS ^ NONE))
+            }
+        }
+        let next = Hw.r64(f)
+        io_frame_free(f - DIRECT)
+        f = next
+        give_way()
+    }
+}
+
+/// A block of records was freed in this change: what it holds needn't be saved.
+pub fn block_forget(fs: u64, block: u64) needs { Hw } {
+    let p = page_find(Hw.r64(fs + X4_META), block)
+    if p == 0 { return }
+    let j = journal_of(fs)
+    let flags = lock_irq(j + J_LOCK)
+    let e = Hw.r64(p + PG_RUNNING)
+    if e != 0 { Hw.w64(e + E_VOID, 1) }
+    unlock(j + J_LOCK, flags)
+    page_drop(p)
+}
+
+// ---- writing home
+
+/// Write every saved block to its real place and empty the journal. The caller holds the mutex.
+fn journal_home(fs: u64, j: u64) needs { Hw } fails { Errno } {
+    if Hw.r64(j + J_OLDEST) == 0 { return }
+    let disk = Hw.r64(j + J_DISK)
+    let r: Result<u64, Errno> = try {
+        let b = batch_new()?
+        let x = Hw.r64(j + J_OLDEST)
+        let e = if x == 0 { 0 } else { Hw.r64(x + TX_LIST) }
+        let page = io_frame_new()
+        let r: Result<u64, Errno> = try {
+            if page == 0 { fail ENOMEM }
+            let table = DIRECT + page
+            while x != 0 {
+                // Up to 256 blocks at a time, in the order of the disk.
+                let n: u64 = 0
+                while x != 0 && n < 256 {
+                    if e == 0 {
+                        x = Hw.r64(x + TX_NEXT)
+                        if x != 0 { e = Hw.r64(x + TX_LIST) }
+                        continue
+                    }
+                    if Hw.r64(e + E_VOID) == 0 {
+                        Hw.w64(table + n * 16, Hw.r64(e + E_BLOCK))
+                        Hw.w64(table + n * 16 + 8, Hw.r64(e + E_COPY))
+                        n += 1
+                    }
+                    e = Hw.r64(e + E_NEXT)
+                }
+                sort_pairs(table, n)
+                let s = Sender { disk, batch: b, request: 0, next: 0 }
+                let r: Result<u64, Errno> = try {
+                    for i in 0..n { sender_add(mut s, Hw.r64(table + i * 16), Hw.r64(table + i * 16 + 8))? }
+                    0
+                }
+                sender_end(mut s)
+                let _ = unpack(r)?
+            }
+            0
+        }
+        if page != 0 { io_frame_free(page) }
+        if !batch_wait(b) { fail EIO }
+        let _ = unpack(r)?
+        disk_flush(disk)?
+        // Now the journal may forget them. A power cut before this is written only repeats the work.
+        journal_point(j, 0, Hw.r64(Hw.r64(j + J_NEWEST) + TX_NUMBER) + 1)?
+        0
+    }
+    if r is .Err(_) { journal_break(fs, "saved blocks can't be written to their places") }
+    let _ = unpack(r)?
+    let x = Hw.r64(j + J_OLDEST)
+    while x != 0 {
+        let e = Hw.r64(x + TX_LIST)
+        while e != 0 {
+            let next = Hw.r64(e + E_NEXT)
+            if Hw.r64(e + E_VOID) == 0 {
+                Hw.w64(Hw.r64(e + E_PAGE) + PG_COMMITTED, 0)
+                logged_void(j, e)
+            }
+            object_free(K_LOGGED, e)
+            e = next
+        }
+        let next = Hw.r64(x + TX_NEXT)
+        object_free(K_TRANSACTION, x)
+        x = next
+    }
+    Hw.w64(j + J_OLDEST, 0)
+    Hw.w64(j + J_NEWEST, 0)
+    Hw.w64(j + J_FREE, Hw.r64(j + J_END) - Hw.r64(j + J_FIRST))
+}
+
+/// Say in the journal's superblock where the oldest transaction starts; 0 for none. Comes back when that is safe.
+fn journal_point(j: u64, start: u64, number: u64) needs { Hw } fails { Errno } {
+    let s = Hw.r64(j + J_SUPER)
+    put_be32(s + 24, number & 0xffff_ffff)
+    put_be32(s + 28, start)
+    super_seal(j)
+    let disk = Hw.r64(j + J_DISK)
+    disk_move(disk, true, log_place(j, 0)?, s - DIRECT, 1)?
+    disk_flush(disk)?
+}
+
+fn super_seal(j: u64) needs { Hw } {
+    let s = Hw.r64(j + J_SUPER)
+    if tail_size(Hw.r64(j + J_FEATURES)) == 0 { return }
+    Hw.w32(s + 252, 0)
+    put_be32(s + 252, crc(CRC_START, s, 1024))
+}
+
+// ---- stopping
+
+/// Save and write home everything. The journal is empty afterwards.
+pub fn journal_empty(fs: u64) needs { Hw } fails { Errno } {
+    journal_save_all(fs)?
+    let j = journal_of(fs)
+    mutex_lock(j + J_MUTEX)
+    let r: Result<u64, Errno> = try { journal_home(fs, j)?; 0 }
+    mutex_unlock(j + J_MUTEX)
+    let _ = unpack(r)?
+}
+
+pub fn journal_free(fs: u64) needs { Hw } {
+    let j = journal_of(fs)
+    if j == 0 { return }
+    // Only a broken one still has something here.
+    let e = Hw.r64(j + J_LIST)
+    while e != 0 {
+        let next = Hw.r64(e + E_NEXT)
+        Hw.w64(Hw.r64(e + E_PAGE) + PG_RUNNING, 0)
+        page_drop(Hw.r64(e + E_PAGE))
+        io_frame_free(Hw.r64(e + E_COPY))
+        object_free(K_LOGGED, e)
+        e = next
+    }
+    freed_release(fs, Hw.r64(j + J_FREED), false)
+    let x = Hw.r64(j + J_OLDEST)
+    while x != 0 {
+        e = Hw.r64(x + TX_LIST)
+        while e != 0 {
+            let next = Hw.r64(e + E_NEXT)
+            if Hw.r64(e + E_VOID) == 0 {
+                Hw.w64(Hw.r64(e + E_PAGE) + PG_COMMITTED, 0)
+                logged_void(j, e)
+            }
+            object_free(K_LOGGED, e)
+            e = next
+        }
+        let next = Hw.r64(x + TX_NEXT)
+        object_free(K_TRANSACTION, x)
+        x = next
+    }
+    if Hw.r64(j + J_SUPER) != 0 { io_frame_free(Hw.r64(j + J_SUPER) - DIRECT) }
+    io_frame_free(j - DIRECT)
+    Hw.w64(fs + X4_JOURNAL, 0)
+}
+
+// ---- opening it, and recovery after a power cut
+
+/// Read block `at` of the journal file into the frame at `to`.
+fn log_read(j: u64, at: u64, to: u64) needs { Hw } fails { Errno } { disk_move(Hw.r64(j + J_DISK), false, log_place(j, at)?, to - DIRECT, 1)? }
+
+/// Find the journal in inode `number`, recover what it holds, and get ready to use it, unless the file system is only
+/// read.
+pub fn journal_open(fs: u64, number: u64) needs { Hw } fails { Errno } {
+    let page = io_frame_new()
+    if page == 0 { fail ENOMEM }
+    let j = DIRECT + page
+    Hw.w64(fs + X4_JOURNAL, j)
+    Hw.w64(j + J_FS, fs)
+    Hw.w64(j + J_DISK, Hw.r64(fs + X4_DISK))
+    let copy = io_frame_new()
+    if copy == 0 { fail ENOMEM }
+    Hw.w64(j + J_SUPER, DIRECT + copy)
+    let blocks = journal_runs(fs, j, number)?
+    let s = DIRECT + copy
+    log_read(j, 0, s)?
+    let kind = be32(s + 4)
+    if be32(s) != MAGIC || (kind != 3 && kind != 4) || be32(s + 12) != PAGE { fail EUCLEAN }
+    let features: u64 = if kind == 4 { be32(s + 40) } else { 0 }
+    // Bit 4 is a commit written without waiting, which reads the same.
+    if features & ((HAS_REVOKE | HAS_64BIT | 4 | HAS_CSUM_2 | HAS_CSUM_3) ^ NONE) != 0 || (kind == 4 && be32(s + 44) != 0) {
+        log("ext4: the journal has features this kernel doesn't know")
+        fail EINVAL
+    }
+    Hw.w64(j + J_FEATURES, features)
+    Hw.w64(j + J_SEED, crc(CRC_START, s + 48, 16))
+    if tail_size(features) != 0 {
+        let sum = be32(s + 252)
+        Hw.w32(s + 252, 0)
+        if crc(CRC_START, s, 1024) != sum { fail EBADMSG }
+    }
+    let first = be32(s + 20)
+    let end = be32(s + 16)
+    let start = be32(s + 28)
+    let next = be32(s + 24)
+    if first == 0 || first >= end || end > blocks || end - first < 256 || (start != 0 && (start < first || start >= end)) { fail EUCLEAN }
+    Hw.w64(j + J_FIRST, first)
+    Hw.w64(j + J_END, end)
+    Hw.w64(j + J_NEXT, first)
+    Hw.w64(j + J_FREE, end - first)
+    Hw.w64(j + J_MOST, smaller((end - first) / 4, 2048))
+    if start != 0 {
+        if Hw.r64(Hw.r64(j + J_DISK) + DISK_READ_ONLY) != 0 { fail EROFS }
+        next = journal_recover(fs, j, start, next)?
+        // Whatever was read until now may be older than what recovery wrote.
+        pages_cut(Hw.r64(fs + X4_META), 0)
+    }
+    if Hw.r64(fs + FS_READ_ONLY) != 0 {
+        if start != 0 { journal_point(j, 0, next)? }
+        journal_free(fs)
+        return
+    }
+    // The journal is empty, so its features can change.
+    features = (features & (4 ^ NONE)) | HAS_REVOKE
+    if Hw.r64(fs + X4_INCOMPATIBLE) & INCOMPAT_64BIT != 0 { features = features | HAS_64BIT }
+    if has_sums(fs) {
+        features = (features & (HAS_CSUM_2 ^ NONE)) | HAS_CSUM_3
+        Hw.w8(s + 80, 4)
+    }
+    put_be32(s + 4, 4)
+    // The old checksums of whole transactions don't go with the new ones.
+    put_be32(s + 36, be32(s + 36) & (1 ^ NONE))
+    put_be32(s + 40, features)
+    Hw.w64(j + J_FEATURES, features)
+    let number = larger(next, 1)
+    journal_point(j, 0, number)?
+    Hw.w64(j + J_NUMBER, number)
+    Hw.w64(j + J_SAFE, number - 1)
+}
+
+/// Where the journal file is on the disk. Returns how many blocks it has.
+fn journal_runs(fs: u64, j: u64, number: u64) -> u64 needs { Hw } fails { Errno } {
+    let n = ext4_node(fs, number)?
+    let r: Result<u64, Errno> = try {
+        let blocks = Hw.r64(n + N_SIZE) / PAGE
+        let at: u64 = 0
+        let runs: u64 = 0
+        while at < blocks {
+            let run = map_find(n, at)?
+            if run.what != WRITTEN || runs == J_RUNS_MOST { fail EUCLEAN }
+            let to = j + J_RUN_TABLE + runs * 24
+            Hw.w64(to, at)
+            Hw.w64(to + 8, run.block)
+            Hw.w64(to + 16, run.count)
+            runs += 1
+            at += run.count
+        }
+        Hw.w64(j + J_RUNS, runs)
+        blocks
+    }
+    node_drop(n)
+    unpack(r)?
+}
+
+/// Revoked blocks: a frame of up to 512 frames of 256 (block and 1, transaction) pairs, found by hash.
+@derive(Copy)
+struct Revokes { top: u64, frames: u64 }
+
+fn revokes_place(v: Revokes, block: u64) -> u64 needs { Hw } {
+    let size = v.frames * 256
+    let i = mix(block) % size
+    while true {
+        let at = Hw.r64(v.top + i / 256 * 8) + i % 256 * 16
+        if Hw.r64(at) == 0 || Hw.r64(at) == block + 1 { return at }
+        i = (i + 1) % size
+    }
+    0
+}
+
+fn revokes_free(v: Revokes) needs { Hw } {
+    for i in 0..v.frames { if Hw.r64(v.top + i * 8) != 0 { io_frame_free(Hw.r64(v.top + i * 8) - DIRECT) } }
+    io_frame_free(v.top - DIRECT)
+}
+
+const LOOK: u64 = 0
+const REVOKE: u64 = 1
+const REPLAY: u64 = 2
+
+/// Go through the journal three times: to find the last whole transaction, to collect what was revoked, and to write
+/// every block to its place. Returns the number after that transaction.
+fn journal_recover(fs: u64, j: u64, start: u64, number: u64) -> u64 needs { Hw } fails { Errno } {
+    let none = Revokes { top: 0, frames: 0 }
+    let count: u64 = 0
+    let end = log_pass(fs, j, start, number, NONE, LOOK, none, mut count)?
+    if count > 60000 { fail ENOMEM }
+    let top = io_frame_new()
+    if top == 0 { fail ENOMEM }
+    let v = Revokes { top: DIRECT + top, frames: count * 2 / 256 + 1 }
+    let r: Result<u64, Errno> = try {
+        for i in 0..v.frames {
+            let f = io_frame_new()
+            if f == 0 { fail ENOMEM }
+            Hw.w64(v.top + i * 8, DIRECT + f)
+        }
+        let _ = log_pass(fs, j, start, number, end, REVOKE, v, mut count)?
+        count = 0
+        let _ = log_pass(fs, j, start, number, end, REPLAY, v, mut count)?
+        0
+    }
+    revokes_free(v)
+    let _ = unpack(r)?
+    disk_flush(Hw.r64(j + J_DISK))?
+    let flags = log_start()
+    put("ext4: recovered ")
+    put_dec(end - number)
+    put(" transactions, ")
+    put_dec(count)
+    put(" blocks")
+    log_end(flags)
+    end
+}
+
+/// One pass, up to transaction `end`. `count` grows by the revoked blocks seen, or in the last pass by the blocks
+/// written.
+fn log_pass(fs: u64, j: u64, start: u64, number: u64, end: u64, pass: u64, v: Revokes, mut count: u64) -> u64 needs { Hw } fails { Errno } {
+    let features = Hw.r64(j + J_FEATURES)
+    let seed = Hw.r64(j + J_SEED)
+    let first = io_frame_new()
+    let second = io_frame_new()
+    let r: Result<u64, Errno> = try {
+        if first == 0 || second == 0 { fail ENOMEM }
+        let b = DIRECT + first
+        let at = start
+        let now = number
+        let seen: u64 = 0
+        let size = Hw.r64(j + J_END) - Hw.r64(j + J_FIRST)
+        while now < end && seen < size {
+            log_read(j, at, b)?
+            if be32(b) != MAGIC || be32(b + 8) != now & 0xffff_ffff { break }
+            let kind = be32(b + 4)
+            at = log_after(j, at)
+            seen += 1
+            if kind == LOG_COMMIT {
+                if tail_size(features) != 0 {
+                    let sum = be32(b + 16)
+                    Hw.w32(b + 16, 0)
+                    if crc(seed, b, PAGE) != sum { break }
+                }
+                now += 1
+                continue
+            }
+            if kind != LOG_DESCRIPTOR && kind != LOG_REVOKE { break }
+            if tail_size(features) != 0 {
+                let sum = be32(b + PAGE - 4)
+                Hw.w32(b + PAGE - 4, 0)
+                if crc(seed, b, PAGE) != sum { break }
+            }
+            if kind == LOG_REVOKE {
+                let used = smaller(be32(b + 12), PAGE - tail_size(features))
+                let step: u64 = if features & HAS_64BIT != 0 { 8 } else { 4 }
+                let i: u64 = 16
+                while i + step <= used {
+                    let block = if step == 8 { (be32(b + i) << 32) | be32(b + i + 4) } else { be32(b + i) }
+                    if pass == LOOK { count += 1 }
+                    if pass == REVOKE {
+                        let to = revokes_place(v, block & 0xffff_ffff_ffff)
+                        Hw.w64(to, (block & 0xffff_ffff_ffff) + 1)
+                        Hw.w64(to + 8, now)
+                    }
+                    i += step
+                }
+                continue
+            }
+            // A descriptor: a tag for each block that follows.
+            let i: u64 = 12
+            let last = false
+            while !last && i + tag_size(features) <= PAGE - tail_size(features) && seen < size {
+                let tag = b + i
+                let v3 = features & HAS_CSUM_3 != 0
+                let flags = if v3 { be32(tag + 4) } else { be32(tag + 4) & 0xffff }
+                let high = if v3 || features & HAS_64BIT != 0 { be32(tag + 8) } else { 0 }
+                let block = be32(tag) | ((high & 0xffff) << 32)
+                i += tag_size(features)
+                if flags & 2 == 0 { i += 16 }
+                last = flags & 8 != 0
+                if pass == REPLAY {
+                    let to = revokes_place(v, block)
+                    if !(Hw.r64(to) != 0 && Hw.r64(to + 8) >= now) {
+                        let data = DIRECT + second
+                        log_read(j, at, data)?
+                        if tail_size(features) != 0 {
+                            let sum = crc(crc_number(seed, swap4(now & 0xffff_ffff)), data, PAGE)
+                            let right = if v3 { be32(tag + 12) == sum } else { be32(tag + 4) >> 16 == sum & 0xffff }
+                            if !right { fail EBADMSG }
+                        }
+                        if flags & 1 != 0 { put_be32(data, MAGIC) }
+                        if block >= Hw.r64(fs + X4_BLOCKS) { fail EUCLEAN }
+                        disk_move(Hw.r64(j + J_DISK), true, block, second, 1)?
+                        count += 1
+                    }
+                }
+                at = log_after(j, at)
+                seen += 1
+            }
+            give_way()
+        }
+        // What the first pass saw must still be there.
+        if pass != LOOK && now != end { fail EIO }
+        now
+    }
+    if first != 0 { io_frame_free(first) }
+    if second != 0 { io_frame_free(second) }
+    unpack(r)?
+}

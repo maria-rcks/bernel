@@ -1,4 +1,632 @@
-/// The ext4 file system. Not here yet.
+/// The ext4 file system: its superblock, groups and inodes. The format is that of the ext4 wiki's "Disk Layout" and of
+/// FreeBSD's BSD-licensed headers; what e2fsck accepts decides where those are silent.
+///
+/// Supported is what `mke2fs` makes today: 4 KiB blocks, extents, 64-bit block numbers, flexible groups, checksums,
+/// indexed directories and a journal in the file system. Anything else that would change how the disk is read is
+/// refused, and what only matters for writing makes it read-only.
+///
+/// Records (superblock, group descriptors, bitmaps, inodes, directories, extent blocks) are pages of one hidden file
+/// that is as long as the disk. Nothing read from the disk is trusted, whatever its checksum says: every number is
+/// checked where it is used.
 namespace bernel
 
-fn ext4_mount(disk: u64, read_only: bool) -> u64 needs { Hw } fails { Errno } { fail ENODEV }
+pub const X4_DISK: u64 = FS_OWN
+pub const X4_BLOCKS: u64 = FS_OWN + 8
+pub const X4_GROUPS: u64 = FS_OWN + 16
+pub const X4_GROUP_BLOCKS: u64 = FS_OWN + 24
+pub const X4_GROUP_INODES: u64 = FS_OWN + 32
+pub const X4_INODES: u64 = FS_OWN + 40
+pub const X4_INODE_SIZE: u64 = FS_OWN + 48
+pub const X4_DESCRIPTOR_SIZE: u64 = FS_OWN + 56
+pub const X4_COMPATIBLE: u64 = FS_OWN + 64
+pub const X4_INCOMPATIBLE: u64 = FS_OWN + 72
+pub const X4_WRITABLE: u64 = FS_OWN + 80
+/// Where checksums start; whether there are any is [[has_sums]].
+pub const X4_SEED: u64 = FS_OWN + 88
+/// The hidden file of records.
+pub const X4_META: u64 = FS_OWN + 96
+pub const X4_JOURNAL: u64 = FS_OWN + 104
+/// The page of the superblock, held.
+pub const X4_SUPER: u64 = FS_OWN + 112
+/// What each group has in memory, see [[io/ext4_space.blood]]: 64 bytes each, in frames in a row.
+pub const X4_GROUP_TABLE: u64 = FS_OWN + 120
+/// Blocks that can still be promised to dirty pages.
+pub const X4_ROOM: u64 = FS_OWN + 128
+/// How names are hashed: the version, with 3 added for unsigned bytes, and the seed's four words.
+pub const X4_HASH: u64 = FS_OWN + 136
+pub const X4_HASH_SEED: u64 = FS_OWN + 144
+pub const X4_FIRST_INODE: u64 = FS_OWN + 160
+/// Orphans: files without a name that something still uses, or that are being cut. Held for the list on the disk.
+pub const X4_ORPHANS: u64 = FS_OWN + 176
+pub const X4_ORPHAN_FIRST: u64 = FS_OWN + 224
+pub const X4_GROUP_FRAMES: u64 = FS_OWN + 232
+pub const X4_NEXT_GROUP: u64 = FS_OWN + 240
+pub const X4_FLEX: u64 = FS_OWN + 248
+
+const COMPAT_JOURNAL: u64 = 4
+pub const COMPAT_INDEX: u64 = 0x20
+const COMPAT_ORPHAN_FILE: u64 = 0x1000
+const INCOMPAT_TYPES: u64 = 2
+const INCOMPAT_RECOVER: u64 = 4
+const INCOMPAT_META_GROUPS: u64 = 0x10
+const INCOMPAT_EXTENTS: u64 = 0x40
+pub const INCOMPAT_64BIT: u64 = 0x80
+const INCOMPAT_FLEX: u64 = 0x200
+const INCOMPAT_SEED: u64 = 0x2000
+const WRITE_SPARSE: u64 = 1
+const WRITE_LARGE: u64 = 2
+const WRITE_HUGE: u64 = 8
+pub const WRITE_GROUP_SUMS: u64 = 0x10
+pub const WRITE_LINKS: u64 = 0x20
+const WRITE_EXTRA: u64 = 0x40
+pub const WRITE_SUMS: u64 = 0x400
+
+@inline
+pub fn x4(n: u64) -> u64 needs { Hw } { Hw.r64(n + N_FS) }
+
+@inline
+pub fn has_sums(fs: u64) -> bool needs { Hw } { Hw.r64(fs + X4_WRITABLE) & WRITE_SUMS != 0 }
+
+/// The page of record block `block`, with a reference.
+pub fn record(fs: u64, block: u64) -> u64 needs { Hw } fails { Errno } {
+    if block >= Hw.r64(fs + X4_BLOCKS) { fail EUCLEAN }
+    let p = page_ready(Hw.r64(fs + X4_META), block, 1, 0)?
+    if p == 0 { fail EUCLEAN }
+    p
+}
+
+/// The page of a block that was just taken for records: zeros, whatever the disk has there. Already part of the
+/// running change.
+pub fn record_new(fs: u64, block: u64) -> u64 needs { Hw } fails { Errno } {
+    let meta = Hw.r64(fs + X4_META)
+    if block >= Hw.r64(fs + X4_BLOCKS) { fail EUCLEAN }
+    let p = page_new()?
+    let _ = page_set(p, PAGE_READY | PAGE_CHECKED)
+    let put = try { page_insert(meta, block, p)? } catch { e => {
+        page_discard(p)
+        fail e
+    } }
+    if !put {
+        // Something read the block while it was free.
+        page_discard(p)
+        p = record(fs, block)?
+        Hw.zero(page_data(p), PAGE)
+        let _ = page_set(p, PAGE_CHECKED)
+    }
+    let r: Result<u64, Errno> = try { block_change(fs, p)?; 0 }
+    if r is .Err(e) {
+        page_drop(p)
+        fail e
+    }
+    p
+}
+
+/// The seed of the checksums in an inode and in what belongs to it.
+pub fn node_seed(n: u64) -> u64 needs { Hw } { crc_number(crc_number(Hw.r64(x4(n) + X4_SEED), Hw.r64(n + N_NUMBER)), Hw.r64(n + E4_GENERATION)) }
+
+// ---- mounting
+
+/// The file system on `disk`, in use from now on.
+pub fn ext4_mount(disk: u64, read_only: bool) -> u64 needs { Hw } fails { Errno } {
+    // The same disk may be mounted in two places, but there is only one file system on it.
+    mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
+    let fs = fs_first()
+    while fs != 0 && !(Hw.r64(fs + FS_KIND) == FS_EXT4 && Hw.r64(fs + X4_DISK) == disk) { fs = fs_after(fs) }
+    mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)
+    if fs != 0 { return fs }
+    fs = fs_new(FS_EXT4)?
+    Hw.w64(fs + X4_DISK, disk)
+    let r: Result<u64, Errno> = try { ext4_open(fs, disk, read_only || Hw.r64(disk + DISK_READ_ONLY) != 0)?; 0 }
+    if r is .Err(e) {
+        ext4_let_go(fs)
+        object_free(K_FS, fs)
+        fail e
+    }
+    fs_list_add(fs)
+    fs
+}
+
+/// The disk may be asked for its first block without knowing yet what is on it.
+fn super_read(disk: u64, to: u64) needs { Hw } fails { Errno } {
+    if Hw.r64(disk + DISK_BLOCKS) < 16 { fail EINVAL }
+    disk_move(disk, false, 0, to, 1)?
+}
+
+fn ext4_open(fs: u64, disk: u64, read_only: bool) needs { Hw } fails { Errno } {
+    let page = io_frame_new()
+    if page == 0 { fail ENOMEM }
+    let r: Result<u64, Errno> = try {
+        super_read(disk, page)?
+        super_take(fs, disk, DIRECT + page + 1024, read_only)?
+        if Hw.r64(fs + X4_INCOMPATIBLE) & INCOMPAT_RECOVER != 0 || Hw.r64(fs + X4_COMPATIBLE) & COMPAT_JOURNAL != 0 {
+            // Recovering writes to the disk also for a mount that only reads, as on Linux. Only a disk that can't be
+            // written is read as it is.
+            journal_open(fs, le32(DIRECT + page + 1024 + 224))?
+            super_read(disk, page)?
+            super_take(fs, disk, DIRECT + page + 1024, read_only)?
+        } else { Hw.w64(fs + FS_READ_ONLY, 1) }
+        0
+    }
+    io_frame_free(page)
+    let _ = unpack(r)?
+    Hw.w64(fs + X4_SUPER, record(fs, 0)?)
+    groups_open(fs)?
+    let root = ext4_node(fs, 2)?
+    if node_kind(root) != S_IFDIR {
+        node_drop(root)
+        fail EUCLEAN
+    }
+    let nm = name_new(0, Bytes { at: fs, len: 0 }, root)?
+    Hw.w64(fs + FS_ROOT, nm)
+    if Hw.r64(fs + FS_READ_ONLY) == 0 {
+        super_begin(fs)?
+        orphans_end(fs)
+    }
+}
+
+/// Check the superblock at `s` and take over what it says.
+fn super_take(fs: u64, disk: u64, s: u64, read_only: bool) needs { Hw } fails { Errno } {
+    if le16(s + 56) != 0xef53 { fail EINVAL }
+    let compatible = le32(s + 92)
+    let incompatible = le32(s + 96)
+    let writable = le32(s + 100)
+    let known = INCOMPAT_TYPES | INCOMPAT_RECOVER | INCOMPAT_META_GROUPS | INCOMPAT_EXTENTS | INCOMPAT_64BIT | INCOMPAT_FLEX | INCOMPAT_SEED
+    if incompatible & (known ^ NONE) != 0 || incompatible & INCOMPAT_TYPES == 0 {
+        log_num("ext4: features this kernel doesn't know: ", incompatible & (known ^ NONE), "")
+        fail EINVAL
+    }
+    let writes = WRITE_SPARSE | WRITE_LARGE | WRITE_HUGE | WRITE_GROUP_SUMS | WRITE_LINKS | WRITE_EXTRA | WRITE_SUMS
+    let only_read = read_only || writable & (writes ^ NONE) != 0 || incompatible & INCOMPAT_EXTENTS == 0 || incompatible & INCOMPAT_META_GROUPS != 0
+    if writable & WRITE_SUMS != 0 {
+        if Hw.r8(s + 373) != 1 { fail EINVAL }
+        if le32(s + 1020) != crc(CRC_START, s, 1020) { fail EBADMSG }
+    }
+    if le32(s + 24) != 2 {
+        log("ext4: only blocks of 4 KiB are supported")
+        fail EINVAL
+    }
+    let wide = incompatible & INCOMPAT_64BIT != 0
+    let blocks = le32(s + 4) | (if wide { le32(s + 336) << 32 } else { 0 })
+    let inode_size: u64 = if le32(s + 76) == 0 { 128 } else { le16(s + 88) }
+    let descriptor: u64 = if wide { le16(s + 254) } else { 32 }
+    let group_blocks = le32(s + 32)
+    let group_inodes = le32(s + 40)
+    if blocks < 16 || blocks > Hw.r64(disk + DISK_BLOCKS) || blocks >= 1 << 48 { fail EINVAL }
+    if inode_size < 128 || inode_size > PAGE || inode_size & (inode_size - 1) != 0 { fail EINVAL }
+    if descriptor < 32 || descriptor > 1024 || descriptor & (descriptor - 1) != 0 || (wide && descriptor < 64) { fail EINVAL }
+    if group_blocks < 256 || group_blocks > PAGE * 8 || group_blocks % 8 != 0 { fail EINVAL }
+    if group_inodes == 0 || group_inodes > PAGE * 8 || group_inodes % 8 != 0 { fail EINVAL }
+    let groups = (blocks + group_blocks - 1) / group_blocks
+    if groups > 1 << 20 || le32(s) > groups * group_inodes || le32(s + 20) != 0 { fail EINVAL }
+    Hw.w64(fs + X4_BLOCKS, blocks)
+    Hw.w64(fs + X4_GROUPS, groups)
+    Hw.w64(fs + X4_GROUP_BLOCKS, group_blocks)
+    Hw.w64(fs + X4_GROUP_INODES, group_inodes)
+    Hw.w64(fs + X4_INODES, le32(s))
+    Hw.w64(fs + X4_INODE_SIZE, inode_size)
+    Hw.w64(fs + X4_DESCRIPTOR_SIZE, descriptor)
+    Hw.w64(fs + X4_COMPATIBLE, compatible)
+    Hw.w64(fs + X4_INCOMPATIBLE, incompatible)
+    Hw.w64(fs + X4_WRITABLE, writable)
+    Hw.w64(fs + X4_SEED, if incompatible & INCOMPAT_SEED != 0 { le32(s + 624) } else { crc(CRC_START, s + 104, 16) })
+    let version = Hw.r8(s + 252).to_u64()
+    Hw.w64(fs + X4_HASH, if version > 2 { 1 } else { version } + (if le32(s + 352) & 2 != 0 { 3 } else { 0 }))
+    Hw.copy(fs + X4_HASH_SEED, s + 236, 16)
+    Hw.w64(fs + X4_FIRST_INODE, if le32(s + 76) == 0 { 11 } else { larger(le32(s + 84), 11) })
+    let flex = Hw.r8(s + 372).to_u64()
+    Hw.w64(fs + X4_FLEX, if incompatible & INCOMPAT_FLEX != 0 && flex < 20 { 1 << flex } else { 1 })
+    Hw.w64(fs + FS_READ_ONLY, if only_read { 1 } else { 0 })
+    if Hw.r64(fs + X4_META) == 0 {
+        // As long as the disk, not as the file system: recovery may come first.
+        let fresh = false
+        let meta = node_get(global(V_DISK_FILES), 0x1_0000 + Hw.r64(fs + FS_DEVICE), mut fresh)?
+        if !fresh { panic("the records of a file system are in use") }
+        Hw.w64(meta + N_MODE, S_IFREG)
+        Hw.w64(meta + N_LINKS, 1)
+        Hw.w64(meta + N_SIZE, Hw.r64(disk + DISK_BLOCKS) * PAGE)
+        Hw.w64(meta + N_OWN, disk)
+        node_loaded(meta, true)
+        Hw.w64(fs + X4_META, meta)
+    }
+}
+
+/// The superblock changed in this change. The caller did [[block_change]].
+pub fn super_seal4(fs: u64) needs { Hw } {
+    let s = page_data(Hw.r64(fs + X4_SUPER)) + 1024
+    if has_sums(fs) { put32(s + 1020, crc(CRC_START, s, 1020)) }
+}
+
+/// Write the superblock itself, not through the journal. Only while nothing else is going on.
+fn super_write(fs: u64) needs { Hw } fails { Errno } {
+    super_seal4(fs)
+    let disk = Hw.r64(fs + X4_DISK)
+    disk_move(disk, true, 0, Hw.r64(Hw.r64(fs + X4_SUPER) + PG_FRAME), 1)?
+    disk_flush(disk)?
+}
+
+/// Before the first change: say that the journal must be looked at after a power cut.
+fn super_begin(fs: u64) needs { Hw } fails { Errno } {
+    let s = page_data(Hw.r64(fs + X4_SUPER)) + 1024
+    let now = wall_nanos() / 1_000_000_000
+    put32(s + 44, now)
+    put32(s + 48, now)
+    put16(s + 52, le16(s + 52) + 1)
+    put32(s + 96, le32(s + 96) | INCOMPAT_RECOVER)
+    super_write(fs)?
+}
+
+/// After the last change: counts that are right, and nothing to recover.
+fn super_end(fs: u64) needs { Hw } fails { Errno } {
+    let s = page_data(Hw.r64(fs + X4_SUPER)) + 1024
+    let (blocks, inodes) = groups_count(fs)?
+    put32(s + 12, blocks)
+    put32(s + 344, blocks >> 32)
+    put32(s + 16, inodes)
+    put32(s + 48, wall_nanos() / 1_000_000_000)
+    put32(s + 96, le32(s + 96) & (INCOMPAT_RECOVER ^ NONE))
+    super_write(fs)?
+}
+
+/// Everything back, and the disk clean. Nobody uses the file system any more.
+pub fn ext4_end(fs: u64) needs { Hw } {
+    if Hw.r64(fs + FS_READ_ONLY) == 0 {
+        let _ = try {
+            fs_sync(fs)?
+            journal_empty(fs)?
+            super_end(fs)?
+            true
+        } catch { Errno { .. } => false }
+    }
+    ext4_let_go(fs)
+}
+
+/// Free what the file system has in memory.
+fn ext4_let_go(fs: u64) needs { Hw } {
+    if Hw.r64(fs + FS_ROOT) != 0 { names_forget(fs) }
+    journal_free(fs)
+    if Hw.r64(fs + X4_SUPER) != 0 { page_drop(Hw.r64(fs + X4_SUPER)) }
+    groups_free(fs)
+    if Hw.r64(fs + X4_META) != 0 { node_drop(Hw.r64(fs + X4_META)) }
+}
+
+// ---- inodes. The fields of a node that belong to ext4, from [[N_OWN]] on
+
+/// The 60 bytes that hold the top of the extent tree, a short link's text, or a device's number.
+pub const E4_TREE: u64 = N_OWN
+pub const E4_FLAGS: u64 = N_OWN + 64
+pub const E4_GENERATION: u64 = N_OWN + 72
+/// The block with extended attributes, which is only kept and freed.
+const E4_ATTRIBUTES: u64 = N_OWN + 80
+/// The size as the disk knows it.
+pub const E4_SIZE: u64 = N_OWN + 88
+/// The latest transaction that changed it.
+pub const E4_CHANGED_IN: u64 = N_OWN + 96
+/// Held while the extent tree is read or changed.
+pub const E4_MAP: u64 = N_OWN + 104
+/// Neighbours in the list of orphans.
+const E4_ORPHAN_NEXT: u64 = N_OWN + 152
+const E4_ORPHAN_BEFORE: u64 = N_OWN + 160
+const E4_IS_ORPHAN: u64 = N_OWN + 168
+/// The number of the next one, which may not be in memory.
+const E4_ORPHAN_NUMBER: u64 = N_OWN + 200
+/// The last run found: first page, block, count.
+pub const E4_LAST: u64 = N_OWN + 176
+
+pub const EXTENTS_FLAG: u64 = 0x8_0000
+pub const INDEX_FLAG: u64 = 0x1000
+const HUGE_FLAG: u64 = 0x4_0000
+
+/// Where inode `number` is on the disk: a page with a reference, and the place in it.
+fn inode_place(fs: u64, number: u64, mut at: u64) -> u64 needs { Hw } fails { Errno } {
+    if number == 0 || number > Hw.r64(fs + X4_INODES) { fail EUCLEAN }
+    let per_group = Hw.r64(fs + X4_GROUP_INODES)
+    let size = Hw.r64(fs + X4_INODE_SIZE)
+    let table = group_field(fs, (number - 1) / per_group, GROUP_TABLE)?
+    let off = (number - 1) % per_group * size
+    if table >= Hw.r64(fs + X4_BLOCKS) { fail EUCLEAN }
+    let p = record(fs, table + off / PAGE)?
+    at = page_data(p) + off % PAGE
+    p
+}
+
+fn inode_sum(fs: u64, at: u64, number: u64) -> u64 needs { Hw } {
+    let size = Hw.r64(fs + X4_INODE_SIZE)
+    let wide = size > 128 && le16(at + 128) >= 4
+    let c = crc(crc_number(crc_number(Hw.r64(fs + X4_SEED), number), le32(at + 100)), at, 124)
+    c = Hw.crc32c8(Hw.crc32c8(c, 0), 0)
+    c = crc(c, at + 126, 2)
+    if size > 128 {
+        if wide {
+            c = crc(c, at + 128, 2)
+            c = Hw.crc32c8(Hw.crc32c8(c, 0), 0)
+            c = crc(c, at + 132, size - 132)
+        } else { c = crc(c, at + 128, size - 128) }
+    }
+    if wide { c } else { c & 0xffff }
+}
+
+/// The node of inode `number`, with a reference.
+pub fn ext4_node(fs: u64, number: u64) -> u64 needs { Hw } fails { Errno } {
+    let fresh = false
+    let n = node_get(fs, number, mut fresh)?
+    if !fresh { return n }
+    let r: Result<u64, Errno> = try { inode_read(fs, n, number)?; 0 }
+    node_loaded(n, r is .Ok(_))
+    if r is .Err(e) {
+        node_drop(n)
+        fail e
+    }
+    n
+}
+
+fn inode_read(fs: u64, n: u64, number: u64) needs { Hw } fails { Errno } {
+    let at: u64 = 0
+    let p = inode_place(fs, number, mut at)?
+    let r: Result<u64, Errno> = try { inode_take(fs, n, number, at)?; 0 }
+    page_drop(p)
+    let _ = unpack(r)?
+}
+
+/// Seconds since 1970 as a signed 32-bit number, and a word with two more bits of them and the nanoseconds.
+fn time_take(at: u64, extra: u64) -> u64 needs { Hw } {
+    let low = le32(at)
+    let more: u64 = if extra != 0 { le32(extra) } else { 0 }
+    // Before 1970 isn't kept.
+    if low >> 31 == 1 && more & 3 == 0 { return 0 }
+    let seconds = if low >> 31 == 1 { (more & 3) * 0x1_0000_0000 + low - 0x1_0000_0000 } else { (more & 3) * 0x1_0000_0000 + low }
+    seconds * 1_000_000_000 + smaller(more >> 2, 999_999_999)
+}
+
+fn time_put(at: u64, extra: u64, t: u64) needs { Hw } {
+    let seconds = t / 1_000_000_000
+    put32(at, seconds)
+    if extra != 0 { put32(extra, ((t % 1_000_000_000) << 2) | (((seconds + 0x8000_0000) >> 32) & 3)) }
+}
+
+/// The place of a field past byte 128, or 0 when this inode doesn't have it.
+fn extra_field(fs: u64, at: u64, field: u64) -> u64 needs { Hw } {
+    if Hw.r64(fs + X4_INODE_SIZE) > 128 && 128 + le16(at + 128) >= field + 4 { at + field } else { 0 }
+}
+
+fn inode_take(fs: u64, n: u64, number: u64, at: u64) needs { Hw } fails { Errno } {
+    if has_sums(fs) {
+        let sum = le16(at + 124) | (if Hw.r64(fs + X4_INODE_SIZE) > 128 && le16(at + 128) >= 4 { le16(at + 130) << 16 } else { 0 })
+        if sum != inode_sum(fs, at, number) { fail EBADMSG }
+    }
+    let mode = le16(at)
+    let links = le16(at + 26)
+    if mode == 0 { fail EUCLEAN }
+    if Hw.r64(fs + X4_INODE_SIZE) > 128 && 128 + le16(at + 128) > Hw.r64(fs + X4_INODE_SIZE) { fail EUCLEAN }
+    let flags = le32(at + 32)
+    let what = mode & S_IFMT
+    let size = le32(at + 4) | (le32(at + 108) << 32)
+    if size > 0xfff_ffff_f000 { fail EUCLEAN }
+    if what == S_IFDIR && size % PAGE != 0 { fail EUCLEAN }
+    Hw.w64(n + N_MODE, mode)
+    Hw.w64(n + N_LINKS, links)
+    Hw.w64(n + N_UID, le16(at + 2) | (le16(at + 120) << 16))
+    Hw.w64(n + N_GID, le16(at + 24) | (le16(at + 122) << 16))
+    Hw.w64(n + N_SIZE, size)
+    Hw.w64(n + E4_SIZE, size)
+    Hw.w64(n + N_ACCESSED, time_take(at + 8, extra_field(fs, at, 140)))
+    Hw.w64(n + N_CHANGED, time_take(at + 12, extra_field(fs, at, 132)))
+    Hw.w64(n + N_MODIFIED, time_take(at + 16, extra_field(fs, at, 136)))
+    let born = extra_field(fs, at, 144)
+    Hw.w64(n + N_BORN, if born != 0 { time_take(born, extra_field(fs, at, 148)) } else { 0 })
+    let sectors = le32(at + 28) | (le16(at + 116) << 32)
+    Hw.w64(n + N_SECTORS, if flags & HUGE_FLAG != 0 { sectors * 8 } else { sectors })
+    Hw.w64(n + E4_FLAGS, flags)
+    Hw.w64(n + E4_GENERATION, le32(at + 100))
+    Hw.w64(n + E4_ATTRIBUTES, le32(at + 104) | (le16(at + 118) << 32))
+    Hw.copy(n + E4_TREE, at + 40, 60)
+    if what == S_IFCHR || what == S_IFBLK {
+        let old = le32(at + 40)
+        Hw.w64(n + N_DEVICE, if old != 0 { old & 0xffff } else { le32(at + 44) })
+    }
+}
+
+/// Write a node's fields to its inode, as part of the running change. Counts one block of its room.
+pub fn inode_write(n: u64) needs { Hw } fails { Errno } {
+    let fs = x4(n)
+    let number = Hw.r64(n + N_NUMBER)
+    let at: u64 = 0
+    let p = inode_place(fs, number, mut at)?
+    let r: Result<u64, Errno> = try { block_change(fs, p)?; 0 }
+    if r is .Ok(_) { inode_put(fs, n, number, at) }
+    page_drop(p)
+    let _ = unpack(r)?
+    Hw.w64(n + E4_CHANGED_IN, journal_now(fs))
+}
+
+fn inode_put(fs: u64, n: u64, number: u64, at: u64) needs { Hw } {
+    // Before the look at the fields, so a change after it is written again.
+    put16(at, Hw.r64(n + N_MODE))
+    put16(at + 2, Hw.r64(n + N_UID))
+    put16(at + 120, Hw.r64(n + N_UID) >> 16)
+    put16(at + 24, Hw.r64(n + N_GID))
+    put16(at + 122, Hw.r64(n + N_GID) >> 16)
+    let size = Hw.r64(n + E4_SIZE)
+    put32(at + 4, size)
+    put32(at + 108, size >> 32)
+    put16(at + 26, Hw.r64(n + N_LINKS))
+    time_put(at + 8, extra_field(fs, at, 140), Hw.vr64(n + N_ACCESSED))
+    time_put(at + 12, extra_field(fs, at, 132), Hw.vr64(n + N_CHANGED))
+    time_put(at + 16, extra_field(fs, at, 136), Hw.vr64(n + N_MODIFIED))
+    let flags = Hw.r64(n + E4_FLAGS)
+    let sectors = Hw.r64(n + N_SECTORS)
+    let counted = if flags & HUGE_FLAG != 0 { sectors / 8 } else { sectors }
+    put32(at + 28, counted)
+    put16(at + 116, counted >> 32)
+    put32(at + 32, flags)
+    put32(at + 100, Hw.r64(n + E4_GENERATION))
+    put32(at + 104, Hw.r64(n + E4_ATTRIBUTES))
+    put16(at + 118, Hw.r64(n + E4_ATTRIBUTES) >> 32)
+    Hw.copy(at + 40, n + E4_TREE, 60)
+    if Hw.r64(n + N_LINKS) != 0 && Hw.r64(n + E4_IS_ORPHAN) == 0 { put32(at + 20, 0) }
+    inode_seal(fs, at, number)
+}
+
+fn inode_seal(fs: u64, at: u64, number: u64) needs { Hw } {
+    if !has_sums(fs) { return }
+    let sum = inode_sum(fs, at, number)
+    put16(at + 124, sum)
+    if Hw.r64(fs + X4_INODE_SIZE) > 128 && le16(at + 128) >= 4 { put16(at + 130, sum >> 16) }
+}
+
+/// The word that holds the time of deletion, or for an orphan the next one in the list. Counts one block.
+fn inode_word(n: u64, v: u64) needs { Hw } fails { Errno } {
+    let fs = x4(n)
+    let at: u64 = 0
+    let p = inode_place(fs, Hw.r64(n + N_NUMBER), mut at)?
+    let r: Result<u64, Errno> = try { block_change(fs, p)?; 0 }
+    if r is .Ok(_) {
+        put32(at + 20, v)
+        inode_seal(fs, at, Hw.r64(n + N_NUMBER))
+    }
+    page_drop(p)
+    let _ = unpack(r)?
+}
+
+/// Fill the inode of a new file: all of it, since the disk may have anything there.
+fn inode_clear(n: u64) needs { Hw } fails { Errno } {
+    let fs = x4(n)
+    let at: u64 = 0
+    let p = inode_place(fs, Hw.r64(n + N_NUMBER), mut at)?
+    let r: Result<u64, Errno> = try { block_change(fs, p)?; 0 }
+    if r is .Ok(_) {
+        let size = Hw.r64(fs + X4_INODE_SIZE)
+        Hw.zero(at, size)
+        if size > 128 {
+            put16(at + 128, 32)
+            time_put(at + 144, at + 148, Hw.r64(n + N_BORN))
+        }
+    }
+    page_drop(p)
+    let _ = unpack(r)?
+}
+
+// ---- orphans. The disk has them as a list, from a word in the superblock through a word in each inode. After a power
+// cut whoever mounts it frees those without a name, and cuts the others to their size
+
+/// Room a change needs for either of the two.
+pub const ORPHAN_ROOM: u64 = 3
+
+pub fn orphan_add(n: u64) needs { Hw } fails { Errno } {
+    let fs = x4(n)
+    mutex_lock(fs + X4_ORPHANS)
+    let r: Result<u64, Errno> = try {
+        if Hw.r64(n + E4_IS_ORPHAN) == 0 {
+            let s = page_data(Hw.r64(fs + X4_SUPER)) + 1024
+            let first = le32(s + 232)
+            block_change(fs, Hw.r64(fs + X4_SUPER))?
+            inode_word(n, first)?
+            put32(s + 232, Hw.r64(n + N_NUMBER))
+            super_seal4(fs)
+            let next = Hw.r64(fs + X4_ORPHAN_FIRST)
+            Hw.w64(n + E4_ORPHAN_NEXT, next)
+            Hw.w64(n + E4_ORPHAN_NUMBER, first)
+            Hw.w64(n + E4_ORPHAN_BEFORE, 0)
+            if next != 0 { Hw.w64(next + E4_ORPHAN_BEFORE, n) }
+            Hw.w64(fs + X4_ORPHAN_FIRST, n)
+            Hw.w64(n + E4_IS_ORPHAN, 1)
+        }
+        0
+    }
+    mutex_unlock(fs + X4_ORPHANS)
+    let _ = unpack(r)?
+}
+
+/// Take it out of the list. Its own word becomes `word`.
+pub fn orphan_remove(n: u64, word: u64) needs { Hw } fails { Errno } {
+    let fs = x4(n)
+    mutex_lock(fs + X4_ORPHANS)
+    let r: Result<u64, Errno> = try {
+        if Hw.r64(n + E4_IS_ORPHAN) != 0 {
+            let number = Hw.r64(n + E4_ORPHAN_NUMBER)
+            let before = Hw.r64(n + E4_ORPHAN_BEFORE)
+            let next = Hw.r64(n + E4_ORPHAN_NEXT)
+            if before == 0 {
+                block_change(fs, Hw.r64(fs + X4_SUPER))?
+                inode_word(n, word)?
+                put32(page_data(Hw.r64(fs + X4_SUPER)) + 1024 + 232, number)
+                super_seal4(fs)
+                Hw.w64(fs + X4_ORPHAN_FIRST, next)
+            } else {
+                inode_word(n, word)?
+                inode_word(before, number)?
+                Hw.w64(before + E4_ORPHAN_NEXT, next)
+                Hw.w64(before + E4_ORPHAN_NUMBER, number)
+            }
+            if next != 0 { Hw.w64(next + E4_ORPHAN_BEFORE, before) }
+            Hw.w64(n + E4_IS_ORPHAN, 0)
+        }
+        0
+    }
+    mutex_unlock(fs + X4_ORPHANS)
+    let _ = unpack(r)?
+}
+
+/// After mounting: finish what a power cut interrupted.
+fn orphans_end(fs: u64) needs { Hw } {
+    let s = page_data(Hw.r64(fs + X4_SUPER)) + 1024
+    let done: u64 = 0
+    while le32(s + 232) != 0 && !journal_broken(fs) {
+        let number = le32(s + 232)
+        let r: Result<u64, Errno> = try {
+            if done > Hw.r64(fs + X4_INODES) { fail EUCLEAN }
+            let n = ext4_node(fs, number)?
+            let at: u64 = 0
+            let p = inode_place(fs, number, mut at)?
+            let next = le32(at + 20)
+            page_drop(p)
+            Hw.w64(n + E4_ORPHAN_NUMBER, next)
+            Hw.w64(n + E4_ORPHAN_NEXT, 0)
+            Hw.w64(n + E4_ORPHAN_BEFORE, 0)
+            Hw.w64(n + E4_IS_ORPHAN, 1)
+            Hw.w64(fs + X4_ORPHAN_FIRST, n)
+            let r: Result<u64, Errno> = try { if Hw.r64(n + N_LINKS) != 0 { ext4_cut(n, Hw.r64(n + E4_SIZE))? }; 0 }
+            // Without a name, this frees it.
+            node_drop(n)
+            unpack(r)?
+        }
+        done += 1
+        if r is .Err(_) || le32(s + 232) == number {
+            journal_break(fs, "the list of deleted files is damaged")
+            return
+        }
+    }
+    if done != 0 { log_num("ext4: files finished after a power cut: ", done, "") }
+}
+
+// ---- keeping what is written
+
+pub fn ext4_sync_node(n: u64, only_data: bool) needs { Hw } fails { Errno } {
+    let fs = x4(n)
+    if journal_of(fs) == 0 { return }
+    ext4_write_back(n, 0, NONE, !only_data)
+    if journal_broken(fs) { fail EIO }
+    let number = Hw.r64(n + E4_CHANGED_IN)
+    // Saving a transaction flushes the disk. If there is nothing to save, bytes written in place still need it.
+    if Hw.vr64(journal_of(fs) + J_SAFE) < number { journal_save(fs, number)? } else { disk_flush(Hw.r64(fs + X4_DISK))? }
+}
+
+/// Write back every file that is waiting since `before`, and save the running transaction.
+pub fn ext4_sync(fs: u64, before: u64) needs { Hw } fails { Errno } {
+    if journal_of(fs) == 0 { return }
+    while true {
+        let n = node_take_listed(fs, before)
+        if n == 0 { break }
+        ext4_write_back(n, 0, NONE, true)
+        node_drop(n)
+    }
+    if journal_broken(fs) { fail EIO }
+    journal_save_all(fs)?
+    disk_flush(Hw.r64(fs + X4_DISK))?
+}
+
+pub fn ext4_room(fs: u64) -> Room needs { Hw } {
+    let none: (u64, u64) = (0, 0)
+    let (blocks, inodes) = try { groups_count(fs)? } catch { Errno { .. } => none }
+    let room = Hw.vr64(fs + X4_ROOM)
+    Room { magic: 0xef53, blocks: Hw.r64(fs + X4_BLOCKS), free: blocks, usable: if room >= 1 << 63 { 0 } else { smaller(room, blocks) }, files: Hw.r64(fs + X4_INODES), free_files: inodes }
+}

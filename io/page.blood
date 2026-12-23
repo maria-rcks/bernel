@@ -433,6 +433,22 @@ pub fn pages_cut(n: u64, from: u64) needs { Hw } {
     }
 }
 
+/// Drop one page, once nobody uses it. The caller has no reference.
+pub fn page_forget(n: u64, index: u64) needs { Hw } {
+    while true {
+        let p = tree_get(n, index)
+        if p == 0 { return }
+        if page_flags_now(p) & (PAGE_LOCKED | PAGE_WRITING) == 0 && Hw.cas64(p + PG_COUNT, 0, PAGE_DEAD) == 0 {
+            page_bury(p)
+            return
+        }
+        thread_yield()
+    }
+}
+
+/// One more reference, for who has one or knows the page stays.
+pub fn page_again(p: u64) needs { Hw } { let _ = Hw.add64(p + PG_COUNT, 1) }
+
 /// The program or the file system changed the page's bytes, which are all in place. The caller holds a reference.
 pub fn page_dirty(p: u64) needs { Hw } {
     if Hw.r64(Hw.r64(p + PG_NODE) + N_FLAGS) & NODE_IN_MEMORY != 0 { return }

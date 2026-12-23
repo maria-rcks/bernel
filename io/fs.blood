@@ -43,11 +43,14 @@ pub const FS_DEVICES: u64 = 100
 /// A mount of this file system is gone, and all of it is written back. After the last one, let go of it.
 pub fn fs_end(fs: u64) needs { Hw } {
     if Hw.add64(fs + FS_MOUNTS, NONE) != 1 || fs == global(V_DEVICE_FILES) { return }
-    if Hw.r64(fs + FS_KIND) == FS_MEMORY { memory_end(fs) }
-    names_forget(fs)
+    // Out of the list first, so nobody writes it back meanwhile.
     mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
     fs_list_remove(fs)
     mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)
+    if Hw.r64(fs + FS_KIND) == FS_EXT4 { ext4_end(fs) } else {
+        memory_end(fs)
+        names_forget(fs)
+    }
     retire(K_FS, fs)
 }
 
@@ -80,6 +83,7 @@ fn kind_of(n: u64) -> u64 needs { Hw } { Hw.r64(Hw.r64(n + N_FS) + FS_KIND) }
 /// The node called `t` in `dir`, with a reference, or 0.
 pub fn fs_lookup(dir: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
     match kind_of(dir) {
+        FS_EXT4 => ext4_lookup(dir, t)?,
         // All its names are in the cache, so one that isn't doesn't exist.
         _ => 0,
     }
@@ -89,6 +93,7 @@ pub fn fs_lookup(dir: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
 pub fn fs_make(dir: u64, t: Bytes, mode: u64, device: u64, target: Bytes) -> u64 needs { Hw } fails { Errno } {
     match kind_of(dir) {
         FS_MEMORY => memory_make(dir, mode, device, target)?,
+        FS_EXT4 => ext4_make(dir, t, mode, device, target)?,
         _ => fail EPERM,
     }
 }
@@ -97,6 +102,7 @@ pub fn fs_make(dir: u64, t: Bytes, mode: u64, device: u64, target: Bytes) -> u64
 pub fn fs_link(dir: u64, t: Bytes, n: u64) needs { Hw } fails { Errno } {
     match kind_of(dir) {
         FS_MEMORY => node_links(n, 1),
+        FS_EXT4 => ext4_link(dir, t, n)?,
         _ => fail EPERM,
     }
 }
@@ -105,6 +111,7 @@ pub fn fs_link(dir: u64, t: Bytes, n: u64) needs { Hw } fails { Errno } {
 pub fn fs_unlink(dir: u64, t: Bytes, n: u64) needs { Hw } fails { Errno } {
     match kind_of(dir) {
         FS_MEMORY => memory_unlink(dir, n)?,
+        FS_EXT4 => ext4_unlink(dir, t, n)?,
         _ => fail EPERM,
     }
 }
@@ -113,6 +120,7 @@ pub fn fs_unlink(dir: u64, t: Bytes, n: u64) needs { Hw } fails { Errno } {
 pub fn fs_rename(from: u64, was: Bytes, to: u64, t: Bytes, n: u64, old: u64) needs { Hw } fails { Errno } {
     match kind_of(from) {
         FS_MEMORY => memory_rename(from, to, n, old)?,
+        FS_EXT4 => ext4_rename(from, was, to, t, n, old)?,
         _ => fail EPERM,
     }
 }
@@ -121,6 +129,7 @@ pub fn fs_rename(from: u64, was: Bytes, to: u64, t: Bytes, n: u64, old: u64) nee
 pub fn fs_names(dir: u64, mut at: u64, mut l: Listing) needs { Hw } fails { Errno } {
     match kind_of(dir) {
         FS_MEMORY => memory_names(dir, mut at, mut l),
+        FS_EXT4 => ext4_names(dir, mut at, mut l)?,
         _ => fail ENOTDIR,
     }
 }
@@ -131,6 +140,7 @@ pub fn fs_names(dir: u64, mut at: u64, mut l: Listing) needs { Hw } fails { Errn
 pub fn fs_read(n: u64, first: u64, count: u64) needs { Hw } {
     match kind_of(n) {
         FS_DISKS => disk_read(n, first, count),
+        FS_EXT4 => ext4_read(n, first, count),
         _ => pages_empty(n, first, count),
     }
 }
@@ -151,36 +161,40 @@ pub fn pages_empty(n: u64, first: u64, count: u64) needs { Hw } {
 /// false when it has a block already.
 pub fn fs_place(n: u64, index: u64) -> bool needs { Hw } fails { Errno } {
     match kind_of(n) {
-        FS_DISKS => false,
+        FS_EXT4 => ext4_place(n, index)?,
         _ => false,
     }
 }
 
-pub fn fs_unpromise(fs: u64, count: u64) needs { Hw } {}
+pub fn fs_unpromise(fs: u64, count: u64) needs { Hw } { room_give(fs, count) }
 
-/// Write dirty pages `from..=last` to the disk. With `all`, also those that become dirty meanwhile, and come back only
-/// when none is under way. An error is kept in [[NODE_LOST]].
-pub fn fs_write_back(n: u64, from: u64, last: u64, all: bool) needs { Hw } {
+/// Write dirty pages `from..=last` to the disk, and with `times` also what else is new about the file. An error is kept
+/// in [[NODE_LOST]].
+pub fn fs_write_back(n: u64, from: u64, last: u64, times: bool) needs { Hw } {
     match kind_of(n) {
         FS_DISKS => disk_write_back(n, from, last),
+        FS_EXT4 => ext4_write_back(n, from, last, times),
         _ => {}
     }
 }
 
 /// `N_SIZE` was changed from `was`, and the pages past a smaller size are gone: free what is behind them.
-pub fn fs_resized(n: u64, was: u64) needs { Hw } fails { Errno } {}
+pub fn fs_resized(n: u64, was: u64) needs { Hw } fails { Errno } {
+    if kind_of(n) == FS_EXT4 && Hw.r64(n + N_SIZE) < was { ext4_cut(n, Hw.r64(n + N_SIZE))? }
+}
 
 /// `fsync`: come back when the file is safe from a power cut. With `only_data`, its times may still be lost.
 pub fn fs_sync_node(n: u64, only_data: bool) needs { Hw } fails { Errno } {
     match kind_of(n) {
         FS_DISKS => disk_sync(n)?,
+        FS_EXT4 => ext4_sync_node(n, only_data)?,
         _ => {}
     }
     if node_unset(n, NODE_LOST) & NODE_LOST != 0 { fail EIO }
 }
 
 /// `sync`: the same for everything on it.
-pub fn fs_sync(fs: u64) needs { Hw } fails { Errno } {}
+pub fn fs_sync(fs: u64) needs { Hw } fails { Errno } { if Hw.r64(fs + FS_KIND) == FS_EXT4 { ext4_sync(fs, nanos())? } }
 
 // ---- nodes
 
@@ -188,7 +202,7 @@ pub fn fs_sync(fs: u64) needs { Hw } fails { Errno } {}
 pub fn fs_attributes(n: u64) needs { Hw } fails { Errno } { node_changed(n) }
 
 /// The last user of a node leaves. If it has no name left, free what it has on the disk.
-pub fn fs_node_end(n: u64) needs { Hw } {}
+pub fn fs_node_end(n: u64) needs { Hw } { if kind_of(n) == FS_EXT4 { ext4_node_end(n) } }
 
 /// Free what the file system hung on a node.
 pub fn fs_node_free(n: u64) needs { Hw } {}
@@ -204,6 +218,7 @@ pub struct Room { magic: u64, blocks: u64, free: u64, usable: u64, files: u64, f
 
 pub fn fs_room(fs: u64) -> Room needs { Hw } {
     match Hw.r64(fs + FS_KIND) {
+        FS_EXT4 => ext4_room(fs),
         _ => Room { magic: 0x0102_1994, blocks: 0, free: 0, usable: 0, files: 0, free_files: 0 },
     }
 }
@@ -229,4 +244,34 @@ pub fn listing_add(mut l: Listing, number: u64, kind: u64, next: u64, t: Bytes) 
     Hw.w8(e + 19 + t.len, 0)
     l.used += size
     true
+}
+
+// ---- the thread that writes back on its own
+
+/// From [[RUN_IO]] on.
+pub const RUN_WRITER: u64 = 17
+const WRITE_AFTER: u64 = 5_000_000_000
+
+/// Every second: files that were changed five seconds ago, or sooner when many pages are dirty. So a power cut costs
+/// at most about that much of what nobody synced.
+fn writer_run() needs { Hw } {
+    // It never ends, so nobody may wait for that.
+    let _ = Hw.add64(Hw.at_k_vars() + V_THREADS, NONE)
+    let next = nanos() + WRITE_AFTER
+    while true {
+        sleep_prepare()
+        sleep_until(nanos() + 1_000_000_000)
+        let now = nanos()
+        let many = tally_about(TALLY_DIRTY) > global(V_DIRTY_MOST) / 2
+        if now < next && !many { continue }
+        next = now + WRITE_AFTER
+        mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
+        let fs = fs_first()
+        while fs != 0 {
+            // Errors stay with their files, for `fsync` to report.
+            if Hw.r64(fs + FS_KIND) == FS_EXT4 { let _ = try { ext4_sync(fs, if many || now < WRITE_AFTER { now } else { now - WRITE_AFTER })?; true } catch { Errno { .. } => false } }
+            fs = fs_after(fs)
+        }
+        mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)
+    }
 }

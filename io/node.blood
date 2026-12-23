@@ -37,6 +37,9 @@ const N_DIRTY_SINCE: u64 = 288
 pub const N_NAMES: u64 = 296
 pub const N_NAMES_LAST: u64 = 304
 pub const N_NAMES_NEXT: u64 = 312
+/// A directory's cached names of either kind, and what guards that list.
+pub const N_KIDS: u64 = 328
+pub const N_KIDS_LOCK: u64 = 336
 /// Blocks of 512 bytes, as `stat` shows them.
 pub const N_SECTORS: u64 = 320
 /// The file system's own, from here to 640.

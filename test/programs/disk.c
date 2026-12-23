@@ -1,0 +1,239 @@
+// Tests of a file system on a real disk, on bernel or Linux. As the first program it mounts /dev/vda at /w itself; with
+// a path before the word it works there.
+//   disk stress SECONDS PROCESSES SEED   random work by many processes, every byte compared with what it should be
+//   disk crash STEPS SEED                steps that each end in a sync, and then a mark behind the file system
+//   disk check STEP SEED                 after a power cut: everything up to STEP is there, and no foreign bytes
+//   disk digest                          one line per file, to compare two systems
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+typedef uint64_t u64;
+static u64 state;
+static u64 mix(u64 n) { n = (n ^ n >> 30) * 0xbf58476d1ce4e5b9u; n = (n ^ n >> 27) * 0x94d049bb133111ebu; return n ^ n >> 31; }
+static u64 draw(void) { return mix(state += 0x9e3779b97f4a7c15u); }
+static int bad;
+#define WRONG(...) do { if (bad++ < 20) { printf("WRONG: " __VA_ARGS__); puts(""); } } while (0)
+#define MUST(x) do { if ((long)(x) < 0) { printf("WRONG: %s:%d %s: %s\n", __FILE__, __LINE__, #x, strerror(errno)); tcdrain(1); exit(9); } } while (0)
+
+// ---- files made of words that say who wrote them: 24 bits of step, 40 of a hash of step, file and place
+#define SLOTS 24
+#define WORDS 40000
+static u64 word(u64 step, u64 slot, u64 at) { return step << 40 | mix(step * 1000003 + slot * 7919 + at) >> 24; }
+struct file { int exists; u64 words; uint32_t step[WORDS]; uint32_t from[WORDS]; };
+static struct file *f;                 // the model: for each word the step that wrote it and as which slot
+static u64 buf[WORDS + 8];
+static char base[200] = "/w";
+static void name(char *to, int slot) { sprintf(to, "%s/d%d/file %d", base, slot % 4, slot); }
+static void sync_dir(int slot) { char n[300]; sprintf(n, "%s/d%d", base, slot % 4); int d = open(n, O_RDONLY); MUST(d); MUST(fsync(d)); close(d); }
+static void put(int fd, int slot, u64 step, u64 at, u64 n) {
+    for (u64 i = 0; i < n; i++) buf[i] = word(step, slot, at + i);
+    long r = pwrite(fd, buf, n * 8, at * 8);
+    if (r != (long)n * 8) { printf("WRONG: wrote %ld of %lu: %s\n", r, n * 8, strerror(errno)); tcdrain(1); exit(9); }
+}
+static void model_put(struct file *m, int slot, u64 step, u64 at, u64 n) {
+    if (!m->exists) m->exists = 1, m->words = 0;
+    for (u64 i = m->words; i < at; i++) m->step[i] = 0;
+    for (u64 i = 0; i < n; i++) m->step[at + i] = step, m->from[at + i] = slot;
+    if (at + n > m->words) m->words = at + n;
+}
+// One step. With `real` unset only the model takes it, which is how the checker learns what should be there.
+static void step(u64 seed, u64 i, int real, int *a, int *b) {
+    state = mix(seed) + i * 77777;
+    int slot = draw() % SLOTS, other = draw() % SLOTS, what = draw() % 16;
+    u64 at = draw() % 4 ? draw() % 300 : draw() % (WORDS / 2), n = 1 + (draw() % 3 ? draw() % 2000 : draw() % (WORDS / 2));
+    char p[300], q[300];
+    name(p, slot), name(q, other), *a = slot, *b = slot;
+    struct file *m = &f[slot];
+    if (what < 6 || (!m->exists && what != 14)) {           // write in place, or make it
+        if (real) { int d = open(p, O_CREAT | O_WRONLY, 0644); MUST(d); put(d, slot, i, at, n); MUST(fsync(d)); close(d); }
+        model_put(m, slot, i, at, n);
+    } else if (what < 9) {                                  // replace it as a whole
+        if (real) {
+            char t[320]; sprintf(t, "%s.new", p);
+            int d = open(t, O_CREAT | O_WRONLY | O_TRUNC, 0644); MUST(d); put(d, slot, i, 0, n); MUST(fsync(d)); close(d);
+            MUST(rename(t, p)); sync_dir(slot);
+        }
+        m->exists = 0, model_put(m, slot, i, 0, n);
+    } else if (what < 11) {                                 // cut or grow it
+        n = draw() % 2 ? draw() % (m->words + 1) : draw() % (WORDS / 2);
+        if (real) { int d = open(p, O_WRONLY); MUST(d); MUST(ftruncate(d, n * 8)); MUST(fsync(d)); close(d); }
+        for (u64 k = m->words; k < n; k++) m->step[k] = 0;
+        m->words = n;
+    } else if (what < 13) {                                 // append, data only
+        if (n > WORDS - m->words) n = WORDS - m->words;
+        if (real) { int d = open(p, O_WRONLY); MUST(d); if (n) put(d, slot, i, m->words, n); MUST(fdatasync(d)); close(d); }
+        if (n) model_put(m, slot, i, m->words, n);
+    } else if (what == 13) {                                // delete it
+        if (real) { MUST(unlink(p)); sync_dir(slot); }
+        m->exists = 0;
+    } else if (slot != other && m->exists) {                // move it over another
+        if (real) { MUST(rename(p, q)); sync_dir(slot), sync_dir(other); }
+        f[other] = *m, m->exists = 0, *b = other;
+    }
+}
+static void setup(void) { for (int i = 0; i < 4; i++) { char n[300]; sprintf(n, "%s/d%d", base, i); if (mkdir(n, 0755) && errno != EEXIST) MUST(-1); } }
+static void crash(u64 steps, u64 seed) {
+    setup(), sync();
+    int disk = open("/dev/vda", O_RDWR); MUST(disk);
+    u64 size; MUST(ioctl(disk, _IOR(0x12, 114, size_t), &size));
+    static u64 mark[512];
+    // A neighbour that never syncs keeps the journal busy.
+    int noise = fork();
+    if (!noise) {
+        state = seed ^ 99;
+        char n[300]; sprintf(n, "%s/noise", base); mkdir(n, 0755);
+        for (u64 i = 0;; i++) {
+            sprintf(n, "%s/noise/a rather long name for a file %lu", base, draw() % 700);
+            if (draw() % 3) { int d = open(n, O_CREAT | O_WRONLY, 0644); if (d >= 0) { (void)!pwrite(d, buf, draw() % 30000, draw() % 100000); close(d); } } else unlink(n);
+            if (i % 8 == 0) usleep(1000);
+        }
+    }
+    for (u64 i = 1; i <= steps; i++) {
+        int a, b;
+        step(seed, i, 1, &a, &b);
+        mark[0] = 0x6b72616d, mark[1] = i;
+        MUST(pwrite(disk, mark, 4096, size - 4096)); MUST(fsync(disk));
+    }
+    kill(noise, SIGKILL), waitpid(noise, 0, 0);
+    printf("steps done %lu\n", steps);
+}
+// Every word of a file must be 0 or something a step wrote right there.
+static int genuine(u64 w, u64 at, u64 last) {
+    if (!w) return 1;
+    u64 s = w >> 40;
+    if (!s || s > last) return 0;
+    for (int k = 0; k < SLOTS; k++) if (w == word(s, k, at)) return 1;
+    return 0;
+}
+static int same(struct file *m, u64 words) {
+    if (!m->exists || m->words != words) return 0;
+    for (u64 i = 0; i < words; i++) if (buf[i] != (m->step[i] ? word(m->step[i], m->from[i], i) : 0)) return 0;
+    return 1;
+}
+static void check(u64 done, u64 seed) {
+    int a = -1, b = -1;
+    for (u64 i = 1; i <= done; i++) step(seed, i, 0, &a, &b);
+    struct file *before = malloc(sizeof *f * SLOTS); memcpy(before, f, sizeof *f * SLOTS);
+    // The step after it may have happened in part, or as a whole.
+    step(seed, done + 1, 0, &a, &b);
+    for (int k = 0; k < SLOTS; k++) {
+        char p[300]; name(p, k);
+        int d = open(p, O_RDONLY);
+        long r = -1;
+        if (d >= 0) { while ((r = read(d, buf, sizeof buf)) < 0 && errno == EINTR) {} if (r < 0) WRONG("%s: %s", p, strerror(errno)); close(d); if (r < 0) continue; }
+        if (done == 0 && d < 0) continue;
+        if (k != a && k != b) {
+            if (d < 0 ? before[k].exists : !(r % 8 == 0 && same(&before[k], r / 8))) {
+                u64 i = 0;
+                if (d >= 0) while (i < (u64)r / 8 && i < before[k].words && buf[i] == (before[k].step[i] ? word(before[k].step[i], before[k].from[i], i) : 0)) i++;
+                WRONG("after step %lu, %s: %s, size %ld and not %lu, first difference at word %lu: %lx", done, p, d < 0 ? "missing" : "there", r, before[k].exists ? before[k].words * 8 : 0, i, d < 0 ? 0 : buf[i]);
+            }
+            continue;
+        }
+        if (d < 0) { if (before[k].exists && f[k].exists) WRONG("step %lu lost %s", done + 1, p); continue; }
+        if (!before[k].exists && !f[k].exists) WRONG("%s came from nowhere", p);
+        for (long i = 0; i < r / 8; i++) if (!genuine(buf[i], i, done + 1)) { WRONG("%s has foreign bytes at word %ld: %lx", p, i, buf[i]); break; }
+        // A rename shows the old file or the new one, never something between.
+        if (a != b && !(same(&before[k], r / 8) || same(&f[k], r / 8))) WRONG("%s is neither the old nor the new file after step %lu", p, done);
+    }
+    printf("check after step %lu: wrong %d\n", done, bad);
+}
+
+// ---- stress: each process has files of its own and knows what they hold
+static void stress_one(u64 seconds, int me, u64 seed) {
+    state = mix(seed * 1000 + me);
+    char dir[300], p[340], q[340];
+    sprintf(dir, "%s/s%d", base, me); MUST(mkdir(dir, 0755));
+    enum { N = 12, MOST = 300000 };
+    static char *want[N], *got; static long size[N];
+    got = malloc(MOST);
+    for (int i = 0; i < N; i++) want[i] = calloc(1, MOST), size[i] = -1;
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    long end = t.tv_sec + seconds; u64 ops = 0;
+    for (;; ops++) {
+        if (ops % 16 == 0) { clock_gettime(CLOCK_MONOTONIC, &t); if (t.tv_sec >= end) break; }
+        int i = draw() % N, j = draw() % N, what = draw() % 20;
+        sprintf(p, "%s/f%d", dir, i), sprintf(q, "%s/f%d", dir, j);
+        if (size[i] < 0 || what < 7) {
+            int d = open(p, O_CREAT | O_RDWR | (what == 0 ? O_TRUNC : 0), 0644); MUST(d);
+            if (size[i] < 0 || what == 0) memset(want[i], 0, MOST), size[i] = 0;
+            long at = draw() % (draw() % 2 ? MOST / 2 : 9000), n = 1 + draw() % (draw() % 2 ? MOST / 2 - 1 : 6000);
+            char c = draw(); for (long k = 0; k < n; k++) want[i][at + k] = c + k * 7 + k / 4096;
+            MUST(lseek(d, at, SEEK_SET)); long r = write(d, want[i] + at, n);
+            if (r != n) { printf("WRONG: write %ld of %ld %s\n", r, n, strerror(errno)); exit(9); }
+            if (at + n > size[i]) size[i] = at + n;
+            if (what == 3) MUST(fsync(d));
+            close(d);
+        } else if (what < 13) {
+            struct stat s; MUST(stat(p, &s)); if (s.st_size != size[i]) WRONG("size of %s is %ld, not %ld", p, (long)s.st_size, size[i]);
+            int d = open(p, O_RDONLY); MUST(d); long at = draw() % (size[i] + 1), n = draw() % MOST; long r = pread(d, got, n, at), w = n < size[i] - at ? n : size[i] - at; close(d);
+            if (r != w || memcmp(got, want[i] + at, w)) { long k = 0; while (k < w && got[k] == want[i][at + k]) k++; WRONG("read of %s at %ld: %ld of %ld, first difference at %ld", p, at, r, w, at + k); }
+        } else if (what < 15) {
+            long n = draw() % 2 ? draw() % (size[i] + 1) : draw() % MOST; MUST(truncate(p, n));
+            if (n < size[i]) memset(want[i] + n, 0, size[i] - n);
+            size[i] = n;
+        } else if (what < 17) { MUST(unlink(p)); size[i] = -1; }
+        else if (what < 18 && i != j) { MUST(rename(p, q)); memcpy(want[j], want[i], MOST); size[j] = size[i], size[i] = -1; }
+        else if (what == 18) {
+            sprintf(q, "%s/sub", dir); MUST(mkdir(q, 0755));
+            int k = draw() % 60; for (int x = 0; x < k; x++) { sprintf(q, "%s/sub/%d some name", dir, x); int d = open(q, O_CREAT | O_EXCL, 0600); MUST(d); close(d); }
+            sprintf(q, "%s/sub", dir); if (k && !rmdir(q)) WRONG("a full directory went");
+            for (int x = 0; x < k; x++) { sprintf(q, "%s/sub/%d some name", dir, x); MUST(unlink(q)); }
+            sprintf(q, "%s/sub", dir); MUST(rmdir(q));
+        }
+    }
+    for (int i = 0; i < N; i++) {
+        sprintf(p, "%s/f%d", dir, i); int d = open(p, O_RDONLY);
+        if ((d >= 0) != (size[i] >= 0)) { WRONG("%s: there %d", p, d >= 0); continue; }
+        if (d < 0) continue;
+        long r = pread(d, got, MOST, 0); close(d);
+        if (r != size[i] || memcmp(got, want[i], r)) WRONG("at the end, %s", p);
+    }
+    printf("process %d: %lu steps, wrong %d\n", me, ops, bad);
+    tcdrain(1), exit(bad ? 9 : 0);
+}
+static void digest(const char *p, int top) {
+    struct stat s; MUST(lstat(p, &s));
+    u64 h = 14695981039346656037u; static char b[65536]; long r = 0;
+    if (S_ISREG(s.st_mode)) { int d = open(p, O_RDONLY); MUST(d); while ((r = read(d, b, sizeof b)) > 0) for (long i = 0; i < r; i++) h = (h ^ (unsigned char)b[i]) * 1099511628211u; if (r < 0) WRONG("%s: %s", p, strerror(errno)); close(d); }
+    if (S_ISLNK(s.st_mode)) { r = readlink(p, b, sizeof b); for (long i = 0; i < r; i++) h = (h ^ (unsigned char)b[i]) * 1099511628211u; }
+    if (!top) printf("%s %o %ld %ld %lx %ld\n", p + strlen(base), s.st_mode, (long)s.st_nlink, S_ISDIR(s.st_mode) ? 0 : (long)s.st_size, h, s.st_mtim.tv_sec);
+    if (!S_ISDIR(s.st_mode)) return;
+    struct dirent **l; int n = scandir(p, &l, 0, alphasort);
+    if (n < 0) { WRONG("%s: %s", p, strerror(errno)); return; }
+    for (int i = 0; i < n; i++) if (strcmp(l[i]->d_name, ".") && strcmp(l[i]->d_name, "..") && strcmp(l[i]->d_name, "lost+found")) { char q[4200]; sprintf(q, "%s/%s", p, l[i]->d_name); digest(q, 0); }
+}
+int main(int argc, char **argv) {
+    setvbuf(stdout, 0, _IOLBF, 0);
+    int own = argc > 1 && argv[1][0] != '/';
+    if (!own) { if (argc < 2) return 2; strcpy(base, argv[1]), argv++, argc--; }
+    else { mkdir("/dev", 0755), mount("dev", "/dev", "devtmpfs", 0, 0), mkdir("/w", 0755); MUST(mount("/dev/vda", "/w", "ext4", 0, 0)); }
+    f = calloc(SLOTS, sizeof *f);
+    const char *what = argv[1]; u64 x = argc > 2 ? atol(argv[2]) : 0, y = argc > 3 ? atol(argv[3]) : 0, z = argc > 4 ? atol(argv[4]) : 0;
+    if (!strcmp(what, "crash")) { crash(x, y); tcdrain(1); if (own) sleep(1); return 0; }
+    if (!strcmp(what, "check")) check(x, y);
+    if (!strcmp(what, "stress")) {
+        for (u64 i = 0; i < y; i++) if (!fork()) stress_one(x, i, z);
+        int s; while (wait(&s) > 0) if (s) bad++;
+        printf("stress: wrong %d\n", bad);
+        if (own) { MUST(umount("/w")); MUST(mount("/dev/vda", "/w", "ext4", 0, 0)); }
+    }
+    if (!strcmp(what, "digest") || !strcmp(what, "stress")) digest(base, 1);
+    if (own) MUST(umount("/w"));
+    printf("done, wrong %d\n", bad);
+    tcdrain(1);
+    return bad != 0;
+}

@@ -1,0 +1,594 @@
+/// Which blocks and inodes of an ext4 file system are free.
+///
+/// Each group has two bitmaps of its blocks. The one on the disk changes only inside a change, together with what the
+/// block is for. The one in memory says what may not be handed out: everything the disk's has, blocks whose data is
+/// being written but that belong to nobody yet, and blocks whose freeing isn't safe on the disk yet.
+namespace bernel
+
+// ---- a group in memory: 64 bytes
+
+const U_LOCK: u64 = 0
+/// The frame of its bitmap in memory, 0 until it is needed.
+const U_MAP: u64 = 16
+/// Free blocks in that bitmap, or for a group not looked at yet, what the disk says.
+const U_FREE: u64 = 24
+/// Where the last search ended.
+const U_NEXT: u64 = 32
+
+/// Fields of a group's descriptor: where the low half is, where the high, and how wide.
+@derive(Copy)
+struct Field { low: u64, high: u64, bytes: u64 }
+
+const GROUP_BLOCK_MAP: Field = Field { low: 0, high: 32, bytes: 4 }
+const GROUP_INODE_MAP: Field = Field { low: 4, high: 36, bytes: 4 }
+const GROUP_TABLE: Field = Field { low: 8, high: 40, bytes: 4 }
+const GROUP_FREE_BLOCKS: Field = Field { low: 12, high: 44, bytes: 2 }
+const GROUP_FREE_INODES: Field = Field { low: 14, high: 46, bytes: 2 }
+const GROUP_DIRECTORIES: Field = Field { low: 16, high: 48, bytes: 2 }
+const GROUP_UNUSED: Field = Field { low: 28, high: 50, bytes: 2 }
+const GROUP_BLOCK_SUM: Field = Field { low: 24, high: 56, bytes: 2 }
+const GROUP_INODE_SUM: Field = Field { low: 26, high: 58, bytes: 2 }
+const NO_INODES_YET: u64 = 1
+const NO_BLOCKS_YET: u64 = 2
+
+/// The descriptor of group `g`: its page with a reference, and the place in it.
+fn group_place(fs: u64, g: u64, mut at: u64) -> u64 needs { Hw } fails { Errno } {
+    if g >= Hw.r64(fs + X4_GROUPS) { fail EUCLEAN }
+    let size = Hw.r64(fs + X4_DESCRIPTOR_SIZE)
+    let per = PAGE / size
+    let block = 1 + g / per
+    if Hw.r64(fs + X4_INCOMPATIBLE) & INCOMPAT_META_GROUPS != 0 && g / per >= le32(page_data(Hw.r64(fs + X4_SUPER)) + 1024 + 260) {
+        // Descriptors live in the first of the groups they describe, behind a superblock if it has one.
+        let first = g / per * per
+        block = first * Hw.r64(fs + X4_GROUP_BLOCKS) + (if has_super(fs, first) { 1 } else { 0 })
+    }
+    let p = record(fs, block)?
+    at = page_data(p) + g % per * size
+    p
+}
+
+fn field_get(fs: u64, at: u64, f: Field) -> u64 needs { Hw } {
+    let wide = Hw.r64(fs + X4_DESCRIPTOR_SIZE) >= 64
+    if f.bytes == 4 { return le32(at + f.low) | (if wide { le32(at + f.high) << 32 } else { 0 }) }
+    le16(at + f.low) | (if wide { le16(at + f.high) << 16 } else { 0 })
+}
+
+fn field_put(fs: u64, at: u64, f: Field, v: u64) needs { Hw } {
+    let wide = Hw.r64(fs + X4_DESCRIPTOR_SIZE) >= 64
+    put16(at + f.low, v)
+    if wide { put16(at + f.high, v >> 16) }
+}
+
+fn group_field(fs: u64, g: u64, f: Field) -> u64 needs { Hw } fails { Errno } {
+    let at: u64 = 0
+    let p = group_place(fs, g, mut at)?
+    let v = field_get(fs, at, f)
+    page_drop(p)
+    v
+}
+
+/// CRC-16 as the older group checksums use it.
+fn crc16(start: u64, at: u64, len: u64) -> u64 needs { Hw } {
+    let c = start
+    for i in 0..len {
+        c = c ^ Hw.r8(at + i).to_u64()
+        for _ in 0..8 { c = if c & 1 == 1 { (c >> 1) ^ 0xa001 } else { c >> 1 } }
+    }
+    c
+}
+
+fn group_sum(fs: u64, g: u64, at: u64) -> u64 needs { Hw } {
+    let size = Hw.r64(fs + X4_DESCRIPTOR_SIZE)
+    if has_sums(fs) {
+        let c = crc(crc_number(Hw.r64(fs + X4_SEED), g), at, 30)
+        c = Hw.crc32c8(Hw.crc32c8(c, 0), 0)
+        return crc(c, at + 32, size - 32) & 0xffff
+    }
+    if Hw.r64(fs + X4_WRITABLE) & WRITE_GROUP_SUMS == 0 { return 0 }
+    let c = crc16(0xffff, page_data(Hw.r64(fs + X4_SUPER)) + 1024 + 104, 16)
+    for i in 0..4 {
+        c = c ^ ((g >> (i * 8)) & 0xff)
+        for _ in 0..8 { c = if c & 1 == 1 { (c >> 1) ^ 0xa001 } else { c >> 1 } }
+    }
+    c = crc16(c, at, 30)
+    if size > 32 { crc16(c, at + 32, size - 32) } else { c }
+}
+
+fn group_seal(fs: u64, g: u64, at: u64) needs { Hw } { put16(at + 30, group_sum(fs, g, at)) }
+
+/// Groups that begin with a copy of the superblock: 0, 1, and powers of 3, 5 and 7. All of them without that feature.
+fn has_super(fs: u64, g: u64) -> bool needs { Hw } {
+    if g <= 1 || Hw.r64(fs + X4_WRITABLE) & WRITE_SPARSE == 0 { return true }
+    is_power(g, 3) || is_power(g, 5) || is_power(g, 7)
+}
+
+fn is_power(n: u64, of: u64) -> bool {
+    let p = of
+    while p < n { p = p * of }
+    p == n
+}
+
+fn unit(fs: u64, g: u64) -> u64 needs { Hw } { Hw.r64(fs + X4_GROUP_TABLE) + g * 64 }
+
+/// How many blocks group `g` has: the last may be shorter.
+fn group_length(fs: u64, g: u64) -> u64 needs { Hw } { smaller(Hw.r64(fs + X4_GROUP_BLOCKS), Hw.r64(fs + X4_BLOCKS) - g * Hw.r64(fs + X4_GROUP_BLOCKS)) }
+
+/// Look at every descriptor once, for the counts.
+pub fn groups_open(fs: u64) needs { Hw } fails { Errno } {
+    let groups = Hw.r64(fs + X4_GROUPS)
+    let frames = blocks_for(groups, PAGE / 64)
+    let pa = frames_run(frames)
+    if pa == 0 { fail ENOMEM }
+    let _ = Hw.add64(mine() + L_FRAMES, frames)
+    Hw.zero(DIRECT + pa, frames * PAGE)
+    Hw.w64(fs + X4_GROUP_TABLE, DIRECT + pa)
+    Hw.w64(fs + X4_GROUP_FRAMES, frames)
+    let free: u64 = 0
+    for g in 0..groups {
+        let at: u64 = 0
+        let p = group_place(fs, g, mut at)?
+        let fine = le16(at + 30) == group_sum(fs, g, at) || (!has_sums(fs) && Hw.r64(fs + X4_WRITABLE) & WRITE_GROUP_SUMS == 0)
+        let n = field_get(fs, at, GROUP_FREE_BLOCKS)
+        page_drop(p)
+        if !fine { fail EBADMSG }
+        if n > group_length(fs, g) { fail EUCLEAN }
+        Hw.w64(unit(fs, g) + U_FREE, n)
+        free += n
+        give_way()
+    }
+    // Some stay back for extent trees and directories, which can't be promised in advance.
+    let back = smaller(free / 50, 4096)
+    Hw.w64(fs + X4_ROOM, free - back)
+}
+
+pub fn groups_free(fs: u64) needs { Hw } {
+    let table = Hw.r64(fs + X4_GROUP_TABLE)
+    if table == 0 { return }
+    for g in 0..Hw.r64(fs + X4_GROUPS) {
+        let map = Hw.r64(unit(fs, g) + U_MAP)
+        if map != 0 { io_frame_free(map) }
+    }
+    for i in 0..Hw.r64(fs + X4_GROUP_FRAMES) { io_frame_free(table - DIRECT + i * PAGE) }
+}
+
+/// Free blocks and inodes, as the descriptors say.
+pub fn groups_count(fs: u64) -> (u64, u64) needs { Hw } fails { Errno } {
+    let blocks: u64 = 0
+    let inodes: u64 = 0
+    for g in 0..Hw.r64(fs + X4_GROUPS) {
+        blocks += group_field(fs, g, GROUP_FREE_BLOCKS)?
+        inodes += group_field(fs, g, GROUP_FREE_INODES)?
+    }
+    (blocks, inodes)
+}
+
+// ---- promises to dirty pages
+
+/// Promise one block. False when there is no room.
+fn room_take(fs: u64) -> bool needs { Hw } {
+    let n = Hw.vr64(fs + X4_ROOM)
+    while n > 0 && n < 1 << 63 {
+        let was = Hw.cas64(fs + X4_ROOM, n, n - 1)
+        if was == n { return true }
+        n = was
+    }
+    false
+}
+
+pub fn room_give(fs: u64, count: u64) needs { Hw } { let _ = Hw.add64(fs + X4_ROOM, count) }
+
+/// A block for records can't be refused for lack of promises. The room may go below zero, as far as what stayed back
+/// allows.
+fn room_use(fs: u64) needs { Hw } { let _ = Hw.add64(fs + X4_ROOM, NONE) }
+
+// ---- bitmaps
+
+@inline
+fn bit_is_set(map: u64, i: u64) -> bool needs { Hw } { (Hw.r64(map + i / 64 * 8) >> (i % 64)) & 1 == 1 }
+
+fn bits_set(map: u64, first: u64, count: u64) needs { Hw } {
+    for i in first..first + count {
+        let at = map + i / 64 * 8
+        Hw.w64(at, Hw.r64(at) | (1 << (i % 64)))
+    }
+}
+
+fn bits_clear(map: u64, first: u64, count: u64) needs { Hw } {
+    for i in first..first + count {
+        let at = map + i / 64 * 8
+        Hw.w64(at, Hw.r64(at) & ((1 << (i % 64)) ^ NONE))
+    }
+}
+
+/// The first clear bit in `from..to`, or `to`.
+fn bit_free(map: u64, from: u64, to: u64) -> u64 needs { Hw } {
+    let i = from
+    while i < to {
+        let word = (Hw.r64(map + i / 64 * 8) ^ NONE) >> (i % 64)
+        if word != 0 { return smaller(i + lowest(word), to) }
+        i = round_down(i, 64) + 64
+    }
+    to
+}
+
+/// The first set bit in `from..to`, or `to`.
+fn bit_used(map: u64, from: u64, to: u64) -> u64 needs { Hw } {
+    let i = from
+    while i < to {
+        let word = Hw.r64(map + i / 64 * 8) >> (i % 64)
+        if word != 0 { return smaller(i + lowest(word), to) }
+        i = round_down(i, 64) + 64
+    }
+    to
+}
+
+/// Fill in the block bitmap of a group that has none on the disk yet: used is only what the format itself puts there.
+fn block_map_make(fs: u64, g: u64, map: u64) needs { Hw } fails { Errno } {
+    let per = Hw.r64(fs + X4_GROUP_BLOCKS)
+    let base = g * per
+    let length = group_length(fs, g)
+    Hw.zero(map, PAGE)
+    if has_super(fs, g) {
+        let descriptors = blocks_for(Hw.r64(fs + X4_GROUPS), PAGE / Hw.r64(fs + X4_DESCRIPTOR_SIZE))
+        let kept = le16(page_data(Hw.r64(fs + X4_SUPER)) + 1024 + 206)
+        bits_set(map, 0, smaller(1 + descriptors + kept, length))
+    }
+    // Groups of one flexible set keep their records in each other.
+    let flex = Hw.r64(fs + X4_FLEX)
+    let first = g / flex * flex
+    let table = blocks_for(Hw.r64(fs + X4_GROUP_INODES) * Hw.r64(fs + X4_INODE_SIZE), PAGE)
+    for other in first..smaller(first + flex, Hw.r64(fs + X4_GROUPS)) {
+        let a = group_field(fs, other, GROUP_BLOCK_MAP)?
+        let b = group_field(fs, other, GROUP_INODE_MAP)?
+        let c = group_field(fs, other, GROUP_TABLE)?
+        if a >= base && a < base + length { bits_set(map, a - base, 1) }
+        if b >= base && b < base + length { bits_set(map, b - base, 1) }
+        let from = larger(c, base)
+        let to = smaller(c + table, base + length)
+        if from < to { bits_set(map, from - base, to - from) }
+    }
+    bits_set(map, length, PAGE * 8 - length)
+}
+
+/// The page of a group's bitmap on the disk, checked, with a reference.
+fn block_map(fs: u64, g: u64) -> u64 needs { Hw } fails { Errno } {
+    let at: u64 = 0
+    let d = group_place(fs, g, mut at)?
+    let flags = le16(at + 18)
+    let block = field_get(fs, at, GROUP_BLOCK_MAP)
+    let sum = field_get(fs, at, GROUP_BLOCK_SUM)
+    page_drop(d)
+    if block == 0 { fail EUCLEAN }
+    let p = record(fs, block)?
+    if page_flags_now(p) & PAGE_CHECKED != 0 || flags & NO_BLOCKS_YET != 0 { return p }
+    if has_sums(fs) {
+        let mask: u64 = if Hw.r64(fs + X4_DESCRIPTOR_SIZE) >= 64 { 0xffff_ffff } else { 0xffff }
+        if crc(Hw.r64(fs + X4_SEED), page_data(p), Hw.r64(fs + X4_GROUP_BLOCKS) / 8) & mask != sum {
+            page_drop(p)
+            fail EBADMSG
+        }
+    }
+    let _ = page_set(p, PAGE_CHECKED)
+    p
+}
+
+/// Have a group's bitmap in memory.
+fn group_open(fs: u64, g: u64) needs { Hw } fails { Errno } {
+    let u = unit(fs, g)
+    if Hw.load_acq64(u + U_MAP) != 0 { return }
+    // Two may do this at once. The first to finish wins.
+    let page = io_frame_new()
+    if page == 0 { fail ENOMEM }
+    let map = DIRECT + page
+    let r: Result<u64, Errno> = try {
+        let at: u64 = 0
+        let d = group_place(fs, g, mut at)?
+        let flags = le16(at + 18)
+        page_drop(d)
+        if flags & NO_BLOCKS_YET != 0 && Hw.r64(fs + X4_WRITABLE) & (WRITE_SUMS | WRITE_GROUP_SUMS) != 0 { block_map_make(fs, g, map)? } else {
+            let p = block_map(fs, g)?
+            Hw.copy(map, page_data(p), PAGE)
+            page_drop(p)
+            // Past the end nothing is free, whatever the disk says.
+            bits_set(map, group_length(fs, g), PAGE * 8 - group_length(fs, g))
+        }
+        0
+    }
+    if r is .Err(e) {
+        io_frame_free(page)
+        fail e
+    }
+    let free: u64 = 0
+    for i in 0..512 {
+        let word = Hw.r64(map + i * 8) ^ NONE
+        while word != 0 {
+            word = word & (word - 1)
+            free += 1
+        }
+    }
+    let flags = lock(u + U_LOCK)
+    let ours = Hw.r64(u + U_MAP) == 0
+    if ours {
+        Hw.w64(u + U_FREE, free)
+        Hw.store_rel64(u + U_MAP, page)
+    }
+    unlock(u + U_LOCK, flags)
+    if !ours { io_frame_free(page) }
+}
+
+/// Reserve up to `want` blocks in a row, near block `near`. They belong to nobody until [[space_mark]]. Returns the
+/// first, and leaves in `got` how many.
+pub fn space_take(fs: u64, near: u64, want: u64, mut got: u64) -> u64 needs { Hw } fails { Errno } {
+    let per = Hw.r64(fs + X4_GROUP_BLOCKS)
+    let groups = Hw.r64(fs + X4_GROUPS)
+    let home = smaller(near / per, groups - 1)
+    // First for a long run, then for anything.
+    let least = smaller(want, 512)
+    for round in 0..2 {
+        for i in 0..groups {
+            let g = (home + i) % groups
+            let u = unit(fs, g)
+            if Hw.vr64(u + U_FREE) < (if round == 0 { least } else { 1 }) { continue }
+            group_open(fs, g)?
+            let start = if i == 0 { near % per } else { Hw.vr64(u + U_NEXT) }
+            let first = group_take(fs, g, start, if round == 0 { least } else { 1 }, want, mut got)
+            if first != NONE { return g * per + first }
+            give_way()
+        }
+        if least == 1 { break }
+    }
+    fail ENOSPC
+}
+
+/// Take a run of at least `least` in one group, from `start` on and then from its beginning.
+fn group_take(fs: u64, g: u64, start: u64, least: u64, want: u64, mut got: u64) -> u64 needs { Hw } {
+    let u = unit(fs, g)
+    let map = DIRECT + Hw.r64(u + U_MAP)
+    let length = group_length(fs, g)
+    let found = NONE
+    let flags = lock(u + U_LOCK)
+    let from = smaller(start, length)
+    for turn in 0..2 {
+        let i: u64 = if turn == 0 { from } else { 0 }
+        let stop = if turn == 0 { length } else { from }
+        while found == NONE && i < stop {
+            let a = bit_free(map, i, length)
+            if a >= stop { break }
+            let b = bit_used(map, a, smaller(a + want, length))
+            if b - a >= least {
+                found = a
+                got = b - a
+            }
+            i = b + 1
+        }
+        if found != NONE { break }
+    }
+    if found != NONE {
+        bits_set(map, found, got)
+        Hw.w64(u + U_FREE, Hw.r64(u + U_FREE) - got)
+        Hw.w64(u + U_NEXT, found + got)
+    }
+    unlock(u + U_LOCK, flags)
+    found
+}
+
+/// These blocks may be handed out again.
+pub fn space_release(fs: u64, first: u64, count: u64) needs { Hw } {
+    let per = Hw.r64(fs + X4_GROUP_BLOCKS)
+    let g = first / per
+    let u = unit(fs, g)
+    let map = Hw.load_acq64(u + U_MAP)
+    // Only blocks of a group that is open were ever freed.
+    if map == 0 { return }
+    let flags = lock(u + U_LOCK)
+    bits_clear(DIRECT + map, first % per, count)
+    Hw.w64(u + U_FREE, Hw.r64(u + U_FREE) + count)
+    if first % per < Hw.r64(u + U_NEXT) { Hw.w64(u + U_NEXT, first % per) }
+    unlock(u + U_LOCK, flags)
+    room_give(fs, count)
+}
+
+/// Change blocks in the disk's bitmap, as part of the running change: used after [[space_take]], or free, with
+/// `records` when they held some. Touches two blocks for each group, and all lie in one here.
+pub fn space_mark(fs: u64, first: u64, count: u64, used: bool, records: bool) needs { Hw } fails { Errno } {
+    let per = Hw.r64(fs + X4_GROUP_BLOCKS)
+    let g = first / per
+    let off = first % per
+    if count == 0 || first >= Hw.r64(fs + X4_BLOCKS) || count > group_length(fs, g) - smaller(off, group_length(fs, g)) { fail EUCLEAN }
+    group_open(fs, g)?
+    let at: u64 = 0
+    let d = group_place(fs, g, mut at)?
+    let p: u64 = 0
+    let r: Result<u64, Errno> = try {
+        p = block_map(fs, g)?
+        block_change(fs, d)?
+        block_change(fs, p)?
+        // What is freed must be noted first: that can fail, and the rest can't.
+        if !used { blocks_freed(fs, first, count, records)? }
+        0
+    }
+    if r is .Err(e) {
+        if p != 0 { page_drop(p) }
+        page_drop(d)
+        fail e
+    }
+    let map = page_data(p)
+    let u = unit(fs, g)
+    let scratch: u64 = 0
+    if le16(at + 18) & NO_BLOCKS_YET != 0 {
+        // The first use of the group. The map is made aside, since that reads other blocks.
+        scratch = frame_try()
+        let made = try {
+            if scratch == 0 { fail ENOMEM }
+            block_map_make(fs, g, DIRECT + scratch)?
+            true
+        } catch { Errno { .. } => false }
+        if !made {
+            if scratch != 0 { frame_free(scratch) }
+            page_drop(p)
+            page_drop(d)
+            fail ENOMEM
+        }
+    }
+    let flags = lock(u + U_LOCK)
+    if scratch != 0 && le16(at + 18) & NO_BLOCKS_YET != 0 {
+        Hw.copy(map, DIRECT + scratch, PAGE)
+        put16(at + 18, le16(at + 18) & (NO_BLOCKS_YET ^ NONE))
+        let _ = page_set(p, PAGE_CHECKED)
+    }
+    let right = (if used { bit_used(map, off, off + count) } else { bit_free(map, off, off + count) }) == off + count
+    let free = field_get(fs, at, GROUP_FREE_BLOCKS)
+    if right && (!used || free >= count) {
+        if used { bits_set(map, off, count) } else { bits_clear(map, off, count) }
+        field_put(fs, at, GROUP_FREE_BLOCKS, if used { free - count } else { free + count })
+        if has_sums(fs) { field_put(fs, at, GROUP_BLOCK_SUM, crc(Hw.r64(fs + X4_SEED), map, per / 8)) }
+        group_seal(fs, g, at)
+    }
+    unlock(u + U_LOCK, flags)
+    if scratch != 0 { frame_free(scratch) }
+    page_drop(p)
+    page_drop(d)
+    if !right {
+        journal_break(fs, "a block is used twice, or freed twice")
+        fail EUCLEAN
+    }
+}
+
+/// One block for records, marked as used. Its page is [[record_new]].
+pub fn record_take(fs: u64, near: u64) -> u64 needs { Hw } fails { Errno } {
+    let got: u64 = 0
+    let block = space_take(fs, near, 1, mut got)?
+    room_use(fs)
+    let r: Result<u64, Errno> = try { space_mark(fs, block, 1, true, false)?; 0 }
+    if r is .Err(e) {
+        space_release(fs, block, 1)
+        fail e
+    }
+    block
+}
+
+/// Free a block that held records.
+pub fn record_free(fs: u64, block: u64) needs { Hw } fails { Errno } {
+    space_mark(fs, block, 1, false, true)?
+    block_forget(fs, block)
+}
+
+// ---- inodes
+
+/// The page of a group's inode bitmap, checked, with a reference. `at` is the group's descriptor.
+fn inode_map(fs: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
+    let block = field_get(fs, at, GROUP_INODE_MAP)
+    if block == 0 { fail EUCLEAN }
+    let p = record(fs, block)?
+    if page_flags_now(p) & PAGE_CHECKED != 0 || le16(at + 18) & NO_INODES_YET != 0 { return p }
+    if has_sums(fs) {
+        let mask: u64 = if Hw.r64(fs + X4_DESCRIPTOR_SIZE) >= 64 { 0xffff_ffff } else { 0xffff }
+        if crc(Hw.r64(fs + X4_SEED), page_data(p), Hw.r64(fs + X4_GROUP_INODES) / 8) & mask != field_get(fs, at, GROUP_INODE_SUM) {
+            page_drop(p)
+            fail EBADMSG
+        }
+    }
+    let _ = page_set(p, PAGE_CHECKED)
+    p
+}
+
+/// Give out a free inode, near its directory's, as part of the running change. Touches two blocks. Returns its number.
+pub fn inode_take_free(fs: u64, parent: u64, directory: bool) -> u64 needs { Hw } fails { Errno } {
+    let groups = Hw.r64(fs + X4_GROUPS)
+    let per = Hw.r64(fs + X4_GROUP_INODES)
+    let home = (parent - 1) / per % groups
+    // New directories spread out, so what goes into each has room beside it.
+    if directory && groups > 1 { home = Hw.add64(fs + X4_NEXT_GROUP, Hw.r64(fs + X4_FLEX)) % groups }
+    for i in 0..groups {
+        let g = (home + i) % groups
+        if group_field(fs, g, GROUP_FREE_INODES)? == 0 { continue }
+        let found = inode_take_in(fs, g, directory)?
+        if found != 0 { return found }
+    }
+    fail ENOSPC
+}
+
+fn inode_take_in(fs: u64, g: u64, directory: bool) -> u64 needs { Hw } fails { Errno } {
+    let per = Hw.r64(fs + X4_GROUP_INODES)
+    let at: u64 = 0
+    let d = group_place(fs, g, mut at)?
+    let p: u64 = 0
+    let r: Result<u64, Errno> = try {
+        p = inode_map(fs, at)?
+        block_change(fs, d)?
+        block_change(fs, p)?
+        0
+    }
+    if r is .Err(e) {
+        if p != 0 { page_drop(p) }
+        page_drop(d)
+        fail e
+    }
+    let map = page_data(p)
+    let u = unit(fs, g)
+    let flags = lock(u + U_LOCK)
+    if le16(at + 18) & NO_INODES_YET != 0 {
+        Hw.zero(map, PAGE)
+        bits_set(map, per, PAGE * 8 - per)
+        put16(at + 18, le16(at + 18) & (NO_INODES_YET ^ NONE))
+        let _ = page_set(p, PAGE_CHECKED)
+    }
+    let first: u64 = if g == 0 { Hw.r64(fs + X4_FIRST_INODE) - 1 } else { 0 }
+    let end = smaller(per, Hw.r64(fs + X4_INODES) - smaller(g * per, Hw.r64(fs + X4_INODES)))
+    let i = bit_free(map, smaller(first, end), end)
+    let free = field_get(fs, at, GROUP_FREE_INODES)
+    let found: u64 = 0
+    if i < end && free != 0 {
+        found = g * per + i + 1
+        bits_set(map, i, 1)
+        field_put(fs, at, GROUP_FREE_INODES, free - 1)
+        if directory { field_put(fs, at, GROUP_DIRECTORIES, field_get(fs, at, GROUP_DIRECTORIES) + 1) }
+        // Inodes past this count were never written. The new one is behind them now.
+        if Hw.r64(fs + X4_WRITABLE) & (WRITE_SUMS | WRITE_GROUP_SUMS) != 0 && field_get(fs, at, GROUP_UNUSED) > per - i - 1 { field_put(fs, at, GROUP_UNUSED, per - i - 1) }
+        if has_sums(fs) { field_put(fs, at, GROUP_INODE_SUM, crc(Hw.r64(fs + X4_SEED), map, per / 8)) }
+        group_seal(fs, g, at)
+    }
+    unlock(u + U_LOCK, flags)
+    page_drop(p)
+    page_drop(d)
+    found
+}
+
+/// Take an inode back, as part of the running change. Touches two blocks.
+pub fn inode_release(fs: u64, number: u64, directory: bool) needs { Hw } fails { Errno } {
+    let per = Hw.r64(fs + X4_GROUP_INODES)
+    let g = (number - 1) / per
+    let i = (number - 1) % per
+    let at: u64 = 0
+    let d = group_place(fs, g, mut at)?
+    let p: u64 = 0
+    let r: Result<u64, Errno> = try {
+        p = inode_map(fs, at)?
+        block_change(fs, d)?
+        block_change(fs, p)?
+        0
+    }
+    if r is .Err(e) {
+        if p != 0 { page_drop(p) }
+        page_drop(d)
+        fail e
+    }
+    let map = page_data(p)
+    let flags = lock(unit(fs, g) + U_LOCK)
+    let right = bit_is_set(map, i)
+    if right {
+        bits_clear(map, i, 1)
+        field_put(fs, at, GROUP_FREE_INODES, field_get(fs, at, GROUP_FREE_INODES) + 1)
+        let directories = field_get(fs, at, GROUP_DIRECTORIES)
+        if directory && directories != 0 { field_put(fs, at, GROUP_DIRECTORIES, directories - 1) }
+        if has_sums(fs) { field_put(fs, at, GROUP_INODE_SUM, crc(Hw.r64(fs + X4_SEED), map, per / 8)) }
+        group_seal(fs, g, at)
+    }
+    unlock(unit(fs, g) + U_LOCK, flags)
+    page_drop(p)
+    page_drop(d)
+    if !right {
+        journal_break(fs, "an inode is freed twice")
+        fail EUCLEAN
+    }
+}

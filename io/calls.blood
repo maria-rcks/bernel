@@ -390,7 +390,10 @@ fn call_unlink(fd: u64, at: u64, flags: u64) -> u64 needs { Hw } fails { Errno }
         }
         mutex_unlock(d + N_LOCK)
         // Dropped without the lock: the last use of a big file takes a while.
-        if gone != 0 { name_drop(gone) }
+        if gone != 0 {
+            if directory && r is .Ok(_) { kids_forget(gone) }
+            name_drop(gone)
+        }
         unpack(r)?
     }
     spot_free(s)
@@ -453,7 +456,11 @@ fn rename_spots(a: Spot, b: Spot, flags: u64) needs { Hw } fails { Errno } {
     mutex_unlock(da + N_LOCK)
     mutex_unlock(Hw.at_k_vars() + V_RENAME_MUTEX)
     if x != 0 { name_drop(x) }
-    if y != 0 { name_drop(y) }
+    if y != 0 {
+        let old = Hw.r64(y + NM_NODE)
+        if old != 0 && r is .Ok(_) && node_flags(old) & NODE_GONE != 0 { kids_forget(y) }
+        name_drop(y)
+    }
     let _ = unpack(r)?
 }
 

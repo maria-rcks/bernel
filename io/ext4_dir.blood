@@ -1,0 +1,948 @@
+/// ext4's directories: blocks of names, and above a certain size an index of them by hash.
+///
+/// An entry is its inode, its own length, the name's length, the kind of file, and the name. The entries of a block
+/// fill it exactly; free space belongs to the entry before it. With checksums, the last 12 bytes look like an empty
+/// entry and hold one.
+///
+/// The index is a tree of (hash, block) pairs, in blocks that look empty to who doesn't know it. The caller of
+/// everything here holds the directory's `N_LOCK`.
+namespace bernel
+
+const TAIL: u64 = 12
+const TAIL_KIND: u64 = 0xde
+
+/// One more than the last byte entries can use.
+fn names_end(fs: u64) -> u64 needs { Hw } { if has_sums(fs) { PAGE - TAIL } else { PAGE } }
+
+fn has_tail(b: u64) -> bool needs { Hw } {
+    let t = b + PAGE - TAIL
+    Hw.r32(t) == 0 && le16(t + 4) == TAIL && Hw.r8(t + 6) == 0 && Hw.r8(t + 7).to_u64() == TAIL_KIND
+}
+
+fn names_seal(dir: u64, b: u64) needs { Hw } {
+    if !has_sums(x4(dir)) { return }
+    let t = b + PAGE - TAIL
+    Hw.w32(t, 0)
+    put16(t + 4, TAIL)
+    Hw.w16(t + 6, 0xde00)
+    put32(t + 8, crc(node_seed(dir), b, PAGE - TAIL))
+}
+
+/// Where the pairs of an index block begin, or 0 when it isn't one.
+fn pairs_at(b: u64) -> u64 needs { Hw } {
+    if le16(b + 4) == PAGE && Hw.r32(b) == 0 { return 8 }
+    if le16(b + 4) == 12 && le16(b + 16) == PAGE - 12 && Hw.r32(b + 24) == 0 && Hw.r8(b + 29) == 8 { return 32 }
+    0
+}
+
+fn pairs_sum(dir: u64, b: u64, from: u64) -> u64 needs { Hw } {
+    let limit = le16(b + from)
+    let count = le16(b + from + 2)
+    let c = crc(node_seed(dir), b, from + count * 8)
+    Hw.crc32c(c, Hw.r32(b + from + limit * 8).to_u64())
+}
+
+/// Whether the counts of an index block fit into it.
+fn pairs_right(fs: u64, b: u64, from: u64) -> bool needs { Hw } {
+    if from == 0 { return false }
+    let limit = le16(b + from)
+    let count = le16(b + from + 2)
+    count != 0 && count <= limit && from + limit * 8 + (if has_sums(fs) { 8 } else { 0 }) <= PAGE
+}
+
+fn pairs_seal(dir: u64, b: u64, from: u64) needs { Hw } {
+    if !has_sums(x4(dir)) { return }
+    put32(b + from + le16(b + from) * 8 + 4, pairs_sum(dir, b, from))
+}
+
+/// Block `i` of a directory: its page with a reference, its checksum looked at once.
+fn names_page(dir: u64, i: u64) -> u64 needs { Hw } fails { Errno } {
+    let fs = x4(dir)
+    if i >= Hw.r64(dir + N_SIZE) / PAGE { fail EUCLEAN }
+    let run = map_look(dir, i)?
+    if run.what != WRITTEN { fail EUCLEAN }
+    let p = record(fs, run.block)?
+    if page_flags_now(p) & PAGE_CHECKED != 0 { return p }
+    let b = page_data(p)
+    let fine = true
+    if has_sums(fs) {
+        if has_tail(b) { fine = le32(b + PAGE - 4) == crc(node_seed(dir), b, PAGE - TAIL) } else {
+            let from = pairs_at(b)
+            fine = pairs_right(fs, b, from) && le32(b + from + le16(b + from) * 8 + 4) == pairs_sum(dir, b, from)
+        }
+    }
+    if !fine {
+        page_drop(p)
+        fail EBADMSG
+    }
+    let _ = page_set(p, PAGE_CHECKED)
+    p
+}
+
+/// The length of the entry at `off`, or 0 when there can't be one.
+fn entry_length(b: u64, off: u64) -> u64 needs { Hw } {
+    if off + 12 > PAGE { return 0 }
+    let len = le16(b + off + 4)
+    if len < 12 || len % 4 != 0 || off + len > PAGE || 8 + Hw.r8(b + off + 6).to_u64() > len { return 0 }
+    len
+}
+
+/// The bytes an entry needs for a name of this length.
+fn entry_need(len: u64) -> u64 { round_up(8 + len, 4) }
+
+fn entry_put(e: u64, number: u64, mode: u64, t: Bytes) needs { Hw } {
+    put32(e, number)
+    Hw.w8(e + 6, t.len.to_u8())
+    Hw.w8(e + 7, match mode & S_IFMT { S_IFREG => 1, S_IFDIR => 2, S_IFCHR => 3, S_IFBLK => 4, S_IFIFO => 5, S_IFSOCK => 6, S_IFLNK => 7, _ => 0 })
+    Hw.copy(e + 8, t.at, t.len)
+}
+
+fn kind_mode(kind: u64) -> u64 { match kind { 1 => S_IFREG, 2 => S_IFDIR, 3 => S_IFCHR, 4 => S_IFBLK, 5 => S_IFIFO, 6 => S_IFSOCK, 7 => S_IFLNK, _ => 0 } }
+
+/// Where an entry is: its page, held, its place, and that of the entry before it in the block, or [[NONE]].
+@derive(Copy)
+struct Entry { page: u64, at: u64, before: u64 }
+
+const NO_ENTRY: Entry = Entry { page: 0, at: 0, before: 0 }
+
+/// Look for a name in one block.
+fn block_look(dir: u64, i: u64, t: Bytes) -> Entry needs { Hw } fails { Errno } {
+    let p = names_page(dir, i)?
+    let b = page_data(p)
+    let off: u64 = 0
+    let before = NONE
+    while off < PAGE {
+        let len = entry_length(b, off)
+        if len == 0 {
+            page_drop(p)
+            fail EUCLEAN
+        }
+        if Hw.r8(b + off + 6).to_u64() == t.len && Hw.r32(b + off) != 0 && text_same(b + off + 8, t.at, t.len) { return Entry { page: p, at: off, before } }
+        before = off
+        off += len
+    }
+    page_drop(p)
+    NO_ENTRY
+}
+
+/// The entry called `t`, or one without a page.
+fn names_look(dir: u64, t: Bytes) -> Entry needs { Hw } fails { Errno } {
+    if is_indexed(dir) && !(t.len <= 2 && Hw.r8(t.at) == '.' && Hw.r8(t.at + t.len - 1) == '.') {
+        let hash: u64 = 0
+        let w = index_to(dir, t, mut hash)?
+        let r = try {
+            while true {
+                let e = block_look(dir, w.leaf, t)?
+                if e.page != 0 || !index_next(dir, mut w, hash)? {
+                    way_free(w)
+                    return e
+                }
+            }
+            NO_ENTRY
+        } catch { e => {
+            way_free(w)
+            fail e
+        } }
+        return r
+    }
+    for i in 0..Hw.r64(dir + N_SIZE) / PAGE {
+        let e = block_look(dir, i, t)?
+        if e.page != 0 { return e }
+        give_way()
+    }
+    NO_ENTRY
+}
+
+pub fn ext4_lookup(dir: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
+    let e = names_look(dir, t)?
+    if e.page == 0 { return 0 }
+    let number = le32(page_data(e.page) + e.at)
+    page_drop(e.page)
+    // The records of the file system itself aren't files.
+    if number != 2 && number < Hw.r64(x4(dir) + X4_FIRST_INODE) { fail EUCLEAN }
+    let n = ext4_node(x4(dir), number)?
+    if Hw.r64(n + N_LINKS) == 0 {
+        node_drop(n)
+        fail EUCLEAN
+    }
+    n
+}
+
+/// List names. Place 2 and on are byte offsets, two further, so 0 and 1 stay free for `.` and `..`.
+pub fn ext4_names(dir: u64, mut at: u64, mut l: Listing) needs { Hw } fails { Errno } {
+    let blocks = Hw.r64(dir + N_SIZE) / PAGE
+    while (at - 2) / PAGE < blocks {
+        let i = (at - 2) / PAGE
+        let p = names_page(dir, i)?
+        let b = page_data(p)
+        let off: u64 = 0
+        while off < PAGE {
+            let len = entry_length(b, off)
+            if len == 0 {
+                page_drop(p)
+                fail EUCLEAN
+            }
+            let t = Bytes { at: b + off + 8, len: Hw.r8(b + off + 6).to_u64() }
+            let place = i * PAGE + off + 2
+            if place >= at && Hw.r32(b + off) != 0 && t.len != 0 && !is_dots(t) {
+                if !listing_add(mut l, le32(b + off), kind_mode(Hw.r8(b + off + 7).to_u64()), place + len, t) {
+                    page_drop(p)
+                    return
+                }
+                at = place + len
+            }
+            off += len
+        }
+        page_drop(p)
+        at = (i + 1) * PAGE + 2
+        give_way()
+    }
+}
+
+/// Whether nothing but `.` and `..` is in it.
+fn names_none(dir: u64) -> bool needs { Hw } fails { Errno } {
+    for i in 0..Hw.r64(dir + N_SIZE) / PAGE {
+        let p = names_page(dir, i)?
+        let b = page_data(p)
+        let off: u64 = 0
+        while off < PAGE {
+            let len = entry_length(b, off)
+            let t = Bytes { at: b + off + 8, len: Hw.r8(b + off + 6).to_u64() }
+            if len == 0 || (Hw.r32(b + off) != 0 && t.len != 0 && !is_dots(t)) {
+                page_drop(p)
+                if len == 0 { fail EUCLEAN }
+                return false
+            }
+            off += len
+        }
+        page_drop(p)
+        give_way()
+    }
+    true
+}
+
+// ---- the index
+
+/// The way to a leaf: the index blocks, held, the pair in each, and the leaf's number.
+@derive(Copy)
+struct Way { levels: u64, page: [u64; 2], slot: [u64; 2], leaf: u64 }
+
+fn way_free(w: Way) needs { Hw } { for i in 0..w.levels { page_drop(w.page[i]) } }
+
+fn is_indexed(dir: u64) -> bool needs { Hw } { Hw.r64(dir + E4_FLAGS) & INDEX_FLAG != 0 && Hw.r64(x4(dir) + X4_COMPATIBLE) & COMPAT_INDEX != 0 }
+
+@inline
+fn pair(w: Way, level: u64, i: u64) -> u64 needs { Hw } { page_data(w.page[level]) + (if level == 0 { 32 } else { 8 }) + i * 8 }
+
+fn way_count(w: Way, level: u64) -> u64 needs { Hw } { le16(pair(w, level, 0) + 2) }
+
+fn way_limit(w: Way, level: u64) -> u64 needs { Hw } { le16(pair(w, level, 0)) }
+
+/// Hold the index block `i` as the next level of the way, and choose the last pair whose hash isn't past `hash`. The
+/// first pair has no hash: its place holds the counts.
+fn way_down(dir: u64, mut w: Way, i: u64, hash: u64) needs { Hw } fails { Errno } {
+    let p = names_page(dir, i)?
+    let b = page_data(p)
+    let from: u64 = if w.levels == 0 { 32 } else { 8 }
+    if pairs_at(b) != from || !pairs_right(x4(dir), b, from) {
+        page_drop(p)
+        fail EUCLEAN
+    }
+    let low: u64 = 1
+    let high = le16(b + from + 2)
+    while low < high {
+        let mid = (low + high) / 2
+        if le32(b + from + mid * 8) <= hash { low = mid + 1 } else { high = mid }
+    }
+    w.page[w.levels] = p
+    w.slot[w.levels] = low - 1
+    w.leaf = le32(b + from + (low - 1) * 8 + 4)
+    w.levels += 1
+}
+
+fn index_to(dir: u64, t: Bytes, mut hash: u64) -> Way needs { Hw } fails { Errno } {
+    let fs = x4(dir)
+    let w = Way { levels: 0, page: [0, 0], slot: [0, 0], leaf: 0 }
+    let root = names_page(dir, 0)?
+    let b = page_data(root)
+    let version = Hw.r8(b + 28).to_u64()
+    let below = Hw.r8(b + 30).to_u64()
+    let fine = pairs_at(b) == 32 && version <= 2 && below <= 1
+    page_drop(root)
+    if !fine { fail EUCLEAN }
+    hash = name_hash(t, version + Hw.r64(fs + X4_HASH) / 3 * 3, fs + X4_HASH_SEED)?
+    way_down(dir, mut w, 0, hash)?
+    if below == 1 {
+        let _ = try { way_down(dir, mut w, w.leaf, hash)?; true } catch { e => {
+            way_free(w)
+            fail e
+        } }
+    }
+    w
+}
+
+/// Go to the next leaf if names with this very hash go on there.
+fn index_next(dir: u64, mut w: Way, hash: u64) -> bool needs { Hw } fails { Errno } {
+    let level = w.levels - 1
+    if w.slot[level] + 1 < way_count(w, level) {
+        let next = pair(w, level, w.slot[level] + 1)
+        if le32(next) != hash + 1 { return false }
+        w.slot[level] = w.slot[level] + 1
+        w.leaf = le32(next + 4)
+        return true
+    }
+    if level == 0 || w.slot[0] + 1 >= way_count(w, 0) { return false }
+    let next = pair(w, 0, w.slot[0] + 1)
+    if le32(next) != hash + 1 { return false }
+    let slot = w.slot[0] + 1
+    let block = le32(next + 4)
+    page_drop(w.page[1])
+    w.levels = 1
+    way_down(dir, mut w, block, 0)?
+    w.slot[0] = slot
+    // The first pair of that block, whatever its hash.
+    w.slot[1] = 0
+    w.leaf = le32(pair(w, 1, 0) + 4)
+    true
+}
+
+// ---- making names. Everything from here on is part of a running change
+
+/// A place for a name that needs `need` bytes, in block page `p`; [[NONE]] when there is none.
+fn block_room(fs: u64, p: u64, need: u64) -> u64 needs { Hw } fails { Errno } {
+    let b = page_data(p)
+    let off: u64 = 0
+    let end = names_end(fs)
+    while off < end {
+        let len = entry_length(b, off)
+        if len == 0 { fail EUCLEAN }
+        let used: u64 = if Hw.r32(b + off) == 0 { 0 } else { entry_need(Hw.r8(b + off + 6).to_u64()) }
+        if len >= used + need && off + len <= end { return off }
+        off += len
+    }
+    NONE
+}
+
+/// A new block at the end of a directory. Its page, held and zeroed; `i` is its number.
+fn names_append(dir: u64, mut i: u64) -> u64 needs { Hw } fails { Errno } {
+    let fs = x4(dir)
+    i = Hw.r64(dir + N_SIZE) / PAGE
+    let near = file_near(dir, i, 0, 0)
+    let block = record_take(fs, near)?
+    mutex_lock(dir + E4_MAP)
+    let r: Result<u64, Errno> = try { map_add(dir, i, Run { block, count: 1, what: WRITTEN })?; 0 }
+    if r is .Ok(_) { node_blocks(dir, 1) }
+    Hw.w64(dir + E4_LAST + 16, 0)
+    mutex_unlock(dir + E4_MAP)
+    if r is .Err(e) {
+        record_free(fs, block)?
+        fail e
+    }
+    let p = record_new(fs, block)?
+    Hw.store_rel64(dir + N_SIZE, (i + 1) * PAGE)
+    Hw.w64(dir + E4_SIZE, (i + 1) * PAGE)
+    p
+}
+
+/// Make a block one empty entry.
+fn names_clear(dir: u64, p: u64) needs { Hw } {
+    let b = page_data(p)
+    Hw.zero(b, PAGE)
+    put16(b + 4, names_end(x4(dir)))
+    names_seal(dir, b)
+}
+
+/// Room for a name: the page, held and in the running change, and the entry whose free space to use.
+fn names_room(dir: u64, t: Bytes) -> Entry needs { Hw } fails { Errno } {
+    let fs = x4(dir)
+    let need = entry_need(t.len)
+    if !is_indexed(dir) {
+        let blocks = Hw.r64(dir + N_SIZE) / PAGE
+        for i in 0..blocks {
+            let p = names_page(dir, i)?
+            let e = try { room_in(fs, p, need)? } catch { e => {
+                page_drop(p)
+                fail e
+            } }
+            if e != NONE { return Entry { page: p, at: e, before: 0 } }
+            page_drop(p)
+        }
+        if blocks != 1 || Hw.r64(fs + X4_COMPATIBLE) & COMPAT_INDEX == 0 {
+            let i: u64 = 0
+            let p = names_append(dir, mut i)?
+            names_clear(dir, p)
+            return Entry { page: p, at: 0, before: 0 }
+        }
+        index_make(dir)?
+    }
+    // Each turn splits one full block and leaves a directory that is right.
+    for _ in 0..5 {
+        let hash: u64 = 0
+        let w = index_to(dir, t, mut hash)?
+        let r = try {
+            let p = names_page(dir, w.leaf)?
+            let at = try { room_in(fs, p, need)? } catch { e => {
+                page_drop(p)
+                fail e
+            } }
+            if at == NONE {
+                page_drop(p)
+                let low = w.levels - 1
+                if way_count(w, low) == way_limit(w, low) { index_split(dir, w)? } else { leaf_split(dir, w)? }
+            }
+            Entry { page: if at == NONE { 0 } else { p }, at, before: 0 }
+        } catch { e => {
+            way_free(w)
+            fail e
+        } }
+        way_free(w)
+        if r.page != 0 { return r }
+    }
+    fail ENOSPC
+}
+
+fn room_in(fs: u64, p: u64, need: u64) -> u64 needs { Hw } fails { Errno } {
+    let at = block_room(fs, p, need)?
+    if at != NONE { block_change(fs, p)? }
+    at
+}
+
+/// Put a name in the room [[names_room]] found. Can't fail.
+fn names_enter(dir: u64, e: Entry, number: u64, mode: u64, t: Bytes) needs { Hw } {
+    let b = page_data(e.page)
+    let at = b + e.at
+    let len = le16(at + 4)
+    if Hw.r32(at) != 0 {
+        let used = entry_need(Hw.r8(at + 6).to_u64())
+        put16(at + 4, used)
+        at += used
+        put16(at + 4, len - used)
+    }
+    entry_put(at, number, mode, t)
+    names_seal(dir, b)
+}
+
+/// Turn a directory of one full block into an indexed one: its names move to a second block, and the first becomes the
+/// top of the index.
+fn index_make(dir: u64) needs { Hw } fails { Errno } {
+    let fs = x4(dir)
+    let first = names_page(dir, 0)?
+    let new: u64 = 0
+    let r: Result<u64, Errno> = try {
+        let b = page_data(first)
+        // It must begin with `.` and `..`.
+        if le16(b + 4) != 12 || Hw.r8(b + 6) != 1 || Hw.r8(b + 18) != 2 || Hw.r8(b + 20) != '.' || Hw.r8(b + 21) != '.' { fail EUCLEAN }
+        block_change(fs, first)?
+        let i: u64 = 0
+        new = names_append(dir, mut i)?
+        let to = page_data(new)
+        let off = 12 + entry_length(b, 12)
+        if off == 12 { fail EUCLEAN }
+        let put: u64 = 0
+        let last: u64 = 0
+        while off < names_end(fs) {
+            let len = entry_length(b, off)
+            if len == 0 { fail EUCLEAN }
+            if Hw.r32(b + off) != 0 {
+                let size = entry_need(Hw.r8(b + off + 6).to_u64())
+                Hw.copy(to + put, b + off, size)
+                put16(to + put + 4, size)
+                last = put
+                put += size
+            }
+            off += len
+        }
+        put16(to + last + 4, names_end(fs) - last)
+        names_seal(dir, to)
+        put16(b + 16, PAGE - 12)
+        Hw.zero(b + 24, PAGE - 24)
+        Hw.w8(b + 28, (Hw.r64(fs + X4_HASH) % 3).to_u8())
+        Hw.w8(b + 29, 8)
+        put16(b + 32, (PAGE - 32 - (if has_sums(fs) { 8 } else { 0 })) / 8)
+        put16(b + 34, 1)
+        put32(b + 36, i)
+        pairs_seal(dir, b, 32)
+        Hw.w64(dir + E4_FLAGS, Hw.r64(dir + E4_FLAGS) | INDEX_FLAG)
+        0
+    }
+    page_drop(first)
+    if new != 0 { page_drop(new) }
+    if r is .Err(e) {
+        // What a power cut would find is still the old directory, but memory isn't.
+        if new != 0 { journal_break(fs, "a directory can't be indexed") }
+        fail e
+    }
+}
+
+/// Move the upper half of a leaf's hashes to a new leaf. There is room for its pair.
+fn leaf_split(dir: u64, w: Way) needs { Hw } fails { Errno } {
+    let fs = x4(dir)
+    let low = w.levels - 1
+    let version = Hw.r8(page_data(w.page[0]) + 28).to_u64() + Hw.r64(fs + X4_HASH) / 3 * 3
+    let end = names_end(fs)
+    let p = names_page(dir, w.leaf)?
+    let new: u64 = 0
+    let table = frame_try()
+    let copy = frame_try()
+    let r: Result<u64, Errno> = try {
+        if table == 0 || copy == 0 { fail ENOMEM }
+        let b = page_data(p)
+        let list = DIRECT + table
+        let count: u64 = 0
+        let total: u64 = 0
+        let off: u64 = 0
+        while off < end {
+            let len = entry_length(b, off)
+            if len == 0 { fail EUCLEAN }
+            if Hw.r32(b + off) != 0 {
+                let nl = Hw.r8(b + off + 6).to_u64()
+                if nl == 0 { fail EUCLEAN }
+                // Hash and place in one word. A block has room for 341 of the shortest names.
+                Hw.w64(list + count * 8, (name_hash(Bytes { at: b + off + 8, len: nl }, version, fs + X4_HASH_SEED)? << 16) | off)
+                total += entry_need(nl)
+                count += 1
+            }
+            off += len
+        }
+        if count < 2 { fail EUCLEAN }
+        sort_words(list, count)
+        let half: u64 = 0
+        let split = count
+        while split > 1 && half < total / 2 {
+            split -= 1
+            half += entry_need(Hw.r8(b + (Hw.r64(list + split * 8) & 0xffff) + 6).to_u64())
+        }
+        block_change(fs, p)?
+        block_change(fs, w.page[low])?
+        let i: u64 = 0
+        new = names_append(dir, mut i)?
+        Hw.copy(DIRECT + copy, b, PAGE)
+        leaf_fill(dir, b, DIRECT + copy, list, 0, split)
+        leaf_fill(dir, page_data(new), DIRECT + copy, list, split, count)
+        let hash = Hw.r64(list + split * 8) >> 16
+        // An odd hash says that names with the same one are also in the leaf before.
+        let goes_on: u64 = if Hw.r64(list + (split - 1) * 8) >> 16 == hash { 1 } else { 0 }
+        pair_add(dir, w, low, hash + goes_on, i)
+        0
+    }
+    if table != 0 { frame_free(table) }
+    if copy != 0 { frame_free(copy) }
+    page_drop(p)
+    if new != 0 { page_drop(new) }
+    let _ = unpack(r)?
+}
+
+/// Fill a leaf with entries `from..to` of a list, out of a copy of the old one.
+fn leaf_fill(dir: u64, b: u64, old: u64, list: u64, from: u64, to: u64) needs { Hw } {
+    let put: u64 = 0
+    let last: u64 = 0
+    Hw.zero(b, PAGE)
+    for i in from..to {
+        let e = old + (Hw.r64(list + i * 8) & 0xffff)
+        let size = entry_need(Hw.r8(e + 6).to_u64())
+        Hw.copy(b + put, e, size)
+        put16(b + put + 4, size)
+        last = put
+        put += size
+    }
+    put16(b + last + 4, names_end(x4(dir)) - last)
+    names_seal(dir, b)
+}
+
+/// Add a pair behind the one the way took. The block has room and is in the change.
+fn pair_add(dir: u64, w: Way, level: u64, hash: u64, block: u64) needs { Hw } {
+    let count = way_count(w, level)
+    let slot = w.slot[level] + 1
+    Hw.copy(pair(w, level, slot + 1), pair(w, level, slot), (count - slot) * 8)
+    put32(pair(w, level, slot), hash)
+    put32(pair(w, level, slot) + 4, block)
+    put16(pair(w, level, 0) + 2, count + 1)
+    pairs_seal(dir, page_data(w.page[level]), if level == 0 { 32 } else { 8 })
+}
+
+/// The lowest index block of the way is full: add a level below the top, or split the block.
+fn index_split(dir: u64, w: Way) needs { Hw } fails { Errno } {
+    let fs = x4(dir)
+    let low = w.levels - 1
+    if low == 1 && way_count(w, 0) == way_limit(w, 0) { fail ENOSPC }
+    block_change(fs, w.page[0])?
+    block_change(fs, w.page[low])?
+    let i: u64 = 0
+    let new = names_append(dir, mut i)?
+    let b = page_data(new)
+    let limit = (PAGE - 8 - (if has_sums(fs) { 8 } else { 0 })) / 8
+    let count = way_count(w, low)
+    let from: u64 = if low == 0 { 0 } else { count / 2 }
+    Hw.zero(b, PAGE)
+    put16(b + 4, PAGE)
+    Hw.copy(b + 8, pair(w, low, from), (count - from) * 8)
+    let hash = le32(pair(w, low, from))
+    put16(b + 8, limit)
+    put16(b + 10, count - from)
+    pairs_seal(dir, b, 8)
+    if low == 0 {
+        // The top keeps one pair, for all there was.
+        put16(pair(w, 0, 0) + 2, 1)
+        put32(pair(w, 0, 0) + 4, i)
+        Hw.w8(page_data(w.page[0]) + 30, 1)
+        Hw.zero(pair(w, 0, 1), (count - 1) * 8)
+        pairs_seal(dir, page_data(w.page[0]), 32)
+    } else {
+        Hw.zero(pair(w, 1, from), (count - from) * 8)
+        put16(pair(w, 1, 0) + 2, from)
+        pairs_seal(dir, page_data(w.page[1]), 8)
+        pair_add(dir, w, 0, hash, i)
+    }
+    page_drop(new)
+}
+
+/// Take an entry out of its block, which is in the running change.
+fn entry_remove(dir: u64, e: Entry) needs { Hw } {
+    let b = page_data(e.page)
+    if e.before == NONE { Hw.w32(b + e.at, 0) } else { put16(b + e.before + 4, e.at + le16(b + e.at + 4) - e.before) }
+    names_seal(dir, b)
+}
+
+// ---- what programs ask for
+
+/// The most blocks that making a name can touch: two splits and a new block, and with each what an extent tree needs.
+fn name_room(dir: u64) -> u64 needs { Hw } { 3 * (add_room(dir) + 6) + 12 }
+
+const LINKS_MOST_4: u64 = 65000
+
+/// One link more for a directory. With many, ext4 stops counting and says 1.
+fn links_more(dir: u64) needs { Hw } {
+    let n = Hw.r64(dir + N_LINKS)
+    Hw.w64(dir + N_LINKS, if n == 1 || n + 1 >= LINKS_MOST_4 { 1 } else { n + 1 })
+}
+
+fn links_less(dir: u64) needs { Hw } {
+    let n = Hw.r64(dir + N_LINKS)
+    if n > 2 { Hw.w64(dir + N_LINKS, n - 1) }
+}
+
+/// Whether another subdirectory can be counted.
+fn links_fit(dir: u64) -> bool needs { Hw } { Hw.r64(dir + N_LINKS) < LINKS_MOST_4 - 1 || Hw.r64(x4(dir) + X4_WRITABLE) & WRITE_LINKS != 0 }
+
+pub fn ext4_make(dir: u64, t: Bytes, mode: u64, device: u64, target: Bytes) -> u64 needs { Hw } fails { Errno } {
+    let fs = x4(dir)
+    if Hw.r64(dir + E4_FLAGS) & EXTENTS_FLAG == 0 { fail EROFS }
+    if mode & S_IFMT == S_IFDIR && !links_fit(dir) { fail EMLINK }
+    if target.len >= PAGE { fail ENAMETOOLONG }
+    let room = name_room(dir) + 24
+    change_start(fs, room)?
+    let r: Result<u64, Errno> = try {
+        // First whatever may find no room. Each step leaves the disk as it should be.
+        let e = names_room(dir, t)?
+        let n = try { node_make(dir, mode, device, target)? } catch { x => {
+            page_drop(e.page)
+            fail x
+        } }
+        names_enter(dir, e, Hw.r64(n + N_NUMBER), mode, t)
+        page_drop(e.page)
+        if mode & S_IFMT == S_IFDIR { links_more(dir) }
+        n
+    }
+    // Also when it failed: the directory may have grown on the way.
+    node_touched(dir)
+    let w: Result<u64, Errno> = try { inode_write(dir)?; 0 }
+    let _ = change_end(fs, room)
+    if w is .Err(_) { journal_break(fs, "a directory can't be written") }
+    unpack(r)?
+}
+
+/// A new file with its inode, but without a name.
+fn node_make(dir: u64, mode: u64, device: u64, target: Bytes) -> u64 needs { Hw } fails { Errno } {
+    let fs = x4(dir)
+    let what = mode & S_IFMT
+    let number = inode_take_free(fs, Hw.r64(dir + N_NUMBER), what == S_IFDIR)?
+    let fresh = false
+    let n = try { node_get(fs, number, mut fresh)? } catch { e => {
+        inode_release(fs, number, what == S_IFDIR)?
+        fail e
+    } }
+    if !fresh {
+        node_drop(n)
+        journal_break(fs, "a free inode is in use")
+        fail EUCLEAN
+    }
+    let now = wall_nanos()
+    Hw.w64(n + N_MODE, mode)
+    Hw.w64(n + N_LINKS, if what == S_IFDIR { 2 } else { 1 })
+    Hw.w64(n + N_DEVICE, device)
+    Hw.w64(n + N_ACCESSED, now)
+    Hw.w64(n + N_MODIFIED, now)
+    Hw.w64(n + N_CHANGED, now)
+    Hw.w64(n + N_BORN, now)
+    Hw.w64(n + E4_GENERATION, random64() & 0xffff_ffff)
+    node_owner(dir, n)
+    let r: Result<u64, Errno> = try {
+        inode_clear(n)?
+        match what {
+            S_IFREG | S_IFDIR => {
+                map_new(n)
+                Hw.w64(n + E4_FLAGS, EXTENTS_FLAG)
+            }
+            S_IFCHR | S_IFBLK => put32(n + E4_TREE + 4, device),
+            _ => {}
+        }
+        if what == S_IFDIR { names_first(n, dir)? }
+        if what == S_IFLNK { link_text(n, target)? }
+        inode_write(n)?
+        0
+    }
+    if r is .Err(e) {
+        // Give the inode back. If it had got a block already, that one would be lost.
+        if Hw.r64(n + N_SECTORS) != 0 { journal_break(fs, "a new file can't be finished") }
+        Hw.w64(n + N_LINKS, 0)
+        let back = try { inode_release(fs, number, what == S_IFDIR)?; true } catch { Errno { .. } => false }
+        if !back { journal_break(fs, "an inode can't be given back") }
+        node_loaded(n, false)
+        node_drop(n)
+        fail e
+    }
+    node_loaded(n, true)
+    n
+}
+
+/// The first block of a new directory: `.` and `..`.
+fn names_first(n: u64, dir: u64) needs { Hw } fails { Errno } {
+    let i: u64 = 0
+    let p = names_append(n, mut i)?
+    let b = page_data(p)
+    let end = names_end(x4(n))
+    put32(b, Hw.r64(n + N_NUMBER))
+    put16(b + 4, 12)
+    put16(b + 6, 0x201)
+    Hw.w8(b + 8, '.')
+    put32(b + 12, Hw.r64(dir + N_NUMBER))
+    put16(b + 16, end - 12)
+    put16(b + 18, 0x202)
+    Hw.w16(b + 20, 0x2e2e)
+    names_seal(n, b)
+    page_drop(p)
+}
+
+/// The text of a symbolic link: in the inode when it is short, else in a block of records.
+fn link_text(n: u64, t: Bytes) needs { Hw } fails { Errno } {
+    let fs = x4(n)
+    if t.len < 60 {
+        Hw.copy(n + E4_TREE, t.at, t.len)
+    } else {
+        map_new(n)
+        Hw.w64(n + E4_FLAGS, EXTENTS_FLAG)
+        let i: u64 = 0
+        let p = names_append(n, mut i)?
+        Hw.copy(page_data(p), t.at, t.len)
+        page_drop(p)
+    }
+    Hw.w64(n + N_SIZE, t.len)
+    Hw.w64(n + E4_SIZE, t.len)
+}
+
+pub fn ext4_link(dir: u64, t: Bytes, n: u64) needs { Hw } fails { Errno } {
+    let fs = x4(dir)
+    if Hw.r64(n + N_LINKS) >= LINKS_MOST_4 { fail EMLINK }
+    if Hw.r64(dir + E4_FLAGS) & EXTENTS_FLAG == 0 { fail EROFS }
+    let room = name_room(dir) + 4
+    change_start(fs, room)?
+    let r: Result<u64, Errno> = try {
+        let e = names_room(dir, t)?
+        node_links(n, 1)
+        let w: Result<u64, Errno> = try { inode_write(n)?; 0 }
+        if w is .Err(x) {
+            node_links(n, NONE)
+            page_drop(e.page)
+            fail x
+        }
+        names_enter(dir, e, Hw.r64(n + N_NUMBER), Hw.r64(n + N_MODE), t)
+        page_drop(e.page)
+        0
+    }
+    node_touched(dir)
+    let w: Result<u64, Errno> = try { inode_write(dir)?; 0 }
+    let _ = change_end(fs, room)
+    if w is .Err(_) { journal_break(fs, "a directory can't be written") }
+    let _ = unpack(r)?
+}
+
+/// `n` lost the name it had. Without another it becomes an orphan, until its last user leaves.
+fn name_lost(dir: u64, n: u64) needs { Hw } fails { Errno } {
+    if node_kind(n) == S_IFDIR {
+        Hw.w64(n + N_LINKS, 0)
+        links_less(dir)
+        let _ = node_set(n, NODE_GONE)
+    } else { Hw.w64(n + N_LINKS, Hw.r64(n + N_LINKS) - 1) }
+    Hw.w64(n + N_CHANGED, wall_nanos())
+    if Hw.r64(n + N_LINKS) == 0 { orphan_add(n)? }
+    inode_write(n)?
+}
+
+/// Whether a file's blocks are recorded in a way this kernel can free.
+fn can_free(n: u64) -> bool needs { Hw } {
+    let what = node_kind(n)
+    if Hw.r64(n + E4_FLAGS) & EXTENTS_FLAG != 0 { return true }
+    what != S_IFREG && what != S_IFDIR && Hw.r64(n + N_SECTORS) == 0
+}
+
+pub fn ext4_unlink(dir: u64, t: Bytes, n: u64) needs { Hw } fails { Errno } {
+    let fs = x4(dir)
+    if !can_free(n) { fail EROFS }
+    if Hw.r64(n + N_LINKS) == 0 { fail EUCLEAN }
+    if node_kind(n) == S_IFDIR && !names_none(n)? { fail ENOTEMPTY }
+    let e = names_look(dir, t)?
+    if e.page == 0 { fail EUCLEAN }
+    let r: Result<u64, Errno> = try {
+        change_start(fs, 12)?
+        let r: Result<u64, Errno> = try { block_change(fs, e.page)?; 0 }
+        if r is .Ok(_) {
+            entry_remove(dir, e)
+            node_touched(dir)
+            let w: Result<u64, Errno> = try {
+                name_lost(dir, n)?
+                inode_write(dir)?
+                0
+            }
+            if w is .Err(_) { journal_break(fs, "a name can't be taken away") }
+        }
+        let _ = change_end(fs, 12)
+        unpack(r)?
+    }
+    page_drop(e.page)
+    let _ = unpack(r)?
+}
+
+pub fn ext4_rename(from: u64, was: Bytes, to: u64, t: Bytes, n: u64, old: u64) needs { Hw } fails { Errno } {
+    let fs = x4(from)
+    let directory = node_kind(n) == S_IFDIR
+    let moves = directory && from != to
+    if old != 0 {
+        if !can_free(old) { fail EROFS }
+        if directory && !names_none(old)? { fail ENOTEMPTY }
+    } else { if moves && !links_fit(to) { fail EMLINK } }
+    if Hw.r64(to + E4_FLAGS) & EXTENTS_FLAG == 0 { fail EROFS }
+    let room = name_room(to) + 20
+    change_start(fs, room)?
+    let grown = false
+    let r: Result<u64, Errno> = try {
+        // Everything that can fail, before anything is changed for good.
+        let up: u64 = if moves { names_page(n, 0)? } else { 0 }
+        let e = NO_ENTRY
+        let x = NO_ENTRY
+        let r: Result<u64, Errno> = try {
+            if up != 0 {
+                if le16(page_data(up) + 4) != 12 || Hw.r8(page_data(up) + 18) != 2 { fail EUCLEAN }
+                block_change(fs, up)?
+            }
+            if old != 0 {
+                e = names_look(to, t)?
+                if e.page == 0 { fail EUCLEAN }
+                block_change(fs, e.page)?
+            } else {
+                grown = true
+                e = names_room(to, t)?
+            }
+            // Looked up only now: making room may have moved it.
+            x = names_look(from, was)?
+            if x.page == 0 { fail EUCLEAN }
+            block_change(fs, x.page)?
+            0
+        }
+        if r is .Ok(_) {
+            let done: Result<u64, Errno> = try {
+                if old != 0 {
+                    let at = page_data(e.page) + e.at
+                    let len = le16(at + 4)
+                    entry_put(at, Hw.r64(n + N_NUMBER), Hw.r64(n + N_MODE), t)
+                    put16(at + 4, len)
+                    names_seal(to, page_data(e.page))
+                } else {
+                    names_enter(to, e, Hw.r64(n + N_NUMBER), Hw.r64(n + N_MODE), t)
+                    // In the same block the new name may lie between the old one and what comes before it.
+                    if e.page == x.page {
+                        page_drop(x.page)
+                        x = NO_ENTRY
+                        x = names_look(from, was)?
+                        if x.page == 0 { fail EUCLEAN }
+                    }
+                }
+                entry_remove(from, x)
+                if up != 0 {
+                    let b = page_data(up)
+                    put32(b + 12, Hw.r64(to + N_NUMBER))
+                    if is_indexed(n) && pairs_at(b) == 32 { pairs_seal(n, b, 32) } else { names_seal(n, b) }
+                    links_less(from)
+                    if old == 0 { links_more(to) }
+                }
+                if old != 0 {
+                    // Its directory's count: one goes with the old one, one comes with the new.
+                    name_lost(to, old)?
+                    if up != 0 { links_more(to) }
+                }
+                Hw.w64(n + N_CHANGED, wall_nanos())
+                inode_write(n)?
+                node_touched(from)
+                node_touched(to)
+                inode_write(from)?
+                if to != from { inode_write(to)? }
+                0
+            }
+            if done is .Err(_) { journal_break(fs, "a name can't be moved") }
+        }
+        if up != 0 { page_drop(up) }
+        if e.page != 0 { page_drop(e.page) }
+        if x.page != 0 { page_drop(x.page) }
+        unpack(r)?
+    }
+    if r is .Err(_) && grown {
+        let w: Result<u64, Errno> = try { inode_write(to)?; 0 }
+        if w is .Err(_) { journal_break(fs, "a directory can't be written") }
+    }
+    let _ = change_end(fs, room)
+    let _ = unpack(r)?
+}
+
+/// The last user of a file without a name left: free all it has.
+pub fn ext4_node_end(n: u64) needs { Hw } {
+    let fs = x4(n)
+    if Hw.r64(n + N_LINKS) != 0 || Hw.r64(fs + FS_READ_ONLY) != 0 || journal_of(fs) == 0 { return }
+    let r: Result<u64, Errno> = try {
+        if Hw.r64(n + E4_FLAGS) & EXTENTS_FLAG != 0 { ext4_cut(n, 0)? }
+        change_start(fs, 14)?
+        let r: Result<u64, Errno> = try {
+            attributes_free(n)?
+            Hw.w64(n + E4_SIZE, 0)
+            inode_write(n)?
+            orphan_remove(n, larger(wall_nanos() / 1_000_000_000, 1))?
+            inode_release(fs, Hw.r64(n + N_NUMBER), node_kind(n) == S_IFDIR)?
+            0
+        }
+        let _ = change_end(fs, 14)
+        unpack(r)?
+    }
+    if r is .Err(_) { journal_break(fs, "a deleted file can't be freed") }
+}
+
+/// Extended attributes in a block of their own may belong to several files, which it counts.
+fn attributes_free(n: u64) needs { Hw } fails { Errno } {
+    let fs = x4(n)
+    let block = Hw.r64(n + E4_ATTRIBUTES)
+    if block == 0 { return }
+    let p = record(fs, block)?
+    let b = page_data(p)
+    let r: Result<u64, Errno> = try {
+        if le32(b) != 0xea02_0000 { fail EUCLEAN }
+        if le32(b + 4) > 1 {
+            block_change(fs, p)?
+            put32(b + 4, le32(b + 4) - 1)
+            if has_sums(fs) {
+                Hw.w32(b + 16, 0)
+                put32(b + 16, crc(Hw.crc32c(Hw.r64(fs + X4_SEED), block), b, PAGE))
+            }
+        } else { record_free(fs, block)? }
+        0
+    }
+    page_drop(p)
+    let _ = unpack(r)?
+    Hw.w64(n + E4_ATTRIBUTES, 0)
+}

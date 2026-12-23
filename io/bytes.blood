@@ -1,0 +1,93 @@
+/// Numbers as disks have them: big-endian ones, and checksums.
+namespace bernel
+
+@inline
+fn swap4(v: u64) -> u64 { ((v & 0xff) << 24) | ((v & 0xff00) << 8) | ((v >> 8) & 0xff00) | ((v >> 24) & 0xff) }
+
+@inline
+pub fn be32(at: u64) -> u64 needs { Hw } { swap4(Hw.r32(at).to_u64()) }
+
+@inline
+pub fn put_be32(at: u64, v: u64) needs { Hw } { Hw.w32(at, swap4(v).to_u32()) }
+
+@inline
+pub fn be16(at: u64) -> u64 needs { Hw } { be32(at) >> 16 }
+
+@inline
+pub fn put_be64(at: u64, v: u64) needs { Hw } {
+    put_be32(at, v >> 32)
+    put_be32(at + 4, v & 0xffff_ffff)
+}
+
+@inline
+pub fn le16(at: u64) -> u64 needs { Hw } { Hw.r16(at).to_u64() }
+
+@inline
+pub fn le32(at: u64) -> u64 needs { Hw } { Hw.r32(at).to_u64() }
+
+@inline
+pub fn put16(at: u64, v: u64) needs { Hw } { Hw.w16(at, (v & 0xffff).to_u16()) }
+
+@inline
+pub fn put32(at: u64, v: u64) needs { Hw } { Hw.w32(at, (v & 0xffff_ffff).to_u32()) }
+
+pub const CRC_START: u64 = 0xffff_ffff
+
+/// CRC-32C, by the instruction every x86-64-v2 processor has. Goes on from `crc`; nothing is inverted at either end.
+pub fn crc(crc: u64, at: u64, len: u64) -> u64 needs { Hw } {
+    let c = crc
+    let i: u64 = 0
+    while i + 8 <= len {
+        c = Hw.crc32c(c, Hw.r64(at + i))
+        i += 8
+    }
+    while i < len {
+        c = Hw.crc32c8(c, Hw.r8(at + i))
+        i += 1
+    }
+    c
+}
+
+/// The same over the four bytes of a little-endian number.
+pub fn crc_number(crc: u64, v: u64) -> u64 needs { Hw } {
+    let c = crc
+    for i in 0..4 { c = Hw.crc32c8(c, ((v >> (i * 8)) & 0xff).to_u8()) }
+    c
+}
+
+/// Sort `n` pairs of words at `at` by their first word. Shell's way: no extra memory, and no worst case worth fearing
+/// at the few hundred there are.
+pub fn sort_pairs(at: u64, n: u64) needs { Hw } {
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let key = Hw.r64(at + i * 16)
+            let word = Hw.r64(at + i * 16 + 8)
+            let j = i
+            while j >= gap && Hw.r64(at + (j - gap) * 16) > key {
+                Hw.copy(at + j * 16, at + (j - gap) * 16, 16)
+                j -= gap
+            }
+            Hw.w64(at + j * 16, key)
+            Hw.w64(at + j * 16 + 8, word)
+        }
+        gap = if gap == 2 { 1 } else { gap * 5 / 11 }
+    }
+}
+
+/// Sort `n` words at `at`.
+pub fn sort_words(at: u64, n: u64) needs { Hw } {
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let v = Hw.r64(at + i * 8)
+            let j = i
+            while j >= gap && Hw.r64(at + (j - gap) * 8) > v {
+                Hw.w64(at + j * 8, Hw.r64(at + (j - gap) * 8))
+                j -= gap
+            }
+            Hw.w64(at + j * 8, v)
+        }
+        gap = if gap == 2 { 1 } else { gap * 5 / 11 }
+    }
+}

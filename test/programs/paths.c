@@ -117,7 +117,7 @@ int main(int argc, char **argv) {
     int z = 0;
     for (int i = 5001; i < 9000; i++) z |= back[i];
     say("the rest is zero", z), say("cut to nothing", truncate("big", 0)), show("big"), say("cut a directory", truncate("a", 0));
-    say("write to nowhere", write(f, (void *)8, 10)), say("half a buffer", pwrite(f, big, 100, 1l << 62)), close(f);
+    say("write to nowhere", pwrite(f, (void *)8, 10, 0)), say("half a buffer", pwrite(f, big, 100, 1l << 62)), close(f);
     f = open("big", O_WRONLY | O_APPEND);
     say("append", write(f, "one", 3)), lseek(f, 0, SEEK_SET), say("append", write(f, "two", 3)), say("read a write-only one", read(f, t, 1)), close(f), get("big");
     f = open("big", O_RDONLY), say("write a read-only one", write(f, "x", 1)), say("truncate it", ftruncate(f, 1)), say("fsync", fsync(f)), close(f);
@@ -130,7 +130,7 @@ int main(int argc, char **argv) {
     // relative to a directory
     int d = open("a", O_RDONLY | O_DIRECTORY);
     f = openat(d, "rel", O_CREAT | O_RDWR, 0644), say("openat", f >= 0), close(f), list("a"), say("unlinkat", unlinkat(d, "rel", 0)), say("mkdirat", mkdirat(d, "m", 0755)), say("rmdir", unlinkat(d, "m", AT_REMOVEDIR));
-    say("from a file", openat(open("big", O_RDONLY), "x", O_RDONLY)), say("from nothing", openat(77, "x", O_RDONLY)), say("absolute anyway", openat(77, "/w/big", O_RDONLY) >= 0);
+    f = open("big", O_RDONLY), say("from a file", openat(f, "x", O_RDONLY)), close(f), say("from nothing", openat(77, "x", O_RDONLY)), f = openat(77, "/w/big", O_RDONLY), say("absolute anyway", f >= 0), close(f);
     say("read a directory", read(d, t, 1)), say("fstat empty path", fstatat(d, "", &s, AT_EMPTY_PATH)), printf("%o\n", s.st_mode), say("fchdir", fchdir(d)), puts(getcwd(cwd, 200)), chdir("/w"), close(d);
     // many names
     mkdir("many", 0755);

@@ -183,7 +183,7 @@ pub fn io_object_size(kind: u64) -> u64 {
         K_PAGE => 80,
         K_TREE => 544,
         K_NODE => 640,
-        K_NAME => 144,
+        K_NAME => 160,
         K_LONG_NAME => 256,
         K_MOUNT => 128,
         K_OPEN => 128,
@@ -203,6 +203,8 @@ pub fn io_start() needs { Hw } {
     if !ok { panic("no memory for the first files") }
     pci_scan(0)
     devices_enter()
+    let writer = try { thread_start(thread_new(RUN_WRITER, 0)?); true } catch { Errno { .. } => false }
+    if !writer { panic("no memory for the thread that writes back") }
     if has_word("test=disk") { disk_test() }
     if has_word("test=pages") { pages_test() }
 }
@@ -214,6 +216,7 @@ pub fn io_stop() needs { Hw } { everything_sync() }
 pub fn io_thread(what: u64, arg: u64) needs { Hw } {
     match what {
         RUN_DISK_TEST => disk_test_thread(arg),
+        RUN_WRITER => writer_run(),
         _ => panic("an unknown kind of thread"),
     }
 }

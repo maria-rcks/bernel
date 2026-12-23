@@ -6,4 +6,5 @@ accel=${ACCEL:-kvm}
 [ "$accel" = kvm ] && cpu=host || cpu=max
 exec qemu-system-x86_64 -nodefaults -no-user-config -no-reboot -display none -serial stdio \
   -machine q35 -accel "$accel" -cpu "$cpu$CPU_FLAGS" -smp "${CPUS:-4}" -m "${MEM:-1G}" \
-  -device isa-debug-exit,iobase=0xf4,iosize=0x04 -kernel out/bernel ${ARCHIVE:+-initrd "$ARCHIVE"} -append "$*"
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04 -kernel out/bernel ${ARCHIVE:+-initrd "$ARCHIVE"} \
+  ${DISK:+-drive "file=$DISK,if=none,id=disk,format=raw,cache=${CACHE:-writeback}" -device virtio-blk-pci,drive=disk} -append "$*"

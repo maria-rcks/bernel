@@ -1,0 +1,168 @@
+/// The hashes by which ext4's indexed directories sort names.
+///
+/// Written after FreeBSD's sys/fs/ext2fs/ext2_hash.c, whose notices follow. [[half_md4]] is derived from the RSA Data
+/// Security, Inc. MD4 Message-Digest Algorithm.
+///
+/// Copyright (c) 2010, 2013 Zheng Liu <lz@freebsd.org>
+/// Copyright (c) 2012, Vyacheslav Matyushin
+/// All rights reserved.
+///
+/// Redistribution and use in source and binary forms, with or without
+/// modification, are permitted provided that the following conditions
+/// are met:
+/// 1. Redistributions of source code must retain the above copyright
+///    notice, this list of conditions and the following disclaimer.
+/// 2. Redistributions in binary form must reproduce the above copyright
+///    notice, this list of conditions and the following disclaimer in the
+///    documentation and/or other materials provided with the distribution.
+///
+/// THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+/// ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+/// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+/// ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+/// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+/// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+/// OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+/// HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+/// LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+/// OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+/// SUCH DAMAGE.
+///
+/// The following notice applies to [[half_md4]]:
+///
+/// Copyright (C) 1990-2, RSA Data Security, Inc. All rights reserved.
+///
+/// License to copy and use this software is granted provided that it is identified as the "RSA Data Security, Inc. MD4
+/// Message-Digest Algorithm" in all material mentioning or referencing this software or this function.
+///
+/// License is also granted to make and use derivative works provided that such works are identified as "derived from
+/// the RSA Data Security, Inc. MD4 Message-Digest Algorithm" in all material mentioning or referencing the derived work.
+///
+/// RSA Data Security, Inc. makes no representations concerning either the merchantability of this software or the
+/// suitability of this software for any particular purpose. It is provided "as is" without express or implied warranty
+/// of any kind.
+///
+/// These notices must be retained in any copies of any part of this documentation and/or software.
+namespace bernel
+
+const HASH_LEGACY: u64 = 0
+const HASH_HALF_MD4: u64 = 1
+const HASH_TEA: u64 = 2
+
+/// The hash of name `t` in the way `version` says; 3 more means that bytes have no sign. The low bit is always 0.
+pub fn name_hash(t: Bytes, version: u64, seed: u64) -> u64 needs { Hw } fails { Errno } {
+    let unsigned = version >= 3
+    let h: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476]
+    if Hw.r64(seed) | Hw.r64(seed + 8) != 0 { for i in 0..4 { h[i] = Hw.r32(seed + i * 4) } }
+    let hash: u32 = 0
+    match version % 3 {
+        HASH_LEGACY => hash = legacy(t, unsigned),
+        HASH_HALF_MD4 => {
+            let at: u64 = 0
+            while at < t.len {
+                half_md4(mut h, words(t, at, 8, unsigned))
+                at += 32
+            }
+            hash = h[1]
+        }
+        _ => {
+            let at: u64 = 0
+            while at < t.len {
+                tea(mut h, words(t, at, 4, unsigned))
+                at += 16
+            }
+            hash = h[0]
+        }
+    }
+    let v = hash.to_u64() & 0xffff_fffe
+    // The highest value marks the end of a directory.
+    if v == 0xffff_fffe { 0xffff_fffc } else { v }
+}
+
+fn byte_at(t: Bytes, i: u64, unsigned: bool) -> u32 needs { Hw } {
+    let b = Hw.r8(t.at + i)
+    if unsigned { b.to_u32() } else { b.to_i8().to_i32().to_u32() }
+}
+
+/// Up to `n` words of the name from byte `from` on, filled up with its length.
+@overflow(wrap)
+fn words(t: Bytes, from: u64, n: u64, unsigned: bool) -> [u32; 8] needs { Hw } {
+    // The length is what is left of the name, as four equal bytes.
+    let rest = t.len - from
+    let one = rest.to_u32()
+    let pad = one | (one << 8) | (one << 16) | (one << 24)
+    let r: [u32; 8] = [pad, pad, pad, pad, pad, pad, pad, pad]
+    let len = if rest < n * 4 { rest } else { n * 4 }
+    let v = pad
+    for i in 0..len {
+        if i % 4 == 0 { v = pad }
+        v = (v << 8) + byte_at(t, from + i, unsigned)
+        r[i / 4] = v
+    }
+    r
+}
+
+@overflow(wrap)
+fn legacy(t: Bytes, unsigned: bool) -> u32 needs { Hw } {
+    let a: u32 = 0x12a3_fe2d
+    let b: u32 = 0x37ab_e8f9
+    for i in 0..t.len {
+        let c = b + (a ^ (byte_at(t, i, unsigned) * 0x6d_22f5))
+        if c & 0x8000_0000 != 0 { c -= 0x7fff_ffff }
+        b = a
+        a = c
+    }
+    a << 1
+}
+
+@overflow(wrap)
+fn turn(v: u32, by: u32) -> u32 { (v << by) | (v >> (32 - by)) }
+
+@overflow(wrap)
+fn half_md4(mut h: [u32; 4], x: [u32; 8]) {
+    let a = h[0]
+    let b = h[1]
+    let c = h[2]
+    let d = h[3]
+    for i in 0..2 {
+        let k = i * 4
+        a = turn(a + ((b & c) | ((b ^ 0xffff_ffff) & d)) + x[k], 3)
+        d = turn(d + ((a & b) | ((a ^ 0xffff_ffff) & c)) + x[k + 1], 7)
+        c = turn(c + ((d & a) | ((d ^ 0xffff_ffff) & b)) + x[k + 2], 11)
+        b = turn(b + ((c & d) | ((c ^ 0xffff_ffff) & a)) + x[k + 3], 19)
+    }
+    for i in 0..2 {
+        // Words 1 3 5 7, then 0 2 4 6.
+        let k = 1 - i
+        a = turn(a + ((b & c) | (b & d) | (c & d)) + x[k] + 0x5a82_7999, 3)
+        d = turn(d + ((a & b) | (a & c) | (b & c)) + x[k + 2] + 0x5a82_7999, 5)
+        c = turn(c + ((d & a) | (d & b) | (a & b)) + x[k + 4] + 0x5a82_7999, 9)
+        b = turn(b + ((c & d) | (c & a) | (d & a)) + x[k + 6] + 0x5a82_7999, 13)
+    }
+    for i in 0..2 {
+        // Words 3 7 2 6, then 1 5 0 4.
+        let k: u64 = if i == 0 { 3 } else { 1 }
+        a = turn(a + (b ^ c ^ d) + x[k] + 0x6ed9_eba1, 3)
+        d = turn(d + (a ^ b ^ c) + x[k + 4] + 0x6ed9_eba1, 9)
+        c = turn(c + (d ^ a ^ b) + x[k - 1] + 0x6ed9_eba1, 11)
+        b = turn(b + (c ^ d ^ a) + x[k + 3] + 0x6ed9_eba1, 15)
+    }
+    h[0] = h[0] + a
+    h[1] = h[1] + b
+    h[2] = h[2] + c
+    h[3] = h[3] + d
+}
+
+@overflow(wrap)
+fn tea(mut h: [u32; 4], k: [u32; 8]) {
+    let x = h[0]
+    let y = h[1]
+    let sum: u32 = 0
+    for _ in 0..16 {
+        sum += 0x9e37_79b9
+        x += ((y << 4) + k[0]) ^ (y + sum) ^ ((y >> 5) + k[1])
+        y += ((x << 4) + k[2]) ^ (x + sum) ^ ((x >> 5) + k[3])
+    }
+    h[0] = h[0] + x
+    h[1] = h[1] + y
+}

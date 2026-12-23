@@ -6,7 +6,7 @@
 /// takes references and keeps them from there on.
 namespace bernel
 
-// ---- a name: 144 bytes. It never sleeps, holds its parent, and holds its node or stands for "no such file"
+// ---- a name: 160 bytes. It never sleeps, holds its parent, and holds its node or stands for "no such file"
 
 const NM_COUNT: u64 = 0
 const NM_FLAGS: u64 = 8
@@ -24,6 +24,9 @@ const NM_LEN: u64 = 88
 const NM_AT: u64 = 96
 const NM_TEXT: u64 = 104
 const TEXT_OWN: u64 = 40
+/// Neighbours among the cached names of a directory.
+const NM_KID_NEXT: u64 = 144
+const NM_KID_BEFORE: u64 = 152
 pub const NAME_MOST: u64 = 255
 const NAME_DEAD: u64 = 0x8000_0000_0000_0000
 
@@ -120,10 +123,66 @@ pub fn name_drop(nm: u64) needs { Hw } {
     if Hw.cas64(nm + NM_COUNT, 0, NAME_DEAD) == 0 { name_free(nm) }
 }
 
+fn kid_add(parent: u64, nm: u64) needs { Hw } {
+    let dir = Hw.r64(parent + NM_NODE)
+    let flags = lock(dir + N_KIDS_LOCK)
+    let first = Hw.r64(dir + N_KIDS)
+    Hw.w64(nm + NM_KID_NEXT, first)
+    Hw.w64(nm + NM_KID_BEFORE, 0)
+    if first != 0 { Hw.w64(first + NM_KID_BEFORE, nm) }
+    Hw.w64(dir + N_KIDS, nm)
+    unlock(dir + N_KIDS_LOCK, flags)
+}
+
+fn kid_remove(parent: u64, nm: u64) needs { Hw } {
+    let dir = Hw.r64(parent + NM_NODE)
+    let flags = lock(dir + N_KIDS_LOCK)
+    let next = Hw.r64(nm + NM_KID_NEXT)
+    let before = Hw.r64(nm + NM_KID_BEFORE)
+    Hw.w64(if before == 0 { dir + N_KIDS } else { before + NM_KID_NEXT }, next)
+    if next != 0 { Hw.w64(next + NM_KID_BEFORE, before) }
+    unlock(dir + N_KIDS_LOCK, flags)
+}
+
+/// A directory was removed: forget the cached names in it, all of which stand for nothing. They hold it, and with it
+/// its space on the disk.
+pub fn kids_forget(parent: u64) needs { Hw } {
+    let dir = Hw.r64(parent + NM_NODE)
+    while true {
+        let flags = lock(dir + N_KIDS_LOCK)
+        let nm = Hw.r64(dir + N_KIDS)
+        let dead: u64 = 0
+        while nm != 0 && dead == 0 {
+            if Hw.vr64(nm + NM_FLAGS) & NAME_GONE == 0 {
+                if Hw.cas64(nm + NM_COUNT, 0, NAME_DEAD) == 0 { dead = nm } else {
+                    // Someone is just looking at it. Now it goes with them. A name that is dying already isn't harmed.
+                    let _ = Hw.add64(nm + NM_COUNT, 1)
+                    if Hw.vr64(nm + NM_COUNT) < NAME_DEAD {
+                        dead = nm
+                        break
+                    }
+                    let _ = Hw.add64(nm + NM_COUNT, NONE)
+                }
+            }
+            nm = Hw.r64(nm + NM_KID_NEXT)
+        }
+        let ours = dead != 0 && Hw.vr64(dead + NM_COUNT) == NAME_DEAD
+        unlock(dir + N_KIDS_LOCK, flags)
+        if dead == 0 { return }
+        chain_remove(dead)
+        if ours { name_free(dead) } else {
+            let _ = Hw.or64(dead + NM_FLAGS, NAME_GONE)
+            name_drop(dead)
+        }
+        give_way()
+    }
+}
+
 /// Free a dead name that is in no chain, with what it holds.
 fn name_free(nm: u64) needs { Hw } {
     let n = Hw.r64(nm + NM_NODE)
     let parent = Hw.r64(nm + NM_PARENT)
+    if parent != 0 { kid_remove(parent, nm) }
     if Hw.r64(nm + NM_AT) != nm + NM_TEXT { retire(K_LONG_NAME, Hw.r64(nm + NM_AT)) }
     retire(K_NAME, nm)
     tally(TALLY_NAMES, NONE)
@@ -155,7 +214,10 @@ fn name_new(parent: u64, t: Bytes, node: u64) -> u64 needs { Hw } fails { Errno 
     Hw.w64(nm + NM_COUNT, 1)
     Hw.w64(nm + NM_NODE, node)
     Hw.w64(nm + NM_PARENT, parent)
-    if ok && parent != 0 { name_keep(parent) }
+    if ok && parent != 0 {
+        name_keep(parent)
+        kid_add(parent, nm)
+    }
     tally(TALLY_NAMES, 1)
     nm
 }
@@ -294,6 +356,10 @@ pub fn name_move(nm: u64, parent: u64, t: Bytes, over: u64) needs { Hw } fails {
     let old_text = Hw.r64(nm + NM_AT)
     let hash = text_hash(parent, t)
     name_keep(parent)
+    if parent != old_parent {
+        kid_remove(old_parent, nm)
+        kid_add(parent, nm)
+    }
     let flags = Hw.irq_save()
     let _ = Hw.add64(Hw.at_k_vars() + V_RENAMES, 1)
     chain_remove(nm)
