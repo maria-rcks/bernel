@@ -101,6 +101,12 @@ pub fn main_thread() needs { Hw } {
     set_global(V_FPU_SIZE, Hw.cpuid_ab(13, 0) >> 32)
     io_start()
     mark(MARK_FILES)
+    // Two ways to be stuck, which the watchdog must notice.
+    if has_word("die=stuck") { while true { Hw.pause() } }
+    if has_word("die=deaf") {
+        Hw.cli()
+        while true { Hw.pause() }
+    }
     let seconds = option_number("threads=", 0)
     // Programs may start while processors are still coming. Tests want all of them.
     if (seconds != 0 || option_number("fuzz=", 0) != 0 || has_word("everywhere") || has_word("settle")) && !cpus_wait(V_SERVING) { finish(false) }

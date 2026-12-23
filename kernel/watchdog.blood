@@ -28,8 +28,10 @@ pub fn watchdog(frame: u64) needs { Hw } {
     if ticks != this_cpu(C_NEXT_TICKS) || this_cpu(C_NEXT_MOVED) == 0 {
         set_this_cpu(C_NEXT_TICKS, ticks)
         set_this_cpu(C_NEXT_MOVED, now)
+        set_this_cpu(C_NEXT_KEPT, 0)
     }
-    if now > this_cpu(C_NEXT_MOVED) + STUCK_AFTER && Hw.cas64(Hw.at_k_vars() + V_STUCK, 0, other + 1) == 0 {
+    set_this_cpu(C_NEXT_KEPT, this_cpu(C_NEXT_KEPT) + 1)
+    if now > this_cpu(C_NEXT_MOVED) + STUCK_AFTER && this_cpu(C_NEXT_KEPT) > STUCK_TICKS && Hw.cas64(Hw.at_k_vars() + V_STUCK, 0, other + 1) == 0 {
         apic_send(Hw.r64(cpu_at(other) + C_APIC), 0x4400)
     }
 }

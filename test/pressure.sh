@@ -1,0 +1,16 @@
+#!/bin/sh
+# A control group with 20 MiB works with a file of 60 MiB on ext4, and one beside it must not lose anything: see
+# test/programs/pressure.c. bernel and Linux must print the same, and the disk must be clean afterwards.
+cd "$(dirname "$0")/.."
+work=$(mktemp -d -p "${TMPDIR:-/dev/shm}"); trap 'rm -rf "$work"' EXIT; fail=0
+export ARCHIVE=${ARCHIVE:-out/programs.cpio} MEM=1G CPUS=${CPUS:-4}
+for k in bernel linux; do
+  truncate -s 600M "$work/$k"; mkfs.ext4 -q -b 4096 "$work/$k"
+  if [ $k = bernel ]; then DISK=$work/$k timeout 90 tools/run.sh settle init=/pressure < /dev/null > "$work/$k.log" 2>&1; [ $? = 33 ] || { echo "FAIL pressure: bernel didn't end well"; grep -av ' to 0x' "$work/$k.log" | tail -12; fail=1; }
+  else DISK=$work/$k timeout 90 tools/linux.sh pressure < /dev/null > "$work/$k.log" 2>&1; fi
+  tr -d '\r' < "$work/$k.log" | grep -avE '^\[[0-9 .]+(ms)?\]|^  (0x|free)|^bernel$|^$' > "$work/$k.out"
+  if e2fsck -fn "$work/$k" > "$work/$k.fsck" 2>&1; then echo "ok   the disk after $k"; else echo "FAIL the disk after $k"; tail -8 "$work/$k.fsck"; fail=1; fi
+  rm -f "$work/$k"
+done
+if [ -s "$work/linux.out" ] && ! grep -q WRONG "$work/linux.out" "$work/bernel.out" && diff "$work/bernel.out" "$work/linux.out"; then echo "ok   a group at its limit, the same on Linux ($(wc -l < "$work/linux.out") lines)"; else echo "FAIL a group at its limit"; grep WRONG "$work/bernel.out" "$work/linux.out"; fail=1; fi
+exit $fail

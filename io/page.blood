@@ -431,7 +431,8 @@ fn pages_drop_some(want: u64, g: u64) -> u64 needs { Hw } {
                 let asked = g == 0 || group_within(payer_of(Hw.r64(p + PG_FRAME)), g)
                 // One that programs have mapped can't go: a second copy would go its own way. For a control group that has no
                 // room it is taken from them first, and goes at the next look if nobody wanted it back.
-                let idle = state & (PAGE_USED | PAGE_LOCKED | PAGE_DIRTY | PAGE_WRITING) == 0
+                // One that a program may write to counts as changed for as long as it has it, so that is no reason to wait.
+                let idle = state & (PAGE_USED | PAGE_LOCKED | PAGE_WRITING) == 0 && (state & PAGE_DIRTY == 0 || state & PAGE_SHARED != 0)
                 mapped = asked && g != 0 && idle && !frame_mine(Hw.r64(p + PG_FRAME)) && page_keep(p)
                 if !mapped && asked && state & (PAGE_USED | PAGE_LOCKED | PAGE_DIRTY | PAGE_WRITING) == 0 && frame_mine(Hw.r64(p + PG_FRAME)) && Hw.cas64(p + PG_COUNT, 0, PAGE_DEAD) == 0 {
                     page_unlink(list, p)

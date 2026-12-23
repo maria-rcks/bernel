@@ -218,6 +218,8 @@ pub const C_IDLE_TICKS: u64 = 2008
 pub const C_INTERRUPT: u64 = 1944
 /// How many ticks came since a thread last gave way here.
 pub const C_KEPT: u64 = 1936
+/// How many ticks came here since the neighbour's count of ticks last moved.
+pub const C_NEXT_KEPT: u64 = 1928
 /// When a thread was last left to this processor by one expected to sleep, and when to look whether that came true, or 0.
 pub const C_LEFT: u64 = 1952
 pub const C_LOOK: u64 = 1960

@@ -259,6 +259,8 @@ pub fn taken_fill(mut t: Taken, n: u64, mut at: u64, last: u64) needs { Hw } {
     while t.count < 512 && at <= last {
         let p = page_take_dirty(n, at, last)
         if p == 0 { return }
+        // Only when no program has it any more before its bytes are read for the disk are those the last ones.
+        if page_flags_now(p) & PAGE_SHARED != 0 && frame_mine(Hw.r64(p + PG_FRAME)) { let _ = Hw.and64(p + PG_FLAGS, PAGE_SHARED ^ NONE) }
         Hw.w64(t.list + t.count * 8, p)
         t.count += 1
         at = Hw.r64(p + PG_INDEX) + 1
@@ -296,11 +298,9 @@ pub fn taken_done(t: Taken) needs { Hw } {
     for i in 0..t.count {
         let p = taken_page(t, i)
         if page_flags_now(p) & PAGE_SHARED != 0 {
-            // Written through a mapping, it stays dirty for as long as the mapping may exist.
-            if frame_mine(Hw.r64(p + PG_FRAME)) { let _ = Hw.and64(p + PG_FLAGS, PAGE_SHARED ^ NONE) } else {
-                page_dirty(p)
-                node_list(Hw.r64(p + PG_NODE))
-            }
+            // A program may have written to it meanwhile, also one that doesn't have it any more. So it goes again.
+            page_dirty(p)
+            node_list(Hw.r64(p + PG_NODE))
         }
         page_clear(p, PAGE_WRITING)
         page_drop(p)

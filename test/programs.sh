@@ -58,6 +58,9 @@ CPU_FLAGS=,-fsgsbase one no-fsgsbase 2 512M 33 'busy thread: 9' init=/threads-gl
 one gs 4 512M 33 'gs program done, 0 bad' 'init=gs everywhere runs=3' &
 one step 4 512M 35 'program killed: debug trap' 'init=step everywhere runs=3' &
 one missing 1 256M 35 'error 2' init=nothing &
+# Threads that never give way, with and without interrupts.
+one stuck 2 256M 35 'kept the processor for 8 seconds' 'init=/hello die=stuck' &
+one deaf 2 256M 35 'took no interrupts for 8 seconds' 'init=/hello die=deaf' &
 wait
 n=0; for why in 'page fault' 'page fault' 'page fault' 'page fault' 'page fault' 'page fault' 'protection fault' 'unexpected trap|page fault'; do
   n=$((n + 1)); one rule$n 1 256M 35 "program killed: ($why)" init=rule$n &
@@ -90,9 +93,10 @@ one threads-everywhere 16 8G 33 'programs finished: 48' 'init=/threads everywher
 # Two machines on a cable, bernel and Linux in every combination, and one that gets damaged frames.
 (test/wire.sh > "$dir/wire" 2>&1 || echo "FAIL wire" >> "$dir/wire"; cat "$dir/wire") &
 (test/dhcp.sh > "$dir/dhcp" 2>&1 || echo "FAIL dhcp" >> "$dir/dhcp"; cat "$dir/dhcp") &
+(test/pressure.sh > "$dir/pressure" 2>&1 || echo "FAIL pressure" >> "$dir/pressure"; cat "$dir/pressure") &
 (test/wire.sh hostile > "$dir/damage" 2>&1 || echo "FAIL damage" >> "$dir/damage"; cat "$dir/damage") &
 wait
-cat "$dir/root" "$dir/exchange" "$dir/wire" "$dir/damage" "$dir/dhcp" | grep '^FAIL' >> "$dir/failed"
+cat "$dir/root" "$dir/exchange" "$dir/wire" "$dir/damage" "$dir/dhcp" "$dir/pressure" | grep '^FAIL' >> "$dir/failed"
 # The kernel with faults planted in it, to see that all this would notice.
 if test/planted.sh > "$dir/planted"; then cat "$dir/planted"; else cat "$dir/planted"; echo planted >> "$dir/failed"; fi
 end

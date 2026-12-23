@@ -25,7 +25,7 @@
 - sleep to within some 15 microseconds, and page faults of many threads at once
 - the time of day, from the PC's clock
 - a script as the first program
-- a watchdog for stuck processors
+- a watchdog for stuck processors, which doesn't mistake one the host stopped for that: QEMU was stopped for 10 seconds in the middle of a long `fork`, and with four programs that compute
 - programs, static or with glibc's loader and shared libraries, built with musl, glibc or [blibc](https://github.com/maria-rcks/blibc)
 - `fork` with copy-on-write, `vfork`, `execve` with scripts, threads, `wait4`, process groups and sessions
 - signals with handlers, masks, stops, alternate stacks and restarted calls; futexes; `poll`
@@ -64,6 +64,7 @@
 | `init=/disk -- stress 8 16 1`, with `DISK=` an ext4 image | 16 processes write, cut, rename and delete for 8 seconds, every byte compared, also after mounting again |
 | `init=/names -- 25`, also with `ext4` and `DISK=` | 16 processes look names up while others rename, make and delete them |
 | `test/root.sh` | boots a shell from an ext4 disk without an archive, changes its root and remounts, compared with Linux; the disk must be clean afterwards |
+| `test/pressure.sh` | a control group with 20 MiB writes, reads, maps and changes a file of 60 MiB, in order and at random, beside one that must not lose anything, and pages are written to through a mapping until they are on the disk; every byte checked, also after mounting again, compared with Linux |
 | `test/exchange.sh` | passes one disk back and forth between Linux and bernel, five kinds of ext4; each changes a good part of some 30,000 names and prints what it leaves, and the other must find the same |
 | `init=/inet net=rough -- rough` | TCP over a line that loses 4% of the packets, doubles 4% and delays 10%, every byte checked |
 | `init=/inet net=hostile -- hostile` | the same with an altered copy next to every packet: connections may break, the kernel may not |
