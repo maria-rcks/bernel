@@ -446,6 +446,11 @@ pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> Fault needs 
             r = copy_on_write(space, va, slot, e, a.prot)
             break
         }
+        if a.shared == 2 {
+            frame_share(global(V_VDSO))
+            page_offer(space, slot, global(V_VDSO) | page_flags(a.prot))
+            break
+        }
         if !from_file {
             let page = frame_try()
             r = page_paid(page)
@@ -714,6 +719,7 @@ fn protect(space: u64, from: u64, len: u64, prot: u64) needs { Hw } fails { Errn
         if x == 0 || area_from(x) > at { fail ENOMEM }
         let a = area_read(x)
         if a.shared == 1 && a.file != 0 && prot & PROT_WRITE != 0 && file_flags(a.file) & 3 != O_RDWR { fail EACCES }
+        if a.shared == 2 && prot & PROT_WRITE != 0 { fail EACCES }
         at = a.to
         x = area_next(x)
     }
@@ -781,6 +787,17 @@ fn move_brk(space: u64, to: u64) -> u64 needs { Hw } {
     if !done { return now }
     Hw.w64(space + S_BRK, to)
     to
+}
+
+/// Give a new space the page of [[kernel/vdso.blood]], above its stack. The C library looks at it right away, so it goes
+/// into the tables at once. The stack needs the same ones.
+pub fn space_map_vdso(space: u64) needs { Hw } fails { Errno } {
+    let a = Area { from: STACK_END, to: USER_END, prot: PROT_READ | PROT_EXEC, shared: 2, file: 0, offset: 0, len: 0 }
+    space_map(space, a)?
+    let slot = page_slot(space, a.from, true)
+    if slot == 0 { fail ENOMEM }
+    frame_share(global(V_VDSO))
+    page_offer(space, slot, global(V_VDSO) | page_flags(a.prot))
 }
 
 /// `mremap`: the same memory with another length, and another place if `may_move`. `to` is where to, or 0.

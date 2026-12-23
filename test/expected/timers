@@ -45,4 +45,22 @@ delete: 0
 again: -1 Invalid argument
 hits 0
 two hundred 200
+a library from the kernel: 1
+clock 0, wrong 0
+clock 1, wrong 0
+clock 7, wrong 0
+clock 11, wrong 0
+in four threads, wrong 0
+clock 5 goes on: 1
+clock 6 goes on: 1
+clock 4 goes on: 1
+used by the process: 0 
+used by the thread: 0 
+no such clock: -1 Invalid argument
+no such clock: -1 Invalid argument
+time of day 1, time 1
+set the clock: 0 
+wrong 0, ahead 1
+in a child, wrong 0
+in maps 1
 done

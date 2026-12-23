@@ -1452,8 +1452,8 @@ fn maps_text(x: u64, space: u64) needs { Hw } fails { Errno } {
         say_dec(x, if n == 0 { 0 } else { Hw.r64(n + N_NUMBER) })
         out(x, 32)
         let is_heap = a.file == 0 && a.from < heap_end && a.to > heap
-        let is_stack = a.to == USER_END
-        if a.file != 0 || is_heap || is_stack { while Hw.r64(x + TX_LEN) - start < 73 && Hw.r64(x + TX_FULL) == 0 { out(x, 32) } }
+        let is_stack = a.to == STACK_END
+        if a.file != 0 || is_heap || is_stack || a.shared == 2 { while Hw.r64(x + TX_LEN) - start < 73 && Hw.r64(x + TX_FULL) == 0 { out(x, 32) } }
         if a.file != 0 {
             let o = open_of(a.file)
             if o != 0 {
@@ -1461,7 +1461,7 @@ fn maps_text(x: u64, space: u64) needs { Hw } fails { Errno } {
                 if t is .Ok(b) { say_bytes(x, b) }
             }
             file_drop(a.file)
-        } else { if is_heap { say(x, "[heap]") } else { if is_stack { say(x, "[stack]") } } }
+        } else { if is_heap { say(x, "[heap]") } else { if is_stack { say(x, "[stack]") } else { if a.shared == 2 { say(x, "[vdso]") } } } }
         out(x, 10)
         at = a.to
         give_way()

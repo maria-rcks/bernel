@@ -67,6 +67,7 @@ pub fn run() needs { Hw } {
     set_this_cpu(C_APIC, apic_id())
     kicks_detect()
     clock_measure()
+    vdso_start()
     mark(MARK_CLOCK)
     note_num("clock at ", global(V_TSC_KHZ) / 1000, " MHz")
     cpus_find()

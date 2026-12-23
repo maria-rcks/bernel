@@ -7,7 +7,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 # Without lld, Blood writes machine code instead of bitcode and doesn't say so.
-for t in blood clang ld.lld llvm-ar llvm-nm llvm-link opt llc; do
+for t in blood clang ld.lld llvm-ar llvm-nm llvm-link llvm-objcopy opt llc; do
   command -v $t > /dev/null || { echo "error: $t is not installed"; exit 1; }
 done
 tools/places.sh
@@ -33,6 +33,11 @@ llc -O2 -mcpu="$CPU" -mattr=-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-a
   -code-model=kernel -relocation-model=static -function-sections out/kernel.ll -o out/kernel.s
 if grep -nE '%fs:|@TPOFF' out/kernel.s | head -5 | grep .; then echo 'error: the code uses thread-local storage'; exit 1; fi
 clang -target x86_64-unknown-none-elf -c out/kernel.s -o out/kernel.o
+# The page for programs: a shared library of its own, of which the kernel only holds the bytes.
+clang -target x86_64-unknown-linux-gnu -c arch/vdso.S -o out/vdso.o
+ld.lld -s -shared -soname linux-vdso.so.1 --hash-style=both --eh-frame-hdr -z rodynamic -T arch/vdso.ld -o out/vdso.so out/vdso.o
+llvm-objcopy --strip-sections out/vdso.so out/vdso.bin
+[ "$(wc -c < out/vdso.bin)" = 4096 ] || { echo "error: the page for programs has $(wc -c < out/vdso.bin) bytes"; exit 1; }
 clang -target x86_64-unknown-none-elf -c arch/boot.S -o out/boot.o
 
 link() { ld.lld -T arch/kernel.ld -z max-page-size=4096 --gc-sections -o "$1" out/boot.o out/kernel.o $2; }

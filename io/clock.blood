@@ -24,6 +24,7 @@ pub fn wall_start() needs { Hw } {
         if time != 0 && clock_register(0) == second && clock_register(10) & 0x80 == 0 { break }
     }
     set_global(V_WALL, time * 1_000_000_000 - (if time == 0 { 0 } else { nanos() }))
+    vdso_wall(global(V_WALL))
 }
 
 fn clock_look() -> u64 needs { Hw } {
@@ -52,6 +53,7 @@ pub fn wall_set(t: u64) needs { Hw } fails { Errno } {
     let now = nanos()
     if t < now { fail EINVAL }
     let was = Hw.swap64(Hw.at_k_vars() + V_WALL, t - now)
+    vdso_wall(t - now)
     timers_clock_set(t - now - was)
 }
 

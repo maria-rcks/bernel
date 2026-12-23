@@ -190,6 +190,14 @@ k_ap_entry:
     call bn_ap_main
     ud2
 
+// ---- the page for programs, see arch/vdso.S
+
+    .section .rodata.vdso, "a"
+    .balign 16
+    .globl k_vdso
+k_vdso:
+    .incbin "out/vdso.bin"
+
 // ---- interrupt and exception entry
 //
 // These pages are all of the kernel's code that a program's page tables show, where programs have their own (see

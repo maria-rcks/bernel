@@ -4,6 +4,8 @@ namespace bernel
 
 /// One past the highest address a program may use.
 pub const USER_END: u64 = 0x7fff_ffff_f000
+/// Where a program's stack ends. Above it is the page of [[kernel/vdso.blood]].
+pub const STACK_END: u64 = USER_END - 4096
 
 @inline
 pub fn user_range(at: u64, len: u64) -> bool { len <= USER_END && at <= USER_END - len }

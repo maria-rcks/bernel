@@ -36,7 +36,7 @@ static unsigned long pick(void) {
     case 1: return -(v & 0xffff);
     case 2: return 1ul << (v & 63);
     case 3: return (1ul << (v & 63)) - 1;
-    case 4: return 0x7ffffffff000ul - (v & 0x1fff);
+    case 4: return 0x7ffffffff000ul - (v & 0x2fff);
     case 5: return 0xffff800000000000ul + (v & 0xffffff);
     case 6: return (unsigned long)room + (v & 8191);
     case 7: return 0x20000000 + (v & 0xff) * 4096;
@@ -75,7 +75,7 @@ static const unsigned long asks[] = {
 };
 int main(int argc, char **argv) {
     // Its own name is on the stack, where random addresses may find it. As root it could cut or remove its own file.
-    for (char *p = argv[0]; p < (char *)0x7fffffffeff8; p++) *p = 0;
+    for (char *p = argv[0], *end = (char *)(((unsigned long)p | 4095) - 7); p < end; p++) *p = 0;
     unsigned lo, hi;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     s = (unsigned long)hi << 32 | lo;

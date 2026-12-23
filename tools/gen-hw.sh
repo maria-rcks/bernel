@@ -63,6 +63,7 @@ for op in pause cli sti hlt lfence wbinvd; do echo "$op||||void|call void asm si
 echo 'sti_hlt||||void|call void asm sideeffect "sti; hlt", "~{memory}"();;ret void'
 echo 'irq_save||u64||i64|%f = call i64 asm sideeffect "pushfq; popq $0; cli", "=r,~{memory}"();;ret i64 %f'
 echo 'irq_restore|flags: u64||i64 %f|void|call void asm sideeffect "pushq $0; popfq", "r,~{memory},~{flags}"(i64 %f);;ret void'
+echo 'scale|a: u64, b: u64|u64|i64 %a, i64 %b|i64|%x = zext i64 %a to i128;;%y = zext i64 %b to i128;;%p = mul nuw i128 %x, %y;;%s = lshr i128 %p, 60;;%v = trunc i128 %s to i64;;ret i64 %v'
 echo 'rdtsc||u64||i64|%r = call { i64, i64 } asm sideeffect "rdtsc", "={ax},={dx}"();;%l = extractvalue { i64, i64 } %r, 0;;%h = extractvalue { i64, i64 } %r, 1;;%s = shl i64 %h, 32;;%v = or i64 %s, %l;;ret i64 %v'
 echo 'rdmsr|id: u32|u64|i32 %i|i64|%r = call { i64, i64 } asm sideeffect "rdmsr", "={ax},={dx},{cx}"(i32 %i);;%l = extractvalue { i64, i64 } %r, 0;;%h = extractvalue { i64, i64 } %r, 1;;%s = shl i64 %h, 32;;%v = or i64 %s, %l;;ret i64 %v'
 echo 'wrmsr|id: u32, v: u64||i32 %i, i64 %v|void|%l = trunc i64 %v to i32;;%s = lshr i64 %v, 32;;%h = trunc i64 %s to i32;;call void asm sideeffect "wrmsr", "{cx},{ax},{dx},~{memory}"(i32 %i, i32 %l, i32 %h);;ret void'
@@ -92,7 +93,7 @@ echo 'kernel_enter|tables: u64, entry: u64, info: u64, metal: u64||i64 %t, i64 %
 # Addresses the linker script and arch/boot.S define.
 for s in $SYMBOLS; do echo "at_$s||u64||i64|ret i64 ptrtoint (ptr @$s to i64)"; done
 }
-SYMBOLS='k_text k_text_end k_rodata k_rodata_end k_data k_end k_vars k_boot_stack_top k_boot_pml4 k_vectors k_syms k_tramp k_tramp_end k_tramp_args k_ap_entry k_syscall k_user_copy k_user_copy_end k_user_copy_fix k_smap_sites k_smap_sites_end k_thread_start k_entry k_entry_end k_metal loader_page bn_ap_run'
+SYMBOLS='k_text k_text_end k_rodata k_rodata_end k_data k_end k_vars k_boot_stack_top k_boot_pml4 k_vectors k_syms k_tramp k_tramp_end k_tramp_args k_ap_entry k_syscall k_user_copy k_user_copy_end k_user_copy_fix k_smap_sites k_smap_sites_end k_thread_start k_entry k_entry_end k_vdso k_metal loader_page bn_ap_run'
 
 # LLVM ignores a clobber it doesn't know, and then keeps a comparison across an instruction that destroys it.
 # The flags are called ~{flags} here, not ~{cc} as in C.

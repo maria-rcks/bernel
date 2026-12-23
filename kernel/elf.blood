@@ -29,8 +29,9 @@ pub fn elf_map(space: u64, f: u64) -> Program needs { Hw } fails { Errno } {
 fn elf_map_with(space: u64, f: u64, room: u64) -> Program needs { Hw } fails { Errno } {
     let main = elf_load(space, f, room, false)?
     space_set_brk(space, main.to)
-    space_map(space, Area { from: USER_END - limit_stack(), to: USER_END, prot: PROT_READ | PROT_WRITE, shared: 0, file: 0, offset: 0, len: 0 })?
-    let p = Program { start: main.entry, entry: main.entry, headers: main.headers, header_count: main.header_count, base: 0, stack: USER_END }
+    space_map(space, Area { from: STACK_END - limit_stack(), to: STACK_END, prot: PROT_READ | PROT_WRITE, shared: 0, file: 0, offset: 0, len: 0 })?
+    space_map_vdso(space)?
+    let p = Program { start: main.entry, entry: main.entry, headers: main.headers, header_count: main.header_count, base: 0, stack: STACK_END }
     if main.interpreter_len == 0 { return p }
     // The name is a text in the file that ends in a zero.
     if main.interpreter_len < 2 || main.interpreter_len > PAGE { fail ENOEXEC }
@@ -164,11 +165,12 @@ pub fn elf_stack(p: Program, path: Bytes, words: u64, note_at: u64, gained: bool
     // Bit 1 says a program may set its %fs and %gs bases itself, which is true only where that is turned on.
     at = put_pair(at, 26, if Hw.cr4() & 0x1_0000 != 0 { 2 } else { 0 })?
     at = put_pair(at, 31, path_at)?
+    at = put_pair(at, 33, STACK_END)?
     put_pair(at, 0, 0)?
     sp
 }
 
-const AUX_PAIRS: u64 = 18
+const AUX_PAIRS: u64 = 19
 
 pub fn put_word(at: u64, v: u64) -> u64 needs { Hw } fails { Errno } {
     put_user64(at, v)?

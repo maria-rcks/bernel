@@ -28,7 +28,8 @@ pub const AREA_SIZE: u64 = 144
 pub const AREAS_MAX: u64 = 65530
 
 /// `from..to` with these rights. The first `len` bytes come from the open file `file`, from its byte `offset` on; the
-/// rest is zero. Without a file, `file` and `len` are 0. `shared` is 1 when others see what is written.
+/// rest is zero. Without a file, `file` and `len` are 0. `shared` is 1 when others see what is written, and 2 for the
+/// page of [[kernel/vdso.blood]], which nobody writes to.
 @derive(Copy)
 pub struct Area { from: u64, to: u64, prot: u64, shared: u64, file: u64, offset: u64, len: u64 }
 

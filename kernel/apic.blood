@@ -142,7 +142,7 @@ pub fn clock_measure() needs { Hw } {
     let told = clock_told()
     // The APIC timer's own rate only matters without a TSC deadline.
     if told != 0 && has_deadline() {
-        set_global(V_TSC_KHZ, told)
+        clock_set_rate(told)
         return
     }
     apic_write(R_DIVIDE, 3)
@@ -155,8 +155,7 @@ pub fn clock_measure() needs { Hw } {
         if t < tsc { tsc = t; apic = a }
     }
     apic_write(R_INITIAL, 0)
-    set_global(V_TSC_KHZ, if told != 0 { told } else { clock_better(tsc / 10) })
-    if global(V_TSC_KHZ) == 0 { panic("no clock to measure the processor's by") }
+    clock_set_rate(if told != 0 { told } else { clock_better(tsc / 10) })
     set_global(V_APIC_PER_TICK, apic * 100 / HZ)
 }
 
@@ -235,7 +234,8 @@ pub fn timer_earlier(time: u64) needs { Hw } { if has_deadline() && time < nanos
 /// The TSC when [[nanos]] is `t`, not before. Only for a time that is near.
 fn ticks_at(t: u64) -> u64 needs { Hw } {
     let khz = global(V_TSC_KHZ)
-    global(V_BOOT_TSC) + t / 1_000_000 * khz + (t % 1_000_000 * khz + 999_999) / 1_000_000
+    // A little more, because the factor of [[nanos]] is rounded down.
+    global(V_BOOT_TSC) + t / 1_000_000 * khz + (t % 1_000_000 * khz + 999_999) / 1_000_000 + khz / 1_000_000 + 1
 }
 
 /// The timer went off. True for a tick, false when it only was time for a sleeper.
@@ -260,13 +260,18 @@ pub fn ticks() -> u64 needs { Hw } {
     Hw.rdtsc()
 }
 
-/// Nanoseconds since the first instruction of Blood code; 0 until the clock is measured. Whole milliseconds and the
-/// rest are turned separately, so nothing overflows for centuries.
-pub fn nanos() -> u64 needs { Hw } {
-    let khz = global(V_TSC_KHZ)
-    if khz == 0 { return 0 }
-    let t = ticks() - global(V_BOOT_TSC)
-    t / khz * 1_000_000 + t % khz * 1_000_000 / khz
+/// Nanoseconds since the first instruction of Blood code; 0 until the clock is measured. arch/vdso.S does the same
+/// for programs.
+pub fn nanos() -> u64 needs { Hw } { Hw.scale(ticks() - global(V_BOOT_TSC), global(V_NANO_FACTOR)) }
+
+/// The rate is known: 1,000,000 ns for each `khz` ticks, as a factor with 60 bits after the point. It takes clocks from
+/// 62.5 MHz on, and years are off by less than a nanosecond.
+fn clock_set_rate(khz: u64) needs { Hw } {
+    if khz <= 62_500 { panic("no clock to measure the processor's by") }
+    let whole = (1_000_000 << 40) / khz
+    let rest = (1_000_000 << 40) % khz
+    set_global(V_TSC_KHZ, khz)
+    set_global(V_NANO_FACTOR, (whole << 20) + (rest << 20) / khz)
 }
 
 pub fn micros() -> u64 needs { Hw } { nanos() / 1000 }

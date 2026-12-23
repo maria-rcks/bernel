@@ -1,0 +1,19 @@
+/// The page that lets programs tell the time by themselves: arch/vdso.S, as a small shared library, and three numbers.
+/// It is one frame for everybody, which no program can write to. [[space_map_vdso]] puts it above the stack.
+namespace bernel
+
+const VD_BOOT: u64 = 4096 - 64
+const VD_FACTOR: u64 = VD_BOOT + 8
+const VD_WALL: u64 = VD_BOOT + 16
+
+/// Make the page. The clock was measured, and the time of day comes later.
+pub fn vdso_start() needs { Hw } {
+    let f = frame_for_good()
+    Hw.copy(DIRECT + f, Hw.at_k_vdso(), PAGE)
+    Hw.w64(DIRECT + f + VD_BOOT, global(V_BOOT_TSC))
+    Hw.w64(DIRECT + f + VD_FACTOR, global(V_NANO_FACTOR))
+    set_global(V_VDSO, f)
+}
+
+/// What the time of day is when [[nanos]] is 0. One word, so nobody sees half of a change.
+pub fn vdso_wall(t: u64) needs { Hw } { Hw.store_rel64(DIRECT + global(V_VDSO) + VD_WALL, t) }

@@ -94,6 +94,9 @@ A handler starts with its registers and a description of the signal on the progr
 | copying 8 bytes at a time instead of one (`rep movsq`) | the same | 1,905 (1,883 to 1,975) | 2,193 (1,976 to 2,918) | no |
 | a large write borrows 16 frames in a row, so it is one copy instead of 16 | the same | 1,853 (1,814 to 1,890) | 1,466 (1,453 to 1,592) | yes |
 
+## The clock
+
+A program asked the kernel for the time with a system call. Now each has a page that reads the processor's counter itself. `clock_gettime` of the C library: 64.3 (63.8 to 65.4) to 19.2 ns (19.1 to 19.6), eight boots each in turn. The kernel's clock multiplies by a factor now instead of dividing twice: the system call went from 65.8 (65.2 to 66.7) to 59.5 ns (58.8 to 63.1), and a byte to another thread and back from 1,338 (1,321 to 1,346) to 1,273 (1,257 to 1,287). The other rows overlap in a longer run of fourteen boots each.
 
 ## A fork of much memory
 

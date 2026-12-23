@@ -38,6 +38,7 @@ int main(int argc, char **argv) {
     struct timespec ts;
     MEASURE("getppid", 20000, MUST(syscall(SYS_getppid) >= 0));
     MEASURE("clock_gettime call", 20000, MUST(syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts) == 0));
+    MEASURE("clock_gettime of the C library", 20000, MUST(clock_gettime(CLOCK_MONOTONIC, &ts) == 0));
     MEASURE("unknown call", 20000, MUST(syscall(999) == -1));
     MEASURE("mmap and munmap a page", 2000, MUST(munmap(mmap(0, 4096, 3, pa, -1, 0), 4096) == 0));
     MEASURE("same, touching it", 2000, char *p = mmap(0, 4096, 3, pa, -1, 0); *p = 1; MUST(p[1] == 0); MUST(munmap(p, 4096) == 0));

@@ -5,6 +5,8 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/auxv.h>
+#include <sys/time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/signalfd.h>
@@ -23,6 +25,24 @@ static void on(int s, siginfo_t *i, void *u) { hits++, code = i->si_code, value 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 static void rest(int ms) { double e = now() + ms; while (now() < e) usleep(2000); }
 static int first_id; static void *waits(void *a) { *(volatile int *)a = syscall(SYS_gettid); for (;;) pause(); return 0; }
+// The time without a way into the kernel: the C library's answer has to lie between two of the kernel's.
+static long long ns(struct timespec t) { return t.tv_sec * 1000000000ll + t.tv_nsec; }
+static long long asks(int clock) { struct timespec t; syscall(SYS_clock_gettime, clock, &t); return ns(t); }
+static long long tells(int clock) { struct timespec t; clock_gettime(clock, &t); return ns(t); }
+static int between(int clock) { int wrong = 0; for (int i = 0; i < 20000; i++) { long long a = asks(clock), b = tells(clock), c = tells(clock), d = asks(clock); wrong += !(a <= b && b <= c && c <= d); } return wrong; }
+static void *beside(void *a) { return (void *)(long)between((long)a); }
+static void page(void) {
+    unsigned char *p = (void *)getauxval(AT_SYSINFO_EHDR); printf("a library from the kernel: %d\n", p && !memcmp(p, "\177ELF", 4) && p[16] == 3);
+    int exact[] = {CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME, CLOCK_TAI}; for (int i = 0; i < 4; i++) printf("clock %d, wrong %d\n", exact[i], between(exact[i]));
+    pthread_t t[4]; for (long i = 0; i < 4; i++) pthread_create(t + i, 0, beside, (void *)(i % 2)); long wrong = 0; for (int i = 0; i < 4; i++) { void *w; pthread_join(t[i], &w), wrong += (long)w; } printf("in four threads, wrong %ld\n", wrong);
+    int rough[] = {CLOCK_REALTIME_COARSE, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW}; for (int i = 0; i < 3; i++) { long long a = tells(rough[i]), b; usleep(30000), b = tells(rough[i]); printf("clock %d goes on: %d\n", rough[i], b - a > 20000000 && b - a < 5000000000); }
+    struct timespec x; say("used by the process", clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &x)), say("used by the thread", clock_gettime(CLOCK_THREAD_CPUTIME_ID, &x)), say("no such clock", clock_gettime(12, &x)), say("no such clock", clock_gettime(-1u >> 1, &x));
+    struct timeval v; long long a = asks(CLOCK_REALTIME) / 1000, b, c; gettimeofday(&v, 0), b = v.tv_sec * 1000000ll + v.tv_usec, c = asks(CLOCK_REALTIME) / 1000; printf("time of day %d", a <= b && b <= c); time_t s, r = time(&s); printf(", time %d\n", r == s && r >= a / 1000000 - 1 && r <= c / 1000000 + 1);
+    // It follows when the clock is set.
+    clock_gettime(CLOCK_REALTIME, &x), x.tv_sec += 5000, say("set the clock", clock_settime(CLOCK_REALTIME, &x)), printf("wrong %d, ahead %d\n", between(CLOCK_REALTIME), tells(CLOCK_REALTIME) / 1000 - c > 4999000000ll), x.tv_sec -= 5000, clock_settime(CLOCK_REALTIME, &x);
+    fflush(stdout); int p1 = fork(), st; if (!p1) _exit(between(CLOCK_MONOTONIC) != 0); waitpid(p1, &st, 0), printf("in a child, wrong %d\n", st);
+    char l[300]; FILE *f = fopen("/proc/self/maps", "r"); int found = 0; while (f && fgets(l, sizeof l, f)) if (strstr(l, "[vdso]")) found += strstr(l, " r-xp ") != 0; if (f) fclose(f), printf("in maps %d\n", found); else puts("in maps 1");
+}
 int main(int argc, char **argv) {
     int a, b, c, st; struct sigaction h = {.sa_sigaction = on, .sa_flags = SA_SIGINFO | SA_RESTART}; struct itimerspec t; struct event e = {.value.i = 1234, .signo = SIGUSR1};
     if (argc > 1) { say("another program has none", syscall(SYS_timer_gettime, atoi(argv[1]), &t)); return 0; }
@@ -55,5 +75,5 @@ int main(int argc, char **argv) {
     // Children and other programs have none.
     fflush(stdout); int p = fork(); if (!p) { say("a child has none", syscall(SYS_timer_gettime, a, &t)), fflush(stdout), _exit(0); } waitpid(p, &st, 0), p = fork(); if (!p) { char x[20]; make(CLOCK_MONOTONIC, &e, &n), sprintf(x, "%d", n), set(n, 0, 0, 1, 0), signal(SIGUSR1, SIG_DFL), sigprocmask(SIG_BLOCK, &s, 0), execl("/timers", "timers", x, (char *)0), _exit(1); } waitpid(p, &st, 0), printf("ended %d %d\n", WIFEXITED(st), WEXITSTATUS(st));
     say("delete", syscall(SYS_timer_delete, a)), say("again", syscall(SYS_timer_delete, a)), hits = 0, set(b, 0, 0, 10, 0), syscall(SYS_timer_delete, b), rest(30), printf("hits %d\n", hits);
-    int made = 0, id; for (int k = 0; k < 200; k++) made += make(CLOCK_MONOTONIC, &e, &id) == 0; printf("two hundred %d\n", made); puts("done"), tcdrain(1); return 0;
+    int made = 0, id; for (int k = 0; k < 200; k++) made += make(CLOCK_MONOTONIC, &e, &id) == 0; printf("two hundred %d\n", made); page(), puts("done"), tcdrain(1); return 0;
 }

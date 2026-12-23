@@ -23,7 +23,7 @@
 - limits (`setrlimit`) for open files, stack, memory, file size, processes and processor time, kept where these are given out
 - `clone3`, brothers instead of children, and other exit signals; `select` and `pselect6`
 - sleep to within some 15 microseconds, and page faults of many threads at once
-- the time of day, from the PC's clock
+- the time of day, from the PC's clock, and a page in every program that tells the time without a system call (the vDSO)
 - a script as the first program
 - a watchdog for stuck processors, which doesn't mistake one the host stopped for that: QEMU was stopped for 10 seconds in the middle of a long `fork`, and with four programs that compute
 - programs, static or with glibc's loader and shared libraries, built with musl, glibc or [blibc](https://github.com/maria-rcks/blibc)
@@ -124,7 +124,7 @@ Read these with care. bernel has far fewer drivers and features to set up, and n
 
 [docs/numbers.md](docs/numbers.md) has every row against Ubuntu's Linux, a small one, Asterinas, Unikraft and gVisor, with the versions, the noise and the commands to repeat it. Files are in [docs/climb-files.md](docs/climb-files.md), sockets in [docs/climb-net.md](docs/climb-net.md).
 
-bernel does less per call than Linux: no security modules, no tracing, and few defenses against processor bugs. Some of its lead will go as those arrive. Programs normally read the clock without a system call on Linux, and bernel can't do that yet.
+bernel does less per call than Linux: no security modules, no tracing, and few defenses against processor bugs. Some of its lead will go as those arrive.
 
 ## Known gaps
 
@@ -136,7 +136,6 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 - Over a card: slower than Linux so far, one pair of queues and one thread, IPv4 only, and no datagrams longer than a packet, in or out. With Intel's cards it is untested. What was sent last keeps its memory until something else is sent or comes in.
 - The options for multicast, for the largest packet on a path, and for errors of a UDP socket are missing or do nothing.
 - Netlink doesn't tell of changes by itself: groups are accepted, but nothing is sent to them. `SO_BINDTODEVICE` only says yes, and filters on packet sockets do nothing, so a program gets more than it asked for.
-- `setpriority` is kept and passed on, but the scheduler doesn't look at it.
 - A socket has no `SO_PEERPIDFD`, `SO_ATTACH_FILTER` or out-of-band bytes.
 - Renames of folders, and from one folder to another, happen one at a time in the whole system.
 - Files in `tmpfs` share half of the memory. `size=` is ignored, and names and empty files don't count.
