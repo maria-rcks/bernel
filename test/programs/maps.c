@@ -69,8 +69,9 @@ int main(int argc, char **argv) {
     int g = open(name, O_RDWR);
     char *m = mmap(0, 6 * P, 3, MAP_SHARED, g, 0);
     memcpy(m, "0123456789", 10);
-    say("write a file from its own map", pwrite(g, m, 10, 3));
-    pread(g, b, 13, 0), printf("%.13s\n", b);
+    // Not over itself: what comes out then depends on how the processor copies.
+    say("write a file from its own map", pwrite(g, m, 10, 10));
+    pread(g, b, 20, 0), printf("%.20s\n", b);
     say("read a file into its own map", pread(g, m + P, 13, 0));
     printf("%.13s\n", m + P);
 

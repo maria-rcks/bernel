@@ -20,7 +20,10 @@ one() {
   else fail "$1: exit $got, wanted $4 and /$5/"; grep -av ' to 0x' "$dir/$1" | tail -12; fi
 }
 one pages 2 512M 33 'pages test: wrong 0' 'init=/hello test=pages' &
+# Five at a time on both kernels: on a crowded machine even Linux is late with what it should do soon.
+n=0
 for p in ${ONLY:-$SAME}; do
+  n=$((n + 1)); [ $((n % 5)) != 0 ] || wait
   (run_bernel "$p" > "$dir/$p" 2>&1 < /dev/null; echo $? > "$dir/$p.exit") &
   if [ -r out/vmlinuz ]; then (run_linux "$p" > "$dir/linux-$p" 2>&1 < /dev/null; echo $? > "$dir/linux-$p.exit") & fi
 done

@@ -24,9 +24,9 @@ a directory: -1 No such device
 a pipe: -1 No such device
 no such descriptor: -1 Bad file descriptor
 write a file from its own map: 10 
-0120123456756
+01234567890123456789
 read a file into its own map: 13 
-0120123456756
+0123456789012
 bigger: 1 2 3 4 0
 smaller: 1 2, rest 111
 there: 1 2 0, old place 111
@@ -35,7 +35,7 @@ what isn't there: -1 Bad address
 a file's map grows: far
 forget: 0 
 zero: 0, neighbour 2
-a file's page comes back: 55
+a file's page comes back: 48
 forget a hole: -1 Out of memory
 strange advice: -1 Invalid argument
 many areas: 0 396000, rights 112 0

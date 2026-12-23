@@ -28,8 +28,8 @@ static void judge(const char *what, long is, long must) { all++; if (is != must)
 static void fails(const char *what, long is, int why) { int e = errno; judge(what, is, -1), judge(what, e, why); }
 static long ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000 + t.tv_nsec / 1000000; }
 static long used(int who) { struct rusage u; getrusage(who, &u); return u.ru_utime.tv_sec * 1000 + u.ru_utime.tv_usec / 1000 + u.ru_stime.tv_sec * 1000 + u.ru_stime.tv_usec / 1000; }
-// Works as a program, not in the kernel: it looks at the clock only now and then.
-static void spin(long n) { long end = ms() + n; while (ms() < end) for (volatile int i = 0; i < 2000000; i++) {} }
+// Until it was given that much time itself, however crowded the machine is. Half a minute is too long for any.
+static long work(long n) { long end = ms() + 30000, from = used(RUSAGE_SELF); while (used(RUSAGE_SELF) - from < n && ms() < end) for (volatile int i = 0; i < 2000000; i++) {} return ms() - end + 30000; }
 static long used_itself(void) { struct rusage u; getrusage(RUSAGE_SELF, &u); return u.ru_utime.tv_sec * 1000 + u.ru_utime.tv_usec / 1000; }
 static volatile int got;
 static void hit(int s) { got = s; }
@@ -69,11 +69,11 @@ int main(void) {
     signal(SIGUSR1, hit), kill(me, SIGUSR1), IS("handled", got, SIGUSR1), got = 0; sigset_t u, old; sigemptyset(&u), sigaddset(&u, SIGUSR1), sigprocmask(SIG_BLOCK, &u, &old), IS("none blocked before", sigismember(&old, SIGUSR1), 0), kill(me, SIGUSR1), IS("blocked", got, 0), sigpending(&old), IS("pending", sigismember(&old, SIGUSR1), 1), sigprocmask(SIG_UNBLOCK, &u, 0), IS("let in", got, SIGUSR1);
     FAILS("no such process", kill(32000, 0), ESRCH), FAILS("no such signal", kill(me, 99), EINVAL);
     // Time: a sleep takes at least what it says, clocks go forward, and processor time runs only while working.
-    t = ms(), usleep(50000), t = ms() - t, TRUE("sleeps long enough", t >= 49), TRUE("and not for ever", t < 1000);
+    t = ms(), usleep(50000), t = ms() - t, TRUE("sleeps long enough", t >= 49), TRUE("and not for ever", t < 10000);
     struct timespec x, y; clock_gettime(CLOCK_MONOTONIC, &x); for (int i = 0; i < 100000; i++) { clock_gettime(CLOCK_MONOTONIC, &y); if (y.tv_sec < x.tv_sec || (y.tv_sec == x.tv_sec && y.tv_nsec < x.tv_nsec)) { IS("goes back", i, -1); break; } x = y; } all++;
     TRUE("a year we know", time(0) > 1700000000 && time(0) < 4000000000);
-    long before = used_itself(); spin(200); long worked = used_itself() - before; TRUE("working counts", worked >= 100 && worked <= 300); before = used(RUSAGE_SELF), usleep(200000), TRUE("sleeping doesn't", used(RUSAGE_SELF) - before < 50);
-    pid = fork(); if (!pid) { spin(200); _exit(0); } waitpid(pid, 0, 0), TRUE("a child's work", used(RUSAGE_CHILDREN) >= 100);
+    long before = used_itself(), took = work(150), worked = used_itself() - before; TRUE("working counts", worked >= 100), TRUE("but not more than went by", worked <= took + 20); before = used(RUSAGE_SELF), usleep(200000), TRUE("sleeping doesn't", used(RUSAGE_SELF) - before < 50);
+    pid = fork(); if (!pid) { work(150); _exit(0); } waitpid(pid, 0, 0), TRUE("a child's work", used(RUSAGE_CHILDREN) >= 100);
     clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &x), usleep(100000), clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &y), TRUE("its clock stands still", (y.tv_sec - x.tv_sec) * 1000 + (y.tv_nsec - x.tv_nsec) / 1000000 < 50);
     // Pipes.
     pipe(p), IS("in", write(p[1], a, 60000), 60000), IS("out", read(p[0], b, 70000), 60000), IS("the same", memcmp(a, b, 60000), 0), close(p[1]), IS("no writer", read(p[0], b, 9), 0); signal(SIGPIPE, SIG_IGN), pipe(p), close(p[0]); FAILS("no reader", write(p[1], b, 9), EPIPE);

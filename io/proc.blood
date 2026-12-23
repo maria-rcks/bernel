@@ -951,10 +951,33 @@ fn meminfo_text(x: u64) needs { Hw } {
     memory_line(x, "SwapFree", 0)
     memory_line(x, "Dirty", tally_about(TALLY_DIRTY))
     memory_line(x, "Shmem", kept)
+    // Nothing here ever refuses memory for having promised too much. These say what Linux would count.
+    memory_line(x, "CommitLimit", global(V_FRAMES_ALL) / 2)
+    memory_line(x, "Committed_AS", promised())
     memory_line(x, "Slab", global(V_OBJECT_FRAMES))
     memory_line(x, "SReclaimable", 0)
     memory_line(x, "SUnreclaim", global(V_OBJECT_FRAMES))
     memory_line(x, "PageTables", global(V_TABLE_FRAMES))
+}
+
+/// Pages of private memory all programs may still write to, touched or not.
+fn promised() -> u64 needs { Hw } {
+    let n: u64 = 0
+    let id: u64 = 1
+    while true {
+        let next = number_after(E_ROOT, 0, 0, id)
+        if next == NONE { return n / PAGE }
+        id = next + 1
+        let flags = family_lock()
+        let r = process_find(next)
+        let space: u64 = if r == 0 { 0 } else { Hw.r64(r + R_SPACE) }
+        if space != 0 { space_keep(space) }
+        family_unlock(flags)
+        if space == 0 { continue }
+        n += space_own(space)
+        space_drop(space)
+    }
+    0
 }
 
 fn stat_text(x: u64) needs { Hw } {

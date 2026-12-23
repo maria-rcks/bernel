@@ -126,6 +126,14 @@ fn space_unlock(space: u64) needs { Hw } {
     areas_bury(gone)
 }
 
+/// This processor forgets what it knows of the page at `va` in the space it runs in.
+@inline
+pub fn tlb_page(va: u64) needs { Hw } { Hw.invlpg(va) }
+
+/// It forgets all pages of programs. The kernel's own stay.
+@inline
+pub fn tlb_all() needs { Hw } { Hw.set_cr3(Hw.cr3()) }
+
 fn space_changed(space: u64) needs { Hw } { Hw.w64(space + S_CHANGES, Hw.r64(space + S_CHANGES) + 1) }
 
 // ---- spaces
@@ -198,7 +206,7 @@ fn table_free(entry: u64, level: u64) needs { Hw } {
 /// Make every processor that runs in `space` forget what it remembers of the tables. Interrupts must be on, or a
 /// processor that waits for this one in the same way never gets an answer.
 fn forget(space: u64) needs { Hw } {
-    Hw.set_cr3(Hw.cr3())
+    tlb_all()
     Hw.fence()
     // Tell all of them first and wait then, so they do it at the same time.
     for round in 0..2 {
@@ -227,7 +235,7 @@ fn forget(space: u64) needs { Hw } {
 pub fn forget_now() needs { Hw } {
     let cpu = Hw.cpu()
     let ticket = Hw.load_acq64(cpu + C_FORGET)
-    Hw.set_cr3(Hw.cr3())
+    tlb_all()
     Hw.store_rel64(cpu + C_FORGOTTEN, ticket)
 }
 
@@ -355,7 +363,7 @@ pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> Fault needs 
                         frame_free(frame)
                         continue
                     }
-                    Hw.invlpg(va)
+                    tlb_page(va)
                     if e & PTE_ADDR != frame && elsewhere(space) { forget(space) }
                     frame_free(e & PTE_ADDR)
                     break
@@ -396,7 +404,7 @@ fn copy_on_write(space: u64, va: u64, slot: u64, e: u64, prot: u64) -> bool need
         // Others at most remember it as read-only, and come here to find it writable. Nobody can share it anew
         // meanwhile: a fork has the space alone.
         let _ = Hw.cas64(slot, e, old | page_flags(prot))
-        Hw.invlpg(va)
+        tlb_page(va)
         return true
     }
     let page = frame_unclean()
@@ -408,7 +416,7 @@ fn copy_on_write(space: u64, va: u64, slot: u64, e: u64, prot: u64) -> bool need
         return true
     }
     // Threads elsewhere must not go on reading the old page.
-    if elsewhere(space) { forget(space) } else { Hw.invlpg(va) }
+    if elsewhere(space) { forget(space) } else { tlb_page(va) }
     frame_free(old)
     true
 }
@@ -457,7 +465,7 @@ fn pages_drop(space: u64, from: u64, to: u64) needs { Hw } {
                     }
                 }
             } else {
-                Hw.invlpg(at)
+                tlb_page(at)
                 frame_free(e & PTE_ADDR)
             }
         }
@@ -560,7 +568,7 @@ fn pages_protect(space: u64, a: Area) needs { Hw } {
             // Writing to a page others have, or to a file's, goes through a fault first.
             let direct = if a.shared == 1 { a.file == 0 } else { frame_mine(e & PTE_ADDR) }
             Hw.w64(slot, (e & PTE_ADDR) | (if direct { flags } else { flags & (PTE_W ^ 0xffff_ffff_ffff_ffff) }))
-            Hw.invlpg(at)
+            tlb_page(at)
         }
         at = next_touched(space, at + PAGE, a.to)
     }
@@ -760,7 +768,7 @@ pub fn space_fork(space: u64) -> u64 needs { Hw } fails { Errno } {
     space_lock(space)
     let ok = fork_pages(space, new)
     // The parent must not write through what it remembers as writable.
-    if elsewhere(space) { forget(space) } else { Hw.set_cr3(Hw.cr3()) }
+    if elsewhere(space) { forget(space) } else { tlb_all() }
     space_unlock(space)
     if !ok {
         space_drop(new)
@@ -881,6 +889,14 @@ pub fn space_sums(space: u64) -> (u64, u64) needs { Hw } {
         x = area_next(x)
     }
     (all, own)
+}
+
+/// Bytes of private memory a program may write to.
+pub fn space_own(space: u64) -> u64 needs { Hw } {
+    space_lock(space)
+    let (all, own) = space_sums(space)
+    space_unlock(space)
+    own
 }
 
 /// Bytes of all its areas together.

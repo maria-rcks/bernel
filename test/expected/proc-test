@@ -108,6 +108,7 @@ but not this: -1 Permission denied
 nor this: -1 Permission denied
 nor list: -1 Permission denied
 memory: 1 1 1
+promised: 1 1, more by what was asked for 1
 processors 2, 2, flags 1
 stat: 1 1 1
 uptime: 2 0
