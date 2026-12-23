@@ -30,8 +30,26 @@ The fuzzers count frames before and after, so a leak fails the run.
 
 Not checked: real hardware, other loaders (Firecracker, Cloud Hypervisor), more than 16 processors.
 
+## Against Linux
+
+Nanoseconds each, the same static program in the same virtual machine (2 processors, 1 GiB, nested KVM on an AMD EPYC), five boots each in turn, December 23, 2026. Linux is Ubuntu's 7.0.0-44.
+
+| | bernel | Linux | Linux, `mitigations=off` |
+|---|---|---|---|
+| `getppid` | 86 | 172 | 142 |
+| `clock_gettime` as a system call | 200 | 240 | 242 |
+| a call that doesn't exist | 89 | 156 | 125 |
+| `mmap` and `munmap` of a page | 425 | 2027 | 2041 |
+| the same, touching the page | 1524 | 4593 | 4595 |
+| page fault, 4 KiB | 1184 | 1696 | 1708 |
+| unmapping a touched page | 183 | 190 | 188 |
+
+Read these with care. bernel does far less per call: no signals to look for, no other threads, no accounting, no memory limits, and no mitigations for processor bugs. Some of the lead will go as those arrive. Programs also normally read the clock without a system call on Linux, and bernel can't do that yet.
+
 ## Known gaps
 
+- No mitigations for processor bugs such as Spectre and Meltdown.
+- A lock's queue stops while the host has paused the processor that is next in it. Interrupts still arrive. KVM has a call to wake that processor, not used yet.
 - A space holds 84 areas, and one processor.
 - A frame freed to a list never becomes part of a larger block again.
 - The clock assumes a TSC that runs at one speed on all processors.

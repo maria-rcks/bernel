@@ -92,7 +92,8 @@ pub fn elf_stack(p: Program, name: Bytes) -> u64 needs { Hw } fails { Errno } {
     at = put_pair(at, 17, 100)?
     at = put_pair(at, 23, 0)?
     at = put_pair(at, 25, random_at)?
-    at = put_pair(at, 26, 2)?
+    // Bit 1 says a program may set its %fs and %gs bases itself, which is true only where that is turned on.
+    at = put_pair(at, 26, if Hw.cr4() & 0x1_0000 != 0 { 2 } else { 0 })?
     at = put_pair(at, 31, name_at)?
     put_pair(at, 0, 0)?
     sp
