@@ -122,6 +122,12 @@ fn clock_told() -> u64 needs { Hw } {
 
 /// Find the rate of the TSC and of the APIC timer. The shortest of three tries lost the least time to the host.
 pub fn clock_measure() needs { Hw } {
+    let told = clock_told()
+    // The APIC timer's own rate only matters without a TSC deadline.
+    if told != 0 && has_deadline() {
+        set_global(V_TSC_KHZ, told)
+        return
+    }
     apic_write(R_DIVIDE, 3)
     apic_write(R_TIMER, 0x1_0000)
     apic_write(R_INITIAL, 0xffff_ffff)
@@ -132,7 +138,6 @@ pub fn clock_measure() needs { Hw } {
         if t < tsc { tsc = t; apic = a }
     }
     apic_write(R_INITIAL, 0)
-    let told = clock_told()
     set_global(V_TSC_KHZ, if told != 0 { told } else { tsc / 10 })
     set_global(V_APIC_PER_TICK, apic * 100 / HZ)
 }
