@@ -2,7 +2,10 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <setjmp.h>
+#include <sys/epoll.h>
+#include <sys/select.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +27,20 @@ static void fault(int s, siginfo_t *i, void *u) { where = i->si_addr, code = i->
 static int data = 1;
 static int reap(int pid) { int st = -1; if (waitpid(pid, &st, 0) != pid) perror("waitpid"); return st; }
 static void set(int s, void (*h)(int), int flags) { struct sigaction a = {0}; a.sa_handler = h, a.sa_flags = flags; sigaction(s, &a, 0); }
+// Whoever waits, is stopped and goes on, waits on as if nothing had been. A handler ends the same calls.
+static void beep(int sig) {}
+static long waits(int how) {
+    struct timespec t = {0, 300000000}, none = {5}; struct timeval v = {0, 300000}; sigset_t set; sigemptyset(&set); struct epoll_event ev; struct pollfd p = {-1};
+    if (how == 0) return pause(); if (how == 1) return poll(&p, 1, 300); if (how == 2) return select(0, 0, 0, 0, &v); if (how == 3) return nanosleep(&t, 0); if (how == 4) return ppoll(&p, 1, &t, &set); if (how == 5) return sigsuspend(&set); if (how == 6) return epoll_wait(epoll_create1(0), &ev, 1, 300);
+    return pselect(0, 0, 0, 0, &t, &set);
+}
+static void stopped(void) {
+    const char *name[] = {"pause", "poll", "select", "nanosleep", "ppoll", "sigsuspend", "epoll_wait", "pselect"}; int st;
+    for (int how = 0; how < 8; how++) for (int hit = 0; hit < 2; hit++) {
+        int pid = fork(); if (!pid) { signal(SIGUSR1, beep), signal(SIGALRM, beep); struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a); if (!hit && (how == 0 || how == 5)) ualarm(300000, 0); long r = waits(how); int e = errno; clock_gettime(CLOCK_MONOTONIC, &b); long ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000; printf("%s, %s: %ld %s, %s\n", name[how], hit ? "a handler" : "stopped", r, r < 0 ? strerror(e) : "", ms < 290 ? "early" : ms < 400 ? "in time" : "late"); fflush(stdout), _exit(0); }
+        usleep(60000); if (hit) kill(pid, SIGUSR1); else { kill(pid, SIGSTOP), waitpid(pid, &st, WUNTRACED), usleep(50000), kill(pid, SIGCONT); } waitpid(pid, &st, 0);
+    }
+}
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     if (argc > 1 && !strcmp(argv[1], "again")) {
@@ -132,6 +149,7 @@ int main(int argc, char **argv) {
     if (!(pid = fork())) { say("new session", setsid() == getpid()); say("twice", setsid()); _exit(getpgrp() == getpid()); }
     printf("leads its group %d\n", WEXITSTATUS(reap(pid)));
 
+    fflush(stdout), stopped();
     signal(SIGHUP, SIG_IGN), set(SIGUSR1, on, 0);
     dup2(1, 20), dup3(1, 21, O_CLOEXEC);
     if (!(pid = fork())) { char *env[] = {"X=yes", 0}; execle(argv[0], "me", "again", "", "last one", (char *)0, env); _exit(1); }

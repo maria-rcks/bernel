@@ -415,7 +415,7 @@ fn mask_for_call(at: u64) needs { Hw } fails { Errno } {
 /// let in waits on, as if it had come later.
 fn mask_over(r: Result<u64, Errno>) -> u64 needs { Hw } fails { Errno } {
     let t = this_thread()
-    let ended = if r is .Err(e) { e.code == EINTR.code } else { false }
+    let ended = if r is .Err(e) { e.code == EINTR.code || e.code == RESTART_QUIET.code } else { false }
     if Hw.r64(t + T_HAS_SAVED) != 0 && !ended {
         Hw.w64(t + T_HAS_SAVED, 0)
         signal_set_mask(Hw.r64(t + T_SAVED_MASK))
@@ -689,6 +689,7 @@ fn pipe(to: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
 fn sleep(at: u64, left: u64, until: bool, wall: bool) -> u64 needs { Hw } fails { Errno } {
     let t = time_in(at)?
     let end = if until { if wall { nanos_at_wall(t) } else { t } } else { nanos() + t }
+    end = wait_end(end)
     while nanos() < end {
         sleep_prepare()
         if signal_waits() {
@@ -699,7 +700,7 @@ fn sleep(at: u64, left: u64, until: bool, wall: bool) -> u64 needs { Hw } fails 
                 put_user64(left, rest / 1_000_000_000)?
                 put_user64(left + 8, rest % 1_000_000_000)?
             }
-            fail EINTR
+            fail wait_broken(end)
         }
         sleep_until(end)
     }

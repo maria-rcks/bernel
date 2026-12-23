@@ -7,9 +7,10 @@ const Y_FILE: u64 = 48
 const Y_NEXT: u64 = 56
 
 /// `poll(list, count, ...)` until `time`. The list has 8 bytes per file: the descriptor, the events, and the answer.
-pub fn poll(list: u64, count: u64, time: u64) -> u64 needs { Hw } fails { Errno } {
+pub fn poll(list: u64, count: u64, asked: u64) -> u64 needs { Hw } fails { Errno } {
     if count > FILES_MAX { fail EINVAL }
     if !user_range(list, count * 8) { fail EFAULT }
+    let time = wait_end(asked)
     // Join every queue first, then look, so nothing that happens in between is lost.
     let first: u64 = 0
     let r: Result<u64, Errno> = .Ok(0)
@@ -18,7 +19,7 @@ pub fn poll(list: u64, count: u64, time: u64) -> u64 needs { Hw } fails { Errno 
         r = try poll_look(list, count, mut first)
         let again = false
         if r is .Ok(n) && n == 0 && nanos() < time {
-            if signal_waits() { r = .Err(RESTART) } else { again = true }
+            if signal_waits() { r = .Err(wait_broken(time)) } else { again = true }
         }
         if !again {
             sleep_cancel()
@@ -29,8 +30,6 @@ pub fn poll(list: u64, count: u64, time: u64) -> u64 needs { Hw } fails { Errno 
         poll_leave(mut first)
     }
     poll_leave(mut first)
-    // A handler always ends it, whatever the handler's flags.
-    if r is .Err(e) && e.code == RESTART.code { fail EINTR }
     unpack(r)?
 }
 
@@ -100,8 +99,9 @@ const ANSWERS: u64 = SETS * SET_BYTES
 
 /// Wait until one of the first `count` descriptors that has its bit in a set is ready for that, or until `time`. The
 /// sets are at user addresses, or 0, and become the answers. Returns how many bits those have.
-pub fn select(count: u64, read_at: u64, write_at: u64, other_at: u64, time: u64) -> u64 needs { Hw } fails { Errno } {
+pub fn select(count: u64, read_at: u64, write_at: u64, other_at: u64, end: u64) -> u64 needs { Hw } fails { Errno } {
     if count >> 31 != 0 { fail EINVAL }
+    let time = wait_end(end)
     // Higher ones can't be open.
     let n = smaller(count, FILES_MAX)
     let bytes = (n + 63) / 64 * 8
@@ -126,7 +126,7 @@ pub fn select(count: u64, read_at: u64, write_at: u64, other_at: u64, time: u64)
         r = try select_look(s, n, mut first)
         let again = false
         if r is .Ok(ready) && ready == 0 && nanos() < time {
-            if signal_waits() { r = .Err(EINTR) } else { again = true }
+            if signal_waits() { r = .Err(wait_broken(time)) } else { again = true }
         }
         if !again {
             sleep_cancel()

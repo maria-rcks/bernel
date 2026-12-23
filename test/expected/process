@@ -34,6 +34,22 @@ ends by 9
 new session: 1 
 twice: -1 Operation not permitted
 leads its group 1
+pause, stopped: -1 Interrupted system call, in time
+pause, a handler: -1 Interrupted system call, early
+poll, stopped: 0 , in time
+poll, a handler: -1 Interrupted system call, early
+select, stopped: 0 , in time
+select, a handler: -1 Interrupted system call, early
+nanosleep, stopped: 0 , in time
+nanosleep, a handler: -1 Interrupted system call, early
+ppoll, stopped: 0 , in time
+ppoll, a handler: -1 Interrupted system call, early
+sigsuspend, stopped: -1 Interrupted system call, in time
+sigsuspend, a handler: -1 Interrupted system call, early
+epoll_wait, stopped: -1 Interrupted system call, early
+epoll_wait, a handler: -1 Interrupted system call, early
+pselect, stopped: 0 , in time
+pselect, a handler: -1 Interrupted system call, early
 again with 4 arguments, last last one, X is yes, inherited 0, closed -1, ignored 1
 exec ended with 7
 exec of nothing: 2

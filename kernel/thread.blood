@@ -70,6 +70,8 @@ pub const T_CROWDED: u64 = 480
 /// well, or it would be the only one of the group without.
 pub const T_FORKS: u64 = 488
 pub const T_SENT: u64 = 496
+/// See [[wait_end]].
+pub const T_UNTIL: u64 = 504
 
 /// Runs, or is ready to.
 const RUNNING: u32 = 0

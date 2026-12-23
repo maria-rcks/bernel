@@ -23,6 +23,9 @@ const ALWAYS: u64 = 0x4_0100
 
 /// Inside the kernel only: start the interrupted system call again, or fail with `EINTR` if a handler doesn't want that.
 pub const RESTART: Errno = Errno { code: 512 }
+/// The same for calls that every handler ends, whatever it asked for. Without one, because the signal only stopped the
+/// process and another let it go on, they wait on as if nothing had been: until the time in [[T_UNTIL]], if it isn't 0.
+pub const RESTART_QUIET: Errno = Errno { code: 514 }
 
 // A handler: 32 bytes each, in the first half of the frame. What came with a signal: the second half.
 const H_HANDLER: u64 = 0
@@ -476,8 +479,10 @@ fn register_place(i: u64) -> u64 {
 /// Make the program go on in its handler, with what it needs to come back on its stack.
 fn signal_enter(frame: u64, h: Handler, what: News) needs { Hw } {
     if frame_is_restart(frame) {
-        if h.flags & SA_RESTART != 0 || is_fork(Hw.r64(frame + F_ERROR)) { restart(frame) } else { Hw.w64(frame + F_RAX, 0xffff_ffff_ffff_fffc) }
+        let quiet = Hw.r64(frame + F_RAX) == QUIET_RESULT
+        if (h.flags & SA_RESTART != 0 && !quiet) || is_fork(Hw.r64(frame + F_ERROR)) { restart(frame) } else { Hw.w64(frame + F_RAX, 0xffff_ffff_ffff_fffc) }
     }
+    Hw.w64(this_thread() + T_UNTIL, 0)
     let ok = try { signal_push(frame, h, what)?; true } catch { Errno { .. } => false }
     if !ok { process_exit(SIGSEGV) }
 }
@@ -591,7 +596,24 @@ pub fn signal_set_mask(mask: u64) needs { Hw } {
 // ---- system calls that a signal interrupted
 
 @inline
-pub fn frame_is_restart(frame: u64) -> bool needs { Hw } { Hw.r64(frame + F_VECTOR) == 256 && Hw.r64(frame + F_RAX) == 0xffff_ffff_ffff_fe00 }
+pub fn frame_is_restart(frame: u64) -> bool needs { Hw } { Hw.r64(frame + F_VECTOR) == 256 && (Hw.r64(frame + F_RAX) == 0xffff_ffff_ffff_fe00 || Hw.r64(frame + F_RAX) == QUIET_RESULT) }
+
+/// What [[RESTART_QUIET]] looks like as the result of a call.
+const QUIET_RESULT: u64 = 0xffff_ffff_ffff_fdfe
+
+/// Until when a call waits that would wait until `time`: the time it began with, if it starts over after a stop.
+pub fn wait_end(time: u64) -> u64 needs { Hw } {
+    let at = this_thread() + T_UNTIL
+    let before = Hw.r64(at)
+    Hw.w64(at, 0)
+    if before != 0 { before } else { time }
+}
+
+/// A signal ends such a call.
+pub fn wait_broken(time: u64) -> Errno needs { Hw } {
+    Hw.w64(this_thread() + T_UNTIL, time)
+    RESTART_QUIET
+}
 
 /// `clone`, `fork`, `vfork` and `clone3` start over whatever the handler asked for: they never fail with `EINTR`.
 fn is_fork(call: u64) -> bool { call == 56 || call == 57 || call == 58 || call == 435 }
@@ -657,7 +679,7 @@ pub fn signal_suspend(mask: u64) needs { Hw } fails { Errno } {
         sleep_prepare()
         if signal_waits() { sleep_cancel() } else { sleep_until(NEVER) }
     }
-    fail EINTR
+    fail RESTART_QUIET
 }
 
 pub fn signal_stack(new: u64, old: u64, sp: u64) needs { Hw } fails { Errno } {
