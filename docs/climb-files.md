@@ -136,6 +136,7 @@ Each line is old against new, booted in turns on two machines. The factor is the
 1. **Inodes come from the disk 128 KiB at a time.** `stat` in a folder of 100,000 with a cold cache read 4 KiB per inode, though its neighbors are wanted next. One of 100,000 with 16 processes 22x and 9.8x (7.0 to 50), with one 1.6x and 15x (1.3 to 18), creating them 3.6x and 1.6x (1.1 to 4.8), deleting them 4.8x and 1.3x (1.1 to 5.2).
 2. **A listing in `tmpfs` goes on where it stopped.** It searched the folder from its first name for every 4 KiB of names. Now the open folder holds the name it goes on with. Listing 100,000: 96x and 28x (12 to 120).
 3. **Reading ahead goes 2 MiB, not 512 KiB**, so eight requests are under way instead of two. Reading in order with a cold cache, one process: 1.34x and 1.32x (0.71 to 2.04).
+4. **Pages the disk or a program fills completely aren't zeroed first.** Reading in order with a cold cache: 1.21x and 1.08x with one process (0.84 to 1.53), 1.15x and 1.17x with 16.
 
 ## Tried and undone
 

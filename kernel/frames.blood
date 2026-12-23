@@ -109,6 +109,14 @@ fn refill(cpu: u64) needs { Hw } {
 
 /// One zeroed frame: its physical address, or 0 when memory is out.
 pub fn frame_try() -> u64 needs { Hw } {
+    let frame = frame_unclean()
+    if frame != 0 { Hw.zero(DIRECT + frame, PAGE) }
+    frame
+}
+
+/// The same with whatever was in it before. Only for who overwrites all of it before anyone else can read it: it may
+/// be another program's memory.
+pub fn frame_unclean() -> u64 needs { Hw } {
     let flags = Hw.irq_save()
     let cpu = Hw.cpu()
     if Hw.r64(cpu + C_FRAMES) == 0 { refill(cpu) }
@@ -118,7 +126,6 @@ pub fn frame_try() -> u64 needs { Hw } {
         Hw.w64(cpu + C_FRAMES_LEN, Hw.r64(cpu + C_FRAMES_LEN) - 1)
     }
     Hw.irq_restore(flags)
-    if frame != 0 { Hw.zero(DIRECT + frame, PAGE) }
     frame
 }
 

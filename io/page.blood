@@ -291,11 +291,12 @@ fn tree_next(n: u64, from: u64, dirty: bool) -> u64 needs { Hw } {
 
 // ---- pages come and go
 
-/// A page of zeros with one reference, in no tree.
-fn page_new() -> u64 needs { Hw } fails { Errno } {
+/// A page with one reference, in no tree. It is zeroed, or without `clean`, the caller fills all of it before setting
+/// [[PAGE_READY]].
+fn page_new(clean: bool) -> u64 needs { Hw } fails { Errno } {
     if global(V_FRAMES_FREE) < global(V_PAGES_LOW) { let _ = pages_trim(64) }
     let p = object_new(K_PAGE)?
-    let f = io_frame_new()
+    let f = io_frame_get(clean)
     if f == 0 {
         object_free(K_PAGE, p)
         fail ENOMEM

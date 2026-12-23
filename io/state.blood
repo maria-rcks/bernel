@@ -75,15 +75,18 @@ fn processors_start() needs { Hw } {
 
 /// A zeroed frame for file data or a file system, counted. 0 when there is none, also after dropping pages of files
 /// and waiting a little.
-pub fn io_frame_new() -> u64 needs { Hw } {
-    let f = frame_try()
+pub fn io_frame_new() -> u64 needs { Hw } { io_frame_get(true) }
+
+/// The same, zeroed or with old bytes in it, see [[frame_unclean]].
+pub fn io_frame_get(clean: bool) -> u64 needs { Hw } {
+    let f = if clean { frame_try() } else { frame_unclean() }
     let tries: u64 = 0
     while f == 0 && tries < 50 {
         if pages_trim(32) == 0 {
             sleep_prepare()
             sleep_until(nanos() + 1_000_000)
         }
-        f = frame_try()
+        f = if clean { frame_try() } else { frame_unclean() }
         tries += 1
     }
     if f != 0 { let _ = Hw.add64(mine() + L_FRAMES, 1) }

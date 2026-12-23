@@ -149,10 +149,11 @@ pub fn fs_read(n: u64, first: u64, count: u64) needs { Hw } {
 /// The same for one page the caller has.
 pub fn fs_read_page(n: u64, p: u64) needs { Hw } { fs_read(n, Hw.r64(p + PG_INDEX), 1) }
 
-/// A hole reads as zeros, which is what a new page has.
+/// A hole reads as zeros.
 pub fn pages_empty(n: u64, first: u64, count: u64) needs { Hw } {
     for i in first..first + count {
         let p = tree_get(n, i)
+        Hw.zero(page_data(p), PAGE)
         let _ = page_set(p, PAGE_READY)
         page_clear(p, PAGE_LOCKED)
     }
