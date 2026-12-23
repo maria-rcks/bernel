@@ -87,5 +87,7 @@ Two agents share `io/`:
 - `metal_first`, `metal_mapped` and `metal_cpu_start` are called where they stand in `main` and `cpu_start`. Under PVH the first has nothing to do, so a virtual machine pays for a few comparisons.
 - `put_byte` also writes to the screen, if there is one. The screen understands the escape sequences of a plain terminal (`TERM=linux`). `metal(M_SCREEN_AT)` is 0 without one.
 - Keys arrive as bytes, the way a serial terminal would send them. `console_typed(b)` in `io/terminal.blood` takes one. Call it only in an interrupt on the first processor: the serial port does the same, and no two calls may overlap. It only keeps the byte. `metal/` knows nothing of line editing or signals.
-- *(to be settled with files)* A disk of `metal/` offers what `request_send` and `disk_flush` need. No disk is written unless the kernel's options name it.
+- A real disk is a disk like any other, with a `K_DRIVER` that isn't 0. `request_send` checks the request and hands it to `metal_send(disk, r)`, which may sleep while the disk's queue is full; `request_finished` ends it, in an interrupt or with interrupts off. `K_FRAMES` is the most frames a request may move, because some disks take less than 64.
+- **A real disk is only read** (`DISK_READ_ONLY`) unless the kernel's options name it: `write=` and its whole serial number, without spaces. The drivers check that again for every command.
+- `vector_owner` may name something of `metal/`: `metal_owns(owner)` says so, and `metal_interrupt(owner)` serves it.
 - Names of `metal/` globals start with `M_`; they are in a page of their own, `k_metal`.
