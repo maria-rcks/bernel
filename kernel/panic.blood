@@ -1,0 +1,190 @@
+/// Traps, interrupts, and how the kernel dies: what happened, the registers, and who called whom.
+namespace bernel
+
+/// Where `bn_trap` finds the saved registers, in bytes.
+const F_RBP: u64 = 32
+const F_VECTOR: u64 = 120
+const F_ERROR: u64 = 128
+const F_RIP: u64 = 136
+const F_CS: u64 = 144
+const F_FLAGS: u64 = 152
+const F_RSP: u64 = 160
+
+@c_fn("bn_trap", signal_safe: true)
+pub fn trap(frame: u64) needs { Hw } {
+    let vector = Hw.r64(frame + F_VECTOR)
+    if vector == VECTOR_TIMER { timer_tick(); return }
+    if vector >= VECTOR_IGNORED { return }
+    if vector == 2 && Hw.vr64(Hw.at_k_vars() + V_PANIC) != 0 {
+        while true { Hw.cli(); Hw.hlt() }
+    }
+    if vector == 3 {
+        let flags = log_start()
+        put("breakpoint at ")
+        put_place(Hw.r64(frame + F_RIP))
+        log_end(flags)
+        return
+    }
+    if Hw.vr64(Hw.at_k_vars() + V_PANIC) == apic_id() + 1 {
+        put("\nand again while reporting it: vector ")
+        put_dec(vector)
+        put(" address ")
+        put_hex(Hw.cr2())
+        put(" at ")
+        put_place(Hw.r64(frame + F_RIP))
+        put("\n")
+        power_off(0x11)
+    }
+    die_start()
+    put(trap_name(vector))
+    put(", vector ")
+    put_dec(vector)
+    put(", error ")
+    put_hex(Hw.r64(frame + F_ERROR))
+    if vector == 14 { put(", address "); put_hex(Hw.cr2()) }
+    put("\n")
+    put_registers(frame)
+    put("  at ")
+    put_place(Hw.r64(frame + F_RIP))
+    put("\n")
+    backtrace(Hw.r64(frame + F_RBP))
+    die_end()
+}
+
+fn trap_name(vector: u64) -> str {
+    match vector {
+        0 => "division error",
+        2 => "NMI",
+        6 => "invalid instruction",
+        8 => "double fault",
+        13 => "protection fault",
+        14 => "page fault",
+        18 => "machine check",
+        _ => "unexpected trap",
+    }
+}
+
+/// Called by the checks Blood's compiler adds. `site` says where, `a` and `b` are the index and the length.
+@c_fn("bn_blood_trap", signal_safe: true)
+pub fn blood_trap(site: u64, a: u64, b: u64, kind: u64) needs { Hw } {
+    die_start()
+    put(match kind {
+        1 => "index out of range",
+        2 => "integer overflow",
+        3 => "integer overflow",
+        4 => "division by zero",
+        5 => "shift out of range",
+        6 => "assertion failed",
+        7 => "a requirement of the function was not met",
+        8 => "a promise of the function was not kept",
+        9 => "text cut inside a character",
+        10 => "out of arena memory",
+        _ => "read of an empty place",
+    })
+    if kind == 1 { put(": "); put_dec(a); put(" of "); put_dec(b) }
+    if kind != 3 { put_site(site) }
+    put("\n")
+    backtrace(Hw.rbp())
+    die_end()
+}
+
+/// A site is three signed 32-bit words: the function's name, a marker, and the place, both relative to the site.
+fn put_site(site: u64) needs { Hw } {
+    if !mapped(site) { return }
+    if Hw.r32(site + 4) == 0xffff_fffe { put(" at "); put_at(site_text(site, 8), 80) }
+}
+
+@overflow(wrap)
+fn site_text(site: u64, field: u64) -> u64 needs { Hw } {
+    let w = Hw.r32(site + field).to_u64()
+    site + (w ^ 0x8000_0000) - 0x8000_0000
+}
+
+/// Stop the machine with a message.
+@cold
+pub fn panic(why: str) needs { Hw } {
+    die_start()
+    put(why)
+    put("\n")
+    backtrace(Hw.rbp())
+    die_end()
+}
+
+/// The first processor to die stops the rest and takes the serial port, whoever holds it.
+fn die_start() needs { Hw } {
+    Hw.cli()
+    if Hw.cas64(Hw.at_k_vars() + V_PANIC, 0, apic_id() + 1) != 0 {
+        while true { Hw.hlt() }
+    }
+    apic_stop_others()
+    put("\npanic on processor ")
+    put_dec(this_cpu(C_INDEX))
+    put(": ")
+}
+
+fn die_end() needs { Hw } { power_off(0x11) }
+
+/// Leave QEMU through its debug exit device, with status `code * 2 + 1`. Elsewhere, halt.
+pub fn power_off(code: u32) needs { Hw } {
+    Hw.out32(0xf4, code)
+    while true { Hw.cli(); Hw.hlt() }
+}
+
+fn put_registers(frame: u64) needs { Hw } {
+    for i in 0..15 {
+        put(match i {
+            0 => "  r15 ", 1 => " r14 ", 2 => " r13 ", 3 => " r12 ",
+            4 => "\n  rbp ", 5 => " rbx ", 6 => " r11 ", 7 => " r10 ",
+            8 => "\n  r9  ", 9 => " r8  ", 10 => " rax ", 11 => " rcx ",
+            12 => "\n  rdx ", 13 => " rsi ", _ => " rdi ",
+        })
+        put_hex(Hw.r64(frame + i * 8))
+    }
+    put("\n  rip ")
+    put_hex(Hw.r64(frame + F_RIP))
+    put(" cs ")
+    put_hex(Hw.r64(frame + F_CS))
+    put(" flags ")
+    put_hex(Hw.r64(frame + F_FLAGS))
+    put(" rsp ")
+    put_hex(Hw.r64(frame + F_RSP))
+    put("\n")
+}
+
+/// Follow saved frame pointers. Each is checked before it is read, since a broken stack is a reason to be here.
+fn backtrace(from: u64) needs { Hw } {
+    let fp = from
+    for _ in 0..24 {
+        if fp & 7 != 0 || fp < DIRECT || !mapped(fp) || !mapped(fp + 8) { return }
+        let ret = Hw.r64(fp + 8)
+        if ret == 0 { return }
+        put("  from ")
+        put_place(ret - 1)
+        put("\n")
+        let up = Hw.r64(fp)
+        if up <= fp { return }
+        fp = up
+    }
+}
+
+/// `name+offset` of a code address, from the table the build adds.
+fn put_place(at: u64) needs { Hw } {
+    let base = Hw.at_k_text()
+    put_hex(at)
+    if at < base || at >= Hw.at_k_text_end() { return }
+    let off = at - base
+    let table = Hw.at_k_syms()
+    let n = Hw.r64(table)
+    let low: u64 = 0
+    let high = n
+    while low < high {
+        let mid = (low + high) / 2
+        if Hw.r32(table + 8 + mid * 8).to_u64() <= off { low = mid + 1 } else { high = mid }
+    }
+    if low == 0 { return }
+    let entry = table + 8 + (low - 1) * 8
+    put(" ")
+    put_at(table + 8 + n * 8 + Hw.r32(entry + 4).to_u64(), 80)
+    put("+")
+    put_hex(off - Hw.r32(entry).to_u64())
+}

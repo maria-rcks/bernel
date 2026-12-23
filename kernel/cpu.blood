@@ -1,0 +1,67 @@
+/// Each processor's own state: its block, descriptor tables and control registers.
+namespace bernel
+
+const MSR_GS_BASE: u32 = 0xc000_0101
+
+/// A block for processor `index`, entered in the table.
+pub fn cpu_new(index: u64, apic: u64, block: u64) -> u64 needs { Hw } {
+    let cpu = DIRECT + block
+    Hw.w64(cpu + C_SELF, cpu)
+    Hw.w64(cpu + C_INDEX, index)
+    Hw.w64(cpu + C_APIC, apic)
+    Hw.w64(Hw.at_k_vars() + V_CPU_TABLE + index * 8, cpu)
+    cpu
+}
+
+/// The interrupt table, shared by all processors.
+pub fn idt_new() needs { Hw } {
+    let idt = DIRECT + frame()
+    for v in 0..256 {
+        let handler = Hw.at_k_vectors() + v * 16
+        // Double fault, NMI and machine check run on stacks of their own, because the current one may be the problem.
+        let ist: u64 = if v == 8 { 1 } else { if v == 2 { 2 } else { if v == 18 { 3 } else { 0 } } }
+        Hw.w64(idt + v * 16, (handler & 0xffff) | (8 << 16) | (ist << 32) | (0x8e << 40) | (((handler >> 16) & 0xffff) << 48))
+        Hw.w64(idt + v * 16 + 8, handler >> 32)
+    }
+    set_global(V_IDT, idt)
+}
+
+/// Point `%gs` at the block. Everything that asks for this processor's state works after this.
+pub fn cpu_adopt(cpu: u64) needs { Hw } {
+    Hw.wrmsr(MSR_GS_BASE, cpu)
+}
+
+/// Load this processor's descriptor tables and turn on the protections it has.
+pub fn cpu_start(cpu: u64) needs { Hw } {
+    let gdt = cpu + C_GDT
+    let tss = cpu + C_TSS
+    Hw.w64(gdt + 8, 0x00af_9a00_0000_ffff)
+    Hw.w64(gdt + 16, 0x00cf_9200_0000_ffff)
+    Hw.w64(gdt + 32, 0x00cf_f200_0000_ffff)
+    Hw.w64(gdt + 40, 0x00af_fa00_0000_ffff)
+    Hw.w64(gdt + 48, 103 | ((tss & 0xff_ffff) << 16) | (0x89 << 40) | (((tss >> 24) & 0xff) << 56))
+    Hw.w64(gdt + 56, tss >> 32)
+    for i in 0..3 { Hw.w64(tss + 36 + i * 8, DIRECT + frame() + PAGE) }
+    Hw.w32(tss + 100, 104 << 16)
+
+    let pointer = cpu + C_POINTER
+    Hw.w16(pointer, 63)
+    Hw.w64(pointer + 2, gdt)
+    Hw.lgdt(pointer)
+    Hw.load_segments()
+    // Loading %gs cleared its base.
+    cpu_adopt(cpu)
+    Hw.ltr(48)
+    Hw.w16(pointer, 4095)
+    Hw.w64(pointer + 2, global(V_IDT))
+    Hw.lidt(pointer)
+
+    let has = Hw.cpuid_ab(7, 0) >> 32
+    let has_c = Hw.cpuid_cd(7, 0)
+    let cr4 = Hw.cr4() | 0x80
+    if has & 1 != 0 { cr4 = cr4 | 0x1_0000 }
+    if (has >> 7) & 1 != 0 { cr4 = cr4 | 0x10_0000 }
+    if (has >> 20) & 1 != 0 { cr4 = cr4 | 0x20_0000 }
+    if (has_c >> 2) & 1 != 0 { cr4 = cr4 | 0x800 }
+    Hw.set_cr4(cr4)
+}

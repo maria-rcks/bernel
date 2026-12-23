@@ -1,0 +1,38 @@
+#!/bin/sh
+# Builds out/bernel, an ELF file that `qemu -kernel` boots. Run it anywhere with Blood, clang, LLVM and lld.
+#
+# Blood has no freestanding x86-64 target. It can write its units as LLVM bitcode, so this takes those,
+# leaves out Blood's own runtime (it wants libc, threads and signals), adds arch/, and compiles the whole
+# as one program with kernel rules: no red zone, no vector registers, high-half code model.
+set -eu
+cd "$(dirname "$0")/.."
+rm -rf out/bc; mkdir -p out/bc
+CPU=${BERNEL_CPU:-x86-64-v2}
+
+tools/gen-hw.sh blood | cmp -s - kernel/hw.blood || tools/gen-hw.sh blood > kernel/hw.blood
+BLOOD_CPU=generic blood build bernel --emit staticlib --lto full -o out/blood.a
+
+(cd out/bc && llvm-ar x ../blood.a)
+units=
+for f in out/bc/*; do
+  if llvm-nm "$f" 2>/dev/null | grep -q ' __blood_rt_init$'; then continue; fi
+  units="$units $f"
+done
+tools/gen-hw.sh ir > out/hw.ll
+llvm-link $units out/hw.ll -S -o out/linked.ll 2> out/link.log || { cat out/link.log; exit 1; }
+sed -i -e '/^attributes #/{s/ "frame-pointer"="[a-z-]*"//;s/ { / { noredzone "frame-pointer"="all" /}' \
+  -e 's/^target triple = .*/target triple = "x86_64-unknown-none-elf"/' out/linked.ll
+opt -passes='internalize,default<O2>' -mcpu="$CPU" \
+  -internalize-public-api-list=bn_main,bn_run,bn_ap_main,bn_trap,bn_blood_trap out/linked.ll -S -o out/kernel.ll
+llc -O2 -mcpu="$CPU" -mattr=-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,-x87,+soft-float \
+  -code-model=kernel -relocation-model=static -function-sections out/kernel.ll -o out/kernel.s
+if grep -nE '%fs:|@TPOFF' out/kernel.s | head -5 | grep .; then echo 'error: the code uses thread-local storage'; exit 1; fi
+clang -target x86_64-unknown-none-elf -c out/kernel.s -o out/kernel.o
+clang -target x86_64-unknown-none-elf -c arch/boot.S -o out/boot.o
+
+link() { ld.lld -T arch/kernel.ld -z max-page-size=4096 --gc-sections -o "$1" out/boot.o out/kernel.o $2; }
+link out/pass1 ''
+tools/ksyms.sh out/pass1 > out/ksyms.S
+clang -target x86_64-unknown-none-elf -c out/ksyms.S -o out/ksyms.o
+link out/bernel out/ksyms.o
+llvm-size out/bernel

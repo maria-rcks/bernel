@@ -1,0 +1,82 @@
+/// Where things are in the address space, and the kernel's few globals.
+///
+/// Blood has no mutable globals, so they live in one page the assembly reserves, at fixed offsets.
+namespace bernel
+
+/// All RAM, mapped at this offset.
+pub const DIRECT: u64 = 0xffff_8000_0000_0000
+/// Kernel stacks, each with an unmapped gap under it.
+pub const STACKS: u64 = 0xffff_c900_0000_0000
+/// Device registers.
+pub const DEVICES: u64 = 0xffff_c980_0000_0000
+/// The kernel image: linked here, loaded at the same offset in physical memory.
+pub const KBASE: u64 = 0xffff_ffff_8000_0000
+
+pub const PAGE: u64 = 4096
+pub const PAGE_2M: u64 = 0x20_0000
+pub const PAGE_1G: u64 = 0x4000_0000
+
+pub const STACK_SLOT: u64 = 0x8000
+pub const STACK_SIZE: u64 = 0x4000
+
+pub const V_LOG_LOCK: u64 = 0
+pub const V_FRAME_LOCK: u64 = 8
+pub const V_FRAME_LIST: u64 = 16
+pub const V_REGION: u64 = 24
+pub const V_REGIONS: u64 = 32
+pub const V_PML4: u64 = 40
+pub const V_TSC_KHZ: u64 = 48
+pub const V_RSDP: u64 = 56
+pub const V_CPUS: u64 = 64
+pub const V_ONLINE: u64 = 72
+pub const V_X2APIC: u64 = 80
+pub const V_APIC_PER_TICK: u64 = 88
+pub const V_IDT: u64 = 96
+pub const V_PANIC: u64 = 104
+pub const V_FRAMES_FREE: u64 = 112
+pub const V_TEST_LOCK: u64 = 120
+pub const V_TEST_SUM: u64 = 128
+pub const V_TEST_GO: u64 = 136
+pub const V_TEST_DONE: u64 = 144
+pub const V_BOOT_TSC: u64 = 152
+pub const V_CMDLINE_LEN: u64 = 160
+pub const V_CMDLINE: u64 = 256
+pub const CMDLINE_MAX: u64 = 256
+/// `(next free, end)` of each piece of usable RAM.
+pub const V_REGION_TABLE: u64 = 512
+pub const REGIONS_MAX: u64 = 96
+/// The address of each processor's block.
+pub const V_CPU_TABLE: u64 = 2048
+pub const CPUS_MAX: u64 = 256
+
+/// One processor's block. `%gs` points at it.
+pub const C_SELF: u64 = 0
+pub const C_INDEX: u64 = 8
+pub const C_APIC: u64 = 16
+pub const C_TICKS: u64 = 24
+pub const C_FRAMES: u64 = 32
+pub const C_FRAMES_LEN: u64 = 40
+pub const C_STACK: u64 = 48
+pub const C_GDT: u64 = 256
+pub const C_TSS: u64 = 512
+pub const C_POINTER: u64 = 1024
+
+@inline
+pub fn global(at: u64) -> u64 needs { Hw } { Hw.r64(Hw.at_k_vars() + at) }
+
+@inline
+pub fn set_global(at: u64, v: u64) needs { Hw } { Hw.w64(Hw.at_k_vars() + at, v) }
+
+@inline
+pub fn this_cpu(at: u64) -> u64 needs { Hw } { Hw.cpu_r64(at) }
+
+@inline
+pub fn set_this_cpu(at: u64, v: u64) needs { Hw } { Hw.cpu_w64(at, v) }
+
+@inline
+@overflow(wrap)
+pub fn round_up(n: u64, to: u64) -> u64 { (n + to - 1) & (0 - to) }
+
+@inline
+@overflow(wrap)
+pub fn round_down(n: u64, to: u64) -> u64 { n & (0 - to) }

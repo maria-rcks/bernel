@@ -1,0 +1,129 @@
+/// Physical memory in 4 KiB frames.
+///
+/// Boot doesn't touch free memory: each usable region has a frontier that moves up, and only frames
+/// that were used and freed go on a list. Each processor keeps its own short list and goes to the
+/// shared one, under the lock, for a batch at a time.
+namespace bernel
+
+const BATCH: u64 = 32
+const KEEP: u64 = 128
+
+fn region_add(from: u64, to: u64) needs { Hw } {
+    let start = round_up(from, PAGE)
+    let end = round_down(to, PAGE)
+    if start >= end { return }
+    let n = global(V_REGIONS)
+    if n >= REGIONS_MAX { return }
+    let at = Hw.at_k_vars() + V_REGION_TABLE + n * 16
+    Hw.w64(at, start)
+    Hw.w64(at + 8, end)
+    set_global(V_REGIONS, n + 1)
+    set_global(V_FRAMES_FREE, global(V_FRAMES_FREE) + (end - start) / PAGE)
+}
+
+/// Give the usable range `from..to` to the allocator, except the first MiB and what the kernel occupies.
+pub fn frames_add(from: u64, to: u64) needs { Hw } {
+    let image = Hw.at_k_text() - KBASE
+    let image_end = Hw.at_k_end() - KBASE
+    let low: u64 = if from < 0x10_0000 { 0x10_0000 } else { from }
+    if low >= to { return }
+    if to <= image || low >= image_end {
+        region_add(low, to)
+        return
+    }
+    if low < image { region_add(low, image) }
+    if to > image_end { region_add(image_end, to) }
+}
+
+/// `len` bytes of never used memory, aligned to `align`. Physical address, not zeroed; 0 when there is none.
+/// The caller holds the frame lock or is alone.
+fn frontier_take(len: u64, align: u64) -> u64 needs { Hw } {
+    for i in global(V_REGION)..global(V_REGIONS) {
+        let at = Hw.at_k_vars() + V_REGION_TABLE + i * 16
+        let next = round_up(Hw.r64(at), align)
+        let end = Hw.r64(at + 8)
+        if next < end && end - next >= len {
+            Hw.w64(at, next + len)
+            return next
+        }
+        if len == PAGE { set_global(V_REGION, i + 1) }
+    }
+    0
+}
+
+fn refill(cpu: u64) needs { Hw } {
+    let vars = Hw.at_k_vars()
+    let flags = lock(vars + V_FRAME_LOCK)
+    let head = Hw.r64(cpu + C_FRAMES)
+    let got: u64 = 0
+    while got < BATCH {
+        let frame = Hw.r64(vars + V_FRAME_LIST)
+        if frame != 0 {
+            Hw.w64(vars + V_FRAME_LIST, Hw.r64(DIRECT + frame))
+        } else {
+            frame = frontier_take(PAGE, PAGE)
+            if frame == 0 { break }
+        }
+        Hw.w64(DIRECT + frame, head)
+        head = frame
+        got += 1
+    }
+    Hw.w64(vars + V_FRAMES_FREE, Hw.r64(vars + V_FRAMES_FREE) - got)
+    unlock(vars + V_FRAME_LOCK, flags)
+    Hw.w64(cpu + C_FRAMES, head)
+    Hw.w64(cpu + C_FRAMES_LEN, Hw.r64(cpu + C_FRAMES_LEN) + got)
+}
+
+/// One zeroed frame: its physical address, or 0 when memory is out.
+pub fn frame_try() -> u64 needs { Hw } {
+    let flags = Hw.irq_save()
+    let cpu = Hw.cpu()
+    if Hw.r64(cpu + C_FRAMES) == 0 { refill(cpu) }
+    let frame = Hw.r64(cpu + C_FRAMES)
+    if frame != 0 {
+        Hw.w64(cpu + C_FRAMES, Hw.r64(DIRECT + frame))
+        Hw.w64(cpu + C_FRAMES_LEN, Hw.r64(cpu + C_FRAMES_LEN) - 1)
+    }
+    Hw.irq_restore(flags)
+    if frame != 0 { Hw.zero(DIRECT + frame, PAGE) }
+    frame
+}
+
+/// One zeroed frame the kernel can't go on without.
+pub fn frame() -> u64 needs { Hw } {
+    let f = frame_try()
+    if f == 0 { panic("out of memory") }
+    f
+}
+
+pub fn frame_free(frame: u64) needs { Hw } {
+    let flags = Hw.irq_save()
+    let cpu = Hw.cpu()
+    Hw.w64(DIRECT + frame, Hw.r64(cpu + C_FRAMES))
+    Hw.w64(cpu + C_FRAMES, frame)
+    let n = Hw.r64(cpu + C_FRAMES_LEN) + 1
+    Hw.w64(cpu + C_FRAMES_LEN, n)
+    if n > KEEP { give_back(cpu) }
+    Hw.irq_restore(flags)
+}
+
+fn give_back(cpu: u64) needs { Hw } {
+    let vars = Hw.at_k_vars()
+    let flags = lock(vars + V_FRAME_LOCK)
+    for _ in 0..BATCH {
+        let frame = Hw.r64(cpu + C_FRAMES)
+        Hw.w64(cpu + C_FRAMES, Hw.r64(DIRECT + frame))
+        Hw.w64(DIRECT + frame, Hw.r64(vars + V_FRAME_LIST))
+        Hw.w64(vars + V_FRAME_LIST, frame)
+    }
+    Hw.w64(vars + V_FRAMES_FREE, Hw.r64(vars + V_FRAMES_FREE) + BATCH)
+    unlock(vars + V_FRAME_LOCK, flags)
+    Hw.w64(cpu + C_FRAMES_LEN, Hw.r64(cpu + C_FRAMES_LEN) - BATCH)
+}
+
+/// Memory for the first processor's block, before anything else can allocate.
+pub fn frame_first() -> u64 needs { Hw } {
+    let f = frontier_take(PAGE, PAGE)
+    Hw.zero(DIRECT + f, PAGE)
+    f
+}

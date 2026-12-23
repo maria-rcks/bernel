@@ -1,0 +1,147 @@
+/// The interrupt controller of each processor, and the clock.
+///
+/// Registers are named by their x2APIC number. Without x2APIC the same register is memory at `(n - 0x800) * 16`.
+namespace bernel
+
+const R_EOI: u32 = 0x80b
+const R_SPURIOUS: u32 = 0x80f
+const R_COMMAND: u32 = 0x830
+const R_TIMER: u32 = 0x832
+const R_INITIAL: u32 = 0x838
+const R_CURRENT: u32 = 0x839
+const R_DIVIDE: u32 = 0x83e
+const MSR_APIC_BASE: u32 = 0x1b
+const MSR_DEADLINE: u32 = 0x6e0
+
+pub const VECTOR_TIMER: u64 = 32
+/// From here up: interrupts that need no answer.
+pub const VECTOR_IGNORED: u64 = 240
+pub const HZ: u64 = 250
+
+fn register(id: u32) -> u64 { DEVICES + (id.to_u64() - 0x800) * 16 }
+
+fn apic_write(id: u32, v: u64) needs { Hw } {
+    if global(V_X2APIC) == 1 { Hw.wrmsr(id, v) } else { Hw.vw32(register(id), (v & 0xffff_ffff).to_u32()) }
+}
+
+fn apic_read(id: u32) -> u64 needs { Hw } {
+    if global(V_X2APIC) == 1 { Hw.rdmsr(id) } else { Hw.vr32(register(id)).to_u64() }
+}
+
+/// Silence the old interrupt chips. Their default vectors are the processor's own exceptions, so first move
+/// them to 240 and up, where a late one is ignored, and then mask every line.
+fn old_chips_off() needs { Hw } {
+    Hw.out8(0x20, 0x11)
+    Hw.out8(0xa0, 0x11)
+    Hw.out8(0x21, VECTOR_IGNORED.to_u8())
+    Hw.out8(0xa1, VECTOR_IGNORED.to_u8() + 8)
+    Hw.out8(0x21, 4)
+    Hw.out8(0xa1, 2)
+    Hw.out8(0x21, 1)
+    Hw.out8(0xa1, 1)
+    Hw.out8(0x21, 0xff)
+    Hw.out8(0xa1, 0xff)
+}
+
+/// Decide between x2APIC and memory, once, on the first processor.
+pub fn apic_detect() needs { Hw } {
+    old_chips_off()
+    let x2 = (Hw.cpuid_cd(1, 0) >> 21) & 1
+    set_global(V_X2APIC, x2)
+    if x2 == 0 {
+        map(global(V_PML4), DEVICES, Hw.rdmsr(MSR_APIC_BASE) & PTE_ADDR, PAGE, PTE_W | PTE_NX | PTE_NOCACHE)
+    }
+}
+
+pub fn apic_start() needs { Hw } {
+    let base = Hw.rdmsr(MSR_APIC_BASE) | 0x800
+    Hw.wrmsr(MSR_APIC_BASE, if global(V_X2APIC) == 1 { base | 0x400 } else { base })
+    apic_write(R_SPURIOUS, 0x1ff)
+}
+
+/// This processor's id, as the ACPI tables name it.
+pub fn apic_id() -> u64 needs { Hw } {
+    if global(V_X2APIC) == 1 { Hw.rdmsr(0x802) } else { apic_read(0x802) >> 24 }
+}
+
+@inline
+pub fn apic_done() needs { Hw } { apic_write(R_EOI, 0) }
+
+/// Send `command` (delivery mode and vector) to one processor.
+pub fn apic_send(to: u64, command: u64) needs { Hw } {
+    if global(V_X2APIC) == 1 {
+        Hw.wrmsr(R_COMMAND, (to << 32) | command)
+        return
+    }
+    Hw.vw32(register(0x831), ((to & 0xff) << 24).to_u32())
+    Hw.vw32(register(R_COMMAND), command.to_u32())
+    while Hw.vr32(register(R_COMMAND)) & 0x1000 != 0 { Hw.pause() }
+}
+
+/// Send an NMI to every processor but this one.
+pub fn apic_stop_others() needs { Hw } { apic_write(R_COMMAND, 0xc4400) }
+
+/// Wait 10 ms on the old timer chip, the one clock whose rate is always known.
+/// Returns how far the TSC and the APIC timer moved.
+fn measure() -> (u64, u64) needs { Hw } {
+    Hw.out8(0x61, (Hw.in8(0x61) & 0xfd) | 1)
+    Hw.out8(0x43, 0xb0)
+    Hw.out8(0x42, 0x9c)
+    let t = Hw.rdtsc()
+    Hw.out8(0x42, 0x2e)
+    let a = apic_read(R_CURRENT)
+    while Hw.in8(0x61) & 0x20 == 0 {}
+    let b = apic_read(R_CURRENT)
+    (Hw.rdtsc() - t, a - b)
+}
+
+/// Find the rate of the TSC and of the APIC timer. The shortest of three tries lost the least time to the host.
+pub fn clock_measure() needs { Hw } {
+    apic_write(R_DIVIDE, 3)
+    apic_write(R_TIMER, 0x1_0000)
+    apic_write(R_INITIAL, 0xffff_ffff)
+    let tsc: u64 = 0xffff_ffff_ffff_ffff
+    let apic: u64 = 0
+    for _ in 0..3 {
+        let (t, a) = measure()
+        if t < tsc { tsc = t; apic = a }
+    }
+    apic_write(R_INITIAL, 0)
+    set_global(V_TSC_KHZ, tsc / 10)
+    set_global(V_APIC_PER_TICK, apic * 100 / HZ)
+}
+
+fn has_deadline() -> bool needs { Hw } { (Hw.cpuid_cd(1, 0) >> 24) & 1 == 1 }
+
+/// Start this processor's timer at [[HZ]] interrupts a second.
+pub fn timer_start() needs { Hw } {
+    if has_deadline() {
+        apic_write(R_TIMER, 0x4_0000 | VECTOR_TIMER)
+        Hw.lfence()
+        timer_next()
+    } else {
+        apic_write(R_DIVIDE, 3)
+        apic_write(R_TIMER, 0x2_0000 | VECTOR_TIMER)
+        apic_write(R_INITIAL, global(V_APIC_PER_TICK))
+    }
+}
+
+fn timer_next() needs { Hw } { Hw.wrmsr(MSR_DEADLINE, Hw.rdtsc() + global(V_TSC_KHZ) * 1000 / HZ) }
+
+pub fn timer_tick() needs { Hw } {
+    set_this_cpu(C_TICKS, this_cpu(C_TICKS) + 1)
+    if global(V_APIC_PER_TICK) == 0 || has_deadline() { timer_next() }
+    apic_done()
+}
+
+/// Microseconds since the first instruction of Blood code; 0 until the clock is measured.
+pub fn micros() -> u64 needs { Hw } {
+    let khz = global(V_TSC_KHZ)
+    if khz == 0 { return 0 }
+    (Hw.rdtsc() - global(V_BOOT_TSC)) * 1000 / khz
+}
+
+pub fn wait_micros(n: u64) needs { Hw } {
+    let end = micros() + n
+    while micros() < end { Hw.pause() }
+}

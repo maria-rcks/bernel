@@ -1,0 +1,302 @@
+// What can't be Blood: the way into long mode, interrupt entry, the start of the other processors,
+// and the memory functions LLVM calls on its own.
+//
+// A loader that speaks PVH (QEMU -kernel, Firecracker, Cloud Hypervisor) enters at pvh_start in
+// 32-bit protected mode, paging off, with %ebx holding the physical address of the start info.
+
+#define KBASE 0xffffffff80000000
+#define PHYS(x) ((x) - KBASE)
+
+    .section .note.pvh, "a", @note
+    .align 4
+    .long 4, 4, 18                  // name size, value size, XEN_ELFNOTE_PHYS32_ENTRY
+    .asciz "Xen"
+    .long PHYS(pvh_start)
+
+// ---- first processor: 32-bit entry to 64-bit high half
+
+    .section .text.boot, "ax"
+    .code32
+    .globl pvh_start
+pvh_start:
+    cli
+    cld
+    movl $PHYS(k_boot_stack_top), %esp
+    movl %ebx, %ebp
+
+    // One table of 2 MiB pages covers the first GiB, seen from three places: identity, the direct
+    // map, and the kernel image. Blood replaces all of it.
+    movl $PHYS(k_boot_pd), %edi
+    movl $0x83, %eax
+    xorl %ecx, %ecx
+1:  movl %eax, (%edi,%ecx,8)
+    movl $0, 4(%edi,%ecx,8)
+    addl $0x200000, %eax
+    incl %ecx
+    cmpl $512, %ecx
+    jne 1b
+    movl $PHYS(k_boot_pd) + 3, PHYS(k_boot_pdpt)
+    movl $PHYS(k_boot_pd) + 3, PHYS(k_boot_pdpt) + 510 * 8
+    movl $PHYS(k_boot_pdpt) + 3, PHYS(k_boot_pml4)
+    movl $PHYS(k_boot_pdpt) + 3, PHYS(k_boot_pml4) + 256 * 8
+    movl $PHYS(k_boot_pdpt) + 3, PHYS(k_boot_pml4) + 511 * 8
+
+    movl %cr4, %eax
+    orl $0x20, %eax                 // PAE
+    movl %eax, %cr4
+    movl $PHYS(k_boot_pml4), %eax
+    movl %eax, %cr3
+    movl $0xc0000080, %ecx          // EFER
+    rdmsr
+    orl $0x900, %eax                // LME, NXE
+    wrmsr
+    movl $0x80010011, %eax          // PG, WP, ET, PE
+    movl %eax, %cr0
+    lgdt PHYS(boot_gdt_ptr)
+    ljmp $8, $PHYS(1f)
+    .code64
+1:  movw $16, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    xorl %eax, %eax
+    movw %ax, %fs
+    movw %ax, %gs
+    movabsq $2f, %rax
+    jmpq *%rax
+2:  movq $k_boot_stack_top, %rsp
+    movl %ebp, %edi
+    xorl %ebp, %ebp                 // ends the frame chain
+    pushq $0
+    call bn_main
+    movq %rax, %rsp                 // a stack with a gap under it
+    xorl %ebp, %ebp
+    pushq $0
+    call bn_run
+    ud2
+
+// ---- other processors: 16-bit entry at a page below 1 MiB, where Blood copies k_tramp
+
+    .section .rodata.tramp, "a"
+    .balign 16
+    .globl k_tramp, k_tramp_end, k_tramp_args
+    .code16
+k_tramp:
+    cli
+    cld
+    movw %cs, %ax
+    movw %ax, %ds
+    movw %ax, %ss
+    xorl %ebx, %ebx
+    movw %ax, %bx
+    shll $4, %ebx                   // %ebx = the physical address of k_tramp
+    lgdtl tramp_gdt_ptr - k_tramp
+    movl %cr0, %eax
+    orb $1, %al
+    movl %eax, %cr0
+    ljmpl *(tramp_far32 - k_tramp)
+    .code32
+tramp32:
+    movw $16, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movl %cr4, %eax
+    orl $0x20, %eax
+    movl %eax, %cr4
+    movl (k_tramp_args - k_tramp)(%ebx), %eax
+    movl %eax, %cr3
+    movl $0xc0000080, %ecx
+    rdmsr
+    orl $0x900, %eax
+    wrmsr
+    movl $0x80010011, %eax
+    movl %eax, %cr0
+    ljmpl *(tramp_far64 - k_tramp)(%ebx)
+    .code64
+tramp64:
+    movq (k_tramp_args - k_tramp + 8)(%rbx), %rsp
+    movq (k_tramp_args - k_tramp + 16)(%rbx), %rdi
+    movq (k_tramp_args - k_tramp + 24)(%rbx), %rax
+    xorl %ebp, %ebp
+    pushq $0
+    jmpq *%rax
+    .balign 8
+tramp_gdt:
+    .quad 0, 0x00af9a000000ffff, 0x00cf92000000ffff, 0x00cf9a000000ffff
+    // Blood adds the physical address of the copy to the three words that need it.
+tramp_gdt_ptr:
+    .word 31
+    .long tramp_gdt - k_tramp
+    .word 0
+tramp_far32:
+    .long tramp32 - k_tramp
+    .long 24
+tramp_far64:
+    .long tramp64 - k_tramp
+    .long 8
+    .balign 8
+k_tramp_args:                       // page table, stack, argument, entry
+    .quad 0, 0, 0, 0
+    .globl k_tramp_fix
+k_tramp_fix:                        // offsets of the words to relocate
+    .long tramp_gdt_ptr - k_tramp + 2, tramp_far32 - k_tramp, tramp_far64 - k_tramp, 0
+k_tramp_end:
+
+    .text
+    .code64
+    .globl k_ap_entry
+k_ap_entry:
+    call bn_ap_main
+    ud2
+
+// ---- interrupt and exception entry
+
+    .balign 16
+    .globl k_vectors
+k_vectors:                          // 256 entries, 16 bytes each
+    .set v, 0
+    .rept 256
+    .balign 16
+    .if (v == 8) || (v >= 10 && v <= 14) || (v == 17) || (v == 21) || (v == 29) || (v == 30)
+    .else
+    pushq $0
+    .endif
+    pushq $v
+    jmp trap_entry
+    .set v, v + 1
+    .endr
+
+    .balign 16
+trap_entry:
+    testb $3, 24(%rsp)
+    jz 1f
+    swapgs
+1:  pushq %rdi
+    pushq %rsi
+    pushq %rdx
+    pushq %rcx
+    pushq %rax
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    cld
+    movq %rsp, %rdi
+    movq %rsp, %rbx
+    xorl %ebp, %ebp
+    andq $-16, %rsp
+    call bn_trap
+    movq %rbx, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rax
+    popq %rcx
+    popq %rdx
+    popq %rsi
+    popq %rdi
+    testb $3, 24(%rsp)
+    jz 1f
+    swapgs
+1:  addq $16, %rsp
+    iretq
+
+// ---- what Blood's compiler calls when a check fails: (site, index, length), then the kind
+
+    .macro blood_trap name, kind
+    .globl __blood_trap_\name
+    .hidden __blood_trap_\name
+__blood_trap_\name:
+    movl $\kind, %ecx
+    jmp bn_blood_trap
+    .endm
+    blood_trap bounds, 1
+    blood_trap bounds_check, 1
+    blood_trap integer_overflow, 2
+    blood_trap overflow_among, 3
+    blood_trap division_by_zero, 4
+    blood_trap shift_out_of_bounds, 5
+    blood_trap assertion_failed, 6
+    blood_trap requires_violation, 7
+    blood_trap ensures_violation, 8
+    blood_trap utf8_boundary, 9
+    blood_trap arena_out_of_memory, 10
+    blood_trap empty_read, 11
+
+// ---- memory functions LLVM may call for any loop or copy
+
+    .globl memcpy, memmove, memset, memcmp, bcmp
+    .balign 16
+memmove:
+    movq %rdi, %rax
+    subq %rsi, %rax
+    cmpq %rdx, %rax
+    jb 1f                           // the destination starts inside the source
+memcpy:
+    movq %rdi, %rax
+    movq %rdx, %rcx
+    rep movsb
+    ret
+1:  movq %rdi, %rax
+    leaq -1(%rdi,%rdx), %rdi
+    leaq -1(%rsi,%rdx), %rsi
+    movq %rdx, %rcx
+    std
+    rep movsb
+    cld
+    ret
+    .balign 16
+memset:
+    movq %rdi, %r8
+    movl %esi, %eax
+    movq %rdx, %rcx
+    rep stosb
+    movq %r8, %rax
+    ret
+    .balign 16
+memcmp:
+bcmp:
+    xorl %eax, %eax
+    xorl %ecx, %ecx
+1:  cmpq %rdx, %rcx
+    je 2f
+    movzbl (%rdi,%rcx), %eax
+    movzbl (%rsi,%rcx), %r8d
+    incq %rcx
+    subl %r8d, %eax
+    je 1b
+2:  ret
+
+    .section .rodata
+    .balign 8
+boot_gdt:
+    .quad 0, 0x00af9a000000ffff, 0x00cf92000000ffff
+boot_gdt_ptr:
+    .word 23
+    .long PHYS(boot_gdt)
+
+    .bss
+    .balign 4096
+    .globl k_boot_pml4, k_boot_stack_top, k_vars
+k_boot_pml4: .skip 4096
+k_boot_pdpt: .skip 4096
+k_boot_pd:   .skip 4096
+             .skip 16384
+k_boot_stack_top:
+k_vars:      .skip 4096             // the kernel's globals, laid out in kernel/vars.blood
+
+    .section .note.GNU-stack, "", @progbits

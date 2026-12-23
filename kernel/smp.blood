@@ -1,0 +1,143 @@
+/// Finding the other processors in the ACPI tables and starting them.
+namespace bernel
+
+/// Where the other processors begin: a page below 1 MiB, as real mode needs.
+const TRAMPOLINE: u64 = 0x8000
+
+fn is_table(at: u64, name: u32) -> bool needs { Hw } { Hw.r32(at) == name }
+
+/// The physical address of the ACPI table called `name` (four letters, little-endian), or 0.
+fn acpi_find(name: u32) -> u64 needs { Hw } {
+    let rsdp = global(V_RSDP)
+    if rsdp == 0 { return 0 }
+    let r = reach(rsdp, 36)
+    let wide = Hw.r8(r + 15) >= 2 && Hw.r64(r + 24) != 0
+    let root = if wide { Hw.r64(r + 24) } else { Hw.r32(r + 16).to_u64() }
+    let size: u64 = if wide { 8 } else { 4 }
+    let t = reach(root, 36)
+    let len = Hw.r32(t + 4).to_u64()
+    if len < 36 || len > 0x1_0000 { return 0 }
+    reach(root, len)
+    for i in 0..(len - 36) / size {
+        let slot = t + 36 + i * size
+        let pa = if wide { Hw.r64(slot) } else { Hw.r32(slot).to_u64() }
+        if is_table(reach(pa, 36), name) { return pa }
+    }
+    0
+}
+
+/// Make a block for each processor the tables list as usable.
+pub fn cpus_find() needs { Hw } {
+    let me = this_cpu(C_APIC)
+    let pa = acpi_find(0x4349_5041)
+    if pa == 0 { return }
+    let len = Hw.r32(reach(pa, 44) + 4).to_u64()
+    if len > 0x1_0000 { return }
+    let t = reach(pa, len)
+    let at: u64 = 44
+    while at + 2 <= len {
+        let kind = Hw.r8(t + at)
+        let size = Hw.r8(t + at + 1).to_u64()
+        if size < 2 || at + size > len { return }
+        if kind == 0 && size >= 8 && Hw.r32(t + at + 4) & 1 == 1 { cpu_found(me, Hw.r8(t + at + 3).to_u64()) }
+        if kind == 9 && size >= 16 && Hw.r32(t + at + 8) & 1 == 1 { cpu_found(me, Hw.r32(t + at + 4).to_u64()) }
+        at += size
+    }
+}
+
+fn cpu_found(me: u64, apic: u64) needs { Hw } {
+    let n = global(V_CPUS)
+    if apic == me || n >= CPUS_MAX { return }
+    // Firmware may list one processor in both the old and the new form.
+    for i in 1..n { if Hw.r64(cpu_at(i) + C_APIC) == apic { return } }
+    let cpu = cpu_new(n, apic, frame())
+    Hw.w64(cpu + C_STACK, stack_new(n))
+    set_global(V_CPUS, n + 1)
+}
+
+fn cpu_at(index: u64) -> u64 needs { Hw } { Hw.r64(Hw.at_k_vars() + V_CPU_TABLE + index * 8) }
+
+/// Start the others, one after another. Returns how many processors run.
+pub fn cpus_start() -> u64 needs { Hw } {
+    let n = global(V_CPUS)
+    set_global(V_ONLINE, 1)
+    if n > 1 {
+        let to = DIRECT + TRAMPOLINE
+        let args = to + (Hw.at_k_tramp_args() - Hw.at_k_tramp())
+        Hw.copy(to, Hw.at_k_tramp(), Hw.at_k_tramp_end() - Hw.at_k_tramp())
+        for i in 0..3 {
+            let word = to + Hw.r32(args + 32 + i * 4).to_u64()
+            Hw.w32(word, Hw.r32(word) + TRAMPOLINE.to_u32())
+        }
+        Hw.w64(args, global(V_PML4))
+        Hw.w64(args + 24, Hw.at_k_ap_entry())
+        for i in 1..n { apic_send(Hw.r64(cpu_at(i) + C_APIC), 0x4500) }
+        wait_micros(10000)
+        for i in 1..n { cpu_wake(cpu_at(i), args) }
+    }
+    drop_identity()
+    Hw.load_acq64(Hw.at_k_vars() + V_ONLINE)
+}
+
+fn cpu_wake(cpu: u64, args: u64) needs { Hw } {
+    let online = Hw.at_k_vars() + V_ONLINE
+    let before = Hw.load_acq64(online)
+    Hw.w64(args + 8, Hw.r64(cpu + C_STACK))
+    Hw.w64(args + 16, cpu)
+    // A second start is for hardware that missed the first.
+    for _ in 0..2 {
+        apic_send(Hw.r64(cpu + C_APIC), 0x4600 | (TRAMPOLINE >> 12))
+        let end = micros() + 100000
+        while micros() < end {
+            if Hw.load_acq64(online) != before { return }
+            Hw.pause()
+        }
+    }
+    log_num("processor ", Hw.r64(cpu + C_INDEX), " did not start")
+}
+
+@c_fn("bn_ap_main", signal_safe: true)
+pub fn ap_main(cpu: u64) needs { Hw } {
+    cpu_adopt(cpu)
+    cpu_start(cpu)
+    apic_start()
+    timer_start()
+    Hw.add64(Hw.at_k_vars() + V_ONLINE, 1)
+    idle()
+}
+
+/// Wait for work. For now the only work is the lock test.
+fn idle() needs { Hw } {
+    let vars = Hw.at_k_vars()
+    while Hw.load_acq64(vars + V_TEST_GO) == 0 { Hw.sti_hlt() }
+    lock_work()
+    while true { Hw.sti_hlt() }
+}
+
+pub const LOCK_ROUNDS: u64 = 20000
+
+/// Add to a plain counter under a lock, and take and return frames, against every other processor.
+pub fn lock_work() needs { Hw } {
+    let vars = Hw.at_k_vars()
+    for _ in 0..LOCK_ROUNDS {
+        let flags = lock(vars + V_TEST_LOCK)
+        Hw.w64(vars + V_TEST_SUM, Hw.r64(vars + V_TEST_SUM) + 1)
+        unlock(vars + V_TEST_LOCK, flags)
+    }
+    for round in 0..64 {
+        let list: u64 = 0
+        for _ in 0..200 {
+            let f = DIRECT + frame()
+            Hw.w64(f, list)
+            Hw.w64(f + 8, f ^ round)
+            list = f
+        }
+        while list != 0 {
+            let next = Hw.r64(list)
+            if Hw.r64(list + 8) != list ^ round { panic("a frame was given out twice") }
+            frame_free(list - DIRECT)
+            list = next
+        }
+    }
+    let _ = Hw.add64(vars + V_TEST_DONE, 1)
+}

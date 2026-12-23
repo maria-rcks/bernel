@@ -1,4 +1,4 @@
-# bloodkernel
+# bernel
 
 A kernel that runs Linux programs.
 

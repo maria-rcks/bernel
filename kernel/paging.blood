@@ -1,0 +1,112 @@
+/// The kernel's own page tables: RAM, the image with write or execute but never both, stacks and devices.
+namespace bernel
+
+pub const PTE_P: u64 = 1
+pub const PTE_W: u64 = 2
+pub const PTE_U: u64 = 4
+pub const PTE_NOCACHE: u64 = 0x18
+pub const PTE_LARGE: u64 = 0x80
+pub const PTE_G: u64 = 0x100
+pub const PTE_NX: u64 = 0x8000_0000_0000_0000
+pub const PTE_ADDR: u64 = 0x000f_ffff_ffff_f000
+
+/// The table an entry points at, made if there is none.
+fn table_under(slot: u64) -> u64 needs { Hw } {
+    let e = Hw.r64(slot)
+    if e & PTE_P != 0 { return DIRECT + (e & PTE_ADDR) }
+    let page = frame()
+    Hw.w64(slot, page | PTE_P | PTE_W)
+    DIRECT + page
+}
+
+/// Map `len` bytes at `va` to `pa` with the largest pages that fit. Nothing may be mapped there yet.
+pub fn map(pml4: u64, va: u64, pa: u64, len: u64, flags: u64) needs { Hw } {
+    let gib = (Hw.cpuid_cd(0x8000_0001, 0) >> 58) & 1 == 1
+    let done: u64 = 0
+    while done < len {
+        let v = va + done
+        let p = pa + done
+        let left = len - done
+        let l3 = table_under(DIRECT + pml4 + ((v >> 39) & 511) * 8) + ((v >> 30) & 511) * 8
+        if gib && left >= PAGE_1G && (v | p) & (PAGE_1G - 1) == 0 {
+            Hw.w64(l3, p | flags | PTE_P | PTE_LARGE)
+            done += PAGE_1G
+            continue
+        }
+        let l2 = table_under(l3) + ((v >> 21) & 511) * 8
+        if left >= PAGE_2M && (v | p) & (PAGE_2M - 1) == 0 {
+            Hw.w64(l2, p | flags | PTE_P | PTE_LARGE)
+            done += PAGE_2M
+            continue
+        }
+        let l1 = table_under(l2) + ((v >> 12) & 511) * 8
+        Hw.w64(l1, p | flags | PTE_P)
+        done += PAGE
+    }
+}
+
+/// Whether the current tables map `va`.
+pub fn mapped(va: u64) -> bool needs { Hw } {
+    let top = va >> 47
+    if top != 0 && top != 0x1ffff { return false }
+    let table = Hw.cr3() & PTE_ADDR
+    let shift: u64 = 39
+    while true {
+        let e = Hw.r64(DIRECT + table + ((va >> shift) & 511) * 8)
+        if e & PTE_P == 0 { return false }
+        if shift == 12 || (shift < 39 && e & PTE_LARGE != 0) { return true }
+        table = e & PTE_ADDR
+        shift -= 9
+    }
+    false
+}
+
+/// Make `len` bytes of physical memory readable through the direct map, for tables the firmware left outside RAM.
+pub fn reach(pa: u64, len: u64) -> u64 needs { Hw } {
+    let at = round_down(pa, PAGE)
+    while at < pa + len {
+        if !mapped(DIRECT + at) { map(global(V_PML4), DIRECT + at, at, PAGE, PTE_NX) }
+        at += PAGE
+    }
+    DIRECT + pa
+}
+
+fn map_image(from: u64, to: u64, flags: u64) needs { Hw } {
+    map(global(V_PML4), from, from - KBASE, round_up(to, PAGE_2M) - from, flags | PTE_G)
+}
+
+/// Build the tables from the usable ranges and switch to them. The first 2 MiB stay visible at their own
+/// address until [[drop_identity]], for the other processors' first instructions.
+pub fn paging_start(map_at: u64, entries: u64) needs { Hw } {
+    let pml4 = frame()
+    set_global(V_PML4, pml4)
+    for i in 0..entries {
+        let e = map_at + i * 24
+        if Hw.r32(e + 16) == 1 {
+            let from = round_down(Hw.r64(e), PAGE)
+            let to = round_up(Hw.r64(e) + Hw.r64(e + 8), PAGE)
+            map(pml4, DIRECT + from, from, to - from, PTE_W | PTE_NX | PTE_G)
+        }
+    }
+    map_image(Hw.at_k_text(), Hw.at_k_text_end(), 0)
+    map_image(Hw.at_k_rodata(), Hw.at_k_rodata_end(), PTE_NX)
+    map_image(Hw.at_k_data(), Hw.at_k_end(), PTE_W | PTE_NX)
+    map(pml4, 0, 0, PAGE_2M, PTE_W)
+    Hw.set_cr3(pml4)
+}
+
+pub fn drop_identity() needs { Hw } {
+    Hw.w64(DIRECT + global(V_PML4), 0)
+    Hw.set_cr3(global(V_PML4))
+}
+
+/// A new kernel stack for `slot`: its top. The gap below it is never mapped.
+pub fn stack_new(slot: u64) -> u64 needs { Hw } {
+    let top = STACKS + (slot + 1) * STACK_SLOT
+    let at = top - STACK_SIZE
+    while at < top {
+        map(global(V_PML4), at, frame(), PAGE, PTE_W | PTE_NX | PTE_G)
+        at += PAGE
+    }
+    top
+}

@@ -1,0 +1,86 @@
+/// Text on the first serial port. Nothing here allocates, so a panic can use all of it.
+namespace bernel
+
+const COM1: u16 = 0x3f8
+
+pub fn serial_init() needs { Hw } {
+    Hw.out8(COM1 + 1, 0)
+    Hw.out8(COM1 + 3, 0x80)
+    Hw.out8(COM1, 1)
+    Hw.out8(COM1 + 1, 0)
+    Hw.out8(COM1 + 3, 3)
+    Hw.out8(COM1 + 2, 0xc7)
+    Hw.out8(COM1 + 4, 3)
+}
+
+pub fn put_byte(b: u8) needs { Hw } {
+    while Hw.in8(COM1 + 5) & 0x20 == 0 { Hw.pause() }
+    Hw.out8(COM1, b)
+}
+
+pub fn put(s: str) needs { Hw } {
+    for i in 0..s.len() { put_byte(s.byte(i)) }
+}
+
+/// The zero-terminated text at `at`, at most `max` bytes.
+pub fn put_at(at: u64, max: u64) needs { Hw } {
+    for i in 0..max {
+        let b = Hw.r8(at + i)
+        if b == 0 { return }
+        put_byte(b)
+    }
+}
+
+pub fn put_hex(n: u64) needs { Hw } {
+    put("0x")
+    let started = false
+    for i in 0..16 {
+        let d = (n >> (60 - i * 4)) & 15
+        if d != 0 || i == 15 { started = true }
+        if started { put_byte(if d < 10 { d.to_u8() + 48 } else { d.to_u8() + 87 }) }
+    }
+}
+
+pub fn put_dec(n: u64) needs { Hw } {
+    let unit: u64 = 1
+    while n / unit >= 10 { unit = unit * 10 }
+    while unit > 0 {
+        put_byte((n / unit % 10).to_u8() + 48)
+        unit = unit / 10
+    }
+}
+
+/// Start a log line: takes the log and prints the time since boot. End it with [[log_end]].
+pub fn log_start() -> u64 needs { Hw } {
+    let flags = lock(Hw.at_k_vars() + V_LOG_LOCK)
+    let us = micros()
+    put("[")
+    put_dec(us / 1000)
+    put(".")
+    let part = us % 1000
+    if part < 100 { put("0") }
+    if part < 10 { put("0") }
+    put_dec(part)
+    put(" ms] ")
+    flags
+}
+
+pub fn log_end(flags: u64) needs { Hw } {
+    put("\n")
+    unlock(Hw.at_k_vars() + V_LOG_LOCK, flags)
+}
+
+pub fn log(s: str) needs { Hw } {
+    let flags = log_start()
+    put(s)
+    log_end(flags)
+}
+
+/// `before`, a number, `after`, as one line.
+pub fn log_num(before: str, n: u64, after: str) needs { Hw } {
+    let flags = log_start()
+    put(before)
+    put_dec(n)
+    put(after)
+    log_end(flags)
+}

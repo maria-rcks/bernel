@@ -1,0 +1,18 @@
+/// A spin lock is one 32-bit word, held with interrupts off.
+namespace bernel
+
+/// Take the lock at `at`. Returns the interrupt state to hand back to [[unlock]].
+@inline
+pub fn lock(at: u64) -> u64 needs { Hw } {
+    let flags = Hw.irq_save()
+    while Hw.swap32(at, 1) != 0 {
+        while Hw.vr32(at) != 0 { Hw.pause() }
+    }
+    flags
+}
+
+@inline
+pub fn unlock(at: u64, flags: u64) needs { Hw } {
+    Hw.store_rel32(at, 0)
+    Hw.irq_restore(flags)
+}

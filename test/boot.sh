@@ -1,0 +1,27 @@
+#!/bin/sh
+# Boots out/bernel in several ways at once and checks what each one prints. Needs QEMU; takes seconds with KVM.
+# Usage: test/boot.sh [kvm|tcg]
+cd "$(dirname "$0")/.."
+export ACCEL=${1:-kvm}
+[ "$ACCEL" = kvm ] && limit=10 || limit=50
+dir=$(mktemp -d)
+# name, processors, memory, exit status (33 = fine, 35 = panic), text that must appear, command line
+one() {
+  CPUS=$2 MEM=$3 CPU_FLAGS=$CPU_FLAGS timeout $limit tools/run.sh $6 > "$dir/$1" 2>&1 < /dev/null
+  got=$?
+  if [ $got = "$4" ] && grep -qE "$5" "$dir/$1"; then echo "ok   $1"
+  else echo "FAIL $1: exit $got, wanted $4 and /$5/"; grep -v " to 0x" "$dir/$1" | tail -${LINES_SHOWN:-14}; fi
+}
+one one-cpu 1 256M 33 'boot ok' '' &
+one four-cpus 4 1G 33 'processors running: 4' '' &
+CPU_FLAGS=,-x2apic one old-apic 4 256M 33 'boot ok' '' &
+CPU_FLAGS=,-tsc-deadline one periodic-timer 2 256M 33 'boot ok' '' &
+CPU_FLAGS=,-pdpe1gb one no-huge-pages 2 5G 33 'boot ok' '' &
+one big-memory 2 5G 33 'boot ok' '' &
+one panic 2 256M 35 'bn_run' die=panic &
+one overflow 2 256M 35 'integer overflow at .*main.blood:' die=overflow &
+one bounds 2 256M 35 'index out of range: 102 of 4' die=bounds &
+one null 2 256M 35 'page fault.*address 0x8' die=null &
+one text 2 256M 35 'page fault.*error 0x3' die=text &
+one stack 2 256M 35 'double fault' die=stack &
+wait

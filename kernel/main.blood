@@ -1,0 +1,157 @@
+/// The order in which the kernel comes up.
+namespace bernel
+
+const PVH_MAGIC: u32 = 0x336e_c578
+
+/// First Blood code, on the assembly's tables and stack. Returns the stack to go on with.
+@c_fn("bn_main", signal_safe: true)
+pub fn main(start_info: u64) -> u64 needs { Hw } {
+    set_global(V_BOOT_TSC, Hw.rdtsc())
+    serial_init()
+    put("bernel\n")
+    let info = DIRECT + start_info
+    if Hw.r32(info) != PVH_MAGIC || Hw.r32(info + 4) < 1 {
+        put("not started through PVH with a memory map\n")
+        power_off(0x11)
+    }
+    let map_at = DIRECT + Hw.r64(info + 40)
+    let entries = Hw.r32(info + 48).to_u64()
+    set_global(V_RSDP, Hw.r64(info + 32))
+    keep_cmdline(Hw.r64(info + 24))
+    for i in 0..entries {
+        let e = map_at + i * 24
+        if Hw.r32(e + 16) == 1 { frames_add(Hw.r64(e), Hw.r64(e) + Hw.r64(e + 8)) }
+    }
+
+    let cpu = cpu_new(0, 0, frame_first())
+    set_global(V_CPUS, 1)
+    cpu_adopt(cpu)
+    idt_new()
+    cpu_start(cpu)
+    paging_start(map_at, entries)
+    put_map(map_at, entries)
+    stack_new(0)
+}
+
+/// The rest, on a stack with a gap under it.
+@c_fn("bn_run", signal_safe: true)
+pub fn run() needs { Hw } {
+    apic_detect()
+    apic_start()
+    set_this_cpu(C_APIC, apic_id())
+    clock_measure()
+    log_num("clock at ", global(V_TSC_KHZ) / 1000, " MHz")
+    cpus_find()
+    timer_start()
+    Hw.sti()
+    log_num("processors running: ", cpus_start(), "")
+    Hw.breakpoint()
+    let ok = check()
+    try_death()
+    log(if ok { "boot ok" } else { "boot FAILED" })
+    if has_word("stay") { while true { Hw.sti_hlt() } }
+    power_off(if ok { 0x10 } else { 0x11 })
+}
+
+fn keep_cmdline(pa: u64) needs { Hw } {
+    if pa == 0 { return }
+    let to = Hw.at_k_vars() + V_CMDLINE
+    for i in 0..CMDLINE_MAX - 1 {
+        let b = Hw.r8(DIRECT + pa + i)
+        if b == 0 { return }
+        Hw.w8(to + i, b)
+        set_global(V_CMDLINE_LEN, i + 1)
+    }
+}
+
+/// Whether the command line has `word` between spaces.
+fn has_word(word: str) -> bool needs { Hw } {
+    let at = Hw.at_k_vars() + V_CMDLINE
+    let len = global(V_CMDLINE_LEN)
+    let start: u64 = 0
+    while start + word.len() <= len {
+        let i: u64 = 0
+        while i < word.len() && Hw.r8(at + start + i) == word.byte(i) { i += 1 }
+        let end = start + i
+        if i == word.len() && (end == len || Hw.r8(at + end) == 32) { return true }
+        while start < len && Hw.r8(at + start) != 32 { start += 1 }
+        start += 1
+    }
+    false
+}
+
+fn put_map(map_at: u64, entries: u64) needs { Hw } {
+    for i in 0..entries {
+        let e = map_at + i * 24
+        let kind = Hw.r32(e + 16)
+        put("  ")
+        put_hex(Hw.r64(e))
+        put(" to ")
+        put_hex(Hw.r64(e) + Hw.r64(e + 8))
+        put(match kind { 1 => " usable", 2 => " reserved", 3 => " ACPI", 4 => " ACPI, keep", _ => " other" })
+        put("\n")
+    }
+    put("  free: ")
+    put_dec(global(V_FRAMES_FREE) / 256)
+    put(" MiB\n")
+}
+
+/// Timers fire on every processor, locks exclude, and no frame is given out twice.
+fn check() -> bool needs { Hw } {
+    let vars = Hw.at_k_vars()
+    let n = global(V_ONLINE)
+    let ok = n == global(V_CPUS)
+    let before = this_cpu(C_TICKS)
+    let start = micros()
+    while this_cpu(C_TICKS) < before + 25 { Hw.sti_hlt() }
+    log_num("25 ticks took ", micros() - start, " us")
+    Hw.store_rel64(vars + V_TEST_GO, 1)
+    lock_work()
+    while Hw.load_acq64(vars + V_TEST_DONE) < n { Hw.pause() }
+    log_num("locked additions: ", Hw.r64(vars + V_TEST_SUM), "")
+    if Hw.r64(vars + V_TEST_SUM) != n * LOCK_ROUNDS { ok = false }
+    for i in 0..n {
+        if Hw.r64(Hw.r64(vars + V_CPU_TABLE + i * 8) + C_TICKS) == 0 {
+            log_num("no timer on processor ", i, "")
+            ok = false
+        }
+    }
+    ok
+}
+
+/// Die on purpose when the command line asks, to test the panic path.
+fn try_death() needs { Hw } {
+    if has_word("die=panic") { panic("asked to") }
+    if has_word("die=overflow") { put_dec(global(V_CPUS) - 1000) }
+    if has_word("die=bounds") {
+        let four: [u64; 4] = [1, 2, 3, 4]
+        put_dec(four[global(V_CPUS) + 100])
+    }
+    if has_word("die=null") { Hw.w64(8, 1) }
+    if has_word("die=text") { Hw.w64(Hw.at_k_text(), 1) }
+    if has_word("die=stack") { put_dec(deep(1)) }
+}
+
+@inline(never)
+fn deep(n: u64) -> u64 needs { Hw } {
+    if n == global(V_BOOT_TSC) { return 0 }
+    deep(n + 1) + Hw.r64(Hw.at_k_vars() + (n & 7) * 8)
+}
+
+/// The functions arch/boot.S calls, as addresses.
+extern service Entries {
+    @c_symbol("bn_main") fn main() -> std.ffi.CFn<u64>;
+    @c_symbol("bn_run") fn run() -> std.ffi.CFn<u64>;
+    @c_symbol("bn_ap_main") fn ap_main() -> std.ffi.CFn<u64>;
+    @c_symbol("bn_trap") fn trap() -> std.ffi.CFn<u64>;
+    @c_symbol("bn_blood_trap") fn blood_trap() -> std.ffi.CFn<u64>;
+}
+
+/// Never called. Blood builds a library around an `@export`, and wraps one in `setjmp` if it can fail a check.
+/// The real entry points are signal-safe `@c_fn`s, which are bare functions but only built when something names them.
+@export("bn_library")
+pub fn library() -> u64 {
+    provide { Entries } {
+        Entries.main().raw() ^ Entries.run().raw() ^ Entries.ap_main().raw() ^ Entries.trap().raw() ^ Entries.blood_trap().raw()
+    }
+}
