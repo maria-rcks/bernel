@@ -53,6 +53,21 @@ The other 12 rows overlap. With 16 processors, `test/netbench.sh`, two runs of t
 | count every late sleep as a wrong guess | the timer itself made threads late, so `fork` lost its gain | no: only a guess that made somebody wait counts |
 | don't guess for threads that wake others less often than every 0.2 ms | `fork` with 64 MiB had gone from 351 to 382 µs because of the extra timer, and is level again | yes |
 
+## Fences
+
+Where one processor writes a word and then looks at another's, it needs a fence in between. LLVM makes `mfence` of that. On this processor that takes about 30 ns, and any instruction with `lock` takes a fourth of it and orders ordinary memory just as well. `mfence` was in every wake-up, every change of a program's memory and every pipe.
+
+Nanoseconds, the middle of three boots each in turn on a busy machine, so only the steps count. The last line is the first and the last kernel on a quiet one, six boots each.
+
+| Step | One byte through a pipe | `mmap` and `munmap` of a page | Kept |
+|---|---|---|---|
+| start | 311 (306 to 312) | 325 (324 to 377) | |
+| `lock or` on the stack instead of `mfence` | 232 (226 to 232) | 227 (210 to 262) | yes |
+| no fence for a wake-up right after a mutex was let go, which is a fence itself | 211 (202 to 222) | | yes |
+| a program with one thread uses its descriptors without a lock or a reference: nobody else can close them | 168 (167 to 187) | | yes |
+| copy up to 64 bytes to and from programs with plain moves instead of `rep movsb` | 278 to 282 | | no: nothing to win |
+| **all kept ones, on a quiet machine** | **253 to 148** | **240 to 199** | |
+
 ## Threads that share a memory map
 
 `bench/churn.c`, thousands a second, 8 processors, middle of five or six boots each, in turn, on one machine that lost about 1% of its time or less. The ranges are wide here, often a third up and down, so only large differences count. Against the small Linux of `bench/boot.py`: 35 for mapping, touching and unmapping a page with 8 threads, 106 without touching, 1820 page faults.

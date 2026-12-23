@@ -76,7 +76,17 @@ pub fn wake(queue: u64, events: u64, most: u64) needs { Hw } {
     // Seeing no waiter without the lock is safe: who joins now looks at the condition after joining. The fence keeps
     // the caller's change of that condition before this look.
     Hw.fence()
-    if Hw.vr64(queue + Q_FIRST) == 0 { return }
+    wake_after(queue, events, most)
+}
+
+/// The same after an atomic operation that followed the change, such as letting go of a mutex: that is a fence as well.
+@inline
+pub fn wake_after(queue: u64, events: u64, most: u64) needs { Hw } {
+    if Hw.vr64(queue + Q_FIRST) != 0 { wake_some(queue, events, most) }
+}
+
+@inline(never)
+fn wake_some(queue: u64, events: u64, most: u64) needs { Hw } {
     let flags = lock_irq(queue)
     let left = most
     let w = Hw.r64(queue + Q_FIRST)

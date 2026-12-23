@@ -58,8 +58,8 @@ pub fn pipe_read(p: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
     let r = try pipe_take(p, mut b)
     let more = Hw.r64(p + P_IN) != Hw.r64(p + P_OUT)
     mutex_unlock(p + P_MUTEX)
-    if r is .Ok(n) && n != 0 { wake(p + P_WRITE_QUEUE, OUT, 1) }
-    if r is .Ok(_) && more { wake(p + P_READ_QUEUE, IN, 1) }
+    if r is .Ok(n) && n != 0 { wake_after(p + P_WRITE_QUEUE, OUT, 1) }
+    if r is .Ok(_) && more { wake_after(p + P_READ_QUEUE, IN, 1) }
     unpack(r)?
 }
 
@@ -91,9 +91,9 @@ pub fn pipe_write(p: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
     let r = try pipe_give(p, mut b)
     let room = Hw.r64(p + P_IN) - Hw.r64(p + P_OUT) < P_SIZE
     mutex_unlock(p + P_MUTEX)
-    if r is .Ok(_) { wake(p + P_READ_QUEUE, IN, 1) }
+    if r is .Ok(_) { wake_after(p + P_READ_QUEUE, IN, 1) }
     // Pass on what room is left, but only after a success: a writer that found too little is in this queue itself.
-    if r is .Ok(_) && room { wake(p + P_WRITE_QUEUE, OUT, 1) }
+    if r is .Ok(_) && room { wake_after(p + P_WRITE_QUEUE, OUT, 1) }
     unpack(r)?
 }
 

@@ -587,16 +587,16 @@ fn fcntl(fd: u64, what: u64, value: u64) -> u64 needs { Hw } fails { Errno } {
 const LONGEST: u64 = 0x7fff_f000
 
 fn read(fd: u64, to: u64, len: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd)?
-    let r = try move_user(f, to, len, at, false)
-    file_drop(f)
+    let f = fd_use(fd)?
+    let r = try move_user(f & 0xffff_ffff_ffff_fffe, to, len, at, false)
+    fd_done(f)
     unpack(r)?
 }
 
 fn write(fd: u64, from: u64, len: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd)?
-    let r = try move_user(f, from, len, at, true)
-    file_drop(f)
+    let f = fd_use(fd)?
+    let r = try move_user(f & 0xffff_ffff_ffff_fffe, from, len, at, true)
+    fd_done(f)
     if r is .Err(e) && e.code == EPIPE.code {
         let flags = family_lock()
         signal_post(this_process(), this_thread(), SIGPIPE, 0, Hw.r64(this_process() + R_ID), 0)

@@ -113,6 +113,20 @@ pub fn fd_file(fd: u64) -> u64 needs { Hw } fails { Errno } {
     f
 }
 
+/// The file of a descriptor for the time of one call, to be given to [[fd_done]]. In a process with one thread nobody else
+/// can close it meanwhile, so it needs neither the lock nor a reference. The lowest bit says whether it has one.
+pub fn fd_use(fd: u64) -> u64 needs { Hw } fails { Errno } {
+    let r = this_process()
+    if Hw.vr64(r + R_THREAD_COUNT) != 1 { return fd_file(fd)? | 1 }
+    if fd >= FILES_MAX { fail EBADF }
+    let f = Hw.r64(Hw.r64(r + R_FILES) + fd * 8) & 0xffff_ffff_ffff_fffe
+    if f == 0 { fail EBADF }
+    f
+}
+
+@inline
+pub fn fd_done(f: u64) needs { Hw } { if f & 1 == 1 { file_drop(f - 1) } }
+
 /// Put `f` at the lowest free descriptor from `from` up. The table takes over the caller's reference, also on failure.
 pub fn fd_new(f: u64, from: u64, cloexec: bool) -> u64 needs { Hw } fails { Errno } {
     let r = this_process()

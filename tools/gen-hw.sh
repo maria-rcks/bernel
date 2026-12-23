@@ -40,7 +40,8 @@ echo 'user_cas|at: u64, old: u32, new: u32|u64|i64, i32, i32|i64|'
 echo 'user_enter|frame: u64||i64|void|'
 echo 'thread_switch|save: u64, next: u64, off: u64||i64, i64, i64|void|'
 echo 'stack_switch|top: u64, entry: u64, arg: u64||i64, i64, i64|void|'
-echo "fence||||void|fence seq_cst;;ret void"
+# LLVM makes `mfence` of its own, which takes about four times as long as any locked instruction, and orders no more.
+echo 'fence||||void|call void asm sideeffect "lock orl $$0, -4(%rsp)", "~{memory},~{flags}"();;ret void'
 echo 'or64|at: u64, v: u64|u64|i64 %a, i64 %v|i64|%p = inttoptr i64 %a to ptr;;%o = atomicrmw or ptr %p, i64 %v seq_cst;;ret i64 %o'
 echo 'and64|at: u64, v: u64|u64|i64 %a, i64 %v|i64|%p = inttoptr i64 %a to ptr;;%o = atomicrmw and ptr %p, i64 %v seq_cst;;ret i64 %o'
 echo 'crc32c|crc: u64, v: u64|u64|i64 %c, i64 %v|i64|%r = call i64 asm "crc32q $1, $0", "=r,r,0,~{flags}"(i64 %v, i64 %c);;ret i64 %r'
