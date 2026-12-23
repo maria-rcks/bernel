@@ -1,0 +1,524 @@
+/// Signals.
+///
+/// The handlers of a process and what came with its pending signals are in one frame, under the process's lock. A
+/// thread learns of a signal by [[thread_alert]]: it wakes, or is interrupted, and serves it on its way back to the
+/// program. Sending needs the family locked, so that nobody involved goes away.
+namespace bernel
+
+pub const SIGILL: u64 = 4
+pub const SIGTRAP: u64 = 5
+pub const SIGBUS: u64 = 7
+pub const SIGFPE: u64 = 8
+pub const SIGKILL: u64 = 9
+pub const SIGSEGV: u64 = 11
+pub const SIGPIPE: u64 = 13
+pub const SIGCHLD: u64 = 17
+pub const SIGCONT: u64 = 18
+pub const SIGSTOP: u64 = 19
+const STOPS: u64 = 0x3c_0000
+/// Ignored unless handled: CHLD, CONT, URG, WINCH.
+const QUIET: u64 = 0x841_0000 | 0x2_0000
+/// Can't be handled or blocked: KILL and STOP.
+const ALWAYS: u64 = 0x4_0100
+
+/// Inside the kernel only: start the interrupted system call again, or fail with `EINTR` if a handler doesn't want that.
+pub const RESTART: Errno = Errno { code: 512 }
+
+// A handler: 32 bytes each, in the first half of the frame. What came with a signal: the second half.
+const H_HANDLER: u64 = 0
+const H_FLAGS: u64 = 8
+const H_RESTORER: u64 = 16
+const H_MASK: u64 = 24
+const N_CODE: u64 = 0
+const N_WHO: u64 = 8
+const N_VALUE: u64 = 16
+
+const SA_NOCLDSTOP: u64 = 1
+const SA_NOCLDWAIT: u64 = 2
+const SA_SIGINFO: u64 = 4
+const SA_ONSTACK: u64 = 0x800_0000
+const SA_RESTART: u64 = 0x1000_0000
+const SA_NODEFER: u64 = 0x4000_0000
+const SA_RESETHAND: u64 = 0x8000_0000
+const IGNORE: u64 = 1
+
+@inline
+fn bit(sig: u64) -> u64 { 1 << (sig - 1) }
+
+@inline
+fn handler_at(r: u64, sig: u64) -> u64 needs { Hw } { Hw.r64(r + R_SIGNALS) + (sig - 1) * 32 }
+
+@inline
+fn news_at(r: u64, sig: u64) -> u64 needs { Hw } { Hw.r64(r + R_SIGNALS) + PAGE / 2 + (sig - 1) * 32 }
+
+/// Make a thread look at its signals and orders soon, whatever it does. With the family locked.
+pub fn thread_alert(t: u64) needs { Hw } {
+    let _ = Hw.swap32(t + T_ALERT, 1)
+    thread_wake(t)
+    thread_poke(t)
+}
+
+/// Whether this thread should stop waiting and go back towards the program.
+pub fn signal_waits() -> bool needs { Hw } {
+    let t = this_thread()
+    if Hw.load_acq32(t + T_ALERT) == 0 { return false }
+    let r = Hw.r64(t + T_PROCESS)
+    if r == 0 { return false }
+    if Hw.vr64(r + R_ENDING) != 0 || Hw.vr64(t + T_ENDING) != 0 || Hw.vr64(r + R_STOPPED) != 0 { return true }
+    (Hw.vr64(t + T_PENDING) | Hw.vr64(r + R_PENDING)) & (Hw.r64(t + T_MASK) ^ 0xffff_ffff_ffff_ffff) != 0
+}
+
+/// Send `sig` to a process, or to its thread `to` if that isn't 0. With the family locked.
+pub fn signal_post(r: u64, to: u64, sig: u64, code: u64, who: u64, value: u64) needs { Hw } {
+    let flags = lock(r + R_LOCK)
+    if Hw.r64(r + R_SIGNALS) == 0 || Hw.r64(r + R_ENDING) != 0 {
+        unlock(r + R_LOCK, flags)
+        return
+    }
+    if sig == SIGCONT || sig == SIGKILL {
+        let _ = Hw.and64(r + R_PENDING, STOPS ^ 0xffff_ffff_ffff_ffff)
+        if Hw.r64(r + R_STOPPED) != 0 {
+            Hw.w64(r + R_STOPPED, 0)
+            Hw.w64(r + R_NEWS, 1)
+            threads_alert(r)
+            let parent = Hw.r64(r + R_PARENT)
+            if parent != 0 { wake(parent + R_CHILD_QUEUE, IN, EVERYONE) }
+        }
+    }
+    if bit(sig) & STOPS != 0 { let _ = Hw.and64(r + R_PENDING, bit(SIGCONT) ^ 0xffff_ffff_ffff_ffff) }
+    let handler = Hw.r64(handler_at(r, sig) + H_HANDLER)
+    let dropped = (handler == IGNORE || (handler == 0 && bit(sig) & QUIET != 0)) && !blocked_somewhere(r, sig)
+    if !dropped {
+        let news = news_at(r, sig)
+        Hw.w64(news + N_CODE, code)
+        Hw.w64(news + N_WHO, who)
+        Hw.w64(news + N_VALUE, value)
+        let _ = Hw.or64(if to != 0 { to + T_PENDING } else { r + R_PENDING }, bit(sig))
+        if to != 0 { thread_alert(to) } else {
+            // One that doesn't block it will do.
+            let t = Hw.r64(r + R_THREAD)
+            while t != 0 {
+                if Hw.vr64(t + T_MASK) & bit(sig) == 0 {
+                    thread_alert(t)
+                    break
+                }
+                t = Hw.r64(t + T_SIBLING_NEXT)
+            }
+        }
+    }
+    unlock(r + R_LOCK, flags)
+}
+
+fn blocked_somewhere(r: u64, sig: u64) -> bool needs { Hw } {
+    let t = Hw.r64(r + R_THREAD)
+    while t != 0 {
+        if Hw.vr64(t + T_MASK) & bit(sig) != 0 { return true }
+        t = Hw.r64(t + T_SIBLING_NEXT)
+    }
+    false
+}
+
+/// Whether a parent doesn't want to hear of its children's ends, so they needn't wait for it.
+pub fn signal_unwanted_child(r: u64) -> bool needs { Hw } {
+    let flags = lock(r + R_LOCK)
+    let gone = Hw.r64(r + R_SIGNALS) == 0
+    let h: u64 = if gone { 0 } else { handler_at(r, SIGCHLD) }
+    let no = gone || Hw.r64(h + H_HANDLER) == IGNORE || Hw.r64(h + H_FLAGS) & SA_NOCLDWAIT != 0
+    unlock(r + R_LOCK, flags)
+    no
+}
+
+/// Send `sig` to every process of a group. For terminals. Returns how many there were.
+pub fn group_signal(group: u64, sig: u64) -> u64 needs { Hw } {
+    let flags = family_lock()
+    let n = post_to_group(group, sig, 0x80)
+    family_unlock(flags)
+    n
+}
+
+fn post_to_group(group: u64, sig: u64, code: u64) -> u64 needs { Hw } {
+    let n: u64 = 0
+    let r = process_first()
+    while r != 0 {
+        if Hw.r64(r + R_GROUP) == group {
+            if sig != 0 { signal_post(r, 0, sig, code, 0, 0) }
+            n += 1
+        }
+        r = process_after(r)
+    }
+    n
+}
+
+/// `kill`: to a process, its own group (0), everyone but itself and the first (-1), or a group (negative).
+@overflow(wrap)
+pub fn signal_kill(who: u64, sig: u64) needs { Hw } fails { Errno } {
+    if sig > 64 { fail EINVAL }
+    let me = this_process()
+    let my_id = Hw.r64(me + R_ID)
+    let flags = family_lock()
+    let n: u64 = 0
+    if who >> 63 == 0 && who != 0 {
+        let r = process_find(who)
+        if r != 0 {
+            if sig != 0 { signal_post(r, 0, sig, 0, my_id, 0) }
+            n = 1
+        }
+    } else {
+        if who == 0xffff_ffff_ffff_ffff {
+            let r = process_first()
+            while r != 0 {
+                if r != me && Hw.r64(r + R_ID) != 1 {
+                    if sig != 0 { signal_post(r, 0, sig, 0, my_id, 0) }
+                    n += 1
+                }
+                r = process_after(r)
+            }
+        } else { n = post_to_group(if who == 0 { Hw.r64(me + R_GROUP) } else { 0 - who }, sig, 0) }
+    }
+    family_unlock(flags)
+    if n == 0 { fail ESRCH }
+}
+
+/// `tgkill` and `tkill`; `group` 0 takes a thread of any process.
+pub fn signal_thread(group: u64, id: u64, sig: u64) needs { Hw } fails { Errno } {
+    if sig > 64 || id == 0 || id >> 31 != 0 { fail EINVAL }
+    let my_id = Hw.r64(this_process() + R_ID)
+    let flags = family_lock()
+    let t = thread_find(id)
+    let ok = t != 0 && (group == 0 || Hw.r64(Hw.r64(t + T_PROCESS) + R_ID) == group)
+    if ok && sig != 0 { signal_post(Hw.r64(t + T_PROCESS), t, sig, 0xffff_fffa, my_id, 0) }
+    family_unlock(flags)
+    if !ok { fail ESRCH }
+}
+
+// ---- serving
+
+/// Everything an alerted thread has to do before it returns to the program. Interrupts are on.
+pub fn signals_serve(frame: u64) needs { Hw } {
+    let t = this_thread()
+    let r = this_process()
+    let _ = Hw.swap32(t + T_ALERT, 0)
+    while true {
+        if Hw.vr64(r + R_ENDING) != 0 || Hw.vr64(t + T_ENDING) != 0 { thread_exit(0) }
+        if Hw.vr64(r + R_STOPPED) != 0 {
+            sleep_prepare()
+            if Hw.vr64(r + R_STOPPED) != 0 && Hw.vr64(r + R_ENDING) == 0 { sleep_until(NEVER) } else { sleep_cancel() }
+            continue
+        }
+        let flags = lock(r + R_LOCK)
+        let mask = Hw.r64(t + T_MASK)
+        let ready = (Hw.vr64(t + T_PENDING) | Hw.vr64(r + R_PENDING)) & (mask ^ 0xffff_ffff_ffff_ffff)
+        if ready == 0 {
+            unlock(r + R_LOCK, flags)
+            break
+        }
+        let sig: u64 = if ready & bit(SIGKILL) != 0 { SIGKILL } else { lowest(ready) + 1 }
+        let from = if Hw.vr64(t + T_PENDING) & bit(sig) != 0 { t + T_PENDING } else { r + R_PENDING }
+        let _ = Hw.and64(from, bit(sig) ^ 0xffff_ffff_ffff_ffff)
+        let news = news_at(r, sig)
+        let what = News { sig, code: Hw.r64(news + N_CODE), who: Hw.r64(news + N_WHO), value: Hw.r64(news + N_VALUE) }
+        let h = handler_take(r, sig)
+        unlock(r + R_LOCK, flags)
+        if h.at == IGNORE || (h.at == 0 && bit(sig) & QUIET != 0) { continue }
+        if h.at == 0 {
+            if bit(sig) & STOPS != 0 { process_stop(r, sig) } else { process_exit(sig) }
+            continue
+        }
+        signal_enter(frame, h, what)
+    }
+    // Only [[signal_enter]] uses the mask `rt_sigsuspend` put aside. Without a handler it comes back here.
+    if Hw.r64(t + T_HAS_SAVED) != 0 {
+        Hw.w64(t + T_HAS_SAVED, 0)
+        Hw.w64(t + T_MASK, Hw.r64(t + T_SAVED_MASK))
+        let _ = Hw.swap32(t + T_ALERT, 1)
+    }
+}
+
+@derive(Copy)
+struct Handler { at: u64, flags: u64, restorer: u64, mask: u64 }
+
+/// What came with a signal. For a fault, `value` is the address.
+@derive(Copy)
+struct News { sig: u64, code: u64, who: u64, value: u64 }
+
+/// The handler of a signal about to be served. With the process locked.
+fn handler_take(r: u64, sig: u64) -> Handler needs { Hw } {
+    let at = handler_at(r, sig)
+    let h = Handler { at: Hw.r64(at), flags: Hw.r64(at + H_FLAGS), restorer: Hw.r64(at + H_RESTORER), mask: Hw.r64(at + H_MASK) }
+    if h.at > IGNORE && h.flags & SA_RESETHAND != 0 { Hw.w64(at, 0) }
+    h
+}
+
+fn process_stop(r: u64, sig: u64) needs { Hw } {
+    let flags = family_lock()
+    Hw.w64(r + R_STOPPED, sig)
+    Hw.w64(r + R_NEWS, 1)
+    threads_alert(r)
+    let parent = Hw.r64(r + R_PARENT)
+    if parent != 0 {
+        let inner = lock(parent + R_LOCK)
+        let told = Hw.r64(parent + R_SIGNALS) != 0 && Hw.r64(handler_at(parent, SIGCHLD) + H_FLAGS) & SA_NOCLDSTOP == 0
+        unlock(parent + R_LOCK, inner)
+        if told { signal_post(parent, 0, SIGCHLD, 5, Hw.r64(r + R_ID), sig << 8) }
+        wake(parent + R_CHILD_QUEUE, IN, EVERYONE)
+    }
+    family_unlock(flags)
+}
+
+/// The processor refused something the program did. Run its handler, or end it.
+pub fn signal_fault(frame: u64, sig: u64, code: u64, address: u64, what: str) needs { Hw } {
+    let t = this_thread()
+    let r = this_process()
+    let flags = lock(r + R_LOCK)
+    let blocked = Hw.r64(t + T_MASK) & bit(sig) != 0
+    let h = if blocked { Handler { at: 0, flags: 0, restorer: 0, mask: 0 } } else { handler_take(r, sig) }
+    unlock(r + R_LOCK, flags)
+    if h.at > IGNORE {
+        signal_enter(frame, h, News { sig, code, who: 0, value: address })
+        return
+    }
+    let log = log_start()
+    put("program killed: ")
+    put(what)
+    put(" at ")
+    put_hex(Hw.r64(frame + F_RIP))
+    if sig == SIGSEGV { put(" address "); put_hex(address) }
+    log_end(log)
+    process_exit(sig)
+}
+
+// ---- the frame a handler runs in, as the C library and debuggers know it
+
+const FRAME_BYTES: u64 = 440
+const UC: u64 = 8
+const UC_MASK: u64 = 304
+const INFO: u64 = 312
+const UC_REGISTERS: u64 = 48
+/// The end of the part of the vector state that has a fixed form, and the marks that say more follows.
+const FPU_MARK: u64 = 464
+const MAGIC1: u32 = 0x4650_5853
+const MAGIC2: u32 = 0x4650_5845
+
+/// The place in our frame of the `i`th register of the C library's: r8 to r15, rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp,
+/// rip and flags.
+fn register_place(i: u64) -> u64 {
+    match i {
+        0 => 72, 1 => 64, 2 => 56, 3 => 48, 4 => 24, 5 => 16, 6 => 8, 7 => 0,
+        8 => 112, 9 => 104, 10 => 32, 11 => 40, 12 => 96, 13 => 80, 14 => 88, 15 => 160, 16 => 136,
+        _ => 152,
+    }
+}
+
+/// Make the program go on in its handler, with what it needs to come back on its stack.
+fn signal_enter(frame: u64, h: Handler, what: News) needs { Hw } {
+    if frame_is_restart(frame) {
+        if h.flags & SA_RESTART != 0 { restart(frame) } else { Hw.w64(frame + F_RAX, 0xffff_ffff_ffff_fffc) }
+    }
+    let ok = try { signal_push(frame, h, what)?; true } catch { Errno { .. } => false }
+    if !ok { process_exit(SIGSEGV) }
+}
+
+fn signal_push(frame: u64, h: Handler, what: News) needs { Hw } fails { Errno } {
+    let t = this_thread()
+    let sp = Hw.r64(frame + F_RSP)
+    let alt = Hw.r64(t + T_ALT_SP)
+    let alt_size = Hw.r64(t + T_ALT_SIZE)
+    let on_alt = alt_size != 0 && sp > alt && sp - alt <= alt_size
+    let top: u64 = if h.flags & SA_ONSTACK != 0 && alt_size != 0 && !on_alt { alt + alt_size } else { if sp > 128 { sp - 128 } else { 0 } }
+    let wide = global(V_FPU_SIZE)
+    if top < wide + 4096 || top > USER_END { fail EFAULT }
+    let fpu = round_down(top - wide - 4, 64)
+    let at = round_down(fpu - FRAME_BYTES, 16) - 8
+
+    // The registers as they are now, then the marks after which the C library finds the wide part.
+    let page = DIRECT + Hw.r64(t + T_FPU)
+    Hw.xsave(page)
+    copy_out(fpu, page, wide)?
+    put_user32(fpu + FPU_MARK, MAGIC1)?
+    put_user32(fpu + FPU_MARK + 4, (wide + 4).to_u32())?
+    put_user64(fpu + FPU_MARK + 8, Hw.cpuid_ab(13, 0) & 0xe7)?
+    put_user64(fpu + FPU_MARK + 16, wide)?
+    put_user32(fpu + wide, MAGIC2)?
+
+    zero_out(at, FRAME_BYTES)?
+    put_user64(at, h.restorer)?
+    put_user64(at + UC, 7)?
+    put_user64(at + UC + 16, alt)?
+    put_user64(at + UC + 24, if alt_size == 0 { 2 } else { if on_alt { 1 } else { 0 } })?
+    put_user64(at + UC + 32, alt_size)?
+    for i in 0..18 { put_user64(at + UC_REGISTERS + i * 8, Hw.r64(frame + register_place(i)))? }
+    put_user64(at + UC_REGISTERS + 144, 0x2b | (0x23 << 48))?
+    put_user64(at + UC_REGISTERS + 152, Hw.r64(frame + F_ERROR))?
+    put_user64(at + UC_REGISTERS + 160, Hw.r64(frame + F_VECTOR))?
+    put_user64(at + UC_REGISTERS + 176, if what.sig == SIGSEGV { what.value } else { 0 })?
+    put_user64(at + UC_REGISTERS + 184, fpu)?
+    let mask = Hw.r64(t + T_MASK)
+    put_user64(at + UC_MASK, if Hw.r64(t + T_HAS_SAVED) != 0 { Hw.r64(t + T_SAVED_MASK) } else { mask })?
+    put_user64(at + INFO, what.sig)?
+    put_user64(at + INFO + 8, what.code)?
+    if what.who != 0 {
+        put_user64(at + INFO + 16, what.who)?
+        // A child's end: its status or the signal that ended it.
+        put_user64(at + INFO + 24, if what.value & 0x7f == 0 { (what.value >> 8) & 0xff } else { what.value & 0x7f })?
+    } else { put_user64(at + INFO + 16, what.value)? }
+
+    Hw.w64(t + T_HAS_SAVED, 0)
+    let more: u64 = h.mask | (if h.flags & SA_NODEFER != 0 { 0 } else { bit(what.sig) })
+    Hw.w64(t + T_MASK, (mask | more) & (ALWAYS_OK))
+    Hw.w64(frame + F_RDI, what.sig)
+    Hw.w64(frame + F_RSI, at + INFO)
+    Hw.w64(frame + F_RDX, at + UC)
+    Hw.w64(frame + F_RAX, 0)
+    Hw.w64(frame + F_RSP, at)
+    Hw.w64(frame + F_RIP, h.at)
+    // No single step, no backward copies.
+    Hw.w64(frame + F_FLAGS, Hw.r64(frame + F_FLAGS) & (0x500 ^ 0xffff_ffff_ffff_ffff))
+    Hw.w64(frame + F_VECTOR, 0)
+    if h.at >= USER_END { fail EFAULT }
+}
+
+/// Every bit a mask may have.
+const ALWAYS_OK: u64 = 0xffff_ffff_fffb_feff
+
+/// `rt_sigreturn`: put back what [[signal_push]] saved. Nothing the program wrote there may harm the kernel.
+pub fn signal_return(frame: u64) -> u64 needs { Hw } fails { Errno } {
+    let t = this_thread()
+    let at = Hw.r64(frame + F_RSP) - 8
+    if !user_range(at, FRAME_BYTES) { fail EFAULT }
+    let flags = Hw.r64(frame + F_FLAGS)
+    for i in 0..18 { Hw.w64(frame + register_place(i), get_user64(at + UC_REGISTERS + i * 8)?) }
+    Hw.w64(frame + F_FLAGS, (Hw.r64(frame + F_FLAGS) & 0x5_0dd5) | (flags & 0) | 0x202)
+    Hw.w64(frame + F_CS, 0x2b)
+    Hw.w64(frame + F_SS, 0x23)
+    Hw.w64(frame + F_VECTOR, 0)
+    if Hw.r64(frame + F_RIP) >= USER_END { fail EFAULT }
+    let mask = get_user64(at + UC_MASK)?
+    let fpu = get_user64(at + UC_REGISTERS + 184)?
+    if fpu != 0 {
+        let wide = global(V_FPU_SIZE)
+        let page = DIRECT + Hw.r64(t + T_FPU)
+        // Loading a state that breaks the rules is a fault in the kernel, so make it follow them.
+        copy_in(page, fpu, wide)?
+        Hw.w32(page + 24, Hw.r32(page + 24) & 0xffff)
+        Hw.w64(page + 512, Hw.r64(page + 512) & Hw.cpuid_ab(13, 0) & 0xe7)
+        Hw.zero(page + 520, 56)
+        let irq = Hw.irq_save()
+        Hw.xrstor(page)
+        Hw.irq_restore(irq)
+    }
+    signal_set_mask(mask)
+    Hw.r64(frame + F_RAX)
+}
+
+pub fn signal_set_mask(mask: u64) needs { Hw } {
+    let t = this_thread()
+    Hw.w64(t + T_MASK, mask & ALWAYS_OK)
+    // Something may have waited for this.
+    let _ = Hw.swap32(t + T_ALERT, 1)
+}
+
+// ---- system calls that a signal interrupted
+
+@inline
+pub fn frame_is_restart(frame: u64) -> bool needs { Hw } { Hw.r64(frame + F_VECTOR) == 256 && Hw.r64(frame + F_RAX) == 0xffff_ffff_ffff_fe00 }
+
+/// Go back to the `syscall` instruction, which is two bytes long, with the number in place again.
+pub fn restart(frame: u64) needs { Hw } {
+    Hw.w64(frame + F_RIP, Hw.r64(frame + F_RIP) - 2)
+    Hw.w64(frame + F_RAX, Hw.r64(frame + F_ERROR))
+}
+
+// ---- the calls
+
+pub fn signal_action(sig: u64, new: u64, old: u64, size: u64) needs { Hw } fails { Errno } {
+    if size != 8 || sig == 0 || sig > 64 { fail EINVAL }
+    if new != 0 && bit(sig) & ALWAYS != 0 { fail EINVAL }
+    let r = this_process()
+    // The program's order is handler, flags, restorer, mask, the same as ours.
+    let a: u64 = if new != 0 { get_user64(new)? } else { 0 }
+    let b: u64 = if new != 0 { get_user64(new + 8)? } else { 0 }
+    let c: u64 = if new != 0 { get_user64(new + 16)? } else { 0 }
+    let d: u64 = if new != 0 { get_user64(new + 24)? } else { 0 }
+    let flags = lock(r + R_LOCK)
+    let h = handler_at(r, sig)
+    let was = Handler { at: Hw.r64(h), flags: Hw.r64(h + H_FLAGS), restorer: Hw.r64(h + H_RESTORER), mask: Hw.r64(h + H_MASK) }
+    if new != 0 {
+        Hw.w64(h, a)
+        Hw.w64(h + H_FLAGS, b)
+        Hw.w64(h + H_RESTORER, c)
+        Hw.w64(h + H_MASK, d & ALWAYS_OK)
+        if a == IGNORE || (a == 0 && bit(sig) & QUIET != 0) { let _ = Hw.and64(r + R_PENDING, bit(sig) ^ 0xffff_ffff_ffff_ffff) }
+    }
+    unlock(r + R_LOCK, flags)
+    if old != 0 {
+        put_user64(old, was.at)?
+        put_user64(old + 8, was.flags)?
+        put_user64(old + 16, was.restorer)?
+        put_user64(old + 24, was.mask)?
+    }
+}
+
+pub fn signal_mask(how: u64, new: u64, old: u64, size: u64) needs { Hw } fails { Errno } {
+    if size != 8 { fail EINVAL }
+    let was = Hw.r64(this_thread() + T_MASK)
+    if new != 0 {
+        let m = get_user64(new)?
+        signal_set_mask(match how {
+            0 => was | m,
+            1 => was & (m ^ 0xffff_ffff_ffff_ffff),
+            2 => m,
+            _ => fail EINVAL,
+        })
+    }
+    if old != 0 { put_user64(old, was)? }
+}
+
+/// `rt_sigsuspend` with a mask, or `pause` with the one there is: sleep until a handler ran.
+pub fn signal_suspend(mask: u64) needs { Hw } fails { Errno } {
+    let t = this_thread()
+    Hw.w64(t + T_SAVED_MASK, Hw.r64(t + T_MASK))
+    Hw.w64(t + T_HAS_SAVED, 1)
+    signal_set_mask(mask)
+    while !signal_waits() {
+        sleep_prepare()
+        if signal_waits() { sleep_cancel() } else { sleep_until(NEVER) }
+    }
+    fail EINTR
+}
+
+pub fn signal_stack(new: u64, old: u64, sp: u64) needs { Hw } fails { Errno } {
+    let t = this_thread()
+    let at = Hw.r64(t + T_ALT_SP)
+    let size = Hw.r64(t + T_ALT_SIZE)
+    let on = size != 0 && sp > at && sp - at <= size
+    if new != 0 {
+        let a = get_user64(new)?
+        let f = get_user32(new + 8)?
+        let n = get_user64(new + 16)?
+        if on { fail EPERM }
+        if f & 0xffff_fffc != 0 { fail EINVAL }
+        if f & 2 != 0 { Hw.zero(t + T_ALT_SP, 24) } else {
+            if n < 2048 { fail ENOMEM }
+            if !user_range(a, n) { fail EFAULT }
+            Hw.w64(t + T_ALT_SP, a)
+            Hw.w64(t + T_ALT_SIZE, n)
+        }
+    }
+    if old != 0 {
+        put_user64(old, at)?
+        put_user64(old + 8, if size == 0 { 2 } else { if on { 1 } else { 0 } })?
+        put_user64(old + 16, size)?
+    }
+}
+
+/// A new program keeps what was ignored and forgets the handlers.
+pub fn signals_reset(r: u64) needs { Hw } {
+    let flags = lock(r + R_LOCK)
+    for sig in 1..65 {
+        let h = handler_at(r, sig)
+        let ignored = Hw.r64(h) == IGNORE
+        Hw.zero(h, 32)
+        if ignored { Hw.w64(h, IGNORE) }
+    }
+    unlock(r + R_LOCK, flags)
+}

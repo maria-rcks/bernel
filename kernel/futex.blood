@@ -1,0 +1,158 @@
+/// Futexes: threads that sleep until someone says a word in their memory changed.
+namespace bernel
+
+const BUCKETS: u64 = 128
+const B_FIRST: u64 = 16
+/// The sleeper, inside its thread: its neighbours, what it waits for, which bits, and whether it was woken.
+const X_NEXT: u64 = 0
+const X_BEFORE: u64 = 8
+const X_KEY: u64 = 16
+const X_SPACE: u64 = 24
+const X_BITS: u64 = 32
+const X_WOKEN: u64 = 40
+
+/// What makes two futexes the same: a space and an address in it, or a place in physical memory and 0.
+@derive(Copy)
+struct Key { at: u64, space: u64 }
+
+fn futex_key(at: u64, shared: bool) -> Key needs { Hw } fails { Errno } {
+    if at & 3 != 0 { fail EINVAL }
+    if !user_range(at, 4) { fail EFAULT }
+    // In memory that isn't shared, both forms are the same futex: the C library waits for a thread's end in the shared form.
+    let place: u64 = if shared { space_place(this_space(), at)? } else { 0 }
+    if place != 0 { Key { at: place, space: 0 } } else { Key { at, space: this_space() } }
+}
+
+@inline
+@overflow(wrap)
+fn bucket(k: Key) -> u64 needs { Hw } { global(V_FUTEXES) + mix(k.at ^ (k.space << 1)) % BUCKETS * 32 }
+
+fn unlink(b: u64, x: u64) needs { Hw } {
+    let next = Hw.r64(x + X_NEXT)
+    let before = Hw.r64(x + X_BEFORE)
+    Hw.w64(if before == 0 { b + B_FIRST } else { before + X_NEXT }, next)
+    if next != 0 { Hw.w64(next + X_BEFORE, before) }
+}
+
+fn link(b: u64, x: u64) needs { Hw } {
+    // At the end, so who came first is woken first.
+    let last: u64 = 0
+    let at = Hw.r64(b + B_FIRST)
+    while at != 0 {
+        last = at
+        at = Hw.r64(at + X_NEXT)
+    }
+    Hw.w64(x + X_NEXT, 0)
+    Hw.w64(x + X_BEFORE, last)
+    Hw.w64(if last == 0 { b + B_FIRST } else { last + X_NEXT }, x)
+}
+
+/// Sleep while the word at `at` is `value`, until woken for one of `bits` or until `time`.
+pub fn futex_wait(at: u64, value: u32, bits: u64, time: u64, shared: bool) -> u64 needs { Hw } fails { Errno } {
+    if bits == 0 { fail EINVAL }
+    let key = futex_key(at, shared)?
+    let t = this_thread()
+    let x = t + T_FUTEX
+    let b = bucket(key)
+    Hw.w64(x + X_KEY, key.at)
+    Hw.w64(x + X_SPACE, key.space)
+    Hw.w64(x + X_BITS, bits)
+    Hw.w64(x + X_WOKEN, 0)
+    // Join first and look at the word after, or a change and its wake-up could both fall in between.
+    let flags = lock(b)
+    link(b, x)
+    unlock(b, flags)
+    let seen = try get_user32(at)
+    let why: u64 = match seen {
+        .Err(e) => e.code,
+        .Ok(v) => if v != value { EAGAIN.code } else { 0 },
+    }
+    while why == 0 {
+        sleep_prepare()
+        if Hw.load_acq64(x + X_WOKEN) != 0 {
+            sleep_cancel()
+            break
+        }
+        if time != NEVER && nanos() >= time { why = ETIMEDOUT.code }
+        if why == 0 && signal_waits() { why = RESTART.code }
+        if why == 0 { sleep_until(time) } else { sleep_cancel() }
+    }
+    // A requeue may have moved it to another bucket, so ask again until the one that is locked is the right one.
+    while Hw.load_acq64(x + X_WOKEN) == 0 {
+        let now = bucket(Key { at: Hw.vr64(x + X_KEY), space: Hw.vr64(x + X_SPACE) })
+        let again = lock(now)
+        let right = bucket(Key { at: Hw.vr64(x + X_KEY), space: Hw.vr64(x + X_SPACE) }) == now
+        if right && Hw.vr64(x + X_WOKEN) == 0 {
+            unlink(now, x)
+            unlock(now, again)
+            fail Errno { code: why }
+        }
+        unlock(now, again)
+    }
+    0
+}
+
+/// Wake up to `most` sleepers on the word that wait for one of `bits`. Returns how many.
+pub fn futex_wake(at: u64, most: u64, bits: u64, shared: bool) -> u64 needs { Hw } fails { Errno } {
+    if bits == 0 { fail EINVAL }
+    let key = futex_key(at, shared)?
+    let b = bucket(key)
+    let n: u64 = 0
+    let flags = lock(b)
+    let x = Hw.r64(b + B_FIRST)
+    while x != 0 && n < most {
+        let next = Hw.r64(x + X_NEXT)
+        if Hw.r64(x + X_KEY) == key.at && Hw.r64(x + X_SPACE) == key.space && Hw.r64(x + X_BITS) & bits != 0 {
+            wake_one(b, x)
+            n += 1
+        }
+        x = next
+    }
+    unlock(b, flags)
+    n
+}
+
+/// The thread may leave as soon as it reads the mark, so find it before.
+fn wake_one(b: u64, x: u64) needs { Hw } {
+    unlink(b, x)
+    Hw.store_rel64(x + X_WOKEN, 1)
+    thread_wake(x - T_FUTEX)
+}
+
+/// Wake `most` sleepers on one word and move up to `moved` of the rest to another. With `check`, only while the word
+/// is still `value`.
+pub fn futex_requeue(from: u64, most: u64, moved: u64, to: u64, check: bool, value: u32, shared: bool) -> u64 needs { Hw } fails { Errno } {
+    let a = futex_key(from, shared)?
+    let z = futex_key(to, shared)?
+    if check && get_user32(from)? != value { fail EAGAIN }
+    let ba = bucket(a)
+    let bz = bucket(z)
+    let first = if ba < bz { ba } else { bz }
+    let second = if ba < bz { bz } else { ba }
+    let flags = lock(first)
+    let inner: u64 = if second != first { lock(second) } else { 0 }
+    let woken: u64 = 0
+    let gone: u64 = 0
+    let x = Hw.r64(ba + B_FIRST)
+    while x != 0 && (woken < most || gone < moved) {
+        let next = Hw.r64(x + X_NEXT)
+        if Hw.r64(x + X_KEY) == a.at && Hw.r64(x + X_SPACE) == a.space {
+            if woken < most {
+                wake_one(ba, x)
+                woken += 1
+            } else {
+                gone += 1
+                if ba != bz || a.at != z.at {
+                    unlink(ba, x)
+                    Hw.vw64(x + X_KEY, z.at)
+                    Hw.vw64(x + X_SPACE, z.space)
+                    link(bz, x)
+                }
+            }
+        }
+        x = next
+    }
+    if second != first { unlock(second, inner) }
+    unlock(first, flags)
+    if check { woken + gone } else { woken }
+}

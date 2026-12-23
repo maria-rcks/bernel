@@ -58,24 +58,18 @@ pub fn elf_map(space: u64, file: Bytes) -> Program needs { Hw } fails { Errno } 
 
 /// Fill the stack of a program just mapped into the running space, as the ABI describes: the count and pointers of the
 /// arguments, the environment, and the auxiliary values. Returns the stack pointer.
-pub fn elf_stack(p: Program, name: Bytes) -> u64 needs { Hw } fails { Errno } {
-    // Text first, from the top: the name, the environment, sixteen random bytes.
-    let name_at = p.stack - 64
-    if name.len > 60 { fail ENAMETOOLONG }
-    zero_out(name_at, 64)?
-    copy_out(name_at, name.at, name.len)?
-    let env_at = name_at - 64
-    put_text(env_at, "PATH=/bin:/sbin:/usr/bin")?
-    let random_at = env_at - 16
+pub fn elf_stack(p: Program, words: u64) -> u64 needs { Hw } fails { Errno } {
+    let text = p.stack - 16 - words_len(words)
+    let random_at = round_down(text, 16) - 16
     put_user64(random_at, random64())?
     put_user64(random_at + 8, random64())?
-    let sp = random_at - 512
-    let at = sp
-    at = put_word(at, 1)?
-    at = put_word(at, name_at)?
-    at = put_word(at, 0)?
-    at = put_word(at, env_at)?
-    at = put_word(at, 0)?
+    let args = words_args(words)
+    // The count, both lists with a zero each, and the pairs.
+    let sp = round_down(random_at - (1 + args + 1 + words_env(words) + 1 + AUX_PAIRS * 2) * 8, 16)
+    if p.stack - sp > STACK_BYTES / 4 { fail E2BIG }
+    put_user64(sp, args)?
+    words_put(words, text, sp + 8)?
+    let at = sp + 8 + (args + 1 + words_env(words) + 1) * 8
     let features = Hw.cpuid_cd(1, 0) >> 32
     at = put_pair(at, 3, p.headers)?
     at = put_pair(at, 4, 56)?
@@ -94,12 +88,14 @@ pub fn elf_stack(p: Program, name: Bytes) -> u64 needs { Hw } fails { Errno } {
     at = put_pair(at, 25, random_at)?
     // Bit 1 says a program may set its %fs and %gs bases itself, which is true only where that is turned on.
     at = put_pair(at, 26, if Hw.cr4() & 0x1_0000 != 0 { 2 } else { 0 })?
-    at = put_pair(at, 31, name_at)?
+    at = put_pair(at, 31, text)?
     put_pair(at, 0, 0)?
     sp
 }
 
-fn put_word(at: u64, v: u64) -> u64 needs { Hw } fails { Errno } {
+const AUX_PAIRS: u64 = 18
+
+pub fn put_word(at: u64, v: u64) -> u64 needs { Hw } fails { Errno } {
     put_user64(at, v)?
     at + 8
 }
@@ -111,7 +107,7 @@ fn put_pair(at: u64, key: u64, v: u64) -> u64 needs { Hw } fails { Errno } {
 }
 
 /// `s` with a zero after it, a word at a time.
-fn put_text(to: u64, s: str) needs { Hw } fails { Errno } {
+pub fn put_text(to: u64, s: str) needs { Hw } fails { Errno } {
     let i: u64 = 0
     while i <= s.len() {
         let word: u64 = 0

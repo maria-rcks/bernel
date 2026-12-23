@@ -2,17 +2,29 @@
 # Builds test/programs with musl, statically, and packs them as out/programs.cpio.
 set -eu
 cd "$(dirname "$0")/.."
-rm -rf out/programs; mkdir -p out/programs
+mkdir -p out
+# Outside the tree: Blood lists every folder of the package, and fails if one goes away meanwhile.
+to=$(mktemp -d); trap 'rm -rf "$to"' EXIT
 cc() { musl-gcc -static -O2 -w "$@"; }
-for p in hello memory files fuzz bench gs; do cc -o out/programs/$p test/programs/$p.c & done
-cc -DSTEP -o out/programs/step test/programs/gs.c &
-cc -static-pie -fPIE -o out/programs/pie test/programs/hello.c &
-clang -static -O2 -o out/programs/glibc test/programs/hello.c &
-for r in 1 2 3 4 5 6 7 8; do cc -DRULE=$r -o out/programs/rule$r test/programs/rights.c & done
+for p in hello memory files process threads fuzz bench gs; do cc -o "$to"/$p test/programs/$p.c & done
+cc -DSTEP -o "$to"/step test/programs/gs.c &
+cc -static-pie -fPIE -o "$to"/pie test/programs/hello.c &
+clang -static -O2 -o "$to"/glibc test/programs/hello.c &
+clang -static -O2 -w -o "$to"/threads-glibc test/programs/threads.c &
+for r in 1 2 3 4 5 6 7 8; do cc -DRULE=$r -o "$to"/rule$r test/programs/rights.c & done
 if [ -r out/blibc/lib/libc.a ]; then
   clang -O2 -c -o out/blibc/hello.o test/programs/blibc.c
-  clang -static -nostdlib -fuse-ld=lld -Wl,--gc-sections out/blibc/lib/crt1.o out/blibc/hello.o out/blibc/lib/libc.a -o out/programs/blibc
+  clang -static -nostdlib -fuse-ld=lld -Wl,--gc-sections out/blibc/lib/crt1.o out/blibc/hello.o out/blibc/lib/libc.a -o "$to"/blibc
 fi
 wait
-(cd out/programs && ls | cpio --quiet -o -H newc) > out/programs.cpio
-ls out/programs | tr '\n' ' '; echo
+# A static busybox, if there is one, under the names the test script uses.
+if busybox=$(command -v busybox) && file -L "$busybox" | grep -q 'static'; then
+  mkdir -p "$to"/bin
+  cp "$busybox" "$to"/bin/busybox
+  for n in sh tr sort head sed awk seq md5sum sleep cat wc yes uniq dd test echo true false kill; do ln -s busybox "$to"/bin/$n; done
+  cp test/script.sh "$to"/script.sh
+  chmod +x "$to"/script.sh
+fi
+(cd "$to" && find . -mindepth 1 | sed 's/^..//' | cpio --quiet -o -H newc) > "$to.cpio"
+mv "$to.cpio" out/programs.cpio
+ls "$to" | tr '\n' ' '; echo

@@ -117,7 +117,41 @@ pub fn frame() -> u64 needs { Hw } {
     f
 }
 
+/// Make room to count owners, for all memory up to the highest frame.
+pub fn shares_start() needs { Hw } {
+    let top: u64 = 0
+    for i in 0..global(V_REGIONS) {
+        let end = Hw.r64(Hw.at_k_vars() + V_REGION_TABLE + i * 16 + 8)
+        if end > top { top = end }
+    }
+    let frames = top / PAGE
+    let bytes = round_up(frames * 4, PAGE)
+    let at = frames_run(bytes / PAGE)
+    if at == 0 { panic("no room to count frame owners") }
+    Hw.zero(DIRECT + at, bytes)
+    set_global(V_SHARES, DIRECT + at)
+    set_global(V_SHARES_LEN, frames)
+}
+
+@inline
+fn share_at(frame: u64) -> u64 needs { Hw } { global(V_SHARES) + frame / PAGE * 4 }
+
+/// One more owner. Only an owner may do this.
+pub fn frame_share(frame: u64) needs { Hw } { let _ = Hw.add32(share_at(frame), 1) }
+
+/// Whether the caller is the only owner.
+pub fn frame_mine(frame: u64) -> bool needs { Hw } { Hw.load_acq32(share_at(frame)) == 0 }
+
+/// Give up a frame. It is free once its last owner did.
 pub fn frame_free(frame: u64) needs { Hw } {
+    let at = share_at(frame)
+    if Hw.load_acq32(at) != 0 && Hw.add32(at, 0xffff_ffff) != 0 { return }
+    // The last of several owners took the count below 0.
+    Hw.w32(at, 0)
+    frame_release(frame)
+}
+
+fn frame_release(frame: u64) needs { Hw } {
     let flags = Hw.irq_save()
     let cpu = Hw.cpu()
     Hw.w64(DIRECT + frame, Hw.r64(cpu + C_FRAMES))

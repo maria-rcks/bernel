@@ -40,9 +40,9 @@ echo 'stack_switch|top: u64, entry: u64, arg: u64||i64, i64, i64|void|'
 echo "fence||||void|fence seq_cst;;ret void"
 echo 'or64|at: u64, v: u64|u64|i64 %a, i64 %v|i64|%p = inttoptr i64 %a to ptr;;%o = atomicrmw or ptr %p, i64 %v seq_cst;;ret i64 %o'
 echo 'and64|at: u64, v: u64|u64|i64 %a, i64 %v|i64|%p = inttoptr i64 %a to ptr;;%o = atomicrmw and ptr %p, i64 %v seq_cst;;ret i64 %o'
-echo 'crc32c|crc: u64, v: u64|u64|i64 %c, i64 %v|i64|%r = call i64 asm "crc32q $1, $0", "=r,r,0,~{cc}"(i64 %v, i64 %c);;ret i64 %r'
-echo 'crc32c8|crc: u64, v: u8|u64|i64 %c, i8 %v|i64|%r = call i64 asm "crc32b $1, $0", "=r,q,0,~{cc}"(i8 %v, i64 %c);;ret i64 %r'
-echo 'rdrand||u64||i64|%v = call i64 asm sideeffect "1: rdrand $0; jnc 1b", "=r,~{cc}"();;ret i64 %v'
+echo 'crc32c|crc: u64, v: u64|u64|i64 %c, i64 %v|i64|%r = call i64 asm "crc32q $1, $0", "=r,r,0,~{flags}"(i64 %v, i64 %c);;ret i64 %r'
+echo 'crc32c8|crc: u64, v: u8|u64|i64 %c, i8 %v|i64|%r = call i64 asm "crc32b $1, $0", "=r,q,0,~{flags}"(i8 %v, i64 %c);;ret i64 %r'
+echo 'rdrand||u64||i64|%v = call i64 asm sideeffect "1: rdrand $0; jnc 1b", "=r,~{flags}"();;ret i64 %v'
 echo 'xsetbv|v: u64||i64 %v|void|%l = trunc i64 %v to i32;;%s = lshr i64 %v, 32;;%h = trunc i64 %s to i32;;call void asm sideeffect "xsetbv", "{cx},{ax},{dx}"(i32 0, i32 %l, i32 %h);;ret void'
 echo 'xsave|at: u64||i64 %a|void|call void asm sideeffect "xsave64 ($0)", "r,{ax},{dx},~{memory}"(i64 %a, i32 -1, i32 -1);;ret void'
 echo 'rdfsbase||u64||i64|%v = call i64 asm sideeffect "rdfsbase $0", "=r"();;ret i64 %v'
@@ -51,11 +51,11 @@ echo 'wrfsbase|v: u64||i64 %v|void|call void asm sideeffect "wrfsbase $0", "r"(i
 echo 'user_gs||u64||i64|%v = call i64 asm sideeffect "swapgs; rdgsbase $0; swapgs", "=r"();;ret i64 %v'
 echo 'set_user_gs|v: u64||i64 %v|void|call void asm sideeffect "swapgs; wrgsbase $0; swapgs", "r"(i64 %v);;ret void'
 echo 'xrstor|at: u64||i64 %a|void|call void asm sideeffect "xrstor64 ($0)", "r,{ax},{dx},~{memory}"(i64 %a, i32 -1, i32 -1);;ret void'
-echo 'run_at|at: u64||i64 %a|void|call void asm sideeffect "callq *$0", "r,~{memory},~{rax},~{rcx},~{rdx},~{rsi},~{rdi},~{r8},~{r9},~{r10},~{r11}"(i64 %a);;ret void'
+echo 'run_at|at: u64||i64 %a|void|call void asm sideeffect "callq *$0", "r,~{memory},~{flags},~{rax},~{rcx},~{rdx},~{rsi},~{rdi},~{r8},~{r9},~{r10},~{r11}"(i64 %a);;ret void'
 for op in pause cli sti hlt lfence; do echo "$op||||void|call void asm sideeffect \"$op\", \"~{memory}\"();;ret void"; done
 echo 'sti_hlt||||void|call void asm sideeffect "sti; hlt", "~{memory}"();;ret void'
 echo 'irq_save||u64||i64|%f = call i64 asm sideeffect "pushfq; popq $0; cli", "=r,~{memory}"();;ret i64 %f'
-echo 'irq_restore|flags: u64||i64 %f|void|call void asm sideeffect "pushq $0; popfq", "r,~{memory},~{cc}"(i64 %f);;ret void'
+echo 'irq_restore|flags: u64||i64 %f|void|call void asm sideeffect "pushq $0; popfq", "r,~{memory},~{flags}"(i64 %f);;ret void'
 echo 'rdtsc||u64||i64|%r = call { i64, i64 } asm sideeffect "rdtsc", "={ax},={dx}"();;%l = extractvalue { i64, i64 } %r, 0;;%h = extractvalue { i64, i64 } %r, 1;;%s = shl i64 %h, 32;;%v = or i64 %s, %l;;ret i64 %v'
 echo 'rdmsr|id: u32|u64|i32 %i|i64|%r = call { i64, i64 } asm sideeffect "rdmsr", "={ax},={dx},{cx}"(i32 %i);;%l = extractvalue { i64, i64 } %r, 0;;%h = extractvalue { i64, i64 } %r, 1;;%s = shl i64 %h, 32;;%v = or i64 %s, %l;;ret i64 %v'
 echo 'wrmsr|id: u32, v: u64||i32 %i, i64 %v|void|%l = trunc i64 %v to i32;;%s = lshr i64 %v, 32;;%h = trunc i64 %s to i32;;call void asm sideeffect "wrmsr", "{cx},{ax},{dx},~{memory}"(i32 %i, i32 %l, i32 %h);;ret void'
@@ -82,6 +82,13 @@ echo 'breakpoint||||void|call void asm sideeffect "int3", "~{memory}"();;ret voi
 for s in $SYMBOLS; do echo "at_$s||u64||i64|ret i64 ptrtoint (ptr @$s to i64)"; done
 }
 SYMBOLS='k_text k_text_end k_rodata k_rodata_end k_data k_end k_vars k_boot_stack_top k_boot_pml4 k_vectors k_syms k_tramp k_tramp_end k_tramp_args k_ap_entry k_syscall k_user_copy k_user_copy_end k_user_copy_fix k_smap_sites k_smap_sites_end k_thread_start'
+
+# LLVM ignores a clobber it doesn't know, and then keeps a comparison across an instruction that destroys it.
+# The flags are called ~{flags} here, not ~{cc} as in C.
+if table | grep -oE '~\{[a-z0-9]+\}' | sort -u | grep -vE '\{(memory|flags|rax|rcx|rdx|rsi|rdi|r8|r9|r10|r11)\}' >&2; then
+  echo 'error: unknown clobber above' >&2
+  exit 1
+fi
 
 case $mode in
 ir)

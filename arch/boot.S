@@ -232,9 +232,10 @@ k_vectors:                          // 256 entries, 16 bytes each
     .balign 16
 trap_entry:
     testb $3, 24(%rsp)
-    jz 1f
+    jz trap_on_stack
     swapgs
-1:  push_registers
+trap_on_stack:
+    push_registers
     after_entry
     cld
     user_close
@@ -257,6 +258,23 @@ trap_leave:
 // stacks are a page each and hold the processor's block in the last word, so they never ask %gs.
     .balign 16
 trap_entry_own_stack:
+    testb $3, 24(%rsp)
+    jz 2f
+    // From a program: the thread's own stack is free, so move there and go on like any other trap.
+    swapgs
+    movq %rax, %gs:56
+    movq %rsp, %rax
+    movq %gs:48, %rsp
+    pushq 48(%rax)
+    pushq 40(%rax)
+    pushq 32(%rax)
+    pushq 24(%rax)
+    pushq 16(%rax)
+    pushq 8(%rax)
+    pushq (%rax)
+    movq %gs:56, %rax
+    jmp trap_on_stack
+2:
     push_registers
     cld
     user_close

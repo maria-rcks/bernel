@@ -22,22 +22,32 @@ pub fn zero_out(to: u64, len: u64) needs { Hw } fails { Errno } {
     if !user_range(to, len) || Hw.user_zero(to, len) != 0 { fail EFAULT }
 }
 
-/// One word, by way of this processor's block. Interrupts stay off, so nothing else uses that place meanwhile.
+/// Room for one word on its way: the thread's, or the processor's before there are threads.
+fn word_room() -> u64 needs { Hw } {
+    let t = this_cpu(C_THREAD)
+    if t != 0 { t + T_WORD } else { Hw.cpu() + C_WORD }
+}
+
 pub fn put_user64(to: u64, v: u64) needs { Hw } fails { Errno } {
-    let flags = Hw.irq_save()
-    let word = Hw.cpu() + C_WORD
+    let word = word_room()
     Hw.w64(word, v)
-    let left = if user_range(to, 8) { Hw.user_copy(to, word, 8) } else { 8 }
-    Hw.irq_restore(flags)
-    if left != 0 { fail EFAULT }
+    copy_out(to, word, 8)?
 }
 
 pub fn get_user64(from: u64) -> u64 needs { Hw } fails { Errno } {
-    let flags = Hw.irq_save()
-    let word = Hw.cpu() + C_WORD
-    let left = if user_range(from, 8) { Hw.user_copy(word, from, 8) } else { 8 }
-    let v = Hw.r64(word)
-    Hw.irq_restore(flags)
-    if left != 0 { fail EFAULT }
-    v
+    let word = word_room()
+    copy_in(word, from, 8)?
+    Hw.r64(word)
+}
+
+pub fn put_user32(to: u64, v: u32) needs { Hw } fails { Errno } {
+    let word = word_room()
+    Hw.w32(word, v)
+    copy_out(to, word, 4)?
+}
+
+pub fn get_user32(from: u64) -> u32 needs { Hw } fails { Errno } {
+    let word = word_room()
+    copy_in(word, from, 4)?
+    Hw.r32(word)
 }

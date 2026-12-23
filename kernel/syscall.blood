@@ -6,9 +6,39 @@ const ENOSYS_RESULT: u64 = 0xffff_ffff_ffff_ffda
 /// `arch/boot.S` calls this with interrupts on. The number is where a trap has its error code.
 @c_fn("bn_syscall", signal_safe: true)
 pub fn syscall(frame: u64) needs { Hw } {
+    let tracing = global(V_TRACE) == 1
+    if tracing { trace_call(frame) }
     let result = try { serve(frame, Hw.r64(frame + F_ERROR))? } catch { Errno { code } => negative(code) }
+    if tracing { trace_result(result) }
     Hw.w64(frame + F_RAX, result)
-    before_user()
+    before_user(frame)
+    if frame_is_restart(frame) { restart(frame) }
+}
+
+/// With `trace` on the command line: every call before it runs, and what it returned.
+@inline(never)
+fn trace_call(frame: u64) needs { Hw } {
+    let flags = log_start()
+    put_dec(Hw.r64(this_thread() + T_ID))
+    put(" calls ")
+    put_dec(Hw.r64(frame + F_ERROR))
+    for i in 0..6 {
+        put(" ")
+        put_hex(Hw.r64(frame + (match i { 0 => F_RDI, 1 => F_RSI, 2 => F_RDX, 3 => F_R10, 4 => F_R8, _ => F_R9 })))
+    }
+    log_end(flags)
+}
+
+@inline(never)
+fn trace_result(result: u64) needs { Hw } {
+    let flags = log_start()
+    put_dec(Hw.r64(this_thread() + T_ID))
+    put(" gets ")
+    if result > 0xffff_ffff_ffff_f000 {
+        put("error ")
+        put_dec(negative(result))
+    } else { put_hex(result) }
+    log_end(flags)
 }
 
 @inline
@@ -32,8 +62,12 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             file_drop(f)
             0
         }
-        5 => fail ENOSYS,
-        8 => fail ESPIPE,
+        4 | 6 => path_stat(a, b)?,
+        5 => file_stat(a, b)?,
+        7 => {
+            let ms = c & 0xffff_ffff
+            poll(a, b, if ms >> 31 == 1 { NEVER } else { nanos() + ms * 1_000_000 })?
+        }
         9 => mmap(a, b, c, arg(frame, F_R10), arg(frame, F_R9))?,
         10 => {
             space_protect(this_space(), a, b, c)?
@@ -44,11 +78,20 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             0
         }
         12 => space_brk(this_space(), a),
-        13 | 14 => 0,
+        13 => {
+            signal_action(a, b, c, arg(frame, F_R10))?
+            0
+        }
+        14 => {
+            signal_mask(a, b, c, arg(frame, F_R10))?
+            0
+        }
+        15 => sigreturn(frame),
         16 => ioctl(a)?,
         17 => read(a, b, c, arg(frame, F_R10))?,
         18 => write(a, b, c, arg(frame, F_R10))?,
         20 => writev(a, b, c)?,
+        21 => path_access(a)?,
         22 => pipe(a, 0)?,
         24 => {
             thread_yield()
@@ -57,26 +100,126 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         28 => 0,
         32 => dup(a, 0, false)?,
         33 => dup_to(a, b, false)?,
-        35 => sleep(a)?,
-        39 | 186 => 1,
-        110 => 0,
-        60 | 231 => {
-            program_end(a & 0xff)
+        34 => {
+            signal_suspend(Hw.r64(this_thread() + T_MASK))?
+            0
+        }
+        35 => sleep(a, b, false)?,
+        39 => Hw.r64(this_process() + R_ID),
+        56 => process_clone(frame, a & 0xffff_ffff_ffff_ff00, b, c, arg(frame, F_R10), arg(frame, F_R8))?,
+        57 => process_clone(frame, 0, 0, 0, 0, 0)?,
+        58 => process_clone(frame, 0x4100, 0, 0, 0, 0)?,
+        59 => {
+            process_exec(a, b, c)?
+            0
+        }
+        60 => {
+            thread_exit((a & 0xff) << 8)
+            0
+        }
+        61 => wait(a, b, c, arg(frame, F_R10))?,
+        62 => {
+            signal_kill(sign32(a), b & 0xffff_ffff)?
             0
         }
         63 => uname(a)?,
+        72 => fcntl(a, b, c)?,
+        79 => getcwd(a, b)?,
+        80 => {
+            let h = header_in(a)?
+            if h != 0 && archive_mode(h) & 0xf000 != 0x4000 { fail ENOTDIR }
+            0
+        }
         89 | 267 => fail ENOENT,
-        102 | 104 | 107 | 108 => 0,
+        95 => 18,
+        96 => {
+            if a != 0 { let _ = clock_gettime(0, a)?; put_user64(a + 8, get_user64(a + 8)? / 1000)? }
+            0
+        }
+        98 => {
+            zero_out(b, 144)?
+            0
+        }
+        100 => {
+            if a != 0 { zero_out(a, 32)? }
+            nanos() / 10_000_000
+        }
+        102 => Hw.r64(this_process() + R_UID),
+        104 => Hw.r64(this_process() + R_GID),
+        107 => Hw.r64(this_process() + R_EUID),
+        108 => Hw.r64(this_process() + R_EGID),
+        109 => {
+            process_set_group(a & 0xffff_ffff, b & 0xffff_ffff)?
+            0
+        }
+        110 => {
+            let flags = family_lock()
+            let parent = Hw.r64(this_process() + R_PARENT)
+            let id: u64 = if parent == 0 { 0 } else { Hw.r64(parent + R_ID) }
+            family_unlock(flags)
+            id
+        }
+        111 => Hw.r64(this_process() + R_GROUP),
+        112 => process_new_session()?,
+        121 => process_field(a, R_GROUP)?,
+        124 => process_field(a, R_SESSION)?,
+        127 => {
+            let t = this_thread()
+            put_user64(a, (Hw.vr64(t + T_PENDING) | Hw.vr64(this_process() + R_PENDING)) & Hw.r64(t + T_MASK))?
+            0
+        }
+        130 => {
+            signal_suspend(get_user64(a)?)?
+            0
+        }
+        131 => {
+            signal_stack(a, b, arg(frame, F_RSP))?
+            0
+        }
+        157 => 0,
         158 => arch_prctl(a, b)?,
         169 => {
             log("the program asked to stop the machine")
             power_off(0x10)
             0
         }
-        218 => 1,
+        186 => Hw.r64(this_thread() + T_ID),
+        200 => {
+            signal_thread(0, a, b)?
+            0
+        }
+        202 => futex(a, b, c, arg(frame, F_R10), arg(frame, F_R8), arg(frame, F_R9))?,
+        204 => affinity(b, c)?,
+        218 => {
+            Hw.w64(this_thread() + T_CLEAR_TID, a)
+            Hw.r64(this_thread() + T_ID)
+        }
         228 => clock_gettime(a, b)?,
+        230 => sleep(c, arg(frame, F_R10), b & 1 == 1)?,
+        231 => {
+            process_exit((a & 0xff) << 8)
+            0
+        }
+        234 => {
+            signal_thread(a, b, c)?
+            0
+        }
         257 => open(b, c)?,
-        262 => fail EBADF,
+        262 => if get_user32(b)? & 0xff == 0 && arg(frame, F_R10) & 0x1000 != 0 { file_stat(a, c)? } else { path_stat(b, c)? },
+        269 | 439 => path_access(b)?,
+        271 => {
+            // The mask comes with the call and goes with it.
+            let t = this_thread()
+            let time: u64 = if c == 0 { NEVER } else { nanos() + time_in(c)? }
+            let mask = arg(frame, F_R10)
+            if mask != 0 {
+                let new = get_user64(mask)?
+                Hw.w64(t + T_SAVED_MASK, Hw.r64(t + T_MASK))
+                Hw.w64(t + T_HAS_SAVED, 1)
+                signal_set_mask(new)
+            }
+            poll(a, b, time)?
+        }
         273 => 0,
         292 => {
             if a == b || c & (O_CLOEXEC ^ 0xffff_ffff_ffff_ffff) != 0 { fail EINVAL }
@@ -87,6 +230,161 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         318 => getrandom(a, b)?,
         _ => io_call(frame, nr)?,
     }
+}
+
+fn sigreturn(frame: u64) -> u64 needs { Hw } {
+    let r = try signal_return(frame)
+    match r {
+        .Ok(v) => v,
+        .Err(_) => {
+            process_exit(SIGSEGV)
+            0
+        }
+    }
+}
+
+/// A 32-bit number with a sign, as programs pass process numbers.
+@inline
+@overflow(wrap)
+fn sign32(v: u64) -> u64 { ((v & 0xffff_ffff) ^ 0x8000_0000) - 0x8000_0000 }
+
+fn wait(who: u64, status: u64, options: u64, usage: u64) -> u64 needs { Hw } fails { Errno } {
+    let id = process_wait(sign32(who), status, options & 0xffff_ffff)?
+    if id != 0 && usage != 0 { zero_out(usage, 144)? }
+    id
+}
+
+const FUTEX_PRIVATE: u64 = 128
+const FUTEX_REALTIME: u64 = 256
+
+fn futex(at: u64, op: u64, value: u64, time: u64, second: u64, third: u64) -> u64 needs { Hw } fails { Errno } {
+    let shared = op & FUTEX_PRIVATE == 0
+    let word = (value & 0xffff_ffff).to_u32()
+    let most = value & 0x7fff_ffff
+    let what = op & 0x7f
+    match what {
+        0 | 9 => {
+            let end = NEVER
+            if time != 0 {
+                let t = time_in(time)?
+                end = if what == 0 { nanos() + t } else { t }
+            }
+            futex_wait(at, word, if what == 0 { 0xffff_ffff } else { third & 0xffff_ffff }, end, shared)?
+        }
+        1 => futex_wake(at, most, 0xffff_ffff, shared)?,
+        10 => futex_wake(at, most, third & 0xffff_ffff, shared)?,
+        3 => futex_requeue(at, most, time & 0x7fff_ffff, second, false, 0, shared)?,
+        4 => futex_requeue(at, most, time & 0x7fff_ffff, second, true, (third & 0xffff_ffff).to_u32(), shared)?,
+        _ => fail ENOSYS,
+    }
+}
+
+/// A `timespec` in nanoseconds, at most a century.
+fn time_in(at: u64) -> u64 needs { Hw } fails { Errno } {
+    if !user_range(at, 16) { fail EFAULT }
+    let seconds = get_user64(at)?
+    let part = get_user64(at + 8)?
+    if seconds >> 63 == 1 || part >= 1_000_000_000 { fail EINVAL }
+    (if seconds > 4_000_000_000 { 4_000_000_000 } else { seconds }) * 1_000_000_000 + part
+}
+
+/// Every processor there is, as a set of bits.
+fn affinity(size: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
+    if size < 32 || size & 7 != 0 { fail EINVAL }
+    let n = global(V_ONLINE)
+    for word in 0..4 {
+        let from = word * 64
+        put_user64(to + from / 8, if n <= from { 0 } else { if n - from >= 64 { 0xffff_ffff_ffff_ffff } else { (1 << (n - from)) - 1 } })?
+    }
+    32
+}
+
+fn fcntl(fd: u64, what: u64, value: u64) -> u64 needs { Hw } fails { Errno } {
+    match what {
+        0 => dup(fd, value, false)?,
+        1030 => dup(fd, value, true)?,
+        1 => if fd_cloexec(fd, false, false)? { 1 } else { 0 },
+        2 => {
+            let _ = fd_cloexec(fd, true, value & 1 == 1)?
+            0
+        }
+        3 => {
+            let f = fd_file(fd)?
+            let flags = file_flags(f)
+            file_drop(f)
+            flags & (O_CLOEXEC ^ 0xffff_ffff_ffff_ffff)
+        }
+        4 => {
+            let f = fd_file(fd)?
+            let can = O_APPEND | O_NONBLOCK
+            Hw.vw64(f + O_FLAGS, (file_flags(f) & (can ^ 0xffff_ffff_ffff_ffff)) | (value & can))
+            file_drop(f)
+            0
+        }
+        _ => fail EINVAL,
+    }
+}
+
+// ---- paths, until `io/` has file systems: whoever writes those takes over 2, 4, 5, 6, 21, 79, 80, 257, 262, 269, 439
+
+fn header_in(path: u64) -> u64 needs { Hw } fails { Errno } {
+    let name = path_in(path)?
+    if name.len == 0 {
+        frame_free(name.at - DIRECT)
+        fail ENOENT
+    }
+    let only_root = true
+    for i in 0..name.len { if Hw.r8(name.at + i) != 47 && Hw.r8(name.at + i) != 46 { only_root = false } }
+    let r: Result<u64, Errno> = if only_root { .Ok(0) } else { try archive_header(name) }
+    frame_free(name.at - DIRECT)
+    unpack(r)?
+}
+
+fn path_access(path: u64) -> u64 needs { Hw } fails { Errno } {
+    let _ = header_in(path)?
+    0
+}
+
+fn path_stat(path: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
+    let h = header_in(path)?
+    if h == 0 { stat_out(to, 1, 0x41ed, 0)? } else { stat_out(to, archive_inode(h), archive_mode(h), archive_size(h))? }
+    0
+}
+
+fn file_stat(fd: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let kind = file_kind(f)
+    let data = file_data(f)
+    file_drop(f)
+    match kind {
+        KIND_ARCHIVE => stat_out(to, archive_inode(data), archive_mode(data), archive_size(data))?,
+        KIND_PIPE => stat_out(to, 2, 0x1180, 0)?,
+        _ => stat_out(to, 3, 0x2190, 0)?,
+    }
+    0
+}
+
+fn stat_out(to: u64, inode: u64, mode: u64, size: u64) needs { Hw } fails { Errno } {
+    zero_out(to, 144)?
+    put_user64(to + 8, inode)?
+    put_user64(to + 16, 1)?
+    put_user64(to + 24, mode)?
+    put_user64(to + 48, size)?
+    put_user64(to + 56, PAGE)?
+    put_user64(to + 64, (size + 511) / 512)?
+}
+
+fn getcwd(to: u64, size: u64) -> u64 needs { Hw } fails { Errno } {
+    if size < 2 { fail ERANGE }
+    copy_out(to, slash(), 2)?
+    2
+}
+
+/// The text "/" with its zero, in the thread's word.
+fn slash() -> u64 needs { Hw } {
+    let at = this_thread() + T_WORD
+    Hw.w64(at, 47)
+    at
 }
 
 const LONGEST: u64 = 0x7fff_f000
@@ -102,6 +400,11 @@ fn write(fd: u64, from: u64, len: u64, at: u64) -> u64 needs { Hw } fails { Errn
     let f = fd_file(fd)?
     let r = try move_user(f, from, len, at, true)
     file_drop(f)
+    if r is .Err(e) && e.code == EPIPE.code {
+        let flags = family_lock()
+        signal_post(this_process(), this_thread(), SIGPIPE, 0, Hw.r64(this_process() + R_ID), 0)
+        family_unlock(flags)
+    }
     unpack(r)?
 }
 
@@ -136,7 +439,7 @@ fn writev(fd: u64, list: u64, count: u64) -> u64 needs { Hw } fails { Errno } {
 }
 
 /// The path at `at`, copied to a frame of its own. The caller frees `at - at % PAGE - DIRECT`.
-fn path_in(at: u64) -> Bytes needs { Hw } fails { Errno } {
+pub fn path_in(at: u64) -> Bytes needs { Hw } fails { Errno } {
     let page = frame_try()
     if page == 0 { fail ENOMEM }
     let to = DIRECT + page
@@ -199,16 +502,22 @@ fn pipe(to: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     fail EMFILE
 }
 
-fn sleep(at: u64) -> u64 needs { Hw } fails { Errno } {
-    let seconds = get_user64(at)?
-    if !user_range(at, 16) { fail EFAULT }
-    let part = get_user64(at + 8)?
-    if seconds >= 1 << 63 || part >= 1_000_000_000 { fail EINVAL }
-    // A program that sleeps for longer than a century won't notice.
-    let long: u64 = if seconds > 4_000_000_000 { 4_000_000_000 } else { seconds }
-    let end = nanos() + long * 1_000_000_000 + part
+/// `nanosleep` and `clock_nanosleep`. A signal ends it early, and `left` gets the rest.
+fn sleep(at: u64, left: u64, until: bool) -> u64 needs { Hw } fails { Errno } {
+    let t = time_in(at)?
+    let end = if until { t } else { nanos() + t }
     while nanos() < end {
         sleep_prepare()
+        if signal_waits() {
+            sleep_cancel()
+            let now = nanos()
+            let rest: u64 = if now < end { end - now } else { 0 }
+            if left != 0 && !until {
+                put_user64(left, rest / 1_000_000_000)?
+                put_user64(left + 8, rest % 1_000_000_000)?
+            }
+            fail EINTR
+        }
         sleep_until(end)
     }
     0
@@ -230,12 +539,11 @@ fn mmap(at: u64, len: u64, prot: u64, flags: u64, offset: u64) -> u64 needs { Hw
     let sharing = flags & 15
     if len == 0 || offset & (PAGE - 1) != 0 || (sharing != MAP_PRIVATE && sharing != MAP_SHARED) { fail EINVAL }
     if flags & MAP_ANONYMOUS == 0 { fail EBADF }
-    if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) == 0 { return space_map_anywhere(space, len, prot)? }
+    let shared: u64 = if sharing == MAP_SHARED { 1 } else { 0 }
+    if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) == 0 { return space_mmap(space, 0, len, prot, shared, false, false)? }
     if at & (PAGE - 1) != 0 { fail EINVAL }
     if !user_range(at, len) { fail ENOMEM }
-    if flags & MAP_FIXED_NOREPLACE != 0 && !area_free(space, at, at + round_up(len, PAGE)) { fail EEXIST }
-    space_map(space, at, len, prot, 0, 0)?
-    at
+    space_mmap(space, at, len, prot, shared, true, flags & MAP_FIXED_NOREPLACE != 0)?
 }
 
 fn arch_prctl(what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {

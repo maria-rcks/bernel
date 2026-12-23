@@ -8,6 +8,8 @@ pub const K_THREAD: u64 = 0
 pub const K_PROCESS: u64 = 1
 pub const K_FILE: u64 = 2
 pub const K_PIPE: u64 = 3
+/// One file somebody polls: a waiter and the file.
+pub const K_POLL: u64 = 4
 /// Kinds from here on belong to `io/`.
 pub const K_IO: u64 = 32
 pub const KINDS: u64 = 64
@@ -20,6 +22,7 @@ fn object_size(kind: u64) -> u64 {
         K_PROCESS => 512,
         K_FILE => 128,
         K_PIPE => 288,
+        K_POLL => 64,
         _ => io_object_size(kind),
     }
 }

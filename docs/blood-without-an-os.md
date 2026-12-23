@@ -23,6 +23,7 @@ Structs, enums, `Option`, `match`, generics, traits, `fails`, `?` and `catch`, c
 - Without `lld` installed, `--lto full` writes machine code and says nothing. `tools/build.sh` checks for it.
 - A value from a program can be any number, and Blood's checks turn an overflow into a stop of the whole kernel. Check the range before the first addition.
 - An inline assembly read that isn't marked as reading memory can move above the write it depends on. Reading through `%gs` as a load from address space 256 avoids it.
+- In LLVM IR an instruction that changes the flags must say `~{flags}`. `~{cc}`, the name C uses, is ignored without a word, and a comparison made before a `popfq` is then read after it. `tools/gen-hw.sh` refuses unknown names.
 - `match` arms that call a function which never returns still need a value of the right type.
 
 ## What must stay out for now

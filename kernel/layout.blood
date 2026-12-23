@@ -77,6 +77,19 @@ pub const V_SERVING: u64 = 4752
 pub const V_TABLE_FRAMES: u64 = 4760
 /// Where `main` waits for programs to end.
 pub const V_DONE_QUEUE: u64 = 4800
+/// How many owners each frame has beyond the first, 4 bytes each, and how many frames that covers.
+pub const V_SHARES: u64 = 4832
+pub const V_SHARES_LEN: u64 = 4840
+/// Who has each number: 16 bytes each, a thread and a process.
+pub const V_IDS: u64 = 4848
+/// All processes, linked.
+pub const V_PROCESSES: u64 = 4856
+/// Futex buckets, a frame of them.
+pub const V_FUTEXES: u64 = 4864
+/// 1 when every system call is logged.
+pub const V_TRACE: u64 = 4880
+/// The size of the vector registers in memory.
+pub const V_FPU_SIZE: u64 = 4872
 /// The shared list of each kind of object: a lock and a head, 32 bytes each.
 pub const V_OBJECTS: u64 = 5120
 /// Locks, a cache line each.
@@ -84,6 +97,8 @@ pub const V_LOG_LOCK: u64 = 4096
 pub const V_FRAME_LOCK: u64 = 4160
 pub const V_TEST_LOCK: u64 = 4224
 pub const V_STACK_LOCK: u64 = 4288
+/// Numbers, and who is whose parent, child and group.
+pub const V_FAMILY_LOCK: u64 = 4352
 
 /// One processor's block. `%gs` points at it.
 pub const C_SELF: u64 = 0
@@ -128,14 +143,20 @@ pub const C_TSS: u64 = 512
 pub const C_POINTER: u64 = 1024
 /// The registers a program starts with.
 pub const C_FIRST_FRAME: u64 = 1536
-/// For the watchdog: when a thread last gave way here, and the neighbour's ticks as last seen, and when they last moved.
+/// When a thread last gave way here. Only `schedule` and ticks from user mode or an idle processor set it, so at that
+/// time this processor held nothing it read without a lock: `io/` frees old names and pages by it. The watchdog uses it too:
+/// it also keeps the neighbour's ticks as last seen, and when they last moved.
 pub const C_GAVE_WAY: u64 = 1728
 pub const C_NEXT_TICKS: u64 = 1736
 pub const C_NEXT_MOVED: u64 = 1744
+/// Requests to forget page tables, counted, and how many were served.
+pub const C_FORGET: u64 = 1752
+pub const C_FORGOTTEN: u64 = 1760
 /// Threads ready to run: a lock, first, last and count.
 pub const C_READY: u64 = 1792
 /// Threads that sleep until some time: a lock, first, and the soonest time.
 pub const C_SLEEPERS: u64 = 1856
+/// 1984 to 2047 and, among the globals, 7168 to 8191 belong to `io/`.
 /// This processor's list of each kind of object: first, length, made, freed.
 pub const C_OBJECTS: u64 = 2048
 

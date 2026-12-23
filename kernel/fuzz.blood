@@ -79,7 +79,10 @@ fn fuzz_elf(seed: u64, file: Bytes, whole: Bytes) -> bool needs { Hw } {
     space_enter(space)
     let ok = try {
         let p = elf_map(space, copy)?
-        let _ = elf_stack(p, program_name())?
+        let words = words_new()?
+        let r = try { words_add(words, program_name())?; words_next(words); elf_stack(p, words)? }
+        words_free(words)
+        let _ = unpack(r)?
         true
     } catch { Errno { .. } => false }
     // Whatever it mapped, touching it must work or fail cleanly.
@@ -90,7 +93,7 @@ fn fuzz_elf(seed: u64, file: Bytes, whole: Bytes) -> bool needs { Hw } {
         }
     }
     space_enter(0)
-    space_free(space)
+    space_drop(space)
     Hw.copy(copy.at, file.at, headers)
     ok
 }
@@ -153,7 +156,7 @@ fn fuzz_space(seed: u64, model: u64) needs { Hw } {
         if can_read && Hw.r64(model + 128) != 0 { panic("a new page wasn't zero") }
     }
     space_enter(0)
-    space_free(space)
+    space_drop(space)
 }
 
 /// Lock, allocate and sleep for a long time. Time seen under the lock must never go back.

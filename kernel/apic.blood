@@ -16,6 +16,8 @@ const MSR_DEADLINE: u32 = 0x6e0
 pub const VECTOR_TIMER: u64 = 32
 /// Ends the sleep of an idle processor, nothing else.
 pub const VECTOR_WAKE: u64 = 33
+/// Asks a processor to forget what it remembers of page tables.
+pub const VECTOR_FORGET: u64 = 34
 /// From here to 239: devices.
 pub const VECTOR_IO: u64 = 48
 /// From here up: interrupts that need no answer.

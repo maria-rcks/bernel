@@ -38,6 +38,9 @@ pub fn kind_queue(f: u64, write: bool) -> u64 needs { Hw } {
     }
 }
 
+/// Whether [[kind_queue]] has an answer: false for files that are always ready.
+pub fn kind_waits(f: u64) -> bool needs { Hw } { file_kind(f) == KIND_PIPE }
+
 /// Which of `IN`, `OUT`, `ERR` and `HUP` hold now.
 pub fn kind_poll(f: u64) -> u64 needs { Hw } {
     match file_kind(f) {

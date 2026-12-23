@@ -28,10 +28,37 @@ pub fn archive_size(h: u64) -> u64 needs { Hw } { hex8(h + 54) }
 
 pub fn archive_find(name: Bytes) -> Bytes needs { Hw } fails { Errno } { archive_data(archive_header(name)?) }
 
-/// The header of the file called `name`, with or without a slash in front.
+/// The header of the file at `path`, whatever slashes and dots are in front, through symbolic links.
 pub fn archive_header(path: Bytes) -> u64 needs { Hw } fails { Errno } {
-    let slash: u64 = if path.len > 0 && Hw.r8(path.at) == 47 { 1 } else { 0 }
-    let name = Bytes { at: path.at + slash, len: path.len - slash }
+    let folder = Bytes { at: path.at, len: 0 }
+    let name = path
+    for _ in 0..8 {
+        let h = archive_entry(folder, name)?
+        if archive_mode(h) & 0xf000 != 0xa000 { return h }
+        // A link's text starts where the link is, unless it starts at the root.
+        name = archive_data(h)
+        folder = archive_folder(h)
+        if name.len > 0 && Hw.r8(name.at) == 47 { folder = Bytes { at: name.at, len: 0 } }
+    }
+    fail ELOOP
+}
+
+/// The name of an entry up to and with its last slash.
+fn archive_folder(h: u64) -> Bytes needs { Hw } {
+    let end: u64 = 0
+    for i in 0..hex8(h + 94) { if Hw.r8(h + HEADER + i) == 47 { end = i + 1 } }
+    Bytes { at: h + HEADER, len: end }
+}
+
+pub fn archive_mode(h: u64) -> u64 needs { Hw } { hex8(h + 14) }
+
+pub fn archive_inode(h: u64) -> u64 needs { Hw } { hex8(h + 6) }
+
+fn archive_entry(folder: Bytes, path: Bytes) -> u64 needs { Hw } fails { Errno } {
+    let name = path
+    while name.len > 0 && (Hw.r8(name.at) == 47 || (Hw.r8(name.at) == 46 && (name.len == 1 || Hw.r8(name.at + 1) == 47))) {
+        name = Bytes { at: name.at + 1, len: name.len - 1 }
+    }
     let base = global(V_ARCHIVE)
     let size = global(V_ARCHIVE_LEN)
     let at: u64 = 0
@@ -42,12 +69,13 @@ pub fn archive_header(path: Bytes) -> u64 needs { Hw } fails { Errno } {
         let name_len = hex8(h + 94)
         let data = round_up(at + HEADER + name_len, 4)
         if len > size || name_len > size || data + len > size { fail ENOENT }
-        if name_len == name.len + 1 {
-            let i: u64 = 0
-            while i < name.len && Hw.r8(h + HEADER + i) == Hw.r8(name.at + i) { i += 1 }
-            if i == name.len { return h }
-        }
+        if name_len == folder.len + name.len + 1 && same_text(h + HEADER, folder) && same_text(h + HEADER + folder.len, name) { return h }
         at = round_up(data + len, 4)
     }
     fail ENOENT
+}
+
+fn same_text(at: u64, s: Bytes) -> bool needs { Hw } {
+    for i in 0..s.len { if Hw.r8(at + i) != Hw.r8(s.at + i) { return false } }
+    true
 }

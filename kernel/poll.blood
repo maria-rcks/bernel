@@ -1,0 +1,91 @@
+/// `poll`: wait for any of several files.
+namespace bernel
+
+const NVAL: u64 = 32
+/// After the waiter: the file, and the next of the same call.
+const Y_FILE: u64 = 48
+const Y_NEXT: u64 = 56
+
+/// `poll(list, count, ...)` until `time`. The list has 8 bytes per file: the descriptor, the events, and the answer.
+pub fn poll(list: u64, count: u64, time: u64) -> u64 needs { Hw } fails { Errno } {
+    if count > FILES_MAX { fail EINVAL }
+    if !user_range(list, count * 8) { fail EFAULT }
+    // Join every queue first, then look, so nothing that happens in between is lost.
+    let first: u64 = 0
+    let r: Result<u64, Errno> = .Ok(0)
+    while true {
+        sleep_prepare()
+        r = try poll_look(list, count, mut first)
+        let again = false
+        if r is .Ok(n) && n == 0 && nanos() < time {
+            if signal_waits() { r = .Err(RESTART) } else { again = true }
+        }
+        if !again {
+            sleep_cancel()
+            break
+        }
+        // The copies above may have slept, and then this returns at once and the next look decides.
+        sleep_until(time)
+        poll_leave(mut first)
+    }
+    poll_leave(mut first)
+    // A handler always ends it, whatever the handler's flags.
+    if r is .Err(e) && e.code == RESTART.code { fail EINTR }
+    unpack(r)?
+}
+
+/// Join the queues of files that aren't ready, and write down what is. Returns how many are ready.
+fn poll_look(list: u64, count: u64, mut first: u64) -> u64 needs { Hw } fails { Errno } {
+    let ready: u64 = 0
+    for i in 0..count {
+        let at = list + i * 8
+        let fd = get_user32(at)?.to_u64()
+        let want = get_user32(at + 4)?.to_u64() & 0xffff
+        let now: u64 = 0
+        if fd < 0x8000_0000 {
+            let f = try fd_file(fd)
+            match f {
+                .Err(_) => now = NVAL,
+                .Ok(file) => {
+                    // Only once something isn't ready is it worth joining, but it must be joined before the look.
+                    let joined = try poll_join(file, want, mut first)
+                    if joined is .Err(e) {
+                        file_drop(file)
+                        fail e
+                    }
+                    now = kind_poll(file) & (want | ERR | HUP)
+                    file_drop(file)
+                }
+            }
+        }
+        if now != 0 { ready += 1 }
+        put_user32(at + 4, (want | (now << 16)).to_u32())?
+    }
+    ready
+}
+
+fn poll_join(f: u64, want: u64, mut first: u64) -> u64 needs { Hw } fails { Errno } {
+    if !kind_waits(f) { return 0 }
+    // A file that can be read and written has a queue for each.
+    for side in 0..2 {
+        let write = side == 1
+        if (write && want & OUT == 0) || (!write && want & OUT != 0 && want & IN == 0) { continue }
+        let y = object_new(K_POLL)?
+        file_keep(f)
+        Hw.w64(y + Y_FILE, f)
+        Hw.w64(y + Y_NEXT, first)
+        wait_add(kind_queue(f, write), y, if write { OUT } else { IN | RDHUP }, this_thread())
+        first = y
+    }
+    0
+}
+
+fn poll_leave(mut first: u64) needs { Hw } {
+    while first != 0 {
+        let y = first
+        first = Hw.r64(y + Y_NEXT)
+        let _ = wait_remove(y)
+        file_drop(Hw.r64(y + Y_FILE))
+        object_free(K_POLL, y)
+    }
+}

@@ -37,6 +37,7 @@ pub fn main(start_info: u64) -> u64 needs { Hw } {
     idt_new()
     cpu_start(cpu)
     paging_start(map_at, entries)
+    shares_start()
     put_map(map_at, entries)
     let stack = stack_new(0)
     set_this_cpu(C_STACK, stack)
@@ -72,6 +73,9 @@ pub fn run() needs { Hw } {
 
 /// The first thread: starts devices, runs the thread tests if asked for, then programs.
 pub fn main_thread() needs { Hw } {
+    processes_start()
+    set_global(V_TRACE, if has_word("trace") { 1 } else { 0 })
+    set_global(V_FPU_SIZE, Hw.cpuid_ab(13, 0) >> 32)
     while Hw.load_acq64(Hw.at_k_vars() + V_SERVING) < global(V_ONLINE) { Hw.pause() }
     io_start()
     let seconds = option_number("threads=", 0)

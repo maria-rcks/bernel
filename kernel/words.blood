@@ -1,0 +1,135 @@
+/// The arguments and the environment of a program on their way from the old memory to the new: one stream of
+/// zero-ended texts, in frames of the kernel.
+///
+/// A frame holds the counts and the addresses of the frames with text.
+namespace bernel
+
+const A_COUNT: u64 = 0
+const A_ENV_COUNT: u64 = 8
+const A_LEN: u64 = 16
+/// Which count goes up: 0 for arguments, 1 for the environment.
+const A_PART: u64 = 24
+const A_FRAMES: u64 = 32
+/// 1 MiB of text.
+const A_FRAMES_MAX: u64 = 256
+const A_COUNT_MAX: u64 = 0x1_0000
+
+pub fn words_new() -> u64 needs { Hw } fails { Errno } {
+    let f = frame_try()
+    if f == 0 { fail ENOMEM }
+    DIRECT + f
+}
+
+pub fn words_free(w: u64) needs { Hw } {
+    for i in 0..A_FRAMES_MAX {
+        let f = Hw.r64(w + A_FRAMES + i * 8)
+        if f != 0 { frame_free(f) }
+    }
+    frame_free(w - DIRECT)
+}
+
+/// The rest is the environment.
+pub fn words_next(w: u64) needs { Hw } { Hw.w64(w + A_PART, 1) }
+
+/// Where the next byte goes.
+fn words_end(w: u64) -> u64 needs { Hw } fails { Errno } {
+    let len = Hw.r64(w + A_LEN)
+    let i = len / PAGE
+    if i >= A_FRAMES_MAX { fail E2BIG }
+    let slot = w + A_FRAMES + i * 8
+    if Hw.r64(slot) == 0 {
+        let f = frame_try()
+        if f == 0 { fail ENOMEM }
+        Hw.w64(slot, f)
+    }
+    DIRECT + Hw.r64(slot) + len % PAGE
+}
+
+fn words_byte(w: u64, b: u8) needs { Hw } fails { Errno } {
+    Hw.w8(words_end(w)?, b)
+    Hw.w64(w + A_LEN, Hw.r64(w + A_LEN) + 1)
+}
+
+fn words_count(w: u64) needs { Hw } fails { Errno } {
+    let at = w + A_COUNT + Hw.r64(w + A_PART) * 8
+    if Hw.r64(at) >= A_COUNT_MAX { fail E2BIG }
+    Hw.w64(at, Hw.r64(at) + 1)
+}
+
+/// Add a text from kernel memory.
+pub fn words_add(w: u64, s: Bytes) needs { Hw } fails { Errno } {
+    for i in 0..s.len { words_byte(w, Hw.r8(s.at + i))? }
+    words_byte(w, 0)?
+    words_count(w)?
+}
+
+pub fn words_text(w: u64, s: str) needs { Hw } fails { Errno } {
+    for i in 0..s.len() { words_byte(w, s.byte(i))? }
+    words_byte(w, 0)?
+    words_count(w)?
+}
+
+/// Add the texts a program's zero-ended list of pointers names. No list at all is an empty one.
+pub fn words_add_list(w: u64, list: u64) needs { Hw } fails { Errno } {
+    if list == 0 { return }
+    let at = list
+    while true {
+        let from = get_user64(at)?
+        if from == 0 { return }
+        words_add_user(w, from)?
+        at += 8
+        give_way()
+    }
+}
+
+/// Copy in pieces that end where the user's page or ours does, and stop at the zero.
+fn words_add_user(w: u64, from: u64) needs { Hw } fails { Errno } {
+    let at = from
+    while true {
+        if at >= USER_END { fail EFAULT }
+        let to = words_end(w)?
+        let n = least(PAGE - at % PAGE, PAGE - Hw.r64(w + A_LEN) % PAGE)
+        copy_in(to, at, n)?
+        let i: u64 = 0
+        while i < n && Hw.r8(to + i) != 0 { i += 1 }
+        if i < n {
+            Hw.w64(w + A_LEN, Hw.r64(w + A_LEN) + i + 1)
+            words_count(w)?
+            return
+        }
+        Hw.w64(w + A_LEN, Hw.r64(w + A_LEN) + n)
+        at += n
+    }
+}
+
+pub fn words_len(w: u64) -> u64 needs { Hw } { Hw.r64(w + A_LEN) }
+
+pub fn words_args(w: u64) -> u64 needs { Hw } { Hw.r64(w + A_COUNT) }
+
+pub fn words_env(w: u64) -> u64 needs { Hw } { Hw.r64(w + A_ENV_COUNT) }
+
+/// Copy the texts to `to` in the new program's memory, and a pointer to each to `list`, with a zero after either part.
+pub fn words_put(w: u64, to: u64, list: u64) needs { Hw } fails { Errno } {
+    let len = Hw.r64(w + A_LEN)
+    let done: u64 = 0
+    while done < len {
+        let n = least(PAGE, len - done)
+        copy_out(to + done, DIRECT + Hw.r64(w + A_FRAMES + done / PAGE * 8), n)?
+        done += n
+    }
+    let slot = list
+    let left = Hw.r64(w + A_COUNT)
+    if left == 0 { slot = put_word(slot, 0)? }
+    let start: u64 = 0
+    for i in 0..len {
+        if Hw.r8(DIRECT + Hw.r64(w + A_FRAMES + i / PAGE * 8) + i % PAGE) == 0 {
+            slot = put_word(slot, to + start)?
+            start = i + 1
+            if left > 0 {
+                left -= 1
+                if left == 0 { slot = put_word(slot, 0)? }
+            }
+        }
+    }
+    put_user64(slot, 0)?
+}

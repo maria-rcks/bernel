@@ -141,7 +141,7 @@ fn file_move(f: u64, whole: Buf, at: u64, write: bool) -> u64 needs { Hw } fails
                 // Picked, but leaving: someone else may have use for it.
                 if fired != 0 { wake(queue, events, 1) }
                 if done != 0 { return done }
-                fail EINTR
+                fail RESTART
             }
         }
         match r {

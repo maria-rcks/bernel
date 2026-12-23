@@ -1,0 +1,15 @@
+/// Where a process is in the file system: its root, its working directory and its `umask`, as one object.
+///
+/// Stubs until there are file systems. Every process has a word with what these return.
+namespace bernel
+
+/// For a process the kernel starts.
+pub fn place_first() -> u64 needs { Hw } fails { Errno } { 0 }
+
+/// For a forked process: its own, equal to its parent's.
+pub fn place_copy(p: u64) -> u64 needs { Hw } fails { Errno } { p }
+
+/// One more process uses the same.
+pub fn place_keep(p: u64) needs { Hw } {}
+
+pub fn place_drop(p: u64) needs { Hw } {}

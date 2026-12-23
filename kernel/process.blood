@@ -1,0 +1,871 @@
+/// Processes: an address space, open files, signal handlers and a place in the family. One or more threads run in it.
+namespace bernel
+
+pub const MSR_FS_BASE: u32 = 0xc000_0100
+pub const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102
+
+/// Descriptors, and what [[kernel/signal.blood]] keeps.
+pub const R_LOCK: u64 = 0
+pub const R_ID: u64 = 24
+const R_FILES: u64 = 32
+pub const R_SPACE: u64 = 56
+// The family: under the family lock, as is the list of threads.
+pub const R_PARENT: u64 = 64
+const R_CHILD: u64 = 72
+const R_SIBLING_NEXT: u64 = 80
+const R_SIBLING_BEFORE: u64 = 88
+/// 1 once it ended and waits for its parent to ask.
+const R_ZOMBIE: u64 = 96
+/// How it ended, in the form `wait4` reports.
+pub const R_STATUS: u64 = 104
+pub const R_GROUP: u64 = 112
+pub const R_SESSION: u64 = 120
+pub const R_THREAD: u64 = 128
+const R_THREAD_COUNT: u64 = 136
+/// Set when all threads must end.
+pub const R_ENDING: u64 = 144
+/// A frame of signal handlers and of what came with pending signals.
+pub const R_SIGNALS: u64 = 152
+pub const R_PENDING: u64 = 160
+/// Wakes when a child ends, stops or goes on.
+pub const R_CHILD_QUEUE: u64 = 168
+/// The thread that waits for this process to stop using its memory, after `vfork`.
+const R_VFORK: u64 = 200
+/// The signal that stopped it, and whether the parent was told of the last change.
+pub const R_STOPPED: u64 = 208
+pub const R_NEWS: u64 = 216
+/// The name `ps` shows, 16 bytes.
+pub const R_NAME: u64 = 224
+const R_ALL_NEXT: u64 = 240
+const R_ALL_BEFORE: u64 = 248
+/// What `io/` keeps for it: the root, the working directory and `umask`. 0 until there is one.
+const R_PLACE: u64 = 256
+/// Real and effective user and group.
+pub const R_UID: u64 = 280
+pub const R_EUID: u64 = 288
+pub const R_GID: u64 = 296
+pub const R_EGID: u64 = 304
+/// Descriptors are a frame of file addresses; bit 0 closes one on `execve`.
+pub const FILES_MAX: u64 = 512
+const IDS_MAX: u64 = 32768
+
+const ALL_ONES: u64 = 0xffff_ffff_ffff_ffff
+
+pub fn this_process() -> u64 needs { Hw } { Hw.r64(this_cpu(C_THREAD) + T_PROCESS) }
+
+pub fn this_space() -> u64 needs { Hw } { Hw.r64(this_cpu(C_THREAD) + T_SPACE) }
+
+/// Where the running process is in the file system: an object of `io/`.
+pub fn this_place() -> u64 needs { Hw } { Hw.r64(this_process() + R_PLACE) }
+
+pub fn family_lock() -> u64 needs { Hw } { lock(Hw.at_k_vars() + V_FAMILY_LOCK) }
+
+pub fn family_unlock(flags: u64) needs { Hw } { unlock(Hw.at_k_vars() + V_FAMILY_LOCK, flags) }
+
+// ---- descriptors
+
+/// The file behind a descriptor, with a reference the caller drops.
+pub fn fd_file(fd: u64) -> u64 needs { Hw } fails { Errno } {
+    if fd >= FILES_MAX { fail EBADF }
+    let r = this_process()
+    let flags = lock(r + R_LOCK)
+    let f = Hw.r64(Hw.r64(r + R_FILES) + fd * 8) & 0xffff_ffff_ffff_fffe
+    if f != 0 { file_keep(f) }
+    unlock(r + R_LOCK, flags)
+    if f == 0 { fail EBADF }
+    f
+}
+
+/// Put `f` at the lowest free descriptor from `from` up. The table takes over the caller's reference, also on failure.
+pub fn fd_new(f: u64, from: u64, cloexec: bool) -> u64 needs { Hw } fails { Errno } {
+    let r = this_process()
+    let flags = lock(r + R_LOCK)
+    let table = Hw.r64(r + R_FILES)
+    let fd = from
+    while fd < FILES_MAX && Hw.r64(table + fd * 8) != 0 { fd += 1 }
+    if fd < FILES_MAX { Hw.w64(table + fd * 8, f | (if cloexec { 1 } else { 0 })) }
+    unlock(r + R_LOCK, flags)
+    if fd >= FILES_MAX {
+        file_drop(f)
+        fail EMFILE
+    }
+    fd
+}
+
+/// Put `f`, or nothing when it is 0, at exactly `fd`. Returns what was there, for the caller to drop.
+pub fn fd_swap(fd: u64, f: u64, cloexec: bool) -> u64 needs { Hw } fails { Errno } {
+    if fd >= FILES_MAX { fail EBADF }
+    let r = this_process()
+    let flags = lock(r + R_LOCK)
+    let slot = Hw.r64(r + R_FILES) + fd * 8
+    let was = Hw.r64(slot) & 0xffff_ffff_ffff_fffe
+    Hw.w64(slot, if f == 0 { 0 } else { f | (if cloexec { 1 } else { 0 }) })
+    unlock(r + R_LOCK, flags)
+    was
+}
+
+/// Read or change whether a descriptor closes on `execve`.
+pub fn fd_cloexec(fd: u64, change: bool, on: bool) -> bool needs { Hw } fails { Errno } {
+    if fd >= FILES_MAX { fail EBADF }
+    let r = this_process()
+    let flags = lock(r + R_LOCK)
+    let slot = Hw.r64(r + R_FILES) + fd * 8
+    let was = Hw.r64(slot)
+    if was != 0 && change { Hw.w64(slot, (was & 0xffff_ffff_ffff_fffe) | (if on { 1 } else { 0 })) }
+    unlock(r + R_LOCK, flags)
+    if was == 0 { fail EBADF }
+    was & 1 == 1
+}
+
+// ---- numbers
+
+pub fn processes_start() needs { Hw } {
+    let count = round_up(IDS_MAX * 16, PAGE) / PAGE
+    let at = frames_run(count)
+    let futexes = frame()
+    if at == 0 { panic("no room for process numbers") }
+    Hw.zero(DIRECT + at, count * PAGE)
+    set_global(V_IDS, DIRECT + at)
+    set_global(V_FUTEXES, DIRECT + futexes)
+}
+
+/// Give a thread, and its process if it is the first one, a number. With the family locked; 0 when all are taken.
+fn id_new(t: u64, r: u64) -> u64 needs { Hw } {
+    let table = global(V_IDS)
+    let id = global(V_NEXT_ID)
+    for _ in 0..IDS_MAX {
+        id = if id + 1 >= IDS_MAX { 1 } else { id + 1 }
+        let slot = table + id * 16
+        if Hw.r64(slot) == 0 && Hw.r64(slot + 8) == 0 {
+            Hw.w64(slot, t)
+            Hw.w64(slot + 8, r)
+            set_global(V_NEXT_ID, id)
+            return id
+        }
+    }
+    0
+}
+
+/// The thread or the process with a number, or 0. With the family locked.
+pub fn thread_find(id: u64) -> u64 needs { Hw } { if id == 0 || id >= IDS_MAX { 0 } else { Hw.r64(global(V_IDS) + id * 16) } }
+
+pub fn process_find(id: u64) -> u64 needs { Hw } { if id == 0 || id >= IDS_MAX { 0 } else { Hw.r64(global(V_IDS) + id * 16 + 8) } }
+
+pub fn process_first() -> u64 needs { Hw } { global(V_PROCESSES) }
+
+pub fn process_after(r: u64) -> u64 needs { Hw } { Hw.r64(r + R_ALL_NEXT) }
+
+// ---- making
+
+/// A process without threads. `from` is the one to copy files, handlers and the rest from, or 0.
+fn process_new(from: u64, space: u64) -> u64 needs { Hw } fails { Errno } {
+    let r = object_new(K_PROCESS)?
+    let files = frame_try()
+    let signals = frame_try()
+    if files == 0 || signals == 0 {
+        if files != 0 { frame_free(files) }
+        if signals != 0 { frame_free(signals) }
+        object_free(K_PROCESS, r)
+        fail ENOMEM
+    }
+    Hw.w64(r + R_FILES, DIRECT + files)
+    Hw.w64(r + R_SIGNALS, DIRECT + signals)
+    Hw.w64(r + R_SPACE, space)
+    let place = if from == 0 { try place_first() } else { try place_copy(Hw.r64(from + R_PLACE)) }
+    match place {
+        .Ok(at) => Hw.w64(r + R_PLACE, at),
+        .Err(e) => {
+            frame_free(files)
+            frame_free(signals)
+            object_free(K_PROCESS, r)
+            fail e
+        }
+    }
+    if from == 0 { return r }
+    let flags = lock(from + R_LOCK)
+    let table = Hw.r64(from + R_FILES)
+    for fd in 0..FILES_MAX {
+        let f = Hw.r64(table + fd * 8)
+        if f != 0 {
+            file_keep(f & (ALL_ONES - 1))
+            Hw.w64(DIRECT + files + fd * 8, f)
+        }
+    }
+    // The handlers, not what is pending.
+    Hw.copy(DIRECT + signals, Hw.r64(from + R_SIGNALS), PAGE / 2)
+    unlock(from + R_LOCK, flags)
+    Hw.copy(r + R_NAME, from + R_NAME, 16)
+    Hw.copy(r + R_UID, from + R_UID, 32)
+    r
+}
+
+/// Close what a process has open.
+fn process_empty(r: u64) needs { Hw } {
+    let table = Hw.r64(r + R_FILES)
+    for fd in 0..FILES_MAX {
+        let f = Hw.r64(table + fd * 8) & (ALL_ONES - 1)
+        if f != 0 { file_drop(f) }
+    }
+    frame_free(table - DIRECT)
+    place_drop(Hw.r64(r + R_PLACE))
+}
+
+/// Put a thread, and a new process, into the family. Fails when there is no number left.
+fn family_join(t: u64, r: u64, parent: u64) needs { Hw } fails { Errno } {
+    let first = Hw.r64(r + R_THREAD_COUNT) == 0
+    let flags = family_lock()
+    if !first && Hw.r64(r + R_ENDING) != 0 {
+        family_unlock(flags)
+        fail EAGAIN
+    }
+    let id = id_new(t, if first { r } else { 0 })
+    if id == 0 {
+        family_unlock(flags)
+        fail EAGAIN
+    }
+    Hw.w64(t + T_ID, id)
+    Hw.w64(t + T_PROCESS, r)
+    let next = Hw.r64(r + R_THREAD)
+    Hw.w64(t + T_SIBLING_NEXT, next)
+    if next != 0 { Hw.w64(next + T_SIBLING_BEFORE, t) }
+    Hw.w64(r + R_THREAD, t)
+    Hw.w64(r + R_THREAD_COUNT, Hw.r64(r + R_THREAD_COUNT) + 1)
+    if first {
+        Hw.w64(r + R_ID, id)
+        Hw.w64(r + R_PARENT, parent)
+        if parent == 0 {
+            Hw.w64(r + R_GROUP, id)
+            Hw.w64(r + R_SESSION, id)
+        } else {
+            Hw.w64(r + R_GROUP, Hw.r64(parent + R_GROUP))
+            Hw.w64(r + R_SESSION, Hw.r64(parent + R_SESSION))
+            child_add(parent, r)
+        }
+        let all = global(V_PROCESSES)
+        Hw.w64(r + R_ALL_NEXT, all)
+        if all != 0 { Hw.w64(all + R_ALL_BEFORE, r) }
+        set_global(V_PROCESSES, r)
+    }
+    family_unlock(flags)
+}
+
+fn child_add(parent: u64, r: u64) needs { Hw } {
+    let next = Hw.r64(parent + R_CHILD)
+    Hw.w64(r + R_SIBLING_NEXT, next)
+    Hw.w64(r + R_SIBLING_BEFORE, 0)
+    if next != 0 { Hw.w64(next + R_SIBLING_BEFORE, r) }
+    Hw.w64(parent + R_CHILD, r)
+}
+
+const CLONE_VM: u64 = 0x100
+const CLONE_FS: u64 = 0x200
+const CLONE_FILES: u64 = 0x400
+const CLONE_SIGHAND: u64 = 0x800
+const CLONE_VFORK: u64 = 0x4000
+const CLONE_THREAD: u64 = 0x1_0000
+const CLONE_SETTLS: u64 = 0x8_0000
+const CLONE_PARENT_SETTID: u64 = 0x10_0000
+const CLONE_CHILD_CLEARTID: u64 = 0x20_0000
+const CLONE_CHILD_SETTID: u64 = 0x100_0000
+const CLONE_NAMESPACES: u64 = 0x7e02_0000
+
+/// `fork`, `vfork`, `clone` and `pthread_create`: a new thread that returns 0 from this same system call.
+pub fn process_clone(frame: u64, flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64) -> u64 needs { Hw } fails { Errno } {
+    if flags & CLONE_NAMESPACES != 0 { fail EINVAL }
+    let me = this_thread()
+    let mine = this_process()
+    let is_thread = flags & CLONE_THREAD != 0
+    let shares = flags & (CLONE_VM | CLONE_SIGHAND | CLONE_FILES | CLONE_FS)
+    if is_thread && shares != CLONE_VM | CLONE_SIGHAND | CLONE_FILES | CLONE_FS { fail EINVAL }
+    // Processes that share files or handlers but aren't one: nothing needs them yet.
+    if !is_thread && shares & (CLONE_SIGHAND | CLONE_FILES | CLONE_FS) != 0 { fail EINVAL }
+    if flags & CLONE_SETTLS != 0 && tls >= USER_END { fail EPERM }
+
+    let t = thread_new(RUN_USER, 0)?
+    let wide = frame_try()
+    if wide == 0 {
+        thread_forget(t)
+        fail ENOMEM
+    }
+    Hw.w64(t + T_FPU, wide)
+    let r = mine
+    if !is_thread {
+        if flags & CLONE_VM != 0 { space_keep(this_space()) }
+        let space: Result<u64, Errno> = if flags & CLONE_VM != 0 { .Ok(this_space()) } else { try space_fork(this_space()) }
+        let made: Result<u64, Errno> = match space {
+            .Ok(s) => {
+                let p = try process_new(mine, s)
+                if p is .Err(_) { space_drop(s) }
+                p
+            }
+            .Err(e) => .Err(e),
+        }
+        match made {
+            .Ok(p) => r = p,
+            .Err(e) => {
+                thread_forget(t)
+                fail e
+            }
+        }
+    }
+    // The child goes on where the parent is, with its registers.
+    let theirs = thread_frame(t)
+    Hw.copy(theirs, frame, FRAME_SIZE)
+    Hw.w64(theirs + F_RAX, 0)
+    if stack != 0 { Hw.w64(theirs + F_RSP, stack) }
+    Hw.xsave(DIRECT + wide)
+    let irq = Hw.irq_save()
+    Hw.w64(t + T_FS, if flags & CLONE_SETTLS != 0 { tls } else { user_fs() })
+    Hw.w64(t + T_GS, user_gs())
+    Hw.irq_restore(irq)
+    Hw.w64(t + T_SPACE, Hw.r64(r + R_SPACE))
+    Hw.w64(t + T_MASK, Hw.r64(me + T_MASK))
+    if flags & CLONE_VM == 0 || flags & CLONE_VFORK != 0 { Hw.copy(t + T_ALT_SP, me + T_ALT_SP, 24) }
+    if flags & CLONE_CHILD_CLEARTID != 0 { Hw.w64(t + T_CLEAR_TID, child_tid) }
+    if flags & CLONE_CHILD_SETTID != 0 { Hw.w64(t + T_SET_TID, child_tid) }
+    if flags & CLONE_VFORK != 0 {
+        Hw.w64(r + R_VFORK, me)
+        Hw.w64(me + T_VFORK_DONE, 0)
+    }
+    let joined = try { family_join(t, r, if is_thread { 0 } else { mine })?; 0u64 }
+    if joined is .Err(e) {
+        if !is_thread {
+            process_empty(r)
+            space_drop(Hw.r64(r + R_SPACE))
+            frame_free(Hw.r64(r + R_SIGNALS) - DIRECT)
+            object_free(K_PROCESS, r)
+        }
+        thread_forget(t)
+        fail e
+    }
+    let id = Hw.r64(t + T_ID)
+    if flags & CLONE_PARENT_SETTID != 0 {
+        let _ = try { put_user32(parent_tid, id.to_u32())?; true } catch { Errno { .. } => false }
+    }
+    thread_start(t)
+    if flags & CLONE_VFORK != 0 {
+        while Hw.load_acq64(me + T_VFORK_DONE) == 0 {
+            sleep_prepare()
+            if Hw.load_acq64(me + T_VFORK_DONE) == 0 { sleep_until(NEVER) } else { sleep_cancel() }
+        }
+    }
+    id
+}
+
+/// What a cloned thread does first: return to the program.
+pub fn user_run() needs { Hw } {
+    let t = this_thread()
+    let at = Hw.r64(t + T_SET_TID)
+    if at != 0 { let _ = try { put_user32(at, Hw.r64(t + T_ID).to_u32())?; true } catch { Errno { .. } => false } }
+    let frame = thread_frame(t)
+    before_user(frame)
+    Hw.user_enter(frame)
+}
+
+/// The process no longer uses the memory it borrowed: its parent may go on.
+fn vfork_done(r: u64) needs { Hw } {
+    let parent = Hw.swap64(r + R_VFORK, 0)
+    if parent == 0 { return }
+    Hw.store_rel64(parent + T_VFORK_DONE, 1)
+    thread_wake(parent)
+}
+
+// ---- ending
+
+/// End every thread of this process, with a status in the form `wait4` reports. Doesn't return.
+pub fn process_exit(status: u64) needs { Hw } {
+    let r = this_process()
+    let flags = family_lock()
+    if Hw.r64(r + R_ENDING) == 0 {
+        Hw.w64(r + R_STATUS, status)
+        Hw.store_rel64(r + R_ENDING, 1)
+        threads_alert(r)
+    }
+    family_unlock(flags)
+    thread_exit(status)
+}
+
+/// Make every thread of a process look at its signals and orders. With the family locked.
+pub fn threads_alert(r: u64) needs { Hw } {
+    let t = Hw.r64(r + R_THREAD)
+    while t != 0 {
+        thread_alert(t)
+        t = Hw.r64(t + T_SIBLING_NEXT)
+    }
+}
+
+/// End this thread, and the process with its last one. Doesn't return.
+pub fn thread_exit(status: u64) needs { Hw } {
+    let t = this_thread()
+    let r = this_process()
+    let at = Hw.r64(t + T_CLEAR_TID)
+    if at != 0 {
+        let _ = try {
+            put_user32(at, 0)?
+            futex_wake(at, 1, 0xffff_ffff, true)?
+        } catch { Errno { .. } => 0 }
+    }
+    Hw.w64(t + T_SPACE, 0)
+    space_enter(0)
+    let flags = family_lock()
+    let next = Hw.r64(t + T_SIBLING_NEXT)
+    let before = Hw.r64(t + T_SIBLING_BEFORE)
+    Hw.w64(if before == 0 { r + R_THREAD } else { before + T_SIBLING_NEXT }, next)
+    if next != 0 { Hw.w64(next + T_SIBLING_BEFORE, before) }
+    Hw.w64(global(V_IDS) + Hw.r64(t + T_ID) * 16, 0)
+    let left = Hw.r64(r + R_THREAD_COUNT) - 1
+    Hw.w64(r + R_THREAD_COUNT, left)
+    if left == 0 && Hw.r64(r + R_ENDING) == 0 {
+        Hw.w64(r + R_STATUS, status)
+        Hw.w64(r + R_ENDING, 1)
+    }
+    family_unlock(flags)
+    Hw.w64(t + T_PROCESS, 0)
+    if left == 0 { process_end(r) }
+    thread_end()
+}
+
+fn process_end(r: u64) needs { Hw } {
+    vfork_done(r)
+    process_empty(r)
+    space_drop(Hw.r64(r + R_SPACE))
+    let status = Hw.r64(r + R_STATUS)
+    let id = Hw.r64(r + R_ID)
+    let flags = family_lock()
+    // Children go to the first process, as long as there is one.
+    let first = process_find(1)
+    let heir: u64 = if first == r || first == 0 || Hw.r64(first + R_ZOMBIE) == 1 || Hw.r64(first + R_THREAD_COUNT) == 0 { 0 } else { first }
+    let c = Hw.r64(r + R_CHILD)
+    Hw.w64(r + R_CHILD, 0)
+    let news = false
+    while c != 0 {
+        let next = Hw.r64(c + R_SIBLING_NEXT)
+        Hw.w64(c + R_PARENT, heir)
+        let over = Hw.r64(c + R_ZOMBIE) == 1
+        if heir != 0 {
+            child_add(heir, c)
+            if over { news = true }
+        } else {
+            Hw.w64(c + R_SIBLING_NEXT, 0)
+            Hw.w64(c + R_SIBLING_BEFORE, 0)
+            if over { process_forget(c) }
+        }
+        c = next
+    }
+    if news { wake(heir + R_CHILD_QUEUE, IN, EVERYONE) }
+    let signals = lock(r + R_LOCK)
+    frame_free(Hw.r64(r + R_SIGNALS) - DIRECT)
+    Hw.w64(r + R_SIGNALS, 0)
+    unlock(r + R_LOCK, signals)
+    let parent = Hw.r64(r + R_PARENT)
+    if parent == 0 || signal_unwanted_child(parent) { process_forget(r) } else { Hw.w64(r + R_ZOMBIE, 1) }
+    if parent != 0 {
+        signal_post(parent, 0, SIGCHLD, if status & 0x7f == 0 { 1 } else { 2 }, id, status)
+        wake(parent + R_CHILD_QUEUE, IN, EVERYONE)
+    }
+    family_unlock(flags)
+    if parent == 0 { program_ended(status) }
+}
+
+/// Take an ended process out of the family for good. With the family locked.
+fn process_forget(r: u64) needs { Hw } {
+    let parent = Hw.r64(r + R_PARENT)
+    let next = Hw.r64(r + R_SIBLING_NEXT)
+    let before = Hw.r64(r + R_SIBLING_BEFORE)
+    if before != 0 { Hw.w64(before + R_SIBLING_NEXT, next) } else { if parent != 0 { Hw.w64(parent + R_CHILD, next) } }
+    if next != 0 { Hw.w64(next + R_SIBLING_BEFORE, before) }
+    let all_next = Hw.r64(r + R_ALL_NEXT)
+    let all_before = Hw.r64(r + R_ALL_BEFORE)
+    if all_before != 0 { Hw.w64(all_before + R_ALL_NEXT, all_next) } else { set_global(V_PROCESSES, all_next) }
+    if all_next != 0 { Hw.w64(all_next + R_ALL_BEFORE, all_before) }
+    Hw.w64(global(V_IDS) + Hw.r64(r + R_ID) * 16 + 8, 0)
+    object_free(K_PROCESS, r)
+}
+
+// ---- waiting for children
+
+const WNOHANG: u64 = 1
+const WUNTRACED: u64 = 2
+const WCONTINUED: u64 = 8
+
+/// `wait4`. `who` is a number, 0 for the own group, -1 for any child, or the negative of a group.
+@overflow(wrap)
+pub fn process_wait(who: u64, status_at: u64, options: u64) -> u64 needs { Hw } fails { Errno } {
+    if options & ((WNOHANG | WUNTRACED | WCONTINUED) ^ ALL_ONES) & 0x1fff_ffff != 0 { fail EINVAL }
+    let r = this_process()
+    let group: u64 = if who == 0 { Hw.r64(r + R_GROUP) } else { if who >> 63 == 1 && who != ALL_ONES { 0 - who } else { 0 } }
+    while true {
+        wait_add(r + R_CHILD_QUEUE, thread_waiter(), IN, this_thread())
+        sleep_prepare()
+        let any = false
+        let found: u64 = 0
+        let status: u64 = 0
+        let flags = family_lock()
+        let c = Hw.r64(r + R_CHILD)
+        while c != 0 && found == 0 {
+            let next = Hw.r64(c + R_SIBLING_NEXT)
+            if who == ALL_ONES || (group != 0 && Hw.r64(c + R_GROUP) == group) || Hw.r64(c + R_ID) == who {
+                any = true
+                let news = Hw.r64(c + R_NEWS)
+                if Hw.r64(c + R_ZOMBIE) == 1 {
+                    found = Hw.r64(c + R_ID)
+                    status = Hw.r64(c + R_STATUS)
+                    process_forget(c)
+                } else {
+                    let stopped = Hw.r64(c + R_STOPPED)
+                    if news != 0 && ((stopped != 0 && options & WUNTRACED != 0) || (stopped == 0 && options & WCONTINUED != 0)) {
+                        found = Hw.r64(c + R_ID)
+                        status = if stopped != 0 { (stopped << 8) | 0x7f } else { 0xffff }
+                        Hw.w64(c + R_NEWS, 0)
+                    }
+                }
+            }
+            c = next
+        }
+        family_unlock(flags)
+        let wait = found == 0 && any && options & WNOHANG == 0
+        let stopped = wait && signal_waits()
+        if wait && !stopped { wait_sleep(thread_waiter(), NEVER) } else { sleep_cancel() }
+        let _ = wait_remove(thread_waiter())
+        if found != 0 {
+            if status_at != 0 { put_user32(status_at, status.to_u32())? }
+            return found
+        }
+        if !any { fail ECHILD }
+        if options & WNOHANG != 0 { return 0 }
+        if stopped { fail RESTART }
+    }
+    0
+}
+
+/// `setpgid`.
+pub fn process_set_group(id: u64, group: u64) needs { Hw } fails { Errno } {
+    let r = this_process()
+    let flags = family_lock()
+    let target = if id == 0 { r } else { process_find(id) }
+    let to: u64 = if group == 0 && target != 0 { Hw.r64(target + R_ID) } else { group }
+    let known = false
+    let p = process_first()
+    while p != 0 && target != 0 {
+        if Hw.r64(p + R_GROUP) == to && Hw.r64(p + R_SESSION) == Hw.r64(target + R_SESSION) { known = true }
+        p = process_after(p)
+    }
+    let e: u64 = if target == 0 || (target != r && Hw.r64(target + R_PARENT) != r) { 3 } else {
+        if Hw.r64(target + R_SESSION) != Hw.r64(r + R_SESSION) || Hw.r64(target + R_SESSION) == Hw.r64(target + R_ID) { 1 } else {
+            if !known && to != Hw.r64(target + R_ID) { 1 } else { 0 }
+        }
+    }
+    if e == 0 { Hw.w64(target + R_GROUP, to) }
+    family_unlock(flags)
+    if e != 0 { fail Errno { code: e } }
+}
+
+/// `setsid`.
+pub fn process_new_session() -> u64 needs { Hw } fails { Errno } {
+    let r = this_process()
+    let id = Hw.r64(r + R_ID)
+    let flags = family_lock()
+    let leads = false
+    let p = process_first()
+    while p != 0 {
+        if Hw.r64(p + R_GROUP) == id { leads = true }
+        p = process_after(p)
+    }
+    if !leads {
+        Hw.w64(r + R_GROUP, id)
+        Hw.w64(r + R_SESSION, id)
+    }
+    family_unlock(flags)
+    if leads { fail EPERM }
+    id
+}
+
+/// The group or session of a process, by number; 0 means this one.
+pub fn process_field(id: u64, field: u64) -> u64 needs { Hw } fails { Errno } {
+    let flags = family_lock()
+    let r = if id == 0 { this_process() } else { process_find(id) }
+    let v: u64 = if r == 0 { 0 } else { Hw.r64(r + field) }
+    family_unlock(flags)
+    if r == 0 { fail ESRCH }
+    v
+}
+
+// ---- becoming another program
+
+/// `execve`: run `file` in this process, with the arguments gathered in `words`. On success the thread returns to the
+/// new program's start instead of the old one.
+fn process_become(file: Bytes, name: Bytes, words: u64) needs { Hw } fails { Errno } {
+    let t = this_thread()
+    let r = this_process()
+    let space = space_new()?
+    let mapped = try elf_map(space, file)
+    if mapped is .Err(e) {
+        space_drop(space)
+        fail e
+    }
+    others_end(r)
+    // Past this point the old program is gone, so a failure ends the process.
+    let old = Hw.r64(t + T_SPACE)
+    Hw.w64(r + R_SPACE, space)
+    Hw.w64(t + T_SPACE, space)
+    space_enter(space)
+    if old != 0 { space_drop(old) }
+    vfork_done(r)
+    let sp = match mapped {
+        .Ok(p) => try { elf_stack(p, words)? } catch { Errno { .. } => 0 },
+        .Err(_) => 0,
+    }
+    if sp == 0 { process_exit(SIGKILL) }
+    let table = Hw.r64(r + R_FILES)
+    for fd in 0..FILES_MAX {
+        let f = Hw.r64(table + fd * 8)
+        if f & 1 == 1 {
+            Hw.w64(table + fd * 8, 0)
+            file_drop(f - 1)
+        }
+    }
+    signals_reset(r)
+    Hw.zero(t + T_ALT_SP, 24)
+    Hw.w64(t + T_CLEAR_TID, 0)
+    Hw.w64(t + T_SET_TID, 0)
+    command_name(r, name)
+    let frame = thread_frame(t)
+    Hw.zero(frame, FRAME_SIZE)
+    if mapped is .Ok(p) { Hw.w64(frame + F_RIP, p.entry) }
+    Hw.w64(frame + F_CS, 0x2b)
+    Hw.w64(frame + F_FLAGS, 0x202)
+    Hw.w64(frame + F_RSP, sp)
+    Hw.w64(frame + F_SS, 0x23)
+    let irq = Hw.irq_save()
+    Hw.copy(DIRECT + Hw.r64(t + T_FPU), this_cpu(C_FPU), PAGE)
+    Hw.xrstor(DIRECT + Hw.r64(t + T_FPU))
+    set_user_fs(0)
+    set_user_gs(0)
+    Hw.irq_restore(irq)
+}
+
+/// End the other threads of this process and wait until they are gone.
+fn others_end(r: u64) needs { Hw } {
+    let me = this_thread()
+    let flags = family_lock()
+    let t = Hw.r64(r + R_THREAD)
+    while t != 0 {
+        if t != me {
+            Hw.w64(t + T_ENDING, 1)
+            thread_alert(t)
+        }
+        t = Hw.r64(t + T_SIBLING_NEXT)
+    }
+    family_unlock(flags)
+    while Hw.vr64(r + R_THREAD_COUNT) > 1 { thread_yield() }
+}
+
+/// The last part of the path, at most 15 bytes.
+fn command_name(r: u64, path: Bytes) needs { Hw } {
+    let from: u64 = 0
+    for i in 0..path.len { if Hw.r8(path.at + i) == 47 { from = i + 1 } }
+    let n: u64 = if path.len - from > 15 { 15 } else { path.len - from }
+    Hw.zero(r + R_NAME, 16)
+    Hw.copy(r + R_NAME, path.at + from, n)
+}
+
+/// `execve(path, argv, envp)`.
+pub fn process_exec(path: u64, args: u64, env: u64) needs { Hw } fails { Errno } {
+    let name = path_in(path)?
+    let words = try words_new()
+    let r: Result<u64, Errno> = match words {
+        .Ok(w) => {
+            let done = try { exec_with(name, w, args, env)?; 0u64 }
+            words_free(w)
+            done
+        }
+        .Err(e) => .Err(e),
+    }
+    frame_free(name.at - DIRECT)
+    let _ = unpack(r)?
+}
+
+fn exec_with(name: Bytes, words: u64, args: u64, env: u64) needs { Hw } fails { Errno } {
+    let file = archive_find(name)?
+    let first = args
+    // A script names its interpreter in the first line: that runs, with the script's path in front of its arguments.
+    if file.len > 2 && Hw.r16(file.at) == 0x2123 {
+        let at: u64 = 2
+        while at < file.len && Hw.r8(file.at + at) == 32 { at += 1 }
+        let end = at
+        while end < file.len && end < 255 && Hw.r8(file.at + end) != 32 && Hw.r8(file.at + end) != 10 { end += 1 }
+        let interpreter = Bytes { at: file.at + at, len: end - at }
+        words_add(words, interpreter)?
+        while end < file.len && Hw.r8(file.at + end) == 32 { end += 1 }
+        let stop = end
+        while stop < file.len && stop < 255 && Hw.r8(file.at + stop) != 10 { stop += 1 }
+        if stop > end { words_add(words, Bytes { at: file.at + end, len: stop - end })? }
+        words_add(words, name)?
+        if args != 0 && get_user64(args)? != 0 { first = args + 8 }
+        words_add_list(words, first)?
+        words_next(words)
+        words_add_list(words, env)?
+        file = archive_find(interpreter)?
+    } else {
+        words_add_list(words, args)?
+        words_next(words)
+        words_add_list(words, env)?
+    }
+    process_become(file, name, words)?
+}
+
+// ---- the program the kernel starts
+
+/// `init=NAME` from the command line, or `init`.
+pub fn program_name() -> Bytes needs { Hw } {
+    let given = option("init=")
+    if given.len != 0 { return given }
+    let at = Hw.at_k_vars() + V_DEFAULT_NAME
+    Hw.w32(at, 0x7469_6e69)
+    Bytes { at, len: 4 }
+}
+
+/// Run the command line's program `runs=` times, or as often on each processor with `everywhere`, as many at once as
+/// there are processors for. Whether all ended well and gave everything back.
+pub fn programs_run() -> bool needs { Hw } {
+    let at_once: u64 = option_number("at-once=", if has_word("everywhere") { global(V_ONLINE) } else { 1 })
+    let total = option_number("runs=", 1) * (if has_word("everywhere") { global(V_ONLINE) } else { 1 })
+    let queue = Hw.at_k_vars() + V_DONE_QUEUE
+    let done = Hw.at_k_vars() + V_PROGRAMS_DONE
+    set_global(V_FRAMES_BEFORE, frames_count())
+    let started: u64 = 0
+    while Hw.load_acq64(done) < total {
+        while started < total && started - Hw.load_acq64(done) < at_once {
+            let ok = try { program_start()?; true } catch { Errno { code } => {
+                log_num("no program could start: error ", code, "")
+                false
+            } }
+            if !ok { return false }
+            started += 1
+        }
+        wait_add(queue, thread_waiter(), IN, this_thread())
+        sleep_prepare()
+        let now = Hw.load_acq64(done)
+        if now < total && started - now >= at_once || now < total && started == total { wait_sleep(thread_waiter(), NEVER) } else { sleep_cancel() }
+        let _ = wait_remove(thread_waiter())
+    }
+    // The last thread still has to leave its stack.
+    while global(V_THREADS) > 1 { thread_yield() }
+    log_num("programs finished: ", total, "")
+    let failed = global(V_FAILED)
+    if failed != 0 {
+        log_num("ended with an error: ", failed, "")
+        log_num("the last such status: ", global(V_STATUS), "")
+    }
+    let kept = everything_back()
+    kept && failed == 0
+}
+
+/// Whether every frame and object that was taken came back.
+fn everything_back() -> bool needs { Hw } {
+    let before = global(V_FRAMES_BEFORE)
+    let after = frames_count()
+    let files = objects_live(K_FILE)
+    let pipes = objects_live(K_PIPE)
+    let processes = objects_live(K_PROCESS)
+    if before == after && files + pipes + processes == 0 { return true }
+    let flags = log_start()
+    put("not given back: frames ")
+    put_dec(before)
+    put(" then ")
+    put_dec(after)
+    put(", files ")
+    put_dec(files)
+    put(", pipes ")
+    put_dec(pipes)
+    put(", processes ")
+    put_dec(processes)
+    log_end(flags)
+    false
+}
+
+/// A process without a parent ended: note how, and tell [[programs_run]].
+fn program_ended(status: u64) needs { Hw } {
+    if status != 0 {
+        let _ = Hw.add64(Hw.at_k_vars() + V_FAILED, 1)
+        set_global(V_STATUS, if status & 0x7f == 0 { status >> 8 } else { 128 + (status & 0x7f) })
+    }
+    let _ = Hw.add64(Hw.at_k_vars() + V_PROGRAMS_DONE, 1)
+    wake(Hw.at_k_vars() + V_DONE_QUEUE, IN, EVERYONE)
+}
+
+/// Start a process without a parent for the command line's program.
+fn program_start() needs { Hw } fails { Errno } {
+    let t = thread_new(RUN_PROGRAM, 0)?
+    let wide = frame_try()
+    if wide == 0 {
+        thread_forget(t)
+        fail ENOMEM
+    }
+    Hw.w64(t + T_FPU, wide)
+    Hw.copy(DIRECT + wide, this_cpu(C_FPU), PAGE)
+    // It gets its real space when it becomes the program.
+    let made = try { program_empty(t)?; 0u64 }
+    if made is .Err(e) {
+        thread_forget(t)
+        fail e
+    }
+    thread_start(t)
+}
+
+fn program_empty(t: u64) needs { Hw } fails { Errno } {
+    let space = space_new()?
+    let made = try process_new(0, space)
+    if made is .Err(e) {
+        space_drop(space)
+        fail e
+    }
+    Hw.w64(t + T_SPACE, space)
+    // The kernel starts so few that a number is always free.
+    if made is .Ok(r) { family_join(t, r, 0)? }
+}
+
+/// What the thread of such a process does first.
+pub fn program_run() needs { Hw } {
+    let ok = try {
+        let console = file_new(KIND_CONSOLE, 0, O_RDWR)?
+        let _ = fd_new(console, 0, false)?
+        for _ in 0..2 {
+            file_keep(console)
+            let _ = fd_new(console, 0, false)?
+        }
+        let name = program_name()
+        let words = words_new()?
+        let r = try { program_words(words, name)?; process_become(archive_find(name)?, name, words)?; 0u64 }
+        words_free(words)
+        let _ = unpack(r)?
+        true
+    } catch { Errno { code } => {
+        log_num("the program can't start: error ", code, "")
+        false
+    } }
+    if !ok { process_exit(127 << 8) }
+    let frame = thread_frame(this_thread())
+    before_user(frame)
+    Hw.user_enter(frame)
+}
+
+/// Its arguments: the name, then what follows ` -- ` on the command line, split at spaces.
+fn program_words(words: u64, name: Bytes) needs { Hw } fails { Errno } {
+    words_add(words, name)?
+    let line = Hw.at_k_vars() + V_CMDLINE
+    let len = global(V_CMDLINE_LEN)
+    let at: u64 = 0
+    while at + 4 <= len && Hw.r32(line + at) != 0x202d_2d20 { at += 1 }
+    at += 4
+    while at < len {
+        let end = at
+        while end < len && Hw.r8(line + end) != 32 { end += 1 }
+        if end > at { words_add(words, Bytes { at: line + at, len: end - at })? }
+        at = end + 1
+    }
+    words_next(words)
+    words_text(words, "PATH=/bin:/sbin:/usr/bin")?
+    words_text(words, "HOME=/")?
+    words_text(words, "TERM=linux")?
+}

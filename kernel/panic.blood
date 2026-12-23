@@ -28,9 +28,10 @@ pub fn trap(frame: u64) needs { Hw } {
             watchdog(frame)
         } else {
             if vector >= VECTOR_IO && vector < VECTOR_IGNORED { io_interrupt(vector) }
+            if vector == VECTOR_FORGET { forget_now() }
             if vector < VECTOR_IGNORED { apic_done() }
         }
-        if Hw.r64(frame + F_CS) & 3 != 0 { before_user() }
+        if Hw.r64(frame + F_CS) & 3 != 0 { before_user(frame) }
         return
     }
     if vector == 2 && Hw.vr64(Hw.at_k_vars() + V_PANIC) != 0 {
@@ -38,12 +39,17 @@ pub fn trap(frame: u64) needs { Hw } {
     }
     if vector == 2 && global(V_STUCK) == this_cpu(C_INDEX) + 1 { die_at(frame, "this processor took no interrupts for 8 seconds") }
     let from_user = Hw.r64(frame + F_CS) & 3 != 0
-    if vector == 14 && page_fault(frame, from_user) {
-        if from_user { before_user() }
+    let address = if vector == 14 { Hw.cr2() } else { 0 }
+    // From here on a fault may sleep, if what it interrupted could.
+    if Hw.r64(frame + F_FLAGS) & 0x200 != 0 { Hw.sti() }
+    if vector == 14 && page_fault(frame, address, from_user) {
+        if from_user { before_user(frame) } else { Hw.cli() }
         return
     }
     if from_user && vector != 2 && vector != 8 && vector != 18 {
-        program_kill(trap_name(vector), match vector { 0 | 16 | 19 => 8, 1 | 3 => 5, 6 => 4, 17 => 7, _ => 11 }, frame)
+        signal_fault(frame, match vector { 0 | 16 | 19 => SIGFPE, 1 | 3 => SIGTRAP, 6 => SIGILL, 17 => SIGBUS, _ => SIGSEGV }, match vector { 1 => 2, 14 => 1 + (Hw.r64(frame + F_ERROR) & 1), 13 => 128, _ => 1 }, address, trap_name(vector))
+        before_user(frame)
+        return
     }
     if vector == 3 {
         let flags = log_start()
@@ -68,7 +74,7 @@ pub fn trap(frame: u64) needs { Hw } {
     put_dec(vector)
     put(", error ")
     put_hex(Hw.r64(frame + F_ERROR))
-    if vector == 14 { put(", address "); put_hex(Hw.cr2()) }
+    if vector == 14 { put(", address "); put_hex(address) }
     put("\n")
     put_registers(frame)
     put("  at ")
@@ -79,8 +85,7 @@ pub fn trap(frame: u64) needs { Hw } {
 }
 
 /// Serve a fault on user memory, from the program or from a copy the kernel makes for it. False when it is neither.
-fn page_fault(frame: u64, from_user: bool) -> bool needs { Hw } {
-    let va = Hw.cr2()
+fn page_fault(frame: u64, va: u64, from_user: bool) -> bool needs { Hw } {
     let rip = Hw.r64(frame + F_RIP)
     let copying = !from_user && rip >= Hw.at_k_user_copy() && rip < Hw.at_k_user_copy_end()
     if !from_user && !copying { return false }
