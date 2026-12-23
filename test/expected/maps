@@ -1,0 +1,43 @@
+read a b e, private from page 1 b e
+the end tail, then 0
+file sees the shared write: aSa
+not the private one: bbb
+maps see a write: NEW, private page not copied yet NEW
+copied page keeps its own: bbb
+past the end: read 72, write 72
+cut short: 0 
+gone: 72, rest of the last page 0, private copy stays P
+grow again: 0 
+zero now: 0 0
+written: 1
+child wrote shared C, private P
+sync: 0 
+sync misaligned: -1 Invalid argument
+close: 0 
+map outlives it: C
+shared for writing, read-only file: -1 Permission denied
+then ask for it later: -1 Permission denied
+private is fine: 1 
+odd offset: -1 Invalid argument
+write to a map without the right: 112 
+a directory: -1 No such device
+a pipe: -1 No such device
+no such descriptor: -1 Bad file descriptor
+write a file from its own map: 10 
+0120123456756
+read a file into its own map: 13 
+0120123456756
+bigger: 1 2 3 4 0
+smaller: 1 2, rest 111
+there: 1 2 0, old place 111
+onto itself: -1 Invalid argument
+what isn't there: -1 Bad address
+a file's map grows: far
+forget: 0 
+zero: 0, neighbour 2
+a file's page comes back: 55
+forget a hole: -1 Out of memory
+strange advice: -1 Invalid argument
+many areas: 0 396000, rights 112 0
+a child has them 0
+give all back: 0 

@@ -1,0 +1,40 @@
+fixed: 1 
+noreplace over it: -1 File exists
+unmap the middle: 0 
+unmap it again: 0 
+protect over a hole: -1 Out of memory
+protect one page: 0 
+contents stay: 601 
+write a protected page out: 0 
+map over all of it: 1 
+new memory is zero: 0 
+no rights: 0 
+write from there: -1 Bad address
+rights back: 0 
+and it works: 7 
+length 0: -1 Invalid argument
+unmap length 0: -1 Invalid argument
+unmap misaligned: -1 Invalid argument
+protect misaligned: 0 
+protect length 0: 0 
+neither shared nor private: -1 Invalid argument
+too long: -1 Out of memory
+unmap wrapping: -1 Invalid argument
+unmap kernel memory: -1 Invalid argument
+write from kernel memory: -1 Bad address
+write from nowhere: -1 Bad address
+bad descriptor: -1 Bad file descriptor
+one two
+writev: 8 
+writev count: -1 Invalid argument
+write into a hole: -1 Bad address
+two maps apart: 1 
+brk up: 1 
+brk down: 1 
+brk below its start: 1 
+brk up again: 1 
+and zero: 0 
+64 MiB: -1 Bad address
+unmap it: 0 
+no such call: -1 Function not implemented
+arch_prctl: -1 Invalid argument

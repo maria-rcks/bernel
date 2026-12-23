@@ -36,6 +36,25 @@ static unsigned long pick(void) {
     default: return v & 0x3f;
     }
 }
+// Files that are made while they are read, some of them of a process that may end meanwhile.
+static const char *const looks[] = {
+    "/proc/self/maps", "/proc/self/stat", "/proc/self/status", "/proc/self/mountinfo", "/proc/self/mounts", "/proc/self/environ", "/proc/self/cmdline", "/proc/self/fd", "/proc/self/task",
+    "/proc/self/exe", "/proc/self/cwd", "/proc/self/root/proc/self/fd/3", "/proc/self/comm", "/proc/self/oom_score_adj", "/proc/thread-self/fdinfo/5", "/proc/meminfo", "/proc/cpuinfo", "/proc/stat",
+    "/proc/loadavg", "/proc/sys/kernel/hostname", "/proc/sys/kernel/random/uuid", "/proc", "/proc/1/fd/0", "/proc/1/maps",
+};
+static char other[64];
+static const char *look(void) {
+    unsigned long r = draw();
+    if (r & 1) return looks[(r >> 8) % (sizeof looks / sizeof *looks)];
+    // The same of some other process, by its number.
+    const char *rest = looks[(r >> 8) % 13] + 10; char *p = other; unsigned id = 1 + (r >> 32) % 3000, unit = 1000;
+    for (const char *s = "/proc/"; *s; ) *p++ = *s++;
+    while (unit > id) unit /= 10;
+    for (; unit; unit /= 10) *p++ = '0' + id / unit % 10;
+    while (*rest) *p++ = *rest++;
+    *p = 0;
+    return other;
+}
 static struct timespec soon = {0, 1000};
 // What a terminal can be asked. FIONBIO isn't here: a terminal that waits after all would keep this program forever.
 static const unsigned long asks[] = {
@@ -64,6 +83,7 @@ int main(int argc, char **argv) {
     if (access("/dev/pts/ptmx", F_OK)) mount("pts", "/dev/pts", "devpts", 0, 0);
     int null = open("/dev/null", O_RDWR);
     dup2(null, 0), dup2(null, 1), dup2(null, 2);
+    if (access("/proc/self", F_OK)) mkdir("/proc", 0755), mount("proc", "/proc", "proc", 0, 0);
     int zero = 0, n = 0, master = open("/dev/ptmx", O_RDWR | O_NONBLOCK | O_NOCTTY);
     char name[] = "/dev/pts/000";
     ioctl(master, TIOCSPTLCK, &zero), ioctl(master, TIOCGPTN, &n);
@@ -87,6 +107,7 @@ int main(int argc, char **argv) {
         unsigned long a = pick(), b = pick(), c = pick();
         // Mostly leave this program's own memory alone, or it dies on the first few calls.
         if ((n == SYS_munmap || n == SYS_mprotect || n == SYS_mmap) && a - 0x20000000 > 0x1000000 && draw() & 63) a = 0x20000000 + (a & 0xfffff);
+        if ((n == SYS_open || n == SYS_stat || n == SYS_lstat || n == SYS_readlink || n == SYS_chdir || n == SYS_access) && draw() & 1) { long f = syscall(n, look(), n == SYS_open ? draw() & 2 : b, c); if (n == SYS_open && f >= 0) { syscall(draw() & 3 ? SYS_read : SYS_getdents64, f, room, 1 + (draw() & 0xffff)); if (draw() & 7) syscall(SYS_close, f); } continue; }
         // A terminal takes gigabytes, but not in the time there is.
         if (n == SYS_write && draw() & 255) c &= 0xffff;
         if (n == SYS_write || n == SYS_writev) a = master < 0 || draw() & 1 ? 77 : master + (draw() & 1);

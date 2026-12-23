@@ -1,0 +1,40 @@
+child says: 22 
+parent keeps 1 1, shares 2 3
+no more children: -1 No child process
+not yet: 0 
+killed by 15
+fault ends it with 11
+kill nobody: -1 No such process
+kill badly: -1 Invalid argument
+pipe: from the child
+broken pipe ends it with 13
+or fails: -1 Broken pipe
+handler ran for 10
+blocked: ran 0, pending 1
+suspend: -1 Interrupted system call
+then ran 10
+mask is back 1
+info 10 0
+nested 21
+reset 1
+caught 11 at 0x1230 code 1
+caught 11, code 2
+floats 4.057221
+read without: -1 Interrupted system call
+, handler ran 10
+read with restart: 4 
+late, handler ran 10
+sleep cut short: -1 Interrupted system call
+left 4
+told of child: 17, status 3
+nobody to wait for: -1 No child process
+stopped 1 by 19
+goes on 1
+ends by 9
+new session: 1 
+twice: -1 Operation not permitted
+leads its group 1
+again with 4 arguments, last last one, X is yes, inherited 0, closed -1, ignored 1
+exec ended with 7
+exec of nothing: 2
+orphan comes to the first: 1 

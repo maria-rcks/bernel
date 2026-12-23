@@ -3,6 +3,8 @@
 # Usage: test/boot.sh [kvm|tcg]
 cd "$(dirname "$0")/.."
 export ACCEL=${1:-kvm}
+# These boots have no programs, also when the caller has some.
+unset ARCHIVE DISK
 [ "$ACCEL" = kvm ] && limit=10 || limit=50
 dir=$(mktemp -d)
 # name, processors, memory, exit status (33 = fine, 35 = panic), text that must appear, command line

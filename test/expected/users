@@ -1,0 +1,64 @@
+at first: users 0 0 0, groups 0 0 0
+groups: 0 
+set groups: 0 
+7 8 9
+no room: -1 Invalid argument
+group: 0 
+user: 0 
+all three: users 5 5 5, groups 5 5 5
+back: -1 Operation not permitted
+groups: -1 Operation not permitted
+another: -1 Operation not permitted
+3 kept
+three users: users 1 2 3, groups 0 0 0
+to the saved: 0 
+now: users 1 3 3, groups 0 0 0
+to the real: 0 
+now: users 1 1 3, groups 0 0 0
+to a stranger: -1 Operation not permitted
+swap: -1 Operation not permitted
+swap within: 0 
+now: users 3 1 1, groups 0 0 0
+two: users 1 2 2, groups 0 0 0
+swap: 0 
+now: users 2 1 1, groups 0 0 0
+stranger: -1 Operation not permitted
+only the effective: users 2 2 1, groups 0 0 0
+for a while: users 0 5 0, groups 0 0 0
+back to root: 0 
+root: users 0 0 0, groups 0 0 0
+three groups: users 0 0 0, groups 1 2 3
+now: users 0 0 0, groups 4 4 4
+no such: -1 Invalid argument
+keep all: 0 
+same: users 0 0 0, groups 0 0 0
+not mine: -1 Permission denied
+a further group's: 1 
+but only to read: -1 Permission denied
+everyone's: 1 
+not to write: -1 Permission denied
+a shut folder: -1 Permission denied
+make at the top: -1 Permission denied
+give away: -1 Operation not permitted
+change: -1 Operation not permitted
+without the group: -1 Permission denied
+runs as 5: users 0 5 5, groups 0 0 0
+secure 1, told 0 5
+from 9 to root: users 9 0 0, groups 0 0 0
+secure 1, told 9 0
+with a group: users 9 9 9, groups 0 6 6
+secure 1, told 9 9
+as before: users 9 9 9, groups 0 0 0
+secure 0, told 9 9
+gave that up: users 9 9 9, groups 0 0 0
+secure 0, told 9 9
+the saved one follows: users 0 9 9, groups 0 0 0
+secure 1, told 0 9
+a stranger: 0 
+root's: -1 Operation not permitted
+nobody: -1 No such process
+the same user: 0 
+first: -1 Operation not permitted
+ended f
+ended by 15
+done

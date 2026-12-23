@@ -1,0 +1,27 @@
+hello from a shell, /script.sh a b, 2 arguments
+counted to 5
+two
+three
+substitution Inner
+or
+and
+status 3
+720
+sum 2001000
+c1d4ba52c72ac7bcc71ff2d6c083e684  -
+[a]
+[b]
+[c]
+/script.sh: line 0: can't open '/dev/null': No such file or directory
+background 2
+trapped
+after the trap
+Killed
+killed 137
+23
+      3 y
+#!/bin/sh
+found itself
+/script.sh: line 20: nothing_like_it: not found
+status 127
+the end

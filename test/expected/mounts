@@ -1,0 +1,104 @@
+pivot_root on the first root: 0 
+mode 0
+/n/new: -1 No such file or directory
+move: -1 Symbolic link loop
+chroot: 0 
+cwd /
+/new: -1 No such file or directory
+/first holds '/first'
+up from the root: 1 
+chroot to a file: -1 No such file or directory
+to nothing: -1 No such file or directory
+no devices: -1 No such file or directory
+devices: 0 
+there: 0 
+mount a: 0 
+not a mount: -1 Resource busy
+old one outside: -1 Resource busy
+the root itself: -1 Resource busy
+pivot_root: 0 
+cwd /
+chdir: 0 
+cwd /
+/file of a holds '/a/file of a'
+/old/new: -1 No such file or directory
+/new: -1 No such file or directory
+devices moved: 0 
+up: 1 
+old is busy or not: 1 
+still there: -1 No such file or directory
+lazily: 0 
+gone: -1 No such file or directory
+rmdir: 0 
+mount b: 0 
+pivot .: 0 
+detach .: 0 
+chdir: 0 
+cwd /
+/file of b holds '/b/file of b'
+/file of a: -1 No such file or directory
+bind: 0 
+/y/one holds '/x/one'
+same file: 1 
+/x/three holds '/y/three'
+link across: -1 Cross-device link
+rename across: -1 Cross-device link
+bind a part: 0 
+/z/two holds '/x/in/two'
+up from a part: 1 
+cwd /z
+rmdir under a bind: -1 Directory not empty
+remove the point: -1 Resource busy
+bind a file: 0 
+/y/three holds '/x/one'
+/x/three holds '/y/three'
+unlink it: -1 Resource busy
+a file on a folder: -1 Not a directory
+undo: 0 
+/y/three holds '/y/three'
+a mount inside: 0 
+bind without: 0 
+/q/in/m/deep: -1 No such file or directory
+bind all: 0 
+/r/in/m/deep holds '/x/in/m/deep'
+umount with one inside: -1 Resource busy
+lazily: 0 
+/r/one: -1 No such file or directory
+/x/in/m/deep holds '/x/in/m/deep'
+read-only bind: 0 
+write there: -1 Read-only file system
+chmod there: -1 Read-only file system
+unlink there: -1 Read-only file system
+access: -1 Read-only file system
+but here: 0 
+and back: 0 
+write there: 0 
+open for writing: 1 
+write: 1 
+remount what isn't a mount: -1 Invalid argument
+make private: 0 
+move: 0 
+/to/deep holds '/x/in/m/deep'
+/x/in/m/deep: -1 No such file or directory
+move what isn't one: -1 Invalid argument
+into itself: -1 Symbolic link loop
+over another: 0 
+/to/deep: -1 No such file or directory
+take it off: 0 
+/to/deep holds '/x/in/m/deep'
+busy: -1 Resource busy
+lazily: 0 
+read on: 10 
+/x/in/m/de
+cwd (unreachable)/
+make there: 0 
+find it: 0 
+not here: -1 No such file or directory
+not a mount: -1 Invalid argument
+chroot out of the way: 0 
+cwd (unreachable)/
+up: 1 
+/one holds '/x/one'
+the cwd is outside: 0 
+in: 0 
+cwd /in

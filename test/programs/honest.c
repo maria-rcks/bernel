@@ -47,6 +47,8 @@ int main(void) {
         munmap(a, 1 << 20), close(f), unlink("/keeps");
     }
     printf("1500 files of 1 MiB: wrong %ld, stopped at %ld\n", bad, held);
+    // Processor time runs while working, not while sleeping.
+    struct timespec c0, c1; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &c0), usleep(200000), clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &c1); printf("asleep: %d\n", (c1.tv_sec - c0.tv_sec) * 1000 + (c1.tv_nsec - c0.tv_nsec) / 1000000 < 50);
     puts("done"), tcdrain(1);
     return 0;
 }

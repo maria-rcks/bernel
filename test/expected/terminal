@@ -1,0 +1,226 @@
+mount devpts: 0 
+the console: 2400 5 60 105073, keys 3 28 127 21 4 0 1 0 17 19 26 0 18 15 23 22 0
+the console is a terminal: 1 
+no terminal of its own: -1 No such device or address
+number: 0 
+/dev/pts/0
+locked: -1 I/O error
+master alone: poll 1 4
+master alone Resource temporarily unavailable
+unlock: 0 
+device 8800, kind 20000
+a new one: 2400 5 277 105073, keys 3 28 127 21 4 0 1 0 17 19 26 0 18 15 23 22 0
+from the master: 2400 5 277 105073, keys 3 28 127 21 4 0 1 0 17 19 26 0 18 15 23 22 0
+size 0 0
+master: poll 1 4
+slave: poll 1 4
+a line: typed 6
+    echo 7 "hello\r\n"
+    read 6 "hello\n"
+    read Resource temporarily unavailable
+two lines and a rest: typed 11
+    echo 13 "one\r\ntwo\r\nthr"
+    read 4 "one\n"
+    read 4 "two\n"
+    read Resource temporarily unavailable
+the rest: typed 3
+    echo 4 "ee\r\n"
+    read 6 "three\n"
+    read Resource temporarily unavailable
+erase: typed 7
+    echo 12 "abc\b \b\b \bx\r\n"
+    read 3 "ax\n"
+    read Resource temporarily unavailable
+erase too much: typed 6
+    echo 7 "a\b \bb\r\n"
+    read 2 "b\n"
+    read Resource temporarily unavailable
+erase a word: typed 21
+    echo 59 "one two,  three  \b \b\b \b\b \b\b \b\b \b\b \b\b \b\b \b\b \b\b \b\b \b\b \b\b \bx\r\n"
+    read 6 "one x\n"
+    read Resource temporarily unavailable
+erase a line: typed 10
+    echo 22 "gone\b \b\b \b\b \b\b \bkept\r\n"
+    read 5 "kept\n"
+    read Resource temporarily unavailable
+erase a tab: typed 9
+    echo 19 "ab\tc\b \b\b\b\b\b\b\b\b \bd\r\n"
+    read 3 "ad\n"
+    read Resource temporarily unavailable
+erase a control byte: typed 5
+    echo 12 "a^A\b \b\b \bb\r\n"
+    read 3 "ab\n"
+    read Resource temporarily unavailable
+end of file: typed 1
+    echo 0 ""
+    read 0 ""
+    read Resource temporarily unavailable
+a line without its end: typed 5
+    echo 4 "part"
+    read 4 "part"
+    read Resource temporarily unavailable
+the end behind a line: typed 5
+    echo 6 "x\r\ny\r\n"
+    read 2 "x\n"
+    read 0 ""
+    read 2 "y\n"
+    read Resource temporarily unavailable
+a key taken as it is: typed 6
+    echo 11 "^\b^C^\b^?a\r\n"
+    read 4 "\x03\x7fa\n"
+    read Resource temporarily unavailable
+show again: typed 6
+    echo 13 "abc^R\r\nabcd\r\n"
+    read 5 "abcd\n"
+    read Resource temporarily unavailable
+a zero: typed 4
+    echo 6 "a^@b\r\n"
+    read 4 "a\x00b\n"
+    read Resource temporarily unavailable
+high bytes: typed 4
+    echo 7 "\xc3\xa9\b \b\r\n"
+    read 2 "\xc3\n"
+    read Resource temporarily unavailable
+one character of two bytes: typed 5
+    echo 8 "a\xc3\xa9\b \b\r\n"
+    read 2 "a\n"
+    read Resource temporarily unavailable
+no echo: typed 5
+    echo 0 ""
+    read 3 "ab\n"
+    read Resource temporarily unavailable
+only the end: typed 4
+    echo 2 "\r\n"
+    read 4 "abc\n"
+    read Resource temporarily unavailable
+control bytes as they are: typed 5
+    echo 5 "a\x01b\r\n"
+    read 3 "ab\n"
+    read Resource temporarily unavailable
+erase without erasing: typed 5
+    echo 7 "abc^?\r\n"
+    read 3 "ab\n"
+    read Resource temporarily unavailable
+kill without erasing: typed 6
+    echo 10 "abc^U\r\nd\r\n"
+    read 2 "d\n"
+    read Resource temporarily unavailable
+kill without either: typed 6
+    echo 8 "abc^Ud\r\n"
+    read 2 "d\n"
+    read Resource temporarily unavailable
+newline as return: typed 4
+    echo 6 "a^Mb\r\n"
+    read 4 "a\rb\n"
+    read Resource temporarily unavailable
+no return: typed 4
+    echo 4 "ab\r\n"
+    read 3 "ab\n"
+    read Resource temporarily unavailable
+seven bits: typed 2
+    echo 3 "a\r\n"
+    read 2 "a\n"
+    read Resource temporarily unavailable
+no extras: typed 6
+    echo 9 "a b^W^V\r\n"
+    read 6 "a b\x17\x16\n"
+    read Resource temporarily unavailable
+no signals: typed 3
+    echo 6 "^C^Z\r\n"
+    read 3 "\x03\x1a\n"
+    read Resource temporarily unavailable
+other ends: typed 6
+    echo 7 "a;b,c\r\n"
+    read 2 "a;"
+    read 2 "b,"
+    read 2 "c\n"
+    read Resource temporarily unavailable
+raw: typed 5
+    echo 9 "a^?^D\r\n^J"
+    read 5 "a\x7f\x04\n\n"
+    read Resource temporarily unavailable
+rawer: typed 6
+    echo 0 ""
+    read 6 "a\x03\r\n\x11\x13"
+    read Resource temporarily unavailable
+typed 3
+echo 3 "abc"
+    read 3 "abc"
+    read Resource temporarily unavailable
+typed 3
+    read 3 "abc"
+    read Resource temporarily unavailable
+echo 3 "abc"
+typed 5000
+    read Resource temporarily unavailable
+    read 4096 bytes, ending in 0a
+    read Resource temporarily unavailable
+waiting 0
+waiting 6
+a piece 3 "123"
+the rest 3 "45\n"
+    read 1 "\n"
+    read Resource temporarily unavailable
+written 6
+output 7 "a\r\nb\tc\r"
+return as newline 4 "a\n\r\n"
+no return at the start 4 "\r\na\r"
+tabs as spaces 18 "\r\nab      c       "
+as it is 3 "a\n\t"
+stopped: poll 0 0
+write while stopped: -1 Resource temporarily unavailable
+goes on: poll 1 4
+write: 1 
+output 1 "x"
+nothing 0 ""
+nothing after a while 0 ""
+in time: 1
+something 2 "ab"
+too few 3 "abc"
+in time: 1
+too few: poll 1 4
+enough: poll 1 5
+enough 5 "abcde"
+waited for 6 "123456"
+left 0 ""
+not my terminal: -1 Not a tty
+a leader without one: -1 No such device or address
+front is me: 1, session 1
+now it has one: 1 
+interrupted Interrupted system call
+INT 1
+again Interrupted system call
+QUIT 1
+job stopped by 21
+to the front: 0 
+front is the job: 1
+job reads 5 "text\n"
+job sets: 0 
+job ended by 2
+back to the front: 0 
+a group that isn't there: -1 No such process
+one that can't stop I/O error
+writes: 1 
+WINCH 1
+hung up I/O error
+HUP 1
+read after 0 ""
+write after: -1 I/O error
+after: poll 1 1d
+settings after: -1 I/O error
+open after: -1 No such file or directory
+/dev/tty after: -1 No such device or address
+ended 7
+its name is gone: -1 No such file or directory
+left: poll 1 15
+still there 4 "last"
+then I/O error
+then: poll 1 14
+back: poll 1 4
+back 1 "x"
+full after a while: 1, Resource temporarily unavailable
+full: poll 0 0
+empty: poll 1 4
+a pipe is none: -1 Not a tty
+many: 1 
+done

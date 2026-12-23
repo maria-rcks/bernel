@@ -1,0 +1,180 @@
+pair: 0 
+write: 5 
+send: 4 
+got 'hello you' peek: 9 
+some: 3 
+got 'lo you' rest: 6 
+nothing yet: -1 Resource temporarily unavailable
+ready 4 4
+ready 5
+waiting: 3 
+peer of a pair: mine 1 uid 0 gid 0
+name: length 2 family 1 ''
+peer: length 2 family 1 ''
+shut writing: 0 
+ready 4 2005
+got 'abc' read the last: 3 
+got '' the end: 0 
+write after: -1 Broken pipe
+signal: 0 
+again: -1 Broken pipe
+signal: 13 
+other way still: 4 
+got 'back' read: 4 
+close: 0 
+ready 2015
+got '' read: 0 
+ready 201d
+reset: -1 Connection reset by peer
+then: 0 
+write: -1 Broken pipe
+mode 140777 cloexec 1 nonblock 1
+seek: -1 Invalid seek
+pread: -1 Invalid seek
+empty: -1 Resource temporarily unavailable
+full: -1 Resource temporarily unavailable
+a lot fits: 1 
+ready 0
+all came: 1 
+ready 4
+socket: 1 
+no name: length 2 family 1 ''
+no peer: -1 Socket not connected
+listen without: -1 Invalid argument
+accept without: -1 Invalid argument
+read without: -1 Invalid argument
+write without: -1 Socket not connected
+ready 14
+bind: 0 
+mode 140755
+name: length 7 family 1 'sock'
+bind again: -1 Invalid argument
+in use: -1 Address in use
+a file: -1 Address in use
+nowhere: -1 No such file or directory
+open it: -1 No such device or address
+refused: -1 Connection refused
+listen: 0 
+connect: 0 
+twice: -1 Socket is connected
+ready 1 4
+write early: 5 
+connect a listening one: -1 Invalid argument
+accept: 1 
+from length 2
+got 'early' read: 5 
+client's peer: length 7 family 1 'sock'
+server's name: length 7 family 1 'sock'
+server's peer: length 2 family 1 ''
+client's peer: mine 1 uid 0 gid 0
+server's peer: mine 1 uid 0 gid 0
+listening: 1 
+not: 0 
+fill: 0 
+fill: 0 
+fill: -1 Resource temporarily unavailable
+fill: -1 Resource temporarily unavailable
+take one: 0 
+room again: 0 
+none left: -1 Resource temporarily unavailable
+first is closed: -1 Connection reset by peer
+refused: -1 Connection refused
+the file stays: 0 
+unlink: 0 
+no file: -1 No such file or directory
+still joined: 1 
+abstract: 0 
+name: length 7 family 1 '@name'
+taken: -1 Address in use
+connect: 0 
+longer isn't it: -1 Connection refused
+other type: -1 Connection refused
+free again: 0 
+bind any: 0 
+length 8 starts with zero 1
+bind: 0 
+sendto: 3 
+empty one: 0 
+longer: 12 
+first is: 3 
+recvfrom: 3 
+from length 0
+the empty one: 0 
+cut: 12 
+the rest is lost: -1 Resource temporarily unavailable
+bind the client: 0 
+connect: 0 
+send: 9 
+from 'c' length 4
+answer: 4 
+got 'back' read: 4 
+too long: -1 Bad address
+a stranger: -1 Operation not permitted
+nobody: -1 Connection refused
+not aimed now: -1 Socket not connected
+listen: -1 Not supported
+pair: 0 
+'first' flags 0
+'second' flags 0
+pieces: 9 
+cut: 3 
+lost: -1 Resource temporarily unavailable
+the end: 0 
+pass: 2 
+'fd' flags 0 fds 2
+take: 2 
+works: 7 
+read: 7 
+cloexec: 1 
+'beforewith' flags 0 fds 1
+up to it: 10 
+'after' flags 0
+then: 5 
+'three' flags 8 fds 2
+no room: 5 
+not looked at: 1 
+bad one: -1 Bad file descriptor
+too many: -1 Invalid argument
+nothing with it: 0 
+passcred: 0 
+'who' flags 0 creds mine 1 uid 0 gid 0
+take: 3 
+writev: 8 
+writev: 3 
+nothing: 0 
+readv: 11 
+on ethree
+readv: -1 Resource temporarily unavailable
+readv: -1 Resource temporarily unavailable
+nobody: -1 Broken pipe
+writev: 8 
+writev: 3 
+nothing: 0 
+readv: 8 
+on ethree
+readv: 3 
+readv: -1 Resource temporarily unavailable
+nobody: -1 Connection refused
+writev: 8 
+writev: 3 
+nothing: 0 
+readv: 8 
+on ethree
+readv: 3 
+readv: -1 Resource temporarily unavailable
+nobody: -1 Broken pipe
+type 1 domain 1 protocol 0 error 0
+sndbuf: 20000 
+waits a while: -1 Resource temporarily unavailable
+at least 50 ms: 1 
+unknown option: -1 Protocol not available
+unknown level: -1 Not supported
+not a socket: -1 Not a socket
+no such family: -1 Address family not supported by protocol
+no such type: -1 Socket type not supported
+no such protocol: -1 Protocol not supported
+bad flags: -1 Invalid argument
+nested and gone: 0 
+its name is free: 0 
+many at once, wrong: 0 
+a busy server, wrong: 0 

@@ -1,41 +1,46 @@
 #!/bin/sh
-# Runs the programs of tools/archive.sh on bernel and checks what they print. Where out/vmlinuz is a Linux kernel,
-# what the first group prints must also be the same as there.
+# Runs the programs of tools/archive.sh on bernel and checks what they print, and ends with an error if anything failed.
+#
+# What a program of the first group must print is in test/expected, taken from Linux by tools/expect.sh. bernel is always
+# compared with that. A Linux kernel at out/vmlinuz is compared with it too, so a wrong expectation shows; without one
+# the run fails. test/planted.sh plants faults in the kernel and checks that this script finds them.
+#
+# ONLY="name name" runs just the comparison of these programs.
 cd "$(dirname "$0")/.."
 export ARCHIVE=out/programs.cpio
 dir=$(mktemp -d)
-clean() { tr -d '\r' < "$1" | grep -avE '^\[[0-9 .]+(ms)?\]|^  (0x|free)|^bernel$|^$'; }
+. test/same.sh
+fail() { echo "FAIL $*"; echo "$*" >> "$dir/failed"; }
+end() { if [ -s "$dir/failed" ]; then echo "$(wc -l < "$dir/failed") failed"; exit 1; fi; echo "all fine"; exit 0; }
 # name, processors, memory, exit status, text that must appear, command line
 one() {
   CPUS=$2 MEM=$3 CPU_FLAGS=$CPU_FLAGS timeout 50 tools/run.sh settle $6 > "$dir/$1" 2>&1 < /dev/null
   got=$?
   if expr $got : "$4\$" > /dev/null && grep -qaE "$5" "$dir/$1" && ! grep -qaE 'NOT ENFORCED|not given back' "$dir/$1"; then echo "ok   $1"
-  else echo "FAIL $1: exit $got, wanted $4 and /$5/"; grep -av ' to 0x' "$dir/$1" | tail -12; fi
+  else fail "$1: exit $got, wanted $4 and /$5/"; grep -av ' to 0x' "$dir/$1" | tail -12; fi
 }
-one hello 2 512M 33 'hello from /hello' init=/hello &
-one memory 2 512M 33 'arch_prctl' init=/memory &
-one files 2 512M 33 'sleep badly' init=/files &
-one paths 2 512M 33 'twice: -1' init=/paths &
-one mounts 2 512M 33 'in: 0' init=/mounts &
-one unix 4 1G 33 'busy server, wrong: 0' init=/unix &
 one pages 2 512M 33 'pages test: wrong 0' 'init=/hello test=pages' &
-one maps 2 512M 33 'give all back' init=/maps &
-one process 2 512M 33 'orphan comes to the first: 1' init=/process &
-one threads 4 1G 33 'busy thread: 9' init=/threads &
-one terminal 2 512M 33 '^done' init=/terminal &
-one events 4 512M 33 '^done' init=/events &
-one honest 2 1G 33 '^done' init=/honest &
-one first 2 512M 33 'the year is known' 'init=/first.sh -- a b' &
-one shell 2 512M 33 'the end' 'init=/bin/sh -- /script.sh a b' &
-if [ -r out/vmlinuz ]; then
-  for p in hello memory files paths mounts unix process threads maps terminal events honest; do
-    CPUS=2 timeout 50 tools/linux.sh $p > "$dir/linux-$p" 2>&1 < /dev/null &
-  done
-  CPUS=2 timeout 50 tools/linux.sh bin/sh -- /script.sh a b > "$dir/linux-shell" 2>&1 < /dev/null &
-  CPUS=2 timeout 50 tools/linux.sh first.sh -- a b > "$dir/linux-first" 2>&1 < /dev/null &
-fi
+for p in ${ONLY:-$SAME}; do
+  (run_bernel "$p" > "$dir/$p" 2>&1 < /dev/null; echo $? > "$dir/$p.exit") &
+  if [ -r out/vmlinuz ]; then (run_linux "$p" > "$dir/linux-$p" 2>&1 < /dev/null; echo $? > "$dir/linux-$p.exit") & fi
+done
 wait
-if CPUS=2 timeout 50 test/typing.py tools/run.sh init=/bin/sh > "$dir/typing"; then echo 'ok   typing'; else echo 'FAIL typing'; tail -20 "$dir/typing"; fi &
+[ -r out/vmlinuz ] || fail "there is no Linux kernel at out/vmlinuz to compare with"
+for p in ${ONLY:-$SAME}; do
+  clean "$dir/$p" > "$dir/a"
+  if [ "$(cat "$dir/$p.exit")" != 33 ] || grep -qa 'not given back' "$dir/$p"; then fail "$p: exit $(cat "$dir/$p.exit"), wanted 33"; grep -a 'panic\|not given' "$dir/$p"
+  elif [ ! -s "test/expected/$p" ]; then fail "$p: nothing in test/expected"
+  elif diff -a "$dir/a" "test/expected/$p" > "$dir/diff"; then echo "ok   $p prints what it must ($(wc -l < "$dir/a") lines)"
+  else fail "$p prints something else"; head -20 "$dir/diff"; fi
+  if [ -r out/vmlinuz ]; then
+    clean "$dir/linux-$p" > "$dir/b"
+    if [ "$(cat "$dir/linux-$p.exit")" != 0 ]; then fail "$p: Linux ended with $(cat "$dir/linux-$p.exit")"; tail -3 "$dir/linux-$p"
+    elif diff -a "$dir/b" "test/expected/$p" > "$dir/diff"; then echo "ok   $p does the same on Linux"
+    else fail "$p prints something else on Linux: is test/expected right?"; head -20 "$dir/diff"; fi
+  fi
+done
+[ -z "$ONLY" ] || end
+if CPUS=2 timeout 50 test/typing.py tools/run.sh init=/bin/sh > "$dir/typing"; then echo 'ok   typing'; else fail typing; tail -20 "$dir/typing"; fi &
 one glibc 2 512M 33 'hello from glibc' init=glibc &
 one threads-glibc 4 1G 33 'busy thread: 9' init=/threads-glibc &
 one dynamic 2 512M 33 'hello from /dynamic' init=/dynamic &
@@ -60,6 +65,7 @@ one fuzz 6 1G 33 'still loaded [1-9]' "fuzz=4 seed=$(date +%s | tail -c 6) init=
 one fuzz-calls 6 2G '3[35]' 'programs finished: 600' 'init=fuzz everywhere runs=100' &
 wait
 one kernel-threads 6 1G 33 "wrong 0" "threads=4 init=hello" &
+(test/exchange.sh 2 > "$dir/exchange" 2>&1 || echo "FAIL exchange" >> "$dir/exchange"; cat "$dir/exchange") &
 wait
 one kernel-threads-16 16 8G 33 "wrong 0" "threads=5 init=hello"
 one crowded 4 2G 33 'programs finished: 400' 'init=files runs=400 at-once=40' &
@@ -72,11 +78,10 @@ one everywhere 16 8G 33 'programs finished: 160' 'init=memory everywhere runs=10
 one glibc-everywhere 16 8G 33 'programs finished: 1600' 'init=glibc everywhere runs=100'
 one shells 16 8G 33 'programs finished: 160' 'init=/bin/sh everywhere runs=10 -- /script.sh a b'
 one threads-everywhere 16 8G 33 'programs finished: 48' 'init=/threads everywhere runs=3'
-if [ -r out/vmlinuz ]; then
-  for p in hello memory files paths mounts unix process threads maps terminal events honest shell first; do
-    clean "$dir/$p" > "$dir/a"; clean "$dir/linux-$p" > "$dir/b"
-    if [ -s "$dir/b" ] && diff -a "$dir/a" "$dir/b" > "$dir/diff"; then echo "ok   $p prints the same as on Linux ($(wc -l < "$dir/a") lines)"
-    else echo "FAIL $p differs from Linux"; head -20 "$dir/diff"; fi
-  done
-fi
-[ -r out/vmlinuz ] && command -v busybox > /dev/null && test/root.sh
+# A root on a disk, and one disk that goes back and forth between the two kernels. Both judge themselves.
+(test/root.sh > "$dir/root" 2>&1 || echo "FAIL root" >> "$dir/root"; cat "$dir/root") &
+wait
+cat "$dir/root" "$dir/exchange" | grep '^FAIL' >> "$dir/failed"
+# The kernel with faults planted in it, to see that all this would notice.
+if test/planted.sh > "$dir/planted"; then cat "$dir/planted"; else cat "$dir/planted"; echo planted >> "$dir/failed"; fi
+end

@@ -1,0 +1,42 @@
+pipe: 0 
+ends 3 4
+write: 6 
+read some: 4 
+read the rest: 2 
+abcdef
+read the wrong end: -1 Bad file descriptor
+write the wrong end: -1 Bad file descriptor
+write to nowhere: -1 Bad address
+read to nowhere: -1 Bad address
+still there: 2 
+pread a pipe: -1 Invalid seek
+dup: 5 
+dup2: 20 
+dup2 to itself: 20 
+dup3 to itself: -1 Invalid argument
+dup2 of nothing: -1 Bad file descriptor
+close: 0 
+close again: -1 Bad file descriptor
+write through the copy: 10 
+read it: 10 
+end after the last writer: 0 
+bad pipe flags: -1 Invalid argument
+pipe to nowhere: -1 Bad address
+nonblocking: 0 
+read an empty one: -1 Resource temporarily unavailable
+fits: 65536 
+then: -1 Resource temporarily unavailable
+a small write needs room for all: -1 Resource temporarily unavailable
+read a frame: 4096 
+now it fits: 200 
+open nothing: -1 No such file or directory
+open itself: 1 
+starts with: 1 
+goes on: 2 
+pread: 1 
+and the position stays: 1 
+write a read-only file: -1 Bad file descriptor
+sleep: 0 
+long enough: 1 
+not far too long: 1 
+sleep badly: -1 Invalid argument

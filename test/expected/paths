@@ -1,0 +1,202 @@
+mount /dev: 0 
+mkdir: 0 
+mount tmpfs: 0 
+mount a bad kind: -1 No such device
+chdir: 0 
+/w
+mkdir a: 0 
+again: -1 File exists
+with a slash: 0 
+in nothing: -1 No such file or directory
+the root: -1 File exists
+a dot: -1 File exists
+a/f holds 'hello'
+a/f: mode 100644 links 1 size 5 uid 0 gid 0
+a: mode 40755 links 2 size 0 uid 0 gid 0
+b: mode 40700 links 2 size 0 uid 0 gid 0
+exclusive: -1 File exists
+below a file: -1 Not a directory
+a file with a slash: -1 Not a directory
+make with a slash: -1 Is a directory
+write a directory: -1 Is a directory
+not a directory: -1 Not a directory
+an empty path: -1 No such file or directory
+dots: 0 
+up from the top: 0 
+too long a name: -1 Filename too long
+the longest: 0 
+find it: 0 
+drop it: 0 
+link: 0 
+b/f2: mode 100644 links 2 size 5 uid 0 gid 0
+link a directory: -1 Operation not permitted
+symlink: 0 
+s: mode 120777 links 1 size 3 uid 0 gid 0
+s holds 'hello'
+symlink to a directory: 0 
+d/f holds 'hello'
+d/f: mode 100644 links 2 size 5 uid 0 gid 0
+d: mode 120777 links 1 size 4 uid 0 gid 0
+readlink: 3 
+a/f
+readlink of a file: -1 Invalid argument
+cut short: 3 
+a loop: 0 
+open it: -1 Symbolic link loop
+don't follow: -1 Symbolic link loop
+dangling: 0 
+open it: -1 No such file or directory
+make through it: 0 
+nowhere: mode 100644 links 1 size 0 uid 0 gid 0
+exclusive at a link: -1 File exists
+too many links: -1 Symbolic link loop
+rename: 0 
+gone: -1 No such file or directory
+a/g holds 'hello'
+over a file: 0 
+a/h holds 'hello'
+b/f2: mode 100644 links 2 size 5 uid 0 gid 0
+to its other name: 0 
+a/h: mode 100644 links 2 size 5 uid 0 gid 0
+b/f2: mode 100644 links 2 size 5 uid 0 gid 0
+directory over a file: -1 Not a directory
+file over a directory: -1 Is a directory
+into itself: -1 No such file or directory
+really into itself: -1 Invalid argument
+over an empty directory: 0 
+a: mode 40755 links 2 size 0 uid 0 gid 0
+over a full one: -1 Directory not empty
+move a directory: 0 
+e: mode 40755 links 3 size 0 uid 0 gid 0
+.: mode 41777 links 4 size 0 uid 0 gid 0
+e/b/f2 holds 'hello'
+no replace: -1 File exists
+the parent: -1 Resource busy
+over its parent: -1 Directory not empty
+rmdir a full one: -1 Directory not empty
+unlink a directory: -1 Is a directory
+rmdir a file: -1 Not a directory
+rmdir .: -1 Invalid argument
+rmdir ..: -1 Directory not empty
+unlink while open: 0 
+once more: -1 No such file or directory
+e/b/f2: mode 100644 links 1 size 5 uid 0 gid 0
+unlink the last: 0 
+open and gone: links 0 size 5
+still readable: 5 
+cd to one that goes: 0 
+rmdir: 0 
+make there: -1 No such file or directory
+cwd: -1 No such file or directory
+. has 9: ../4 ./4 a/4 d/10 dang/10 e/4 loop/10 nowhere/8 s/10
+e has 2: ../4 ./4
+mounted: -1 Resource busy
+write: 300000 
+at an odd place: 5000 
+seek: 300000 
+read back: 300000 
+same: -1 Resource busy
+past the end: 0 
+seek to the end: 299990 
+the rest: 10 
+then: 0 
+seek before the start: -1 Invalid argument
+seek badly: -1 Invalid argument
+read nothing: 0 
+write nothing: 0 
+a hole: 3 
+read it: 100 
+zeros: 0 
+big: mode 100640 links 1 size 1000003 uid 0 gid 0
+cut: 0 
+grow: 0 
+read: 9000 
+kept: 0 
+the rest is zero: 0 
+cut to nothing: 0 
+big: mode 100640 links 1 size 0 uid 0 gid 0
+cut a directory: -1 Is a directory
+write to nowhere: -1 Bad address
+half a buffer: 100 
+append: 3 
+append: 3 
+read a write-only one: -1 Bad file descriptor
+big holds ''
+write a read-only one: -1 Bad file descriptor
+truncate it: -1 Invalid argument
+fsync: 0 
+chmod: 0 
+big: mode 104755 links 1 size 4611686018427388010 uid 0 gid 0
+chown: 0 
+big: mode 100755 links 1 size 4611686018427388010 uid 5 gid 6
+fchmodat: 0 
+big: mode 100600 links 1 size 4611686018427388010 uid 5 gid 6
+utimens: 0 
+times 1000000000.123456789 1100000000.987654321
+times 1000000000 1200000000
+openat: 1 
+a has 3: ../4 ./4 rel/8
+unlinkat: 0 
+mkdirat: 0 
+rmdir: 0 
+from a file: -1 Not a directory
+from nothing: -1 Bad file descriptor
+absolute anyway: 1 
+read a directory: -1 Is a directory
+fstat empty path: 0 
+40755
+fchdir: 0 
+/w/a
+many made badly: 0 
+many has 3002: ../4 ./4 a file with number 0/8 a file with number 1/8 a file with number 10/8 a file with number 100/8 a file with number 1000/8 a file with number 1001/8 a file with number 1002/8 a file with number 1003/8 a file with number 1004/8 a file with number 1005/8
+half gone, wrong: 0 
+many has 1502: ../4 ./4 a file with number 1/8 a file with number 1001/8 a file with number 1003/8 a file with number 1005/8 a file with number 1007/8 a file with number 1009/8 a file with number 101/8 a file with number 1011/8 a file with number 1013/8 a file with number 1015/8
+rmdir: -1 Directory not empty
+all gone, wrong: 0 
+rmdir: 0 
+writev: 6004 
+small: 2 
+place: 6006 
+pwritev: 2 
+place: 6006 
+readv: 6006 
+same: 0 
+rest: 0 
+preadv: 4 
+¢©yz
+past: 0 
+before: -1 Invalid argument
+preadv2 here: 0 
+pwritev2 synced: 2 
+bad flag: -1 Not supported
+none: 0 
+only empty: 0 
+too many: -1 Invalid argument
+negative: -1 Invalid argument
+bad piece: -1 Bad address
+append: 2 
+size: 6008 
+can't read: -1 Bad file descriptor
+can't write: -1 Bad file descriptor
+pipe: 6004 
+pipe place: -1 Invalid seek
+what is there: 6004 
+less: 3 
+nobody: -1 Broken pipe
+closed: -1 Bad file descriptor
+null: 1000 
+empty: 0 
+zero: 99 
+is: 0 
+full: -1 No space left on device
+mknod: 0 
+write it: 1 
+fifo: 0 
+ff: mode 10644 links 1 size 0 uid 0 gid 0
+. has 5: ../4 ./4 a/4 big/8 e/4
+busy: -1 Resource busy
+still busy: -1 Resource busy
+free: 0 
+gone: -1 No such file or directory
+twice: -1 Invalid argument
+rmdir: 0 

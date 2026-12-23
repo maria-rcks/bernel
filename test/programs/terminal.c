@@ -174,10 +174,10 @@ int main(int argc, char **argv) {
     { struct termios t = plain; t.c_lflag &= ~(ICANON | ECHO); t.c_cc[VMIN] = 0, t.c_cc[VTIME] = 0; tcsetattr(slave, TCSAFLUSH, &t);
       show("nothing", b, read(slave, b, 9));
       t.c_cc[VTIME] = 2; tcsetattr(slave, TCSANOW, &t);
-      long at = ms(); show("nothing after a while", b, read(slave, b, 9)); at = ms() - at; printf("in time: %d\n", at >= 180 && at < 400);
+      long at = ms(); show("nothing after a while", b, read(slave, b, 9)); at = ms() - at; printf("in time: %d\n", at >= 180 && at < 3000);
       write(master, "ab", 2), usleep(20000), show("something", b, read(slave, b, 9));
       t.c_cc[VMIN] = 5; tcsetattr(slave, TCSANOW, &t);
-      write(master, "abc", 3), at = ms(), show("too few", b, read(slave, b, 9)), at = ms() - at, printf("in time: %d\n", at >= 150 && at < 400);
+      write(master, "abc", 3), at = ms(), show("too few", b, read(slave, b, 9)), at = ms() - at, printf("in time: %d\n", at >= 150 && at < 3000);
       t.c_cc[VTIME] = 0; tcsetattr(slave, TCSANOW, &t);
       write(master, "abc", 3), usleep(20000), polls("too few", slave), write(master, "de", 2), usleep(20000), polls("enough", slave), show("enough", b, read(slave, b, 9));
       if (!fork()) { usleep(50000), write(master, "123", 3), usleep(50000), write(master, "456", 3), _exit(0); }

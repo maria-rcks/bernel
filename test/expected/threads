@@ -1,0 +1,7 @@
+counter 400000, bad 0
+queue 400020000
+memory, bad 0
+forks, bad 0
+all noticed: 4
+timed wait: Operation timed out
+exit with a busy thread: 9

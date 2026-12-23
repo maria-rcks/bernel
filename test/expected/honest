@@ -1,0 +1,24 @@
+stop with nothing: -1 Invalid argument
+half a word: -1 Invalid argument
+the other half: -1 Invalid argument
+a strange wish: -1 Invalid argument
+the keys: 0 
+random: 70000 
+looks random: 1
+small: 3 
+none: 0 
+strange: -1 Invalid argument
+nowhere: -1 Bad address
+the owner died: 1
+mended 1 0
+waited for it: 0
+a killed process: 0
+list: 0 
+1 24
+wrong size: -1 Invalid argument
+nobody's: -1 No such process
+a list that isn't there: 3
+a list of nonsense: 4
+1500 files of 1 MiB: wrong 0, stopped at 0
+asleep: 1
+done
