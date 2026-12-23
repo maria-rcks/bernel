@@ -8,13 +8,21 @@ import json, os, select, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(HERE, "out")
+# The share of all processors' time the host may take during a boot that counts.
+TAKEN = float(os.environ.get("TAKEN", "0.005"))
 KERNELS = {
     "bernel": ("bernel", "quiet {init}"),
     "linux-ubuntu": ("vmlinuz", "console=ttyS0 quiet loglevel=0 panic=-1 {rdinit}"),
     "linux-small": ("vmlinux-small", "console=ttyS0 quiet loglevel=0 panic=-1 {rdinit}"),
 }
 
+def host():
+    """Ticks the host took from this machine, and all ticks. A busy host slows some kernels more than others."""
+    v = [int(x) for x in open("/proc/stat").readline().split()[1:9]]
+    return v[7], sum(v)
+
 def boot(kernel, cpus, mem, script):
+    stolen, ticks = host()
     image, line = KERNELS[kernel]
     program = "/bin/sh -- /boot.sh" if script else "/first"
     line = line.format(init="init=" + program, rdinit="rdinit=" + program)
@@ -41,7 +49,8 @@ def boot(kernel, cpus, mem, script):
     p.kill()
     p.wait()
     memory = [l for l in seen.decode(errors="replace").splitlines() if l.startswith("memory-free-kb")]
-    return {"kernel": kernel, "cpus": cpus, "mem": mem, "what": "script" if script else "first",
+    now = host()
+    return {"stolen": now[0] - stolen, "ticks": now[1] - ticks, "kernel": kernel, "cpus": cpus, "mem": mem, "what": "script" if script else "first",
             "first_ms": marks.get("FIRST"), "last_ms": marks.get("LAST"),
             "used_kb": int(mem[:-1]) * (1 << 20 if mem[-1] == "G" else 1 << 10) - int(memory[0].split()[1]) if memory else None}
 
@@ -60,6 +69,11 @@ def main():
             for script in (False, True):
                 for i in range(len(kernels)):
                     # Another one first each round, so no kernel always follows the same neighbour.
-                    print(json.dumps(boot(kernels[(i + r) % len(kernels)], cpus, mem, script)), flush=True)
+                    # A boot the host took time from is done again, judged by that alone and alike for every kernel.
+                    for again in range(6):
+                        result = boot(kernels[(i + r) % len(kernels)], cpus, mem, script)
+                        result["again"] = again
+                        if result["stolen"] <= result["ticks"] * TAKEN: break
+                    print(json.dumps(result), flush=True)
 
 main()

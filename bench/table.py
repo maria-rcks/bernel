@@ -6,6 +6,13 @@ for line in open(sys.argv[1]):
     r = json.loads(line)
     if r["kernel"] not in kernels: kernels.append(r["kernel"])
     rows[(r["what"], r["mem"], r["cpus"], r["kernel"])].append(r)
+taken = [r for rs in rows.values() for r in rs if "stolen" in r]
+if taken:
+    # Counted over all processors, also idle ones, so even a small share can hurt.
+    for k in kernels:
+        mine = [r for r in taken if r["kernel"] == k]
+        print(f"{k}: the host took {100 * sum(r['stolen'] for r in mine) / sum(r['ticks'] for r in mine):.2f}% of the time, at worst {max(100 * r['stolen'] / max(r['ticks'], 1) for r in mine):.1f}% of one boot; {sum(r.get('again', 0) for r in mine)} boots done again.")
+    print()
 kernels.sort(key=lambda k: (k != "bernel", k))
 def cell(rs, key):
     v = [r[key] for r in rs if r[key] is not None]
