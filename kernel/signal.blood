@@ -98,8 +98,10 @@ pub fn signal_post(r: u64, to: u64, sig: u64, code: u64, who: u64, value: u64) n
         Hw.w64(news + N_VALUE, value)
         let _ = Hw.or64(if to != 0 { to + T_PENDING } else { r + R_PENDING }, bit(sig))
         if to != 0 { thread_alert(to) } else {
-            // One that doesn't block it will do.
+            // One that waits for it takes it before anybody's handler. Otherwise, one that doesn't block it will do.
             let t = Hw.r64(r + R_THREAD)
+            while t != 0 && Hw.vr64(t + T_SIGWAIT) & bit(sig) == 0 { t = Hw.r64(t + T_SIBLING_NEXT) }
+            t = if t != 0 { 0 } else { Hw.r64(r + R_THREAD) }
             while t != 0 {
                 if Hw.vr64(t + T_MASK) & bit(sig) == 0 {
                     thread_alert(t)
@@ -290,6 +292,7 @@ pub fn signals_serve(frame: u64) needs { Hw } {
         let what = News { sig, code: Hw.r64(news + N_CODE), who: Hw.r64(news + N_WHO), value: Hw.r64(news + N_VALUE) }
         let h = handler_take(r, sig)
         unlock(r + R_LOCK, flags)
+        if what.code == FROM_TIMER { what = timer_heard(r, what) }
         if h.at == IGNORE || (h.at == 0 && bit(sig) & QUIET != 0) { continue }
         if h.at == 0 {
             if bit(sig) & STOPS == 0 { process_exit(sig) }
@@ -309,6 +312,37 @@ pub fn signals_serve(frame: u64) needs { Hw } {
 
 @derive(Copy)
 struct Handler { at: u64, flags: u64, restorer: u64, mask: u64 }
+
+/// The code of a signal a timer sent. `who` is the timer's number then, and above it how many more times it was over.
+pub const FROM_TIMER: u64 = 0xffff_fffe
+
+/// A timer of process `id` is over. Tell the process, or thread `thread` of it if that isn't 0. True while the signal waits.
+pub fn timer_signals(id: u64, thread: u64, sig: u64, timer: u64, value: u64) -> bool needs { Hw } {
+    let family = family_lock()
+    let r = process_find(id)
+    let t: u64 = if thread == 0 { 0 } else { thread_find(thread) }
+    let waits = false
+    if r != 0 && (thread == 0 || (t != 0 && Hw.r64(t + T_PROCESS) == r)) {
+        signal_post(r, t, sig, FROM_TIMER, timer, value)
+        waits = Hw.vr64(if t != 0 { t + T_PENDING } else { r + R_PENDING }) & bit(sig) != 0
+    }
+    family_unlock(family)
+    waits
+}
+
+/// Timer `timer` was set again or is gone: its signal that waits counts no more.
+pub fn timer_unsent(r: u64, thread: u64, sig: u64, timer: u64) needs { Hw } {
+    let family = family_lock()
+    let t: u64 = if thread == 0 { 0 } else { thread_find(thread) }
+    if thread == 0 || (t != 0 && Hw.r64(t + T_PROCESS) == r) {
+        let own = lock(r + R_LOCK)
+        let at = if t != 0 { t + T_PENDING } else { r + R_PENDING }
+        let news = news_at(r, sig)
+        if Hw.vr64(at) & bit(sig) != 0 && Hw.r64(news + N_CODE) == FROM_TIMER && Hw.r64(news + N_WHO) == timer { let _ = Hw.and64(at, bit(sig) ^ 0xffff_ffff_ffff_ffff) }
+        unlock(r + R_LOCK, own)
+    }
+    family_unlock(family)
+}
 
 /// What came with a signal. For a fault, `value` is the address.
 @derive(Copy)
@@ -416,6 +450,8 @@ pub fn child_status(status: u64) -> u64 { if status & 0x7f == 0 { (status >> 8) 
 pub fn signal_wait(set: u64, info: u64, time: u64) -> u64 needs { Hw } fails { Errno } {
     let mask = get_user64(set)? & (ALWAYS ^ 0xffff_ffff_ffff_ffff)
     let queue = Hw.r64(this_process() + R_SIGNAL_QUEUE)
+    // Whoever sends one looks at this with the process locked, and [[signal_take]] looks after it was set.
+    Hw.vw64(this_thread() + T_SIGWAIT, mask)
     while true {
         wait_add(queue, thread_waiter(), IN, this_thread())
         sleep_prepare()
@@ -424,7 +460,9 @@ pub fn signal_wait(set: u64, info: u64, time: u64) -> u64 needs { Hw } fails { E
         let stopped = signal_waits()
         if n.sig == 0 && !over && !stopped { wait_sleep(thread_waiter(), time) } else { sleep_cancel() }
         let _ = wait_remove(thread_waiter())
+        if n.sig != 0 || over || stopped { Hw.vw64(this_thread() + T_SIGWAIT, 0) }
         if n.sig != 0 {
+            if n.code == FROM_TIMER { n = timer_heard(this_process(), n) }
             if info != 0 {
                 zero_out(info, 128)?
                 info_out(info, n, true)?
@@ -439,8 +477,9 @@ pub fn signal_wait(set: u64, info: u64, time: u64) -> u64 needs { Hw } fails { E
 
 /// `siginfo_t`, in zeroed memory: a program's, or the kernel's if not `user`.
 fn info_out(at: u64, what: News, user: bool) needs { Hw } fails { Errno } {
-    let third = if what.who != 0 { what.who } else { what.value }
-    let last = if what.who != 0 { child_status(what.value) } else { 0 }
+    let timed = what.code == FROM_TIMER
+    let third = if what.who != 0 || timed { what.who } else { what.value }
+    let last = if timed { what.value } else { if what.who != 0 { child_status(what.value) } else { 0 } }
     if user {
         put_user64(at, what.sig)?
         put_user64(at + 8, what.code)?

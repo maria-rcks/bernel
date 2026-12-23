@@ -77,6 +77,9 @@ pub const R_EXIT_SIGNAL: u64 = 512
 const R_FIRST: u64 = 264
 /// The parent's number, or 0: the same as asking the parent, without a lock.
 pub const R_PARENT_ID: u64 = 272
+/// Its timers of `timer_create`, the newest first, and the number the next one gets. See [[io/events.blood]].
+pub const R_TIMERS: u64 = 536
+pub const R_TIMER_NEXT: u64 = 544
 /// Real and effective user and group.
 pub const R_UID: u64 = 280
 pub const R_EUID: u64 = 288
@@ -307,6 +310,7 @@ fn process_empty(r: u64) needs { Hw } {
     place_drop(place)
     if program != 0 { file_drop(program) }
     if Hw.r64(r + R_ALARM) != 0 { timer_close(Hw.r64(r + R_ALARM)) }
+    timers_end(r)
     if Hw.r64(r + R_GROUPS) != 0 { frame_free(Hw.r64(r + R_GROUPS) - DIRECT) }
 }
 
@@ -961,6 +965,7 @@ fn process_become(file: u64, name: Bytes, words: u64) needs { Hw } fails { Errno
         }
     }
     signals_reset(r)
+    timers_end(r)
     Hw.zero(t + T_ALT_SP, 24)
     Hw.w64(t + T_SET_TID, 0)
     command_name(r, name)

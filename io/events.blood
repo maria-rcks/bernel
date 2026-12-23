@@ -90,7 +90,7 @@ pub fn event_queue(v: u64, write: bool) -> u64 { v + (if write { EV_WRITERS } el
 
 // ---- timers: `timerfd`, and those that send signals
 
-/// 128 bytes. In a list of all that are running, under one mutex.
+/// 192 bytes. In a list of all that are running, under one mutex.
 pub const K_TIMER: u64 = 60
 const TI_QUEUE: u64 = 0
 /// When it is over next, by [[nanos]], or 0. And after how long again, or 0.
@@ -108,7 +108,19 @@ const TI_WALL: u64 = 88
 const TI_TELL: u64 = 96
 const TI_SET: u64 = 104
 const TI_CLOCK: u64 = 112
-pub const TIMER_SIZE: u64 = 128
+// Of `timer_create`: the next one of its process, its number, the signal or 0 for none, the thread or 0 for the process, what
+// the signal brings, 1 while it waits, how often the timer was over since then, and how often that was for the last one heard.
+const TI_LATER: u64 = 120
+const TI_NUMBER: u64 = 128
+const TI_SIGNAL: u64 = 136
+const TI_THREAD: u64 = 144
+const TI_VALUE: u64 = 152
+const TI_SENT: u64 = 160
+const TI_MISSED: u64 = 168
+const TI_HEARD: u64 = 176
+/// 1 for one of `timer_create`.
+const TI_NUMBERED: u64 = 184
+pub const TIMER_SIZE: u64 = 192
 
 const V_TIMERS: u64 = V_IO + 952
 const V_TIMERS_MUTEX: u64 = V_IO + 960
@@ -146,9 +158,24 @@ pub fn timers_run() needs { Hw } {
 fn timer_over(t: u64, now: u64) needs { Hw } {
     let every = Hw.r64(t + TI_EVERY)
     let who = Hw.r64(t + TI_WHO)
+    let times: u64 = 1
     if every == 0 { timer_stop(t) } else {
         let at = Hw.r64(t + TI_WAKE)
-        Hw.w64(t + TI_WAKE, at + ((now - at) / every + 1) * every)
+        times = (now - at) / every + 1
+        Hw.w64(t + TI_WAKE, at + times * every)
+    }
+    if Hw.r64(t + TI_NUMBERED) != 0 {
+        Hw.w64(t + TI_AT, if every == 0 { 0 } else { Hw.r64(t + TI_WAKE) })
+        if Hw.r64(t + TI_SIGNAL) == 0 { return }
+        // While its signal waits, there is only a count of the others.
+        if Hw.r64(t + TI_SENT) != 0 {
+            Hw.w64(t + TI_MISSED, Hw.r64(t + TI_MISSED) + times)
+            return
+        }
+        Hw.w64(t + TI_MISSED, times - 1)
+        let waits = timer_signals(who, Hw.r64(t + TI_THREAD), Hw.r64(t + TI_SIGNAL), Hw.r64(t + TI_NUMBER), Hw.r64(t + TI_VALUE))
+        Hw.w64(t + TI_SENT, if waits { 1 } else { 0 })
+        return
     }
     if who == 0 { wake(t + TI_QUEUE, IN, EVERYONE) } else {
         Hw.w64(t + TI_AT, if every == 0 { 0 } else { Hw.r64(t + TI_WAKE) })
@@ -316,6 +343,162 @@ pub fn timer_close(t: u64) needs { Hw } {
     object_free(K_TIMER, t)
 }
 
+// ---- `timer_create`: timers by number, each of one process, that send signals
+
+const TIMERS_MOST: u64 = 0x7fff_ffff
+
+/// The timer with that number of the running process. With the mutex.
+fn timer_numbered(id: u64) -> u64 needs { Hw } fails { Errno } {
+    let t = Hw.r64(this_process() + R_TIMERS)
+    while t != 0 && Hw.r64(t + TI_NUMBER) != id { t = Hw.r64(t + TI_LATER) }
+    if t == 0 { fail EINVAL }
+    t
+}
+
+/// `event` says how to tell: 0 for SIGALRM. Its number goes to `to`.
+pub fn call_timer_create(clock: u64, event: u64, to: u64) needs { Hw } fails { Errno } {
+    if clock != 0 && clock != 1 && clock != 7 && clock != 8 && clock != 9 { fail EINVAL }
+    let r = this_process()
+    let value: u64 = 0
+    let sig = SIGALRM
+    let thread: u64 = 0
+    if event != 0 {
+        if !user_range(event, 64) { fail EFAULT }
+        value = get_user64(event)?
+        let how = get_user64(event + 8)?
+        let way = how >> 32
+        sig = how & 0xffff_ffff
+        if way == 4 { thread = get_user64(event + 16)? & 0xffff_ffff }
+        if way != 0 && way != 1 && way != 4 { fail EINVAL }
+        if way == 1 { sig = 0 } else { if sig == 0 || sig > 64 { fail EINVAL } }
+        if way == 4 {
+            let flags = family_lock()
+            let t: u64 = if thread == 0 || thread >= IDS_MAX { 0 } else { thread_find(thread) }
+            let ok = t != 0 && Hw.r64(t + T_PROCESS) == r
+            family_unlock(flags)
+            if !ok { fail EINVAL }
+        }
+    }
+    let t = object_new(K_TIMER)?
+    Hw.w64(t + TI_CLOCK, clock)
+    Hw.w64(t + TI_WHO, Hw.r64(r + R_ID))
+    Hw.w64(t + TI_NUMBERED, 1)
+    Hw.w64(t + TI_SIGNAL, sig)
+    Hw.w64(t + TI_THREAD, thread)
+    timers_lock()
+    let id = Hw.r64(r + R_TIMER_NEXT)
+    Hw.w64(r + R_TIMER_NEXT, if id == TIMERS_MOST { 0 } else { id + 1 })
+    Hw.w64(t + TI_NUMBER, id)
+    Hw.w64(t + TI_VALUE, if event == 0 { id } else { value })
+    Hw.w64(t + TI_LATER, Hw.r64(r + R_TIMERS))
+    Hw.w64(r + R_TIMERS, t)
+    timers_unlock()
+    let told = try { put_user32(to, id.to_u32())?; 0u64 }
+    if told is .Err(e) {
+        call_timer_delete(id)?
+        fail e
+    }
+}
+
+pub fn call_timer_settime(id: u64, flags: u64, new: u64, old: u64) needs { Hw } fails { Errno } {
+    if new == 0 { fail EINVAL }
+    let every: u64 = 0
+    let when: u64 = 0
+    times_in(new, mut every, mut when)?
+    timers_lock()
+    let t = timer_numbered(id) catch { e => {
+        timers_unlock()
+        fail e
+    } }
+    let clock = Hw.r64(t + TI_CLOCK)
+    let wall = flags & 1 != 0 && (clock == 0 || clock == 8)
+    let at: u64 = if when == 0 { 0 } else { if flags & 1 == 0 { nanos() + when } else { larger(if wall { nanos_at_wall(when) } else { when }, 1) } }
+    let was_every = Hw.r64(t + TI_EVERY)
+    let was_left = timer_left(t)
+    Hw.w64(t + TI_WALL, if wall { 1 } else { 0 })
+    timer_silent(t)
+    timer_set(t, at, every)
+    timers_unlock()
+    if old != 0 { times_out(old, was_every, was_left)? }
+}
+
+/// What it sent and nobody heard counts no more. With the mutex.
+fn timer_silent(t: u64) needs { Hw } {
+    if Hw.r64(t + TI_SENT) != 0 { timer_unsent(this_process(), Hw.r64(t + TI_THREAD), Hw.r64(t + TI_SIGNAL), Hw.r64(t + TI_NUMBER)) }
+    Hw.w64(t + TI_SENT, 0)
+    Hw.w64(t + TI_MISSED, 0)
+}
+
+pub fn call_timer_gettime(id: u64, to: u64) needs { Hw } fails { Errno } {
+    timers_lock()
+    let t = timer_numbered(id) catch { e => {
+        timers_unlock()
+        fail e
+    } }
+    let every = Hw.r64(t + TI_EVERY)
+    let left = timer_left(t)
+    timers_unlock()
+    times_out(to, every, left)?
+}
+
+pub fn call_timer_getoverrun(id: u64) -> u64 needs { Hw } fails { Errno } {
+    timers_lock()
+    let n = try { Hw.r64(timer_numbered(id)? + TI_HEARD) }
+    timers_unlock()
+    unpack(n)?
+}
+
+pub fn call_timer_delete(id: u64) needs { Hw } fails { Errno } {
+    timers_lock()
+    let t = timer_numbered(id) catch { e => {
+        timers_unlock()
+        fail e
+    } }
+    let at = this_process() + R_TIMERS
+    while Hw.r64(at) != t { at = Hw.r64(at) + TI_LATER }
+    Hw.w64(at, Hw.r64(t + TI_LATER))
+    timer_silent(t)
+    timer_stop(t)
+    timers_unlock()
+    object_free(K_TIMER, t)
+}
+
+/// The process ends or becomes another program: it has no timers any more.
+pub fn timers_end(r: u64) needs { Hw } {
+    if Hw.r64(r + R_TIMERS) == 0 { return }
+    timers_lock()
+    let t = Hw.r64(r + R_TIMERS)
+    Hw.w64(r + R_TIMERS, 0)
+    Hw.w64(r + R_TIMER_NEXT, 0)
+    let each = t
+    while each != 0 {
+        timer_stop(each)
+        each = Hw.r64(each + TI_LATER)
+    }
+    timers_unlock()
+    while t != 0 {
+        let next = Hw.r64(t + TI_LATER)
+        object_free(K_TIMER, t)
+        t = next
+    }
+}
+
+/// The running program is about to hear a timer's signal: say with it how often the timer was over since it was sent.
+pub fn timer_heard(r: u64, what: News) -> News needs { Hw } {
+    timers_lock()
+    let t = Hw.r64(r + R_TIMERS)
+    while t != 0 && Hw.r64(t + TI_NUMBER) != what.who { t = Hw.r64(t + TI_LATER) }
+    let missed: u64 = 0
+    if t != 0 {
+        missed = smaller(Hw.r64(t + TI_MISSED), 0x7fff_ffff)
+        Hw.w64(t + TI_HEARD, missed)
+        Hw.w64(t + TI_MISSED, 0)
+        Hw.w64(t + TI_SENT, 0)
+    }
+    timers_unlock()
+    News { who: what.who | (missed << 32), ..what }
+}
+
 /// The timer behind `alarm` and `setitimer`: over in `left`, then every so often. Returns what was left, and sets
 /// `was_every`.
 pub fn alarm_set(left: u64, every: u64, mut was_every: u64) -> u64 needs { Hw } fails { Errno } {
@@ -381,7 +564,14 @@ pub fn signals_read(s: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
             Hw.zero(at, 128)
             Hw.w32(at, n.sig.to_u32())
             Hw.w32(at + 8, (n.code & 0xffff_ffff).to_u32())
-            Hw.w32(at + 12, (n.who & 0xffff_ffff).to_u32())
+            if n.code == FROM_TIMER {
+                n = timer_heard(this_process(), n)
+                // Its number, how many more there were, and what it brings.
+                Hw.w32(at + 24, (n.who & 0xffff_ffff).to_u32())
+                Hw.w32(at + 32, (n.who >> 32).to_u32())
+                Hw.w32(at + 44, (n.value & 0xffff_ffff).to_u32())
+                Hw.w64(at + 48, n.value)
+            } else { Hw.w32(at + 12, (n.who & 0xffff_ffff).to_u32()) }
             if n.sig == SIGCHLD { Hw.w32(at + 40, child_status(n.value).to_u32()) }
             buf_put(mut b, at, 128)?
             done += 128

@@ -31,6 +31,7 @@
 - signals with handlers, masks, stops, alternate stacks and restarted calls; futexes; `poll`
 - areas, demand paging, `mmap`, `munmap`, `mprotect` and `brk` for anonymous memory, private or shared with children
 - control groups (`cgroup2`) with `cpu.weight`, `cpu.max`, `pids.max` and `memory.max`, told of the last process that ends, killed at once, and `clone3` straight into one
+- timers that send signals, to a process or a thread (`timer_create`), with the count of those nobody heard
 - nice values and the policy for idle work, by thread, and what programs ask about their scheduling
 - `pidfd_open`, `pidfd_send_signal`, a descriptor from `clone`, and `waitid`
 - about 190 system calls
@@ -51,7 +52,7 @@
 
 - nothing in `/sys` but the place for control groups, no IPv6 over a card: [docs/network.md](docs/network.md) has the plan
 - of files: `fallocate` and extended attributes; `nosuid`, `nodev` and `noexec` are accepted but do nothing yet
-- `timer_create`, real-time signals that queue, real-time policies and namespaces
+- timers on processor time, real-time signals that queue, real-time policies and namespaces
 
 ## Checked
 
@@ -146,7 +147,7 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 - Shared anonymous memory is filled in whole at the first `fork`: 2.6 GiB of it take 6 to 7 seconds in a VM. Others run meanwhile.
 - Small objects and thread stacks keep the memory they once took.
 - On a processor without a deadline timer, timed sleep ends at the next tick, so up to 4 ms late.
-- `timer_create` isn't there yet. Every change of what an `epoll` watches takes one lock for the whole system.
+- Every change of what an `epoll` watches takes one lock for the whole system.
 - A frame freed to a list never becomes part of a larger block again.
 - The clock assumes a TSC that runs at one speed on all processors.
 - With 16 processors on a 16-processor host, a tick can come up to about 30 ms late. The host's own count of the time it took explains most of those, not all.

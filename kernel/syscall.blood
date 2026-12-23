@@ -350,6 +350,23 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         284 => event_new(a, 0)?,
         290 => event_new(a, b)?,
         283 => timer_new(a, b)?,
+        222 => {
+            call_timer_create(a & 0xffff_ffff, b, c)?
+            0
+        }
+        223 => {
+            call_timer_settime(a & 0xffff_ffff, b & 0xffff_ffff, c, arg(frame, F_R10))?
+            0
+        }
+        224 => {
+            call_timer_gettime(a & 0xffff_ffff, b)?
+            0
+        }
+        225 => call_timer_getoverrun(a & 0xffff_ffff)?,
+        226 => {
+            call_timer_delete(a & 0xffff_ffff)?
+            0
+        }
         286 => {
             timer_change(a, b, c, arg(frame, F_R10))?
             0

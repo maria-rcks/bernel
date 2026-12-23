@@ -14,6 +14,8 @@ pub const T_POLICY: u64 = 520
 const T_SLACK: u64 = 528
 const T_SLACK_USUAL: u64 = 536
 pub const T_TIME: u64 = 544
+/// The signals it waits for in `rt_sigtimedwait`.
+pub const T_SIGWAIT: u64 = 552
 
 const SLACK: u64 = 50_000
 const LIMIT_NICE: u64 = 13
