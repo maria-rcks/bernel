@@ -159,6 +159,7 @@ static void folder(void) {
 }
 
 int main(int argc, char **argv) {
+    setvbuf(stdout, 0, _IOLBF, 0);         // so a profile knows when a row ends
     kind = argc > 1 ? argv[1] : "ext4"; if (argc > 2) limit = atof(argv[2]) / 10; if (argc > 3) many = atoi(argv[3]); if (argc > 4) set = atoi(argv[4]); if (argc > 5) some = argv[5];
     disk = strcmp(kind, "tmpfs") != 0;
     mkdir("/dev", 0755), mount("dev", "/dev", "devtmpfs", 0, 0), mkdir("/w", 0755);
