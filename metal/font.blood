@@ -1,4 +1,5 @@
-/// The console's letters: five dots wide, seven high and two more below the line, drawn for bernel.
+/// The console's letters: five dots wide, seven high and two more below the line, and signs that fill a place of six by ten,
+/// so lines connect. Drawn for bernel.
 ///
 /// Rows are separated by `|`, and rows at the end that are empty are left out.
 namespace bernel
@@ -104,19 +105,125 @@ fn letter(c: u64) -> str {
     }
 }
 
-/// Turn the drawings into dots: bit `y * 5 + x` of a word per letter.
+/// The first number of a sign on the screen, and how many there are.
+const SIGNS: u64 = 128
+const SIGNS_MAX: u64 = 25
+
+fn sign(n: u64) -> str {
+    match n {
+        // ─ ━ — ―
+        0 => "      |      |      |      |######",
+        // │ ┃
+        1 => "  #   |  #   |  #   |  #   |  #   |  #   |  #   |  #   |  #   |  #   ",
+        // ┌ ╭
+        2 => "      |      |      |      |  ####|  #   |  #   |  #   |  #   |  #   ",
+        // ┐ ╮
+        3 => "      |      |      |      |###   |  #   |  #   |  #   |  #   |  #   ",
+        // └ ╰
+        4 => "  #   |  #   |  #   |  #   |  ####|      |      |      |      |      ",
+        // ┘ ╯
+        5 => "  #   |  #   |  #   |  #   |###   |      |      |      |      |      ",
+        // ├
+        6 => "  #   |  #   |  #   |  #   |  ####|  #   |  #   |  #   |  #   |  #   ",
+        // ┤
+        7 => "  #   |  #   |  #   |  #   |###   |  #   |  #   |  #   |  #   |  #   ",
+        // ┬
+        8 => "      |      |      |      |######|  #   |  #   |  #   |  #   |  #   ",
+        // ┴
+        9 => "  #   |  #   |  #   |  #   |######|      |      |      |      |      ",
+        // ┼
+        10 => "  #   |  #   |  #   |  #   |######|  #   |  #   |  #   |  #   |  #   ",
+        // ●
+        11 => "      | ###  |##### |##### |##### | ###  ",
+        // ○
+        12 => "      | ###  |#   # |#   # |#   # | ###  ",
+        // × ✕ ✗ ✘
+        13 => "      |#   # | # #  |  #   | # #  |#   # ",
+        // →
+        14 => "      |  #   |   #  |##### |   #  |  #   ",
+        // ←
+        15 => "      |  #   | #    |##### | #    |  #   ",
+        // ↑
+        16 => "  #   | ###  |# # # |  #   |  #   |  #   |  #   ",
+        // ↓
+        17 => "  #   |  #   |  #   |  #   |# # # | ###  |  #   ",
+        // ↻
+        18 => " ## # |#  ## |# ### |#     |#   # | ###  ",
+        // ↺
+        19 => "# ##  |##  # |### # |    # |#   # | ###  ",
+        // •
+        20 => "      |      | ###  | ###  | ###  ",
+        // …
+        21 => "      |      |      |      |      |      |# # # ",
+        // ✓ ✔
+        22 => "      |      |    # |   #  |# #   | #    ",
+        // °
+        23 => " #    |# #   | #    ",
+        // █
+        24 => "######|######|######|######|######|######|######|######|######|######",
+        _ => "",
+    }
+}
+
+/// How a character outside ASCII shows: as a sign, as a letter that looks like it, as nothing when it takes no room, or as
+/// a box.
+fn sign_of(c: u64) -> u64 {
+    let n: u64 = match c {
+        0x2500 | 0x2501 | 0x2014 | 0x2015 => 0,
+        0x2502 | 0x2503 => 1,
+        0x250c | 0x256d => 2,
+        0x2510 | 0x256e => 3,
+        0x2514 | 0x2570 => 4,
+        0x2518 | 0x256f => 5,
+        0x251c => 6,
+        0x2524 => 7,
+        0x252c => 8,
+        0x2534 => 9,
+        0x253c => 10,
+        0x25cf => 11,
+        0x25cb => 12,
+        0xd7 | 0x2715 | 0x2717 | 0x2718 => 13,
+        0x2192 => 14,
+        0x2190 => 15,
+        0x2191 => 16,
+        0x2193 => 17,
+        0x21bb => 18,
+        0x21ba => 19,
+        0x2022 => 20,
+        0x2026 => 21,
+        0x2713 | 0x2714 => 22,
+        0xb0 => 23,
+        0x2588 => 24,
+        0xa0 | 0x2009 | 0x202f => return 32,
+        0x2010 | 0x2011 | 0x2012 | 0x2013 | 0x2212 => return 45,
+        0x2018 | 0x2019 => return 39,
+        0x201c | 0x201d => return 34,
+        0x200b | 0x200c | 0x200d | 0x2060 | 0xfeff | 0xfe0e | 0xfe0f => return 0,
+        _ => return if (c >= 0x300 && c < 0x370) || (c >= 0x80 && c < 0xa0) { 0 } else { 127 },
+    }
+    SIGNS + n
+}
+
+/// Turn the drawings into dots: bit `y * 6 + x` of a word for each.
 fn letters_start() needs { Hw } {
     for c in 32..128 {
         let s = letter(c)
         let dots: u64 = 0
-        for i in 0..s.len() {
-            // Each row is five dots and the bar behind it.
-            if s.byte(i) == 35 { dots = dots | (1 << (i / 6 * 5 + i % 6)) }
-        }
+        // Each row is five dots and the bar behind it, which is the empty sixth.
+        for i in 0..s.len() { if s.byte(i) == 35 { dots = dots | (1 << i) } }
         set_metal(M_LETTERS + (c - 32) * 8, dots)
+    }
+    for n in 0..SIGNS_MAX {
+        let s = sign(n)
+        let dots: u64 = 0
+        for i in 0..s.len() { if s.byte(i) == 35 { dots = dots | (1 << (i / 7 * 6 + i % 7)) } }
+        set_metal(M_SIGNS + n * 8, dots)
     }
 }
 
-/// The dots of `c`, or a box for what has no drawing.
+/// The dots of `c`, a letter or a sign, or a box for what has no drawing.
 @inline
-fn letter_dots(c: u64) -> u64 needs { Hw } { if c < 32 || c > 127 { metal(M_LETTERS + 95 * 8) } else { metal(M_LETTERS + (c - 32) * 8) } }
+fn letter_dots(c: u64) -> u64 needs { Hw } {
+    if c >= SIGNS && c < SIGNS + SIGNS_MAX { return metal(M_SIGNS + (c - SIGNS) * 8) }
+    if c < 32 || c > 127 { metal(M_LETTERS + 95 * 8) } else { metal(M_LETTERS + (c - 32) * 8) }
+}

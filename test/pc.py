@@ -2,7 +2,7 @@
 """Starts bernel from its USB stick on virtual PCs, as a real one would: types on them, looks at what they print, and compares
 what was written afterwards. Run tools/build.sh and tools/archive.sh first. Needs what tools/stick.sh and tools/pc.sh need.
 
-    test/pc.py [type] [plug] [power] [look] [odd]        default: all of them, about three minutes
+    test/pc.py [type] [signs] [plug] [power] [look] [odd]        default: all of them, about three minutes
     MICROCODE=FILE test/pc.py microcode                  with a file of Intel's for signature 0x506e3 (06-5e-03)
 
 Pictures and the text of each machine stay in out/pc/.
@@ -142,6 +142,28 @@ def plug():
              dict(name='plug-hub', env={'IMAGE': i, 'KEYBOARD': 'ps2'}, steps=start + [hub, ('sleep', 1.5)] + rounds(4, port='3.2') + pulled))
 
 
+def signs():
+    """What systemctl and tree draw with shows as itself, lines connect, and a character without a drawing or cut off is a box."""
+    drawn = '●○×→←↑↓↻↺•…✓°█─│┌┐└┘├┤┬┴┼'
+    i = stick('signs', 'quiet stay init=/bin/busybox -- echo A' + drawn + '☃\udcf0A')
+    machine('signs', [('wait', 'all ok'), ('sleep', .5), ('shot',), ('do', 'screendump', dict(filename=f'{TMP}/signs.ppm', format='ppm'))], env={'IMAGE': i})
+    f = open(f'{TMP}/signs.ppm', 'rb').read()
+    width, height = map(int, f.split(b'\n', 3)[1].split())
+    dots = f[-width * height * 3:]
+    size = max(1, min(width // 480, height // 360))
+    def place(column, row):
+        lit = lambda x, y: dots[((row * 10 + y) * size * width + (column * 6 + x) * size) * 3] > 60
+        return tuple(''.join('#' if lit(x, y) else ' ' for x in range(6)) for y in range(10))
+    lines = [[place(c, r) for c in range(len(drawn) + 4)] for r in range(height // size // 10)]
+    line = next((l for l in lines if l[0] == l[-1] and len(set(l)) > 20), None)
+    if line is None: return say(False, 'signs: the line is on the screen')
+    of = dict(zip(drawn, line[1:]))
+    say(len(set(of.values()) | {line[0], line[-2]}) == len(drawn) + 2 and line[-3] == line[-2], 'signs: each looks different, and only those without a drawing are boxes')
+    right, left = {of[c][4][5] for c in '─┌└├┬┴┼'}, {of[c][4][0] for c in '─┐┘┤┬┴┼'}
+    down, up = {of[c][9][2] for c in '│┌┐├┤┬┼'}, {of[c][0][2] for c in '│└┘├┤┴┼'}
+    say(right == left == down == up == {'#'}, 'signs: lines go on from one place to the next')
+
+
 def power():
     hello, shell, dies = stick('hello', 'init=/hello'), stick('shell2', SHELL), stick('dies', 'die=panic')
     late = stick('dies-again', 'die=panic panic=1')
@@ -220,7 +242,7 @@ def microcode():
     together(*jobs)
 
 
-SETS = {'type': typing, 'plug': plug, 'power': power, 'look': look, 'odd': odd, 'microcode': microcode}
+SETS = {'type': typing, 'signs': signs, 'plug': plug, 'power': power, 'look': look, 'odd': odd, 'microcode': microcode}
 if __name__ == '__main__':
     os.makedirs(OUT, exist_ok=True)
     try:

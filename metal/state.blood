@@ -55,6 +55,8 @@ pub const M_SCREEN_AT: u64 = 256
 /// processors, 832 to 895 to disks and interrupts, 896 to 1535 to the stick and what it finds, 2048 to 2815 to the letters, 2816 to 3071 to what
 /// was typed.
 pub const M_LETTERS: u64 = 2048
+/// Signs outside ASCII, from here to 3583.
+pub const M_SIGNS: u64 = 3072
 
 pub const METAL_MAGIC: u64 = 0x6c61_7465_6d6e_7265
 

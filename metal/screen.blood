@@ -31,6 +31,8 @@ const SC_FULL: u64 = 376
 const SC_MORE: u64 = 384
 const SC_NUMBERS: u64 = 392
 const SC_NUMBERS_MAX: u64 = 8
+/// What those bytes said so far.
+const SC_CODE: u64 = 456
 
 const LOOK_PLAIN: u64 = 7
 
@@ -75,10 +77,10 @@ fn cell_draw(column: u64, row: u64, cursor: bool) needs { Hw } {
     let letter = letter_dots(cell & 0xff)
     for y in 0..CELL_HEIGHT {
         for _ in 0..scale {
-            let bits = if y < 9 { letter >> (y * 5) } else { 0 }
+            let bits = letter >> (y * 6)
             let at = line
             for x in 0..CELL_WIDTH {
-                let dot = (if x < 5 && (bits >> x) & 1 == 1 { ink } else { ground }).to_u32()
+                let dot = (if (bits >> x) & 1 == 1 { ink } else { ground }).to_u32()
                 for _ in 0..scale { Hw.vw32(at, dot); at += 4 }
             }
             line += stride
@@ -130,9 +132,16 @@ pub fn screen_byte(b: u8) needs { Hw } {
         escape_byte(c)
         return
     }
-    // A character of several bytes shows as one box.
-    if c >= 0x80 && c < 0xc0 { return }
-    if c >= 0xc0 { c = 127 } else { if c == 127 { return } }
+    if c == 127 { return }
+    if metal(SC_MORE) != 0 && c & 0xc0 != 0x80 {
+        // A character that was cut off. What cut it is read as usual.
+        set_metal(SC_MORE, 0)
+        letter_next(127)
+    }
+    if c >= 0x80 {
+        c = character_byte(c)
+        if c == 0 { return }
+    }
     match c {
         7 => {},
         8 => {
@@ -158,17 +167,42 @@ pub fn screen_byte(b: u8) needs { Hw } {
             return
         },
         _ => if c >= 32 {
-            if metal(SC_FULL) != 0 {
-                cursor_draw(false)
-                set_metal(SC_COLUMN, 0)
-                line_next()
-            }
-            letter_put(c)
+            letter_next(c)
             return
         },
     }
     set_metal(SC_FULL, 0)
     cursor_draw(true)
+}
+
+/// A byte of a character outside ASCII, which has two to four (UTF-8, RFC 3629). Returns what to show at its last one, and
+/// 0 before.
+fn character_byte(c: u64) -> u64 needs { Hw } {
+    if c >= 0xc0 {
+        if c >= 0xf8 { return 127 }
+        let more: u64 = if c >= 0xf0 { 3 } else { if c >= 0xe0 { 2 } else { 1 } }
+        set_metal(SC_MORE, more)
+        set_metal(SC_CODE, c & (0x3f >> more))
+        return 0
+    }
+    let more = metal(SC_MORE)
+    if more == 0 { return 127 }
+    let code = (metal(SC_CODE) << 6) | (c & 0x3f)
+    set_metal(SC_CODE, code)
+    set_metal(SC_MORE, more - 1)
+    if more > 1 { return 0 }
+    // Written longer than it needs to be, so somebody hides something.
+    if code < 0x80 { 127 } else { sign_of(code) }
+}
+
+/// Show `c` at the next place, on a new line when this one is full.
+fn letter_next(c: u64) needs { Hw } {
+    if metal(SC_FULL) != 0 {
+        cursor_draw(false)
+        set_metal(SC_COLUMN, 0)
+        line_next()
+    }
+    letter_put(c)
 }
 
 fn letter_put(c: u64) needs { Hw } {

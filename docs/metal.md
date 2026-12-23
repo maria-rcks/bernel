@@ -6,7 +6,7 @@ Not tried on a real machine yet. Everything here was checked in QEMU with OVMF o
 
 | Command | What it does |
 |---|---|
-| `test/pc.py` | starts the stick on 27 virtual PCs: types on them, plugs keyboards and hubs in and out, restarts and switches off, and checks that the stick writes nothing but its report |
+| `test/pc.py` | starts the stick on 28 virtual PCs: types on them, looks at the signs on the screen, plugs keyboards and hubs in and out, restarts and switches off, and checks that the stick writes nothing but its report |
 | `test/disks.sh` | NVMe and SATA under the ext4 stress test, disks that fail, answer late or never, and that a disk nobody named isn't written |
 | `test/cards.sh` | 2000 questions through each network card QEMU has |
 | `test/apart.py` | what a program's page tables show of the kernel, seen from outside, and NMIs between the two tables |
@@ -138,4 +138,4 @@ Opened while writing:
 | Defenses | the names and bits in FreeBSD's `sys/x86/include/specialreg.h` (BSD-3-Clause); Intel's published microcode files, as data to test with |
 | ACPI | the layout of the FADT in `actbl.h` of Intel's ACPICA, as FreeBSD has it |
 
-Written from general knowledge of the published documents, without them at hand, and checked against OVMF and QEMU: USB 2.0 and HID 1.11 (descriptors, hubs, the keyboard report), the key numbers of the HID usage tables, the PS/2 controller and its key numbers, ACPI's sleep and reset, Intel's registers for machine checks and the TSC, message interrupts of PCI, the working of AHCI and the ATA commands, USB storage and its SCSI commands, GPT and FAT32, SMBIOS, the processors' sensors, Intel's and AMD's guidance on speculative execution, UEFI (system table, boot services, file, graphics output and memory map), the PE and ELF formats, the memory type table of Intel's manual, and the VT100 and ECMA-48 escape sequences. The letters were drawn for bernel.
+Written from general knowledge of the published documents, without them at hand, and checked against OVMF and QEMU: USB 2.0 and HID 1.11 (descriptors, hubs, the keyboard report), the key numbers of the HID usage tables, the PS/2 controller and its key numbers, ACPI's sleep and reset, Intel's registers for machine checks and the TSC, message interrupts of PCI, the working of AHCI and the ATA commands, USB storage and its SCSI commands, GPT and FAT32, SMBIOS, the processors' sensors, Intel's and AMD's guidance on speculative execution, UEFI (system table, boot services, file, graphics output and memory map), the PE and ELF formats, the memory type table of Intel's manual, and the VT100 and ECMA-48 escape sequences. The letters and signs were drawn for bernel.
