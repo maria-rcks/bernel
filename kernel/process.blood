@@ -1084,7 +1084,16 @@ pub fn programs_run() -> bool needs { Hw } {
         if wait_remove(thread_waiter()) == 0 && full && has_word("settle") && Hw.load_acq64(done) == now { processes_show() }
     }
     // The last thread still has to leave its stack.
-    while global(V_THREADS) > 1 { thread_yield() }
+    let since = nanos()
+    let shown = false
+    while global(V_THREADS) > 1 {
+        thread_yield()
+        if !shown && has_word("settle") && nanos() - since > QUIET_FOR {
+            log_num("threads that don't end: ", global(V_THREADS) - 1, "")
+            processes_show()
+            shown = true
+        }
+    }
     log_num("programs finished: ", total, "")
     let failed = global(V_FAILED)
     if failed != 0 {

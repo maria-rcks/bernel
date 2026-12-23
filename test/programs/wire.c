@@ -85,7 +85,8 @@ static void ask(double seconds) {
         long all = 0, z; signal(SIGPIPE, SIG_IGN), s = joins(7003), t = now(); while (now() - t < seconds && (z = write(s, buf, 1 << 17)) > 0) all += z; printf("row out %.0f MB/s\n", all / (now() - t) / 1e6), close(s);
         all = 0, s = joins(7004), t = now(); while (now() - t < seconds && (z = read(s, buf, sizeof buf)) > 0) all += z; printf("row in %.0f MB/s\n", all / (now() - t) / 1e6), close(s);
     }
-    close(joins(7009)), puts("wire done");
+    // Until the other end has seen it: a machine that stops at once takes its last packets with it.
+    s = joins(7009), read(s, buf, 1), close(s), puts("wire done");
 }
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0); if (argc < 4) return 2; own = argv[2], other = argv[3];

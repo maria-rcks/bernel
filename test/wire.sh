@@ -30,7 +30,7 @@ short ones, wrong: 0
 wire done
 W
   if sed 's/ *$//' "$log.o" | diff - "$log.w" > "$log.d" && grep -qa '^served' "$log.s" && ! grep -qa 'panic\|WRONG\|not given back\|terminating' "$log.s" "$log.a"; then echo "ok   wire: $name"
-  else echo "FAIL wire: $name"; head -20 "$log.d"; grep -a -A12 'panic\|WRONG\|not given back\|terminating' "$log.s" "$log.a" | head -30; return 1; fi
+  else echo "FAIL wire: $name"; head -20 "$log.d"; grep -qa '^served' "$log.s" || { echo "the server didn't end:"; tail -5 "$log.s"; }; grep -a -A12 'panic\|WRONG\|not given back\|terminating' "$log.s" "$log.a" | head -30; return 1; fi
 }
 # Four ports for each run, so two at a time don't meet.
 p=$((20000 + $$ % 10000 * 4))
