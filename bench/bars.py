@@ -33,6 +33,11 @@ def table(rows):
         by = {k: v for k, v in by.items() if v}
         how, best = verdict(by)
         count[how] += 1
+        # Of the level ones, say who has the better middle.
+        if how == "level":
+            leads = statistics.median(by[best]) < statistics.median(by[US])
+            if leads: count["led"] += 1
+            how = f"level, {best if leads else US} leads"
         out.append(f"| {name} | " + " | ".join(cell(by.get(k)) for k in ORDER) + f" | {'**behind** ' + best if how == 'behind' else how} |")
     return out, count
 
@@ -47,8 +52,8 @@ def main():
     one, a = table(calls)
     two, b = table(boots)
     total = a + b
-    n = sum(total.values())
-    count = f"Of {n} rows bernel is fastest in {total['fastest']}, level in {total['level']} and behind in {total['behind']}, always against the best of all others."
+    n = total["fastest"] + total["level"] + total["behind"]
+    count = f"Of {n} rows bernel is fastest in {total['fastest']}, level in {total['level']} and behind in {total['behind']}, always against the best of all others. In {total['led']} of the level ones somebody else has the better middle."
     path = os.path.join(ROOT, "docs", "numbers.md")
     text = open(path).read()
     for mark, lines in (("count", [count]), ("calls", one), ("boots", two)):

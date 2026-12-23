@@ -3,10 +3,10 @@
 bernel against other kernels that run Linux programs. Every kernel runs the same program, and the program checks every answer: a row whose calls didn't do what they should gets no number.
 
 <!-- count -->
-Of 18 rows bernel is fastest in 13, level in 3 and behind in 2, always against the best of all others.
+Of 18 rows bernel is fastest in 11, level in 7 and behind in 0, always against the best of all others. In 3 of the level ones somebody else has the better middle.
 <!-- end -->
 
-*Fastest* and *behind* mean that the ranges of all boots don't touch. Otherwise it is *level*.
+*Fastest* and *behind* mean that the ranges of all boots don't touch. Otherwise it is *level*, and the table says who has the better middle. How far the ranges spread depends on the hour: an earlier run on the same machine, with less noise, had bernel behind Asterinas in 64 KiB through a pipe and in unmapping a page.
 
 ## Calls
 
@@ -15,21 +15,21 @@ Nanoseconds each, less is better. The middle boot of nine, and the fastest and s
 <!-- calls -->
 | | bernel | Ubuntu's Linux | same, mitigations off | small Linux | Asterinas | Unikraft | gVisor, systrap | gVisor, KVM | bernel |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|---|
-| getppid | 40 (38 to 43) | 51 (50 to 52) | 51 (50 to 52) | 40 (40 to 49) | 99 (98 to 101) | 623 (616 to 640) | 1,294 (1,261 to 2,439) | 536 (528 to 575) | level |
-| clock_gettime call | 64 (63 to 69) | 82 (82 to 84) | 82 (81 to 84) | 78 (73 to 83) | 134 (133 to 136) | 639 (627 to 647) | 1,386 (1,352 to 2,496) | 677 (662 to 759) | fastest |
-| unknown call | 38 (37 to 40) | 48 (47 to 49) | 48 (47 to 50) | 37 (36 to 43) | 100 (98 to 101) | 615 (608 to 632) | 1,880 (1,816 to 3,646) | 1,002 (950 to 1,046) | level |
-| mmap and munmap a page | 174 (172 to 179) | 794 (775 to 828) | 788 (765 to 802) | 689 (633 to 754) | 668 (662 to 681) | 1,511 (1,492 to 1,558) | 10,630 (10,437 to 13,867) | 6,756 (5,311 to 16,346) | fastest |
-| same, touching it | 603 (598 to 619) | 2,122 (2,059 to 2,144) | 2,063 (1,932 to 2,153) | 1,936 (1,662 to 2,358) | 2,086 (2,044 to 3,309) | 2,965 (2,939 to 3,087) | 20,447 (19,904 to 32,695) | 45,865 (42,028 to 49,312) | fastest |
-| page fault, 4 KiB | 357 (355 to 364) | 590 (549 to 616) | 568 (545 to 607) | 494 (475 to 548) | 2,533 (1,163 to 2,618) | 1,426 (1,416 to 1,484) | 1,289 (1,067 to 1,525) | 16,060 (15,509 to 18,406) | fastest |
-| unmap a touched page | 9.9 (9.6 to 10.4) | 67 (66 to 68) | 66 (65 to 68) | 52 (51 to 54) | 5.7 (5.5 to 8.0) | 69 (65 to 71) | 62 (55 to 123) | 19.6 (15.6 to 34.8) | **behind** Asterinas |
-| pipe, one byte in and out | 138 (136 to 140) | 184 (182 to 204) | 184 (183 to 196) | 178 (177 to 183) | 384 (382 to 389) | 1,377 (1,355 to 1,416) | 2,972 (2,916 to 5,341) | 1,518 (1,508 to 1,556) | fastest |
-| pipe, 64 KiB in and out | 1,691 (1,647 to 1,734) | 2,752 (2,737 to 2,882) | 2,768 (2,735 to 2,815) | 2,196 (2,178 to 2,283) | 1,510 (1,454 to 1,587) | 3,386 (3,339 to 3,501) | 4,624 (4,489 to 7,503) | 3,267 (3,230 to 3,326) | **behind** Asterinas |
-| signal to itself, handled | 562 (553 to 571) | 852 (844 to 874) | 849 (846 to 868) | 734 (728 to 765) | 1,330 (1,321 to 1,354) | 1,671 (1,642 to 1,698) | 6,026 (5,823 to 13,266) | 3,987 (3,935 to 4,073) | fastest |
-| thread, start and join | 10,417 (9,385 to 10,875) | 28,589 (20,140 to 36,761) | 21,223 (20,484 to 30,136) | 27,522 (18,820 to 29,610) | 58,997 (45,668 to 71,122) | 182,021 (172,337 to 204,632) | 53,025 (50,932 to 88,727) | 44,788 (42,379 to 48,853) | fastest |
-| pipe, to a thread and back | 1,289 (1,274 to 1,307) | 17,168 (12,304 to 18,009) | 12,512 (12,333 to 18,092) | 30,154 (24,422 to 33,650) | 39,164 (2,285 to 45,756) | 3,744 (3,696 to 3,865) | 5,623 (5,444 to 12,538) | 4,524 (4,454 to 4,841) | fastest |
-| fork, exit, wait | 20,308 (18,927 to 20,957) | 56,256 (31,933 to 64,877) | 33,585 (33,047 to 66,045) | 50,317 (29,016 to 56,297) | 92,977 (86,337 to 95,737) | - | 362,884 (339,626 to 545,440) | 206,809 (198,400 to 230,979) | fastest |
-| vfork, exec, exit, wait | 35,028 (30,063 to 37,071) | 46,271 (44,938 to 65,534) | 46,908 (43,351 to 67,372) | 38,992 (37,490 to 54,818) | 100,048 (91,302 to 126,561) | - | 387,555 (343,201 to 548,542) | 354,573 (330,558 to 389,820) | fastest |
-| fork with 64 MiB, exit, wait | 21,953 (20,927 to 23,057) | 673,256 (656,070 to 867,076) | 664,482 (658,788 to 718,073) | 559,389 (547,878 to 630,762) | 1,136,402 (1,051,112 to 1,423,909) | - | 334,460 (279,031 to 509,014) | 161,679 (98,727 to 193,228) | fastest |
+| getppid | 44 (41 to 58) | 56 (54 to 60) | 57 (52 to 63) | 46 (42 to 64) | 110 (101 to 138) | 702 (633 to 914) | 1,476 (1,421 to 2,527) | 602 (566 to 693) | level, bernel leads |
+| clock_gettime call | 68 (63 to 88) | 89 (83 to 94) | 91 (85 to 99) | 87 (78 to 98) | 149 (136 to 156) | 701 (637 to 823) | 2,117 (1,528 to 2,695) | 741 (701 to 797) | level, bernel leads |
+| unknown call | 41 (38 to 44) | 53 (50 to 55) | 53 (51 to 61) | 46 (39 to 51) | 110 (100 to 119) | 673 (602 to 799) | 2,703 (2,140 to 3,920) | 1,160 (1,025 to 1,406) | level, bernel leads |
+| mmap and munmap a page | 183 (180 to 193) | 870 (839 to 921) | 908 (839 to 970) | 855 (771 to 1,347) | 768 (672 to 888) | 1,713 (1,479 to 2,335) | 15,676 (11,874 to 16,366) | 9,684 (5,263 to 21,377) | fastest |
+| same, touching it | 652 (603 to 699) | 2,354 (2,212 to 2,441) | 2,450 (2,192 to 2,860) | 2,526 (2,057 to 3,009) | 2,350 (2,036 to 4,180) | 3,378 (2,966 to 3,546) | 35,882 (24,107 to 40,846) | 50,024 (47,161 to 60,027) | fastest |
+| page fault, 4 KiB | 399 (367 to 413) | 640 (595 to 848) | 658 (595 to 825) | 586 (506 to 630) | 2,877 (699 to 3,342) | 1,652 (1,452 to 1,740) | 1,565 (1,465 to 1,784) | 18,456 (17,395 to 20,054) | fastest |
+| unmap a touched page | 11.1 (10.1 to 12.0) | 73 (69 to 123) | 77 (71 to 107) | 60 (53 to 74) | 7.2 (6.3 to 10.2) | 80 (69 to 89) | 94 (74 to 145) | 31 (23 to 46) | level, Asterinas leads |
+| pipe, one byte in and out | 152 (140 to 171) | 200 (188 to 307) | 209 (193 to 254) | 206 (191 to 223) | 441 (389 to 477) | 1,609 (1,399 to 1,753) | 5,093 (3,392 to 5,646) | 1,682 (1,636 to 1,764) | fastest |
+| pipe, 64 KiB in and out | 1,833 (1,730 to 1,999) | 3,154 (2,839 to 4,678) | 3,088 (2,948 to 3,679) | 2,516 (2,286 to 2,650) | 1,744 (1,635 to 1,925) | 3,817 (3,524 to 5,084) | 7,301 (5,182 to 8,437) | 3,558 (3,493 to 3,742) | level, Asterinas leads |
+| signal to itself, handled | 622 (575 to 712) | 936 (883 to 1,008) | 959 (901 to 1,244) | 841 (761 to 936) | 1,510 (1,331 to 1,569) | 1,923 (1,720 to 2,122) | 13,026 (7,012 to 13,351) | 4,565 (4,297 to 5,285) | fastest |
+| thread, start and join | 10,936 (10,263 to 11,854) | 31,765 (22,136 to 40,695) | 31,252 (24,584 to 44,131) | 24,980 (20,657 to 33,278) | 75,546 (60,286 to 92,764) | 220,312 (184,836 to 271,593) | 93,360 (69,738 to 105,058) | 53,952 (48,793 to 65,260) | fastest |
+| pipe, to a thread and back | 1,445 (1,339 to 1,545) | 15,051 (13,474 to 20,720) | 19,437 (13,833 to 20,992) | 30,215 (26,764 to 36,129) | 51,259 (2,584 to 54,877) | 4,182 (3,785 to 4,499) | 12,299 (6,916 to 13,214) | 5,184 (4,821 to 6,865) | fastest |
+| fork, exit, wait | 23,329 (22,386 to 30,992) | 62,773 (35,894 to 78,302) | 64,992 (37,425 to 75,686) | 36,296 (31,947 to 61,261) | 108,117 (102,610 to 140,359) | - | 582,276 (395,202 to 637,350) | 227,022 (206,501 to 323,484) | fastest |
+| vfork, exec, exit, wait | 35,156 (32,576 to 42,532) | 64,764 (48,967 to 75,250) | 70,955 (65,052 to 78,759) | 44,849 (40,024 to 66,632) | 135,200 (115,814 to 157,237) | - | 562,611 (384,964 to 630,771) | 403,178 (379,474 to 498,359) | level, bernel leads |
+| fork with 64 MiB, exit, wait | 25,013 (23,535 to 30,626) | 745,163 (711,529 to 794,718) | 840,510 (743,824 to 1,037,462) | 638,540 (566,101 to 820,941) | 1,540,086 (1,160,036 to 1,822,884) | - | 506,175 (375,340 to 600,982) | 142,181 (95,312 to 215,092) | fastest |
 <!-- end -->
 
 ## Start
@@ -39,12 +39,12 @@ The middle boot of nine, and the fastest and slowest in brackets, on the same ma
 <!-- boots -->
 | | bernel | Ubuntu's Linux | same, mitigations off | small Linux | Asterinas | Unikraft | gVisor, systrap | gVisor, KVM | bernel |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|---|
-| start the machine, to the first program's first line, ms | 59 (51 to 61) | 833 (800 to 899) | - | 284 (277 to 302) | 489 (479 to 508) | 166 (162 to 172) | - | 42 (38 to 52) | level |
-| the same, to the end of a shell script, ms | 65 (61 to 78) | 838 (773 to 878) | - | 316 (295 to 331) | 498 (452 to 521) | - | - | - | fastest |
-| memory in use after it, MiB | 17.5 (17.5 to 17.5) | 253 (251 to 267) | - | 187 (186 to 193) | 111 (111 to 111) | - | - | - | fastest |
+| start the machine, to the first program's first line, ms | 60 (55 to 69) | 928 (848 to 1,039) | - | 318 (279 to 326) | 523 (461 to 596) | 175 (172 to 185) | - | 55 (39 to 63) | level, gVisor, KVM leads |
+| the same, to the end of a shell script, ms | 70 (58 to 85) | 968 (789 to 1,053) | - | 335 (315 to 366) | 551 (504 to 601) | - | - | - | fastest |
+| memory in use after it, MiB | 24 (24 to 24) | 253 (250 to 264) | - | 187 (186 to 194) | 111 (111 to 111) | - | - | - | fastest |
 <!-- end -->
 
-On disk: bernel 1.7 MB, Unikraft 1.8, Asterinas 6.5, Ubuntu's Linux 17.1 compressed, the small Linux 29.4, or 9.0 compressed. gVisor's release takes 160 MB with its helpers.
+On disk: bernel 1.9 MB, Unikraft 1.8, Asterinas 6.5, Ubuntu's Linux 17.1 compressed, the small Linux 29.4, or 9.0 compressed. gVisor's release takes 160 MB with its helpers.
 
 ## Files and sockets
 
@@ -56,7 +56,7 @@ A virtual machine with 16 processors of an AMD EPYC and 32 GiB, with the kernels
 
 | | Version |
 |---|---|
-| bernel | commit `d858069`, built with Blood 0.0.20 |
+| bernel | commit `2355263`, built with Blood 0.0.20 |
 | Ubuntu's Linux | 7.0.0-44 as it comes, and once more with `mitigations=off` |
 | small Linux | 6.12.63 with Firecracker's guest configuration, plus PCI and a serial console. Its defenses are on |
 | [Asterinas](https://github.com/asterinas/asterinas) | 0.19.0, `make kernel RELEASE_LTO=1 BOOT_PROTOCOL=pvh`, with one dependency held at the version of its own lock file |
