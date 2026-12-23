@@ -16,7 +16,7 @@ A design, written before the code. The aim is one copy and no shared lock betwee
 1. `send` copies once, from the program into frames that belong to the connection. They stay until the other side has confirmed them, so sending again costs no copy.
 2. The card gets the header and those frames as one piece of up to 64 KiB, and cuts it into packets itself (`HOST_TSO`), checksums included. Without that feature the kernel cuts, at the last moment.
 3. *Works.* `sendfile` shares the frames of the page cache instead of copying. So a file goes from the disk to the card without the kernel touching its bytes.
-4. Each processor sends on its own queue. A virtio card answers on the queue that last sent for that connection, so a connection stays where its program runs.
+4. A virtio card answers on the queue that last sent for that connection. With questions and answers that is the queue of the processor where the program runs. A stream keeps the queue it began with, since what is under way on two queues can overtake each other, and connections take turns with them.
 
 ## Who may touch what
 
@@ -57,7 +57,7 @@ Everything after the wire. So: every length is checked before it is used, in the
 
 1. *Done.* Unix sockets, with the calls all sockets share. Compared with Linux line by line, like `paths`.
 2. *Done.* Loopback with UDP, then TCP. The same programs on both kernels.
-3. *Works, not fast yet.* virtio-net, ARP, IPv4, ICMP. bernel talks to Linux through a real card, with losses, reordering and duplicates made on purpose. Still one pair of queues and a thread, and no pieces of longer packets.
+3. *Works, not fast yet.* virtio-net, ARP, IPv4, ICMP. bernel talks to Linux through a real card, with losses, reordering and duplicates made on purpose. Each processor has its pair of queues. No pieces of longer packets yet.
 4. IPv6 over a card. *Done:* `rtnetlink` for `ip` and the C libraries. DHCP stays a program, for which there are packet sockets.
 5. `sendfile`, `splice`, `sendmmsg`, `io_uring` for sockets.
 

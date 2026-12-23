@@ -1,20 +1,28 @@
-/// Virtio network cards, after the virtio specification 1.2: one pair of rings for now. The card fills whole frames, as many
-/// as a packet needs, and cuts long packets of TCP and fills in checksums itself where it can.
+/// Virtio network cards, after the virtio specification 1.2, with a pair of rings for each processor. The card fills
+/// whole frames, as many as a packet needs, and cuts long packets of TCP and fills in checksums itself where it can.
 namespace bernel
 
 // ---- a card: a frame
 
 const NC_DEVICE: u64 = 0
-const NC_RING_IN: u64 = 8
-const NC_RING_OUT: u64 = 16
-/// The descriptor of each buffer to fill, 16 bytes each.
-const NC_TABLES: u64 = 24
-const NC_LINK: u64 = 32
-/// Whether its thread is at work, and whether it should stop.
-const NC_AT_WORK: u64 = 40
-const NC_STOP: u64 = 48
-/// Who waits for packets: a queue.
-const NC_WAITING: u64 = 64
+const NC_LINK: u64 = 8
+/// How many pairs of rings it has, one for each processor if it can, and whether taking packets in should stop.
+const NC_PAIRS: u64 = 16
+const NC_STOP: u64 = 24
+/// The pairs, 64 bytes each.
+const NC_FIRST_PAIR: u64 = 256
+const PAIRS_MOST: u64 = 32
+
+// a pair: the two rings, the descriptors of the buffers to fill, 16 bytes each, whether someone is taking packets in, and its card
+const NP_IN: u64 = 0
+const NP_OUT: u64 = 8
+const NP_TABLES: u64 = 16
+const NP_AT_WORK: u64 = 24
+const NP_CARD: u64 = 32
+/// Buffers it was given since it last heard of any.
+const NP_GIVEN: u64 = 40
+
+fn pair_at(c: u64, i: u64) -> u64 { c + NC_FIRST_PAIR + i * 64 }
 
 /// In front of every packet: flags, kind, length of the headers, length of a cut piece, where the checksum begins and goes,
 /// and how many buffers it fills.
@@ -28,9 +36,11 @@ const F_NET_JOIN6: u64 = 1 << 8
 const F_NET_CUT4: u64 = 1 << 11
 const F_NET_CUT6: u64 = 1 << 12
 const F_NET_BUFFERS: u64 = 1 << 15
+const F_NET_CONTROL: u64 = 1 << 17
+const F_NET_PAIRS: u64 = 1 << 22
 
 pub fn netcard_start(dev: u64) needs { Hw } fails { Errno } {
-    let d = virtio_start(dev, F_NET_SUM | F_NET_CHECK | F_NET_ADDRESS | F_NET_JOIN4 | F_NET_JOIN6 | F_NET_CUT4 | F_NET_CUT6 | F_NET_BUFFERS)?
+    let d = virtio_start(dev, F_NET_SUM | F_NET_CHECK | F_NET_ADDRESS | F_NET_JOIN4 | F_NET_JOIN6 | F_NET_CUT4 | F_NET_CUT6 | F_NET_BUFFERS | F_NET_CONTROL | F_NET_PAIRS)?
     let has = Hw.r64(d + D_FEATURES)
     // Without this a buffer would have to hold the longest packet in one piece.
     if has & F_NET_BUFFERS == 0 { fail ENODEV }
@@ -38,77 +48,138 @@ pub fn netcard_start(dev: u64) needs { Hw } fails { Errno } {
     if address & 1 != 0 || address == 0 { fail ENODEV }
     let c = DIRECT + frame()
     Hw.w64(c + NC_DEVICE, d)
-    Hw.w64(c + NC_TABLES, DIRECT + frame())
+    // The rings come in pairs, and one more to tell it things. How many pairs it has stands at 8.
+    let both = F_NET_CONTROL | F_NET_PAIRS
+    let most: u64 = if has & both == both { larger(virtio_config16(d, 8), 1) } else { 1 }
+    let pairs = smaller(smaller(most, global(V_CPUS)), PAIRS_MOST)
+    // With only one, cards take turns with the processors.
     let turn = links_count() % global(V_CPUS)
-    let into = ring_start(d, 0, turn)?
-    let out = ring_start(d, 1, turn)?
-    ring_belongs(into, c)
-    ring_belongs(out, c)
-    Hw.w64(c + NC_RING_IN, into)
-    Hw.w64(c + NC_RING_OUT, out)
+    for i in 0..pairs {
+        let q = pair_at(c, i)
+        Hw.w64(q + NP_CARD, c)
+        Hw.w64(q + NP_TABLES, DIRECT + frame())
+        Hw.w64(q + NP_IN, ring_start(d, i * 2, if pairs == 1 { turn } else { i })?)
+        Hw.w64(q + NP_OUT, ring_start(d, i * 2 + 1, if pairs == 1 { turn } else { i })?)
+        ring_belongs(Hw.r64(q + NP_IN), q)
+        ring_belongs(Hw.r64(q + NP_OUT), q)
+        // What was sent is let go of at the next send, or when something comes in. No interrupt is worth that.
+        ring_loud(Hw.r64(q + NP_OUT), false)
+    }
+    let control: u64 = if pairs > 1 { ring_start(d, most * 2, 0)? } else { 0 }
+    if control != 0 {
+        ring_belongs(control, pair_at(c, 0))
+        ring_loud(control, false)
+    }
     let l = link_new(LINK_VIRTIO, c, address, 1500)
     if l == 0 { fail ENOSPC }
     Hw.w64(l + LK_CAN, (if has & F_NET_SUM != 0 { CAN_SUM } else { 0 }) | (if has & F_NET_CUT4 != 0 && has & F_NET_SUM != 0 { CAN_CUT4 } else { 0 }) | (if has & F_NET_CUT6 != 0 && has & F_NET_SUM != 0 { CAN_CUT6 } else { 0 }) | (if has & F_NET_CHECK != 0 { CAN_CHECK } else { 0 }))
     Hw.w64(c + NC_LINK, l)
-    // What was sent is let go of at the next send, or by the thread below. No interrupt is worth that.
-    ring_loud(out, false)
     virtio_ready(d)
-    for i in 0..ring_size(into) {
-        let f = frame_unclean()
-        if f == 0 || !netcard_give(c, i, f) { break }
+    Hw.w64(c + NC_PAIRS, if control != 0 && netcard_spread(control, pairs) { pairs } else { 1 })
+    for k in 0..Hw.r64(c + NC_PAIRS) {
+        let q = pair_at(c, k)
+        for i in 0..ring_size(Hw.r64(q + NP_IN)) {
+            let f = frame_unclean()
+            if f == 0 || !netcard_give(q, i, f) { break }
+        }
     }
-    log("a virtio network card")
+    log_num("a virtio network card, pairs of rings: ", Hw.r64(c + NC_PAIRS), "")
 }
 
-/// Let the card fill frame `f`, with descriptor `i`. Its word is both.
-fn netcard_give(c: u64, i: u64, f: u64) -> bool needs { Hw } {
-    let table = Hw.r64(c + NC_TABLES) + i * 16
+/// Tell the card to use so many pairs. False when it doesn't want to.
+fn netcard_spread(control: u64, pairs: u64) -> bool needs { Hw } {
+    let page = frame()
+    let at = DIRECT + page
+    // Class 4 and command 0, then the number, and it answers with a zero.
+    Hw.w8(at + 256, 4)
+    put16(at + 264, pairs)
+    Hw.w8(at + 272, 1)
+    piece_put(at, 0, page + 256, 2, false, false)
+    piece_put(at, 1, page + 264, 2, false, false)
+    piece_put(at, 2, page + 272, 1, true, true)
+    let sent = try { ring_try(control, at, 3, at)? } catch { Errno { .. } => false }
+    let end = micros() + 100_000
+    let done = false
+    while sent && !done && micros() < end { done = ring_take(control) != 0 }
+    // If it doesn't answer it may still write there, so then the page is lost.
+    let fine = done && Hw.vr8(at + 272) == 0
+    if done || !sent { frame_free(page) }
+    fine
+}
+
+/// Let the card fill frame `f`, with descriptor `i` of a pair. Its word is both.
+fn netcard_give(q: u64, i: u64, f: u64) -> bool needs { Hw } {
+    let table = Hw.r64(q + NP_TABLES) + i * 16
     piece_put(table, 0, f, PAGE, true, true)
-    try { ring_try(Hw.r64(c + NC_RING_IN), table, 1, f | i)? } catch { Errno { .. } => false }
+    let into = Hw.r64(q + NP_IN)
+    let ok = try { ring_put(into, table, 1, f | i)? } catch { Errno { .. } => false }
+    // The card has plenty, so it hears of new ones only now and then. When it runs dry it waits for that, and then so many
+    // come back that it surely does.
+    let n = Hw.r64(q + NP_GIVEN) + 1
+    Hw.w64(q + NP_GIVEN, if n >= ring_size(into) / 4 { 0 } else { n })
+    if n >= ring_size(into) / 4 { ring_bell(into) }
+    ok
 }
 
-/// Something happened on one of its rings.
-pub fn netcard_interrupt(c: u64) needs { Hw } { wake(c + NC_WAITING, IN, EVERYONE) }
+/// Something came for this processor. Quiet until that is taken in.
+pub fn netcard_interrupt(q: u64) needs { Hw } {
+    ring_loud(Hw.r64(q + NP_IN), false)
+    io_note(link_number(Hw.r64(Hw.r64(q + NP_CARD) + NC_LINK)) - 1)
+}
+
+/// Take in a part of what a card brought to this processor. True when there is more.
+pub fn netcard_turn(l: u64) -> bool needs { Hw } {
+    let c = Hw.r64(l + LK_CARD)
+    let pairs = Hw.r64(c + NC_PAIRS)
+    let i = if pairs == 1 { 0 } else { this_cpu(C_INDEX) }
+    if i >= pairs { return false }
+    let q = pair_at(c, i)
+    let into = Hw.r64(q + NP_IN)
+    Hw.vw64(q + NP_AT_WORK, 1)
+    // Seen by who asks it to stop before this looks whether it should.
+    Hw.fence()
+    let more = false
+    if Hw.vr64(c + NC_STOP) == 0 {
+        // While packets come, the next ones are likely on their way already: look again before asking for interrupts.
+        more = netcard_work(l, q) != 0
+        if !more {
+            ring_loud(into, true)
+            // What came just before that brings no interrupt.
+            more = ring_has(into)
+            if more { ring_loud(into, false) }
+        }
+    }
+    Hw.store_rel64(q + NP_AT_WORK, 0)
+    more
+}
+
+/// The most packets to take in before others get their turn.
+const TURN: u64 = 64
 
 pub const RUN_NETCARD: u64 = 21
 
-/// One thread for each card, once programs can run.
+/// One thread for each card of `metal/`, once programs can run. Virtio cards do without.
 pub fn netcards_start() needs { Hw } fails { Errno } {
-    for i in 1..links_count() { thread_start(thread_new(RUN_NETCARD, link_at(i))?) }
+    for i in 1..links_count() { if Hw.r64(link_at(i) + LK_KIND) == LINK_METAL { thread_start(thread_new(RUN_NETCARD, link_at(i))?) } }
 }
 
-/// Take in what the card brings, for good.
+/// Take in what a card of `metal/` brings, for good.
 pub fn netcard_run(l: u64) needs { Hw } {
     // It never ends, so nobody may wait for that.
     let _ = Hw.add64(Hw.at_k_vars() + V_THREADS, NONE)
     let c = Hw.r64(l + LK_CARD)
-    let virtio = Hw.r64(l + LK_KIND) == LINK_VIRTIO
-    let queue = if virtio { c + NC_WAITING } else { card_queue(c) }
-    let into = if virtio { Hw.r64(c + NC_RING_IN) } else { 0 }
     while true {
-        if virtio {
-            Hw.vw64(c + NC_AT_WORK, 1)
-            // Seen by who asks it to stop before this looks whether it should.
-            Hw.fence()
-            if Hw.vr64(c + NC_STOP) != 0 {
-                Hw.vw64(c + NC_AT_WORK, 0)
-                return
-            }
-        }
-        let n = if virtio { netcard_work(l, c) } else { metal_work(l, c) }
+        let n = metal_work(l, c)
         net_run()
-        if virtio { Hw.store_rel64(c + NC_AT_WORK, 0) }
         if n != 0 {
             give_way()
             continue
         }
-        wait_add(queue, thread_waiter(), IN, this_thread())
+        wait_add(card_queue(c), thread_waiter(), IN, this_thread())
         sleep_prepare()
-        if virtio { ring_loud(into, true) }
-        // A driver of `metal/` doesn't say whether there is more without taking it. So there it is looked at again in a while.
-        if virtio && ring_has(into) { sleep_cancel() } else { wait_sleep(thread_waiter(), if virtio && !ring_busy(Hw.r64(c + NC_RING_OUT)) { NEVER } else { nanos() + 10_000_000 }) }
+        // The driver doesn't say whether there is more without taking it. So it is looked at again in a while.
+        wait_sleep(thread_waiter(), nanos() + 10_000_000)
         let _ = wait_remove(thread_waiter())
-        if virtio { ring_loud(into, false) }
     }
 }
 
@@ -125,23 +196,23 @@ fn metal_work(l: u64, c: u64) -> u64 needs { Hw } {
 }
 
 /// Up to 64 packets, and the frames of those that were sent.
-fn netcard_work(l: u64, c: u64) -> u64 needs { Hw } {
-    netcard_sent(c)
-    let into = Hw.r64(c + NC_RING_IN)
+fn netcard_work(l: u64, q: u64) -> u64 needs { Hw } {
+    netcard_sent(q)
+    let into = Hw.r64(q + NP_IN)
     let done: u64 = 0
-    while done < 64 {
+    while done < TURN {
         let len: u64 = 0
         let word = ring_take_len(into, mut len)
         if word == 0 { break }
         done += 1
-        netcard_in(l, c, into, word, len)
+        netcard_in(l, q, into, word, len)
     }
     done
 }
 
 /// A packet that begins in this buffer. Every buffer goes back to the card at once with a fresh frame, or, when there is no
 /// memory, with its old one, and then the packet is lost.
-fn netcard_in(l: u64, c: u64, into: u64, first: u64, first_len: u64) needs { Hw } {
+fn netcard_in(l: u64, q: u64, into: u64, first: u64, first_len: u64) needs { Hw } {
     let f = round_down(first, PAGE)
     let head = DIRECT + f
     let good = first_len >= CARD_HEAD && first_len <= PAGE
@@ -156,7 +227,7 @@ fn netcard_in(l: u64, c: u64, into: u64, first: u64, first_len: u64) needs { Hw 
             Hw.copy(chunk_at(k, 0, mut row), head, first_len)
             Hw.w64(k + CH_LEN, first_len)
         }
-        let _ = netcard_give(c, first % PAGE, f)
+        let _ = netcard_give(q, first % PAGE, f)
         if k != 0 { frame_in(l, k, CARD_HEAD, first_len - CARD_HEAD, flags & 3 != 0) }
         return
     }
@@ -176,11 +247,11 @@ fn netcard_in(l: u64, c: u64, into: u64, first: u64, first_len: u64) needs { Hw 
         let new: u64 = if k != 0 && good { frame_unclean() } else { 0 }
         if new == 0 {
             good = false
-            let _ = netcard_give(c, word % PAGE, old)
+            let _ = netcard_give(q, word % PAGE, old)
         } else {
             chunk_append(k, old)
             total += len
-            let _ = netcard_give(c, word % PAGE, new)
+            let _ = netcard_give(q, word % PAGE, new)
         }
     }
     if k == 0 { return }
@@ -196,8 +267,9 @@ const SENT_FRAME: u64 = 472
 
 /// Send a packet, or lose it when the ring is full. It takes the packet. The card hears of it at the end of [[net_run]].
 pub fn netcard_send(l: u64, mac: u64, p: u64) needs { Hw } {
-    let c = Hw.r64(l + LK_CARD)
-    netcard_sent(c)
+    let i = pair_for(l, Hw.r64(p + P_PAIR))
+    let q = pair_at(Hw.r64(l + LK_CARD), i)
+    netcard_sent(q)
     let r = try { object_new(K_CHUNK)? } catch { Errno { .. } => 0 }
     let ok = false
     if r != 0 {
@@ -233,8 +305,8 @@ pub fn netcard_send(l: u64, mac: u64, p: u64) needs { Hw } {
             count += 1
         }
         Hw.w64(r + SENT_PACKET, p)
-        ok = try { ring_put(Hw.r64(c + NC_RING_OUT), r, count, r)? } catch { Errno { .. } => false }
-        if ok { bell_owed(link_number(l) - 1) } else { object_free(K_CHUNK, r) }
+        ok = try { ring_put(Hw.r64(q + NP_OUT), r, count, r)? } catch { Errno { .. } => false }
+        if ok { bell_owed(link_number(l) - 1, i) } else { object_free(K_CHUNK, r) }
     }
     if !ok {
         let _ = Hw.add64(l + LK_OUT_LOST, 1)
@@ -244,13 +316,13 @@ pub fn netcard_send(l: u64, mac: u64, p: u64) needs { Hw } {
 
 /// Send `len` bytes at the start of a frame. False when there is no room; then the frame is still the caller's.
 pub fn netcard_send_frame(l: u64, f: u64, len: u64) -> bool needs { Hw } {
-    let c = Hw.r64(l + LK_CARD)
+    let q = pair_at(Hw.r64(l + LK_CARD), pair_for(l, 0))
     let r = try { object_new(K_CHUNK)? } catch { Errno { .. } => 0 }
     if r == 0 { return false }
     piece_put(r, 0, r + SENT_HEAD - DIRECT, CARD_HEAD, false, false)
     piece_put(r, 1, f, len, false, true)
     Hw.w64(r + SENT_FRAME, f)
-    let ok = try { ring_try(Hw.r64(c + NC_RING_OUT), r, 2, r)? } catch { Errno { .. } => false }
+    let ok = try { ring_try(Hw.r64(q + NP_OUT), r, 2, r)? } catch { Errno { .. } => false }
     if !ok { object_free(K_CHUNK, r) }
     ok
 }
@@ -264,19 +336,22 @@ pub fn netcards_settle() needs { Hw } {
         // Others may go on sending. From here on nobody takes that in.
         Hw.vw64(c + NC_STOP, 1)
         Hw.fence()
-        while Hw.vr64(c + NC_AT_WORK) != 0 && nanos() < end { thread_yield() }
-        netcard_sent(c)
-        while ring_busy(Hw.r64(c + NC_RING_OUT)) && nanos() < end {
-            thread_yield()
-            netcard_sent(c)
+        for k in 0..Hw.r64(c + NC_PAIRS) {
+            let q = pair_at(c, k)
+            while Hw.vr64(q + NP_AT_WORK) != 0 && nanos() < end { thread_yield() }
+            netcard_sent(q)
+            while ring_busy(Hw.r64(q + NP_OUT)) && nanos() < end {
+                thread_yield()
+                netcard_sent(q)
+            }
         }
     }
 }
 
 /// Let go of what the card has sent.
-fn netcard_sent(c: u64) needs { Hw } {
+fn netcard_sent(q: u64) needs { Hw } {
     while true {
-        let r = ring_take(Hw.r64(c + NC_RING_OUT))
+        let r = ring_take(Hw.r64(q + NP_OUT))
         if r == 0 { return }
         if Hw.r64(r + SENT_PACKET) != 0 { packet_free(Hw.r64(r + SENT_PACKET)) }
         if Hw.r64(r + SENT_FRAME) != 0 { frame_free(Hw.r64(r + SENT_FRAME)) }
@@ -284,5 +359,8 @@ fn netcard_sent(c: u64) needs { Hw } {
     }
 }
 
-/// Tell the card of link `n` that there is something to send.
-pub fn netcard_bell(n: u64) needs { Hw } { ring_bell(Hw.r64(Hw.r64(link_at(n) + LK_CARD) + NC_RING_OUT)) }
+/// Which pair to send with: the one a connection keeps to, or this processor's.
+fn pair_for(l: u64, wish: u64) -> u64 needs { Hw } { (if wish != 0 { wish - 1 } else { this_cpu(C_INDEX) }) % Hw.r64(Hw.r64(l + LK_CARD) + NC_PAIRS) }
+
+/// Tell the card of link `n` that there is something to send with pair `i`.
+pub fn netcard_bell(n: u64, i: u64) needs { Hw } { ring_bell(Hw.r64(pair_at(Hw.r64(link_at(n) + LK_CARD), i) + NP_OUT)) }

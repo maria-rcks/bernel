@@ -36,15 +36,20 @@ How fast sockets are within one machine, and what was tried. `test/netbench.sh` 
 
 ## Over a card
 
-One guest with 4 processors and a Linux process on its host, over a virtio card with `vhost`, which computes checksums and cuts and joins packets. Seven boots each in turn, half a second a row, the middle of them and the range, December 23, 2026. `test/programs/wire.c` makes the rows; the setup needs root on the host and isn't in the repository.
+One guest with 4 processors and a Linux process on its host, over a virtio card with four pairs of queues and `vhost`, which computes checksums and cuts and joins packets. Nine boots each in turn, half a second a row, the middle of them and the range, December 23, 2026. `test/programs/wire.c` makes the rows; the setup needs root on the host and isn't in the repository.
 
-| | bernel | Linux |
-|---|---|---|
-| TCP, a byte there and back | **47 µs** (41 to 51) | 37 µs (29 to 45) |
-| TCP out of the guest, 128 KiB a call | **4.7 GB/s** (3.5 to 5.5) | 6.8 GB/s (5.0 to 7.8) |
-| TCP into the guest | **5.6 GB/s** (5.4 to 6.6) | 6.9 GB/s (6.7 to 8.3) |
+| | connections | bernel | Linux | bernel before |
+|---|---|---|---|---|
+| TCP, a byte there and back | 1 | 32.6 µs (29.7 to 36.6) | 32.6 µs (31.1 to 35.1) | 46.6 µs |
+| TCP out of the guest, 64 KiB a call | 1 | **4.8 GB/s** (4.6 to 7.2) | 5.6 GB/s (4.5 to 6.9) | 4.9 GB/s |
+| TCP into the guest | 1 | 8.2 GB/s (7.1 to 8.8) | 7.4 GB/s (6.9 to 8.3) | 6.8 GB/s |
+| TCP, a byte there and back | 4 | **8.8 µs** (8.2 to 9.4) | 8.5 µs (7.9 to 10.0) | 18.9 µs |
+| TCP out of the guest | 4 | **17.3 GB/s** (15.8 to 19.0) | 18.3 GB/s (10.7 to 22.4) | 5.4 GB/s |
+| TCP into the guest | 4 | **20.6 GB/s** (16.2 to 23.9) | 21.4 GB/s (20.1 to 23.6) | 6.9 GB/s |
 
-All three are still lost. There is one pair of queues for all processors, and its interrupt always goes to the same one.
+"Before" is the kernel of the same day with one pair of queues and a thread. Four rows are still lost, all but the second by less than the noise.
+
+What did it was found by counting the exits of the virtual machine for each exchange, with the counters of KVM on the host: bernel took 7.0, Linux 3.7. Now it's 2.1.
 
 ## What changed the numbers
 
@@ -59,8 +64,15 @@ All three are still lost. There is one pair of queues for all processors, and it
 | | out of the guest | 1.1 GB/s | 2.1 GB/s |
 | | into the guest | 3.9 GB/s | 5.7 GB/s |
 | Packets of a connection go to the card in order, and only a confirmation with news about ranges counts as the sign of a loss | out of the guest | 2.1 GB/s | 4.5 GB/s |
+| An idle processor looks for work for up to 200 µs before it halts, if its last pauses were shorter than that, and nobody sends it an interrupt meanwhile. Halts per exchange: from 2.0 to 0.03 | a byte there and back, over a card, 4 connections | 15.6 µs | 11.7 µs |
+| The end of an interrupt is told to KVM through shared memory, and the card hears of new buffers once for every 64 | the same | 11.7 µs | 10.5 µs |
+| A program that answers gets no confirmation sent ahead of its answer | the same | 10.5 µs | 8.9 µs |
+| | 1 connection | 38 µs | 36 µs |
+| Connections take turns with the pairs of queues when they begin, and a stream stays with its pair | 4 connections, out of the guest | 12.4 GB/s | 21 GB/s |
+| | into the guest | 7.8 GB/s | 23 GB/s |
+| The end of one write and the start of the next go in one packet | 1 connection, out of the guest | 5.8 GB/s | 6.8 GB/s |
 
-The first two were read off single runs under `tools/profile.py`, which slows everything a little, the third off `test/netbench.sh`.
+The last six are from two or three runs each while counting exits, one change on top of the other. The last of them didn't show in the nine boots of the table above. The first two were read off single runs under `tools/profile.py`, which slows everything a little, the third off `test/netbench.sh`.
 
 **Losses that never happened.** Out of the guest, bernel sent 400 to 700 packets again in half a second, and Linux none. Two mistakes of ours: two processors that sent for one connection could overtake each other between the connection and the card, and a confirmation that only told of another window was taken for the sign of a hole. Each time the window was cut. Now nothing is sent again there. The window also grows by the bytes that were confirmed, not by the number of confirmations.
 
@@ -68,5 +80,8 @@ The first two were read off single runs under `tools/profile.py`, which slows ev
 
 | Idea | What came of it |
 |---|---|
-| Taking packets in from `schedule` instead of a thread | after the kernel's faster wake-ups no difference beyond the noise: 45.5 and 44.6 µs. To be tried again with a pair of queues for each processor |
+| Taking packets in from `schedule` instead of a thread, by itself | after the kernel's faster wake-ups no difference beyond the noise: 45.5 and 44.6 µs. In use now, with a pair of queues for each processor |
+| A thread that takes over a pair of queues while a stream comes in, so that packets and the program have a processor each | into the guest 5.0 instead of 5.5 GB/s, with 4 connections 5.2 instead of 8.7 |
+| The packets of a stream follow the program to whichever processor it runs on | they overtake each other on the way. Into the guest 1.6 to 4.6 GB/s |
+| A window of 4 MiB instead of 1 | into the guest 6.8 instead of 5.4 GB/s before the other changes, nothing beyond the noise with 4 connections. To be tried again |
 | Chunks as long as the longest packet, so none leaves a small rest | 4.6 against 4.7 GB/s without |

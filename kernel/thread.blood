@@ -370,6 +370,10 @@ fn ready_add(t: u64) needs { Hw } {
         return
     }
     let home = Hw.r64(t + T_CPU)
+    if this_cpu(C_TAKES) != 0 && home == this_cpu(C_INDEX) && pinned_here(t) && Hw.vr64(Hw.cpu() + C_READY + 32) == 0 {
+        ready_put(Hw.cpu(), t)
+        return
+    }
     let to = home
     if Hw.vr32(t + T_PINNED) != 0 { to = pinned_place(t, home) } else { if !is_idle(home) || Hw.vr64(cpu_at(home) + C_READY + 32) != 0 {
         let other = idle_free()
@@ -578,6 +582,16 @@ fn schedule(ready: bool) needs { Hw } {
     set_this_cpu(C_KEPT, 0)
     if this_cpu(C_WAITS) != 0 { panic("a thread gave way while it waited for a spin lock") }
     let goes_on = ready && old != idle
+    // Packets first: they may wake the thread to run next, also the one that is about to sleep here.
+    if io_pending() {
+        // They have nothing to do with the thread that happens to run, so whom they wake isn't its doing either.
+        set_this_cpu(C_INTERRUPT, 1)
+        // With shares to keep, [[next_shared]] decides who is next, and not who gets packets.
+        if !goes_on && global(V_SHARING) | global(V_NICED) == 0 { set_this_cpu(C_TAKES, 1) }
+        io_work()
+        set_this_cpu(C_TAKES, 0)
+        set_this_cpu(C_INTERRUPT, 0)
+    }
     // It goes on elsewhere, and only once it is off its stack here: see [[after_switch]].
     let moves = goes_on && !pinned_here(old)
     let new = next_thread(old, goes_on && !moves)
@@ -661,7 +675,7 @@ pub fn before_user(frame: u64) needs { Hw } {
 pub fn threads_tick() needs { Hw } {
     if this_cpu(C_THREAD) == 0 { return }
     sleepers_wake()
-    if Hw.vr64(Hw.cpu() + C_READY + 32) != 0 || !pinned_here(this_cpu(C_THREAD)) { set_this_cpu(C_YIELD, 1) }
+    if Hw.vr64(Hw.cpu() + C_READY + 32) != 0 || io_pending() || !pinned_here(this_cpu(C_THREAD)) { set_this_cpu(C_YIELD, 1) }
 }
 
 /// Make what runs now this processor's idle thread, and serve threads for good.
@@ -724,6 +738,7 @@ fn look_around(since: u64) -> bool needs { Hw } {
 }
 
 fn anything_ready() -> bool needs { Hw } {
+    if io_pending() { return true }
     for i in 0..global(V_CPUS) {
         let list = cpu_at(i) + C_READY
         let n = Hw.vr64(list + 32)

@@ -109,9 +109,17 @@ const TC_OWN_SHIFT: u64 = 1176
 const TC_RANGES: u64 = 1184
 /// Packets sent once more.
 const TC_RESENT: u64 = 1192
+/// The pair of a card's rings it sends with, plus 1. The card answers on the pair that sent last. With questions and
+/// answers it is the one of the processor where the program runs. A stream keeps the one it began with, and those take
+/// turns: what is under way on two pairs can overtake each other.
+const TC_PAIR: u64 = 1200
+/// What had come in when the program last sent something.
+const TC_ANSWERED: u64 = 1216
+/// Whether somebody is filling the room behind the last chunk's bytes.
+const TC_FILLS: u64 = 1224
 /// Our windows are told in steps of 256 bytes, so 65,535 of them reach further than any room.
 const OWN_SHIFT: u64 = 8
-pub const TC_SIZE: u64 = 1216
+pub const TC_SIZE: u64 = 1280
 
 /// In [[TC_OPTIONS]]: small pieces go at once; wait for whole segments; no program has it any more; it is in the table;
 /// `connect` hasn't told the program yet how it went.
@@ -433,6 +441,8 @@ fn old_packet(o: u64, p: u64) needs { Hw } {
 
 const V_WHEEL: u64 = V_IO + 712
 const V_LOOKS_QUEUE: u64 = V_IO + 720
+/// Which pair of rings the next connection begins with.
+const V_PAIR_NEXT: u64 = V_IO + 152
 const V_LOOKS_ON: u64 = V_IO + 752
 const SLOTS: u64 = 256
 const SLOT: u64 = 4 * MILLISECOND
@@ -701,6 +711,9 @@ fn tcp_packet_new(t: u64, flags: u64, at: u64) -> u64 needs { Hw } {
     Hw.w64(p + P_SACKS_KNOWN, Hw.r64(t + TC_RANGES))
     Hw.w64(p + P_TTL, Hw.r64(t + I_TTL) | (Hw.r64(t + I_TOS) << 8))
     Hw.w64(p + P_CUT, Hw.r64(t + TC_MSS))
+    if Hw.r64(t + TC_PAIR) == 0 { Hw.w64(t + TC_PAIR, Hw.add64(Hw.at_k_vars() + V_PAIR_NEXT, 1) % global(V_CPUS) + 1) }
+    if Hw.r64(t + TC_TALKS) != 0 && Hw.r64(t + TC_FIRST_OPEN) == Hw.r64(t + TC_NEXT_OUT) { Hw.w64(t + TC_PAIR, this_cpu(C_INDEX) + 1) }
+    Hw.w64(p + P_PAIR, Hw.r64(t + TC_PAIR))
     if Hw.r64(t + TC_LATE) != 0 { tcp_tell_late(t, p) }
     p
 }
@@ -1707,6 +1720,7 @@ fn tcp_renew(t: u64) needs { Hw } {
         Hw.w64(t + TC_END_IN, 0)
         Hw.w64(t + TC_ENDED, 0)
         Hw.w64(t + TC_TALKS, 0)
+        Hw.w64(t + TC_ANSWERED, 0)
         Hw.w64(t + TC_COST_IN, 0)
         Hw.w64(t + TC_COST_OUT, 0)
         Hw.w64(t + TC_READ, 0)
@@ -1744,6 +1758,13 @@ fn tcp_room(t: u64) -> u64 needs { Hw } {
     if inside >= room { 0 } else { room - inside }
 }
 
+/// How long a chunk for this connection should get. A card gets whole packets, as many segments as go into one. So a chunk
+/// for it isn't longer than that, and the end of one write and the start of the next share one.
+pub fn tcp_most(t: u64) -> u64 needs { Hw } {
+    let longest = Hw.r64(t + TC_LONGEST)
+    if longest < MSS_LEAST * 4 || longest > MSS_LOOP - MSS_LEAST { CHUNK_MOST } else { longest }
+}
+
 pub fn tcp_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
     let t = a.s
     let s = state(t)
@@ -1754,8 +1775,9 @@ pub fn tcp_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
     if a.v.left == 0 { return 0 }
     let room = tcp_room(t)
     if room == 0 { fail EAGAIN }
+    let most = tcp_most(t)
     // A chunk that comes ready goes whole, a little past the limit if need be.
-    let n = if a.made != 0 { a.v.left } else { smaller(smaller(a.v.left, CHUNK_MOST), larger(room, 4096)) }
+    let n = if a.made != 0 { a.v.left } else { smaller(smaller(a.v.left, most), larger(room, 4096)) }
     let c = a.made
     let skip: u64 = 0
     if c != 0 {
@@ -1763,7 +1785,13 @@ pub fn tcp_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
         skip = Hw.r64(c + CH_LEN) - n
         a.v.left = 0
     } else {
-        c = chunk_new(n)?
+        let stream = most != CHUNK_MOST && n >= 1024
+        if stream {
+            let k = tcp_fill(mut a, t, n, most)?
+            if k != 0 { return k }
+        }
+        // In the middle of a stream there will be more to put behind it.
+        c = chunk_new(if stream && Hw.vr64(t + TC_CHUNKS_LAST) != 0 { most } else { n })?
         let r: Result<u64, Errno> = try { chunk_fill(c, 0, n, mut a.v)?; 0 }
         if r is .Err(e) {
             chunk_drop(c)
@@ -1783,17 +1811,68 @@ pub fn tcp_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
     let at = Hw.r64(t + TC_WRITTEN)
     let last = Hw.r64(t + TC_CHUNKS_LAST)
     // Small pieces share a chunk. Those that couldn't go yet then go in one packet, and the rest saves memory.
-    if last != 0 && a.made == 0 && chunk_join(last, c) { chunk_drop(c) } else {
+    if last != 0 && a.made == 0 && Hw.r64(t + TC_FILLS) == 0 && chunk_join(last, c) { chunk_drop(c) } else {
         // What comes before the bytes to send was sent by nobody. Positions begin above 4 GiB, so this is one.
         Hw.w64(c + CH_AT, at - skip)
         Hw.w64(if last == 0 { t + TC_CHUNKS } else { last + CH_NEXT }, c)
         Hw.w64(t + TC_CHUNKS_LAST, c)
         if Hw.r64(t + TC_CHUNK_NOW) == 0 { Hw.w64(t + TC_CHUNK_NOW, c) }
     }
-    Hw.vw64(t + TC_WRITTEN, at + n)
-    // It answers what it got.
-    if Hw.r64(t + TC_CONFIRM_AT) != 0 || Hw.r64(t + TC_NEXT_IN) != Hw.r64(t + TC_CONFIRMED) { Hw.w64(t + TC_TALKS, 1) }
-    if a.flags & MSG_MORE != 0 {
+    tcp_wrote(t, n, a.flags)
+    n
+}
+
+/// Put bytes behind those of the last chunk, if it has room, and send them. How many, or 0.
+fn tcp_fill(mut a: Ask, t: u64, n: u64, most: u64) -> u64 needs { Hw } fails { Errno } {
+    let last = Hw.vr64(t + TC_CHUNKS_LAST)
+    if last == 0 { return 0 }
+    tcp_enter(t)
+    last = Hw.r64(t + TC_CHUNKS_LAST)
+    let len: u64 = if last != 0 { Hw.r64(last + CH_LEN) } else { 0 }
+    let end: u64 = if last != 0 { smaller(Hw.r64(last + CH_ROOM), most) } else { 0 }
+    let fits = len < end && Hw.r64(t + TC_FILLS) == 0
+    if fits {
+        Hw.w64(t + TC_FILLS, 1)
+        chunk_keep(last)
+    }
+    tcp_leave(t)
+    net_run()
+    if !fits { return 0 }
+    // Nobody looks behind the length, so this needs nobody's leave. The program's memory may take a while.
+    let was = a.v
+    let k = smaller(n, end - len)
+    let r: Result<u64, Errno> = try { chunk_fill(last, len, k, mut a.v)?; 0 }
+    tcp_enter(t)
+    Hw.w64(t + TC_FILLS, 0)
+    let s = state(t)
+    let done = r is .Ok(_) && Hw.r64(t + TC_CHUNKS_LAST) == last && (s == ST_OPEN || s == ST_LEFT) && Hw.r64(t + TC_ENDS) == 0
+    if done {
+        Hw.store_rel64(last + CH_LEN, len + k)
+        // It may have been sent as far as it went.
+        if Hw.r64(t + TC_CHUNK_NOW) == 0 { Hw.w64(t + TC_CHUNK_NOW, last) }
+        tcp_wrote(t, k, a.flags)
+    } else {
+        tcp_leave(t)
+        net_run()
+    }
+    chunk_drop(last)
+    let _ = unpack(r)?
+    if done { return k }
+    // Others were faster, or everything before it has arrived. Then it goes the usual way.
+    a.v = was
+    0
+}
+
+/// `n` more bytes are in the chunks: send what can go. The caller holds the connection, and no longer afterwards.
+fn tcp_wrote(t: u64, n: u64, flags: u64) needs { Hw } {
+    Hw.vw64(t + TC_WRITTEN, Hw.r64(t + TC_WRITTEN) + n)
+    // It answers what it got. Then the next confirmation can go along with the next answer.
+    if Hw.r64(t + TC_NEXT_IN) != Hw.r64(t + TC_ANSWERED) {
+        // The first time it only begins to talk.
+        if Hw.r64(t + TC_ANSWERED) != 0 { Hw.w64(t + TC_TALKS, 1) }
+        Hw.w64(t + TC_ANSWERED, Hw.r64(t + TC_NEXT_IN))
+    }
+    if flags & MSG_MORE != 0 {
         let corked = has(t, O_CORK)
         option_on(t, O_CORK, true)
         tcp_out(t, false)
@@ -1801,7 +1880,6 @@ pub fn tcp_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
     } else { tcp_out(t, false) }
     tcp_leave(t)
     net_run()
-    n
 }
 
 pub fn tcp_receive(mut a: Ask) -> u64 needs { Hw } fails { Errno } {

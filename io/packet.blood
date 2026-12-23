@@ -172,6 +172,8 @@ pub const P_SACKS_KNOWN: u64 = 192
 pub const P_CUT: u64 = 200
 /// 1 when the bytes are all there is behind the header of IP, whatever the protocol.
 pub const P_BARE: u64 = 208
+/// The pair of rings its connection keeps to, plus 1, or 0.
+pub const P_PAIR: u64 = 216
 
 /// As in the header.
 pub const FIN: u64 = 1
@@ -239,11 +241,17 @@ fn packet_line(p: u64) needs { Hw } {
     Hw.w64(w + 8, p)
 }
 
-/// Byte 416 of what a processor keeps: a bit for each link whose card wasn't told yet of packets it got from here. Kernel
-/// code doesn't change processors between sending and [[net_run]].
+/// Byte 416 of what a processor keeps: a bit for each link whose card wasn't told yet of packets it got from here, and from
+/// 512 on, for each link, a bit for each pair of rings they are in. Kernel code doesn't change processors between sending
+/// and [[net_run]].
 const L_BELLS: u64 = 416
+const L_BELL_PAIRS: u64 = 512
 
-pub fn bell_owed(n: u64) needs { Hw } { Hw.w64(mine() + L_BELLS, Hw.r64(mine() + L_BELLS) | (1 << n)) }
+pub fn bell_owed(n: u64, pair: u64) needs { Hw } {
+    let own = mine()
+    Hw.w64(own + L_BELLS, Hw.r64(own + L_BELLS) | (1 << n))
+    Hw.w64(own + L_BELL_PAIRS + n * 8, Hw.r64(own + L_BELL_PAIRS + n * 8) | (1 << pair))
+}
 
 /// Deliver what is waiting, and what comes of it, and tell the cards. No lock may be held. Whoever sends calls this in the
 /// end.
@@ -255,8 +263,14 @@ pub fn net_run() needs { Hw } {
     if bells == 0 { return }
     Hw.w64(mine() + L_BELLS, 0)
     while bells != 0 {
-        netcard_bell(lowest(bells))
+        let n = lowest(bells)
         bells = bells & (bells - 1)
+        let pairs = Hw.r64(mine() + L_BELL_PAIRS + n * 8)
+        Hw.w64(mine() + L_BELL_PAIRS + n * 8, 0)
+        while pairs != 0 {
+            netcard_bell(n, lowest(pairs))
+            pairs = pairs & (pairs - 1)
+        }
     }
 }
 
@@ -274,6 +288,38 @@ fn packets_run() needs { Hw } {
         if addr_ours(addr_at(p + P_TO)) { tcp_packet(p) } else { ip_out(p) }
     }
     Hw.w64(w + 16, 0)
+}
+
+// ---- cards bring packets: their interrupt only notes that, and the work is done where the processor gives way, see
+// [[io_work]]. So it never comes in between kernel code, and a packet for a sleeping program costs one switch, not two
+
+/// Byte 408 of what a processor keeps: a bit for each link whose card has something for it.
+const L_CARDS: u64 = 408
+
+@inline
+pub fn io_pending() -> bool needs { Hw } {
+    let own = mine()
+    own != 0 && Hw.vr64(own + L_CARDS) != 0
+}
+
+/// Link `n` has something for this processor. For interrupts.
+pub fn io_note(n: u64) needs { Hw } {
+    let _ = Hw.or64(mine() + L_CARDS, 1 << n)
+    set_this_cpu(C_YIELD, 1)
+}
+
+/// Take in what the cards brought, a limited part at a time. `schedule` calls it with interrupts off. It doesn't sleep.
+/// What is left stays noted for the next time, without asking for that: a program gets its turn first. The tick asks,
+/// see [[threads_tick]], and an idle processor doesn't halt.
+@inline(never)
+pub fn io_work() needs { Hw } {
+    let bits = Hw.swap64(mine() + L_CARDS, 0)
+    while bits != 0 {
+        let n = lowest(bits)
+        bits = bits & (bits - 1)
+        if netcard_turn(link_at(n)) { let _ = Hw.or64(mine() + L_CARDS, 1 << n) }
+    }
+    net_run()
 }
 
 // ---- a bad line, to test with: `net=rough` loses, doubles and delays packets on purpose, `net=hostile` also sends an

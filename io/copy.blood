@@ -58,7 +58,7 @@ fn pages_pour(f: u64, from: u64, g: u64, want: u64, mut got: u64) -> u64 needs {
     got = 0
     if from >= size { return 0 }
     let skip = from % PAGE
-    let n = smaller(smaller(want, size - from), CHUNK_MOST - skip)
+    let n = smaller(smaller(want, size - from), smaller(CHUNK_MOST - skip, tcp_most(file_data(g))))
     let c = chunk_empty()
     if c == 0 { fail ENOMEM }
     let r: Result<u64, Errno> = try {

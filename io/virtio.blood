@@ -84,6 +84,12 @@ pub fn virtio_config32(d: u64, at: u64) -> u64 needs { Hw } {
     Hw.vr32(Hw.r64(d + D_CONFIG) + at).to_u64()
 }
 
+/// Two bytes of it. A field has to be read in its own width: a wider read that goes past the end gives only ones.
+pub fn virtio_config16(d: u64, at: u64) -> u64 needs { Hw } {
+    if Hw.r64(d + D_CONFIG) == 0 || at + 2 > Hw.r64(d + D_CONFIG_LEN) { return 0 }
+    Hw.vr16(Hw.r64(d + D_CONFIG) + at).to_u64()
+}
+
 // ---- a ring: 192 bytes, and three frames
 
 const G_LOCK: u64 = 0
