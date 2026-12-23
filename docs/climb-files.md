@@ -140,4 +140,4 @@ Each line is old against new, booted in turns on two machines. The factor is the
 ## Tried and undone
 
 - **`tmpfs` names in a tree by number** instead of a list. Listing 100,000 names won as much as with change 2, but `mkdir` and `rmdir` lost 30 to 48% on both machines, surely: an empty folder built and dropped levels of the tree each time.
-
+- **Requests offered in batches with one ring of the bell.** The profile put 23% of a cold read into ringing, which leaves the virtual machine. But reading in order lost 16 and 26%, and no row won: the first request waited until the last was ready, and the disk had nothing to do meanwhile. The device already says when it needn't be rung.
