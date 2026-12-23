@@ -295,6 +295,11 @@ pub fn writer_wake() needs { Hw } {
     wake(Hw.at_k_vars() + V_WRITER_QUEUE, IN, EVERYONE)
 }
 
+/// The same when somebody waits for room: write everything, also what was only just changed.
+pub fn writer_urge() needs { Hw } {
+    if Hw.swap64(Hw.at_k_vars() + V_WRITER_ASKED, 2) != 2 { wake(Hw.at_k_vars() + V_WRITER_QUEUE, IN, EVERYONE) }
+}
+
 /// Every second: files that were changed five seconds ago, or sooner when many pages are dirty. So a power cut costs
 /// at most about that much of what nobody synced.
 fn writer_run() needs { Hw } {
@@ -307,11 +312,11 @@ fn writer_run() needs { Hw } {
         sleep_prepare()
         if global(V_WRITER_ASKED) == 0 { wait_sleep(thread_waiter(), nanos() + rest) } else { sleep_cancel() }
         let _ = wait_remove(thread_waiter())
-        set_global(V_WRITER_ASKED, 0)
+        let urgent = Hw.swap64(Hw.at_k_vars() + V_WRITER_ASKED, 0) == 2
         mounts_end()
         rest = flying_turn()
         let now = nanos()
-        let many = tally_about(TALLY_DIRTY) > global(V_DIRTY_MOST) / 2
+        let many = urgent || tally_about(TALLY_DIRTY) > global(V_DIRTY_MOST) / 2
         if now < next && !many { continue }
         next = now + WRITE_AFTER
         mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)

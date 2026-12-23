@@ -3,15 +3,22 @@
 namespace bernel
 
 const STUCK_AFTER: u64 = 8_000_000_000
+/// So many ticks must have come in that time as well. A host that stops a virtual processor for seconds makes the time go
+/// on without giving the thread a chance.
+const STUCK_TICKS: u64 = 4 * HZ
 
 /// Called from every tick, with the registers it interrupted.
 pub fn watchdog(frame: u64) needs { Hw } {
     if this_cpu(C_THREAD) == 0 { return }
     let now = nanos()
-    if Hw.r64(frame + F_CS) & 3 != 0 || this_cpu(C_THREAD) == this_cpu(C_IDLE) { set_this_cpu(C_GAVE_WAY, now) }
+    if Hw.r64(frame + F_CS) & 3 != 0 || this_cpu(C_THREAD) == this_cpu(C_IDLE) {
+        set_this_cpu(C_GAVE_WAY, now)
+        set_this_cpu(C_KEPT, 0)
+    }
+    set_this_cpu(C_KEPT, this_cpu(C_KEPT) + 1)
     // Alone on a processor, a thread is never asked to give way. Ask now and then, so only one that can't is stuck.
     if now > this_cpu(C_GAVE_WAY) + 1_000_000_000 { set_this_cpu(C_YIELD, 1) }
-    if now > this_cpu(C_GAVE_WAY) + STUCK_AFTER { die_at(frame, "a thread kept the processor for 8 seconds") }
+    if now > this_cpu(C_GAVE_WAY) + STUCK_AFTER && this_cpu(C_KEPT) > STUCK_TICKS { die_at(frame, "a thread kept the processor for 8 seconds") }
     let n = global(V_CPUS)
     if n < 2 { return }
     // A look at the neighbour. An NMI reaches it even when it has interrupts off.

@@ -304,6 +304,7 @@ fn slot_at(space: u64, va: u64, make: bool, stop: u64) -> u64 needs { Hw } {
             if !make { return 0 }
             let page = frame_try()
             if page == 0 { return 0 }
+            group_pays_anyway(page, FOR_KERNEL)
             e = page | PTE_P | PTE_W | PTE_U
             // Another fault may have made it at the same time. Then that one counts.
             let was = Hw.cas64(slot, 0, e)
@@ -334,6 +335,7 @@ fn slot_at(space: u64, va: u64, make: bool, stop: u64) -> u64 needs { Hw } {
 @inline(never)
 fn table_own(space: u64, slot: u64) -> u64 needs { Hw } {
     let page = frame_unclean()
+    group_pays_anyway(page, FOR_KERNEL)
     let own = Hw.at_k_vars() + V_SHARED_LOCK
     let flags = lock(own)
     let e = Hw.r64(slot)
@@ -513,7 +515,7 @@ pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> Fault needs 
 /// Have the program's control group pay for a new page. If it can't, the page goes back.
 fn page_paid(page: u64) -> Fault needs { Hw } {
     if page == 0 { return .NoMemory }
-    if group_pays(page) { return .Served }
+    if group_pays(page, FOR_PROGRAM) { return .Served }
     frame_free(page)
     .Crowded
 }
@@ -1061,6 +1063,30 @@ pub fn space_cut(space: u64, node: u64, size: u64) needs { Hw } {
     }
     // A fault that asked the file before the cut must ask again.
     space_changed(space)
+    space_unlock(space)
+}
+
+/// Take the file's page at `offset` away from the space, where it still has it in `frame`.
+pub fn space_leave(space: u64, node: u64, offset: u64, frame: u64) needs { Hw } {
+    space_lock(space)
+    let x = Hw.r64(space + S_FIRST)
+    while x != 0 {
+        if area_shows(x, node) {
+            let a = area_read(x)
+            if offset >= a.offset && offset - a.offset < a.to - a.from {
+                let va = a.from + (offset - a.offset)
+                let slot = page_slot(space, va, false)
+                let e: u64 = if slot == 0 { 0 } else { Hw.r64(slot) }
+                if e != 0 && e & PTE_ADDR == frame {
+                    Hw.w64(slot, 0)
+                    forget_pages(space, va, 1)
+                    pages_count(space, NONE)
+                    frame_free(frame)
+                }
+            }
+        }
+        x = area_next(x)
+    }
     space_unlock(space)
 }
 

@@ -6,7 +6,7 @@ What was tried to make bernel faster or smaller, and what came of it, so that no
 
 A virtual machine shares its host. Of 14 fresh ones, 8 lost between 2% and 60% of their time to others when all processors were busy, and one that began quiet didn't stay so. That can slow some kernels more than others. bernel's first lead in `fork`, 2.3 times, was measured without looking, and came out as 1.3 and 1.8 on two quiet machines. So look for a quiet machine first, and let `bench/boot.py` and `test/bench.sh` repeat the boots the host disturbed. They go only by the time the host took, never by the result.
 
-**Where the linker puts things matters.** The same source with only unrelated parts moved gives 56 or 64 ns for `clock_gettime`, and 211 or 243 for one byte through a pipe: 8 ns for each small copy to or from a program come and go. The alignment of the copy function isn't the reason, 0, 16 and 48 within a cache line were tried, and the cause isn't known. So in those rows a difference of that size says nothing, unless it stays when unrelated code moves too.
+**Where the linker puts things matters.** The same source with only unrelated parts moved gives 56 or 64 ns for `clock_gettime`, and 211 or 243 for one byte through a pipe: 8 ns for each small copy to or from a program come and go. The alignment of the copy function isn't the reason, 0, 16 and 48 within a cache line were tried, and the cause isn't known. So in those rows a difference of that size says nothing, unless it stays when unrelated code moves too. Aligning all functions to 32 or 64 bytes, loops to 32, or all blocks nobody falls into to 32 didn't change any row by more than its range, so the build doesn't.
 
 ## Boot time
 

@@ -228,6 +228,7 @@ fn process_new(from: u64, space: u64) -> u64 needs { Hw } fails { Errno } {
         object_free(K_PROCESS, r)
         fail ENOMEM
     }
+    if from != 0 { for f in [files, signals] { group_pays_anyway(f, FOR_KERNEL) } }
     Hw.w64(r + R_FILES, DIRECT + files)
     Hw.w64(r + R_SIGNALS, DIRECT + signals)
     Hw.w64(r + R_SPACE, space)
@@ -428,6 +429,7 @@ pub fn process_clone(frame: u64, flags: u64, stack: u64, parent_tid: u64, child_
         thread_forget(t)
         fail ENOMEM
     }
+    group_pays_anyway(wide, FOR_KERNEL)
     Hw.w64(t + T_FPU, wide)
     let r = mine
     if !is_thread {
@@ -1113,9 +1115,12 @@ pub fn processes_show() needs { Hw } {
     let family = family_lock()
     let r = process_first()
     let lines: u64 = 0
+    let ended: u64 = 0
     while r != 0 && lines < 40 {
         let t = Hw.r64(r + R_THREAD)
-        if t == 0 {
+        if t == 0 { ended += 1 }
+        // Every line keeps everybody waiting, and there can be thousands of these.
+        if t == 0 && ended <= 8 {
             let flags = log_start()
             put_dec(Hw.r64(r + R_ID))
             put(" ended, not waited for by ")
@@ -1130,6 +1135,7 @@ pub fn processes_show() needs { Hw } {
         r = process_after(r)
     }
     family_unlock(family)
+    if ended > 8 { log_num("ended and not waited for: ", ended, "") }
 }
 
 fn thread_show(r: u64, t: u64) needs { Hw } {

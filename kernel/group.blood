@@ -11,7 +11,8 @@
 namespace bernel
 
 pub const K_GROUP: u64 = 24
-pub const GROUP_SIZE: u64 = 768
+/// Also what their addresses are a multiple of, see [[payer_note]].
+pub const GROUP_SIZE: u64 = 1024
 
 pub const G_PARENT: u64 = 0
 pub const G_CHILD: u64 = 8
@@ -68,6 +69,11 @@ pub const G_SPENT: u64 = 392
 pub const G_PERIODS: u64 = 400
 pub const G_RESTED: u64 = 408
 pub const G_RESTED_FOR: u64 = 416
+/// Pages of files on a disk, of the kernel for its programs, and of files in memory that this group itself pays for. The
+/// rest is what programs have to themselves.
+pub const G_FILES: u64 = 424
+pub const G_KERNELS: u64 = 432
+pub const G_SHARED: u64 = 440
 /// Up to 255 bytes.
 pub const G_NAME: u64 = 512
 
@@ -239,9 +245,13 @@ pub fn group_enter(r: u64, g: u64) needs { Hw } {
     group_keep(g)
     Hw.vw64(r + R_CGROUP, g)
     group_count(g, 1, 1)
+    group_stacks(g, 1, true)
 }
 
-pub fn group_thread_begins(r: u64) needs { Hw } { group_count(Hw.r64(r + R_CGROUP), 1, 0) }
+pub fn group_thread_begins(r: u64) needs { Hw } {
+    group_count(Hw.r64(r + R_CGROUP), 1, 0)
+    group_stacks(Hw.r64(r + R_CGROUP), 1, true)
+}
 
 /// A thread ends, after `user` and `kernel` ticks, and with the last one the process.
 pub fn group_thread_ends(r: u64, last: bool, user: u64, kernel: u64) needs { Hw } {
@@ -253,6 +263,7 @@ pub fn group_thread_ends(r: u64, last: bool, user: u64, kernel: u64) needs { Hw 
         at = Hw.r64(at + G_PARENT)
     }
     group_count(g, NONE, if last { NONE } else { 0 })
+    group_stacks(g, 1, false)
 }
 
 /// Whether processes may be in `g` itself: not if it is gone, and not if it shares out memory among groups below.
@@ -272,6 +283,8 @@ pub fn group_move(r: u64, g: u64) needs { Hw } fails { Errno } {
     group_count(g, threads, 1)
     Hw.vw64(r + R_CGROUP, g)
     group_leave(old, threads)
+    group_stacks(g, threads, true)
+    group_stacks(old, threads, false)
     group_drop(old)
 }
 
@@ -291,53 +304,134 @@ pub fn group_kill(g: u64) needs { Hw } {
 
 // ---- memory
 
+/// What a page is for: a program's own, a file's on a disk, the kernel's for a program, or a file's in memory.
+pub const FOR_PROGRAM: u64 = 0
+pub const FOR_FILE: u64 = 1
+pub const FOR_KERNEL: u64 = 2
+pub const FOR_SHARED: u64 = 3
+/// Pages of a thread's stack in the kernel.
+const STACK_PAGES: u64 = STACK_SIZE / PAGE
+
+/// Where a group counts its own pages of a kind that isn't [[FOR_PROGRAM]].
+fn kind_place(g: u64, kind: u64) -> u64 { g + G_FILES + (kind - 1) * 8 }
+
 /// Note in the table that the running program's group pays for `frame`. False when the group has no room for it. Then
-/// [[group_makes_room]] ends somebody.
+/// [[group_makes_room]] sees to that.
 @inline
-pub fn group_pays(frame: u64) -> bool needs { Hw } {
+pub fn group_pays(frame: u64, kind: u64) -> bool needs { Hw } {
     // The kernel's tests have programs' memory before there are threads.
     let t = this_thread()
     let r: u64 = if t == 0 { 0 } else { Hw.r64(t + T_PROCESS) }
     if r == 0 { return true }
     let g = Hw.vr64(r + R_CGROUP)
-    if g == group_top() || g == 0 { true } else { group_pays_for(g, frame) }
+    if g == group_top() || g == 0 { true } else { group_pays_for(g, frame, kind) }
 }
 
 @inline(never)
-fn group_pays_for(g: u64, frame: u64) -> bool needs { Hw } {
+fn group_pays_for(g: u64, frame: u64, kind: u64) -> bool needs { Hw } {
     let irq = Hw.irq_save()
     let cpu = Hw.cpu()
     let payer = Hw.r64(cpu + C_PAYER)
     let left = Hw.r64(cpu + C_PAID)
     if payer == g && left != 0 {
         Hw.w64(cpu + C_PAID, left - 1)
-        payer_note(frame, g)
+        payer_note(frame, g, kind)
+        if kind != 0 { let _ = Hw.add64(kind_place(g, kind), 1) }
         Hw.irq_restore(irq)
         return true
     }
     Hw.irq_restore(irq)
-    // The process may have moved, so its group is only sure to exist with the family locked.
-    let flags = family_lock()
-    let now = Hw.r64(this_process() + R_CGROUP)
+    let now = group_hold_mine(PAY_AHEAD)
     if now == group_top() {
-        family_unlock(flags)
+        group_drop_many(now, PAY_AHEAD)
         return true
     }
     let n = PAY_AHEAD
     let ok = group_charge(now, n)
     if !ok {
+        group_drop_many(now, PAY_AHEAD - 1)
         n = 1
         ok = group_charge(now, n)
     }
-    if ok {
-        payer_note(frame, now)
-        payer_change(now, n - 1)
+    if !ok {
+        group_drop(now)
+        return false
     }
-    family_unlock(flags)
-    ok
+    payer_note(frame, now, kind)
+    if kind != 0 { let _ = Hw.add64(kind_place(now, kind), 1) }
+    payer_change(now, n - 1)
+    true
 }
 
-/// Take `n` pages from the room of `g` and all above, or none. The caller sees to it that `g` stays.
+/// The running process's group with `n` references, one for each page it is about to pay for. Without the family's lock:
+/// another process may move this one meanwhile, and its old group may go. But the memory of a group never becomes
+/// anything else, and one that is gone has no references.
+@overflow(wrap)
+fn group_hold_mine(n: u64) -> u64 needs { Hw } {
+    let at = this_process() + R_CGROUP
+    while true {
+        let g = Hw.vr64(at)
+        let holds = Hw.vr64(g + G_HOLDS)
+        if holds != 0 && Hw.cas64(g + G_HOLDS, holds, holds + n) == holds {
+            if Hw.vr64(at) == g { return g }
+            group_drop_many(g, n)
+        }
+        Hw.pause()
+    }
+    0
+}
+
+/// The same where there is no way to say no, or to wait. The group may have more than it should then, and the next page
+/// a program asks for finds that out.
+pub fn group_pays_anyway(frame: u64, kind: u64) needs { Hw } {
+    if frame == 0 || group_pays(frame, kind) { return }
+    let g = group_hold_mine(1)
+    group_charge_anyway(g, 1)
+    payer_note(frame, g, kind)
+    if kind != 0 { let _ = Hw.add64(kind_place(g, kind), 1) }
+}
+
+fn group_charge_anyway(g: u64, n: u64) needs { Hw } {
+    let at = g
+    while at != 0 {
+        let now = Hw.add64(at + G_PAGES, n) + n
+        if now > Hw.vr64(at + G_PAGES_TOP) { Hw.vw64(at + G_PAGES_TOP, now) }
+        at = Hw.r64(at + G_PARENT)
+    }
+}
+
+/// The stacks of `threads` threads begin or cease to be paid for by `g`. With the family locked.
+@overflow(wrap)
+fn group_stacks(g: u64, threads: u64, begin: bool) needs { Hw } {
+    if g == group_top() || threads == 0 { return }
+    let n = threads * STACK_PAGES
+    let _ = Hw.add64(g + G_KERNELS, if begin { n } else { 0 - n })
+    if begin {
+        let _ = Hw.add64(g + G_HOLDS, n)
+        group_charge_anyway(g, n)
+    } else { group_refund(g, n) }
+}
+
+/// A frame for the kernel's use on behalf of the running program, paid for by its group. 0 when memory is out. It may wait.
+pub fn frame_for_program(clean: bool, kind: u64) -> u64 needs { Hw } {
+    let f = if clean { frame_try() } else { frame_unclean() }
+    if f != 0 { frame_wait_paid(f, kind) }
+    f
+}
+
+/// Have the group pay for `f`, and wait for room if there is none.
+pub fn frame_wait_paid(f: u64, kind: u64) needs { Hw } {
+    let tries: u64 = 0
+    while !group_pays(f, kind) {
+        if tries > ROOM_TRIES || !group_makes_room(tries) {
+            group_pays_anyway(f, kind)
+            return
+        }
+        tries += 1
+    }
+}
+
+/// Take `n` pages from the room of `g` and all above, or none. The caller has a reference for each.
 @overflow(wrap)
 fn group_charge(g: u64, n: u64) -> bool needs { Hw } {
     let at = g
@@ -359,7 +453,6 @@ fn group_charge(g: u64, n: u64) -> bool needs { Hw } {
         if now > Hw.vr64(at + G_PAGES_TOP) { Hw.vw64(at + G_PAGES_TOP, now) }
         at = Hw.r64(at + G_PARENT)
     }
-    let _ = Hw.add64(g + G_HOLDS, n)
     true
 }
 
@@ -393,7 +486,9 @@ fn payer_change(g: u64, n: u64) needs { Hw } {
 }
 
 /// A page that `g` paid for is free. Interrupts are off.
-pub fn group_paid_back(g: u64) needs { Hw } {
+@overflow(wrap)
+pub fn group_paid_back(g: u64, kind: u64) needs { Hw } {
+    if kind != 0 { let _ = Hw.add64(kind_place(g, kind), NONE) }
     let cpu = Hw.cpu()
     if Hw.r64(cpu + C_PAYER) != g {
         group_refund(g, 1)
@@ -410,9 +505,15 @@ pub fn group_paid_back(g: u64) needs { Hw } {
     Hw.w64(cpu + C_PAID, left)
 }
 
-/// After [[group_pays]] said no: end the process with the most memory in the crowded group, and wait a moment. False
-/// when that can't help the running thread, because it is the one that ends, or nobody may be ended.
-pub fn group_makes_room() -> bool needs { Hw } {
+/// How often a group with many pages of files gets time to write them, 5 ms each, and how many are many.
+const WRITE_TRIES: u64 = 200
+const MANY_FILES: u64 = 32
+const ROOM_TRIES: u64 = 2000
+
+/// After [[group_pays]] said no for the `tries`th time: drop pages of files nobody uses, or let changed ones be written,
+/// or else end the process with the most memory in the crowded group, and wait a moment. False when that can't help the
+/// running thread, because it is the one that ends, or nobody may be ended.
+pub fn group_makes_room(tries: u64) -> bool needs { Hw } {
     let me = this_process()
     if Hw.vr64(me + R_ENDING) != 0 || signal_waits_kill() { return false }
     let flags = family_lock()
@@ -422,8 +523,24 @@ pub fn group_makes_room() -> bool needs { Hw } {
         family_unlock(flags)
         return true
     }
+    group_keep(crowded)
+    family_unlock(flags)
+    let freed = pages_trim_of(crowded)
+    let files = group_files(crowded)
+    if freed == 0 && files > MANY_FILES && tries < WRITE_TRIES {
+        writer_urge()
+        sleep_prepare()
+        sleep_until(nanos() + 5_000_000)
+        freed = 1
+    }
+    if freed != 0 {
+        group_drop(crowded)
+        return true
+    }
+    flags = family_lock()
     let (ends, worst) = group_end_one(crowded)
     family_unlock(flags)
+    group_drop(crowded)
     if worst == me || (!ends && worst == 0) { return false }
     sleep_prepare()
     sleep_until(nanos() + 1_000_000)
@@ -466,9 +583,44 @@ fn group_end_one(crowded: u64) -> (bool, u64) needs { Hw } {
     (false, worst)
 }
 
+/// The group after `c` in the tree below `g`, or 0. With the family locked.
+pub fn group_after(c: u64, g: u64) -> u64 needs { Hw } {
+    if Hw.r64(c + G_CHILD) != 0 { return Hw.r64(c + G_CHILD) }
+    let at = c
+    while at != g {
+        if Hw.r64(at + G_NEXT) != 0 { return Hw.r64(at + G_NEXT) }
+        at = Hw.r64(at + G_PARENT)
+    }
+    0
+}
+
+/// The sum of a count over `g` and all below. What removed groups still pay for isn't in it.
+pub fn group_total(g: u64, place: u64) -> u64 needs { Hw } {
+    let flags = family_lock()
+    let n = Hw.vr64(g + place)
+    let c = group_after(g, g)
+    while c != 0 {
+        n += Hw.vr64(c + place)
+        c = group_after(c, g)
+    }
+    family_unlock(flags)
+    n
+}
+
+fn group_files(g: u64) -> u64 needs { Hw } { group_total(g, G_FILES) }
+
 /// A new limit may be below what is there already.
 pub fn group_squeeze(g: u64) needs { Hw } {
+    let tries: u64 = 0
     while Hw.vr64(g + G_PAGES) > Hw.vr64(g + G_PAGES_MAX) && !signal_waits() {
+        if pages_trim_of(g) != 0 { continue }
+        if group_files(g) > MANY_FILES && tries < WRITE_TRIES {
+            tries += 1
+            writer_urge()
+            sleep_prepare()
+            sleep_until(nanos() + 5_000_000)
+            continue
+        }
         let flags = family_lock()
         let (ends, worst) = group_end_one(g)
         family_unlock(flags)

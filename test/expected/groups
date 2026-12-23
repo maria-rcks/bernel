@@ -133,6 +133,11 @@ too much: ended 1009, killed 1
 given back 1
 40M > /a/b/memory.max: 0 
 the large one 1009
+12 MiB in a file: 1, said as such 1, gone 1
+4 MiB in pipes: 1
+too much in a file: ended 1009
+the file stays paid for 1
+and is given back 1
 max > /a/b/memory.max: 0 
 time used 1
 got away: 0

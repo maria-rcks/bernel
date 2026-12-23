@@ -314,8 +314,8 @@ fn tree_next(n: u64, from: u64, dirty: bool) -> u64 needs { Hw } {
 // ---- pages come and go
 
 /// A page with one reference, in no tree. It is zeroed, or without `clean`, the caller fills all of it before setting
-/// [[PAGE_READY]].
-fn page_new(clean: bool) -> u64 needs { Hw } fails { Errno } {
+/// [[PAGE_READY]]. `waits` is false for who holds what others need to write pages back.
+fn page_new(n: u64, clean: bool, waits: bool) -> u64 needs { Hw } fails { Errno } {
     if global(V_FRAMES_FREE) < global(V_PAGES_LOW) { let _ = pages_trim(64) }
     let p = object_new(K_PAGE)?
     let f = io_frame_get(clean)
@@ -323,6 +323,8 @@ fn page_new(clean: bool) -> u64 needs { Hw } fails { Errno } {
         object_free(K_PAGE, p)
         fail ENOMEM
     }
+    let kind = if Hw.vr64(n + N_FLAGS) & NODE_IN_MEMORY != 0 { FOR_SHARED } else { FOR_FILE }
+    if waits { frame_wait_paid(f, kind) } else { group_pays_anyway(f, kind) }
     Hw.w64(p + PG_FRAME, f)
     Hw.w64(p + PG_COUNT, 1)
     p
@@ -395,19 +397,29 @@ fn page_bury(p: u64) needs { Hw } {
 }
 
 /// Drop up to `want` clean pages nobody used lately. Returns how many.
-pub fn pages_trim(want: u64) -> u64 needs { Hw } {
+pub fn pages_trim(want: u64) -> u64 needs { Hw } { pages_drop_some(want, 0) }
+
+/// The same for pages a control group pays for, or one below it.
+pub fn pages_trim_of(g: u64) -> u64 needs { Hw } { pages_drop_some(64, g) }
+
+/// How many pages of a list are looked at for one control group at a time.
+const LOOKS_MOST: u64 = 8192
+
+fn pages_drop_some(want: u64, g: u64) -> u64 needs { Hw } {
     let n = global(V_CPUS)
     let me = this_cpu(C_INDEX)
     let done: u64 = 0
     for i in 0..n {
         let list = mine_of((me + i) % n) + L_PAGES
         // Twice around at most: the first look only takes away the sign of use.
-        let looks = Hw.vr64(list + 32) * 2
+        // A page some program has mapped takes two more: to be taken from it, and then to go.
+        let looks = if g == 0 { Hw.vr64(list + 32) * 2 } else { smaller(Hw.vr64(list + 32) * 4, LOOKS_MOST) }
         while looks > 0 && done < want {
             looks -= 1
             let flags = lock(list)
             let p = Hw.r64(list + 16)
             let gone = false
+            let mapped = false
             if p != 0 && page_only_copy(p) {
                 // Written to since it came here. It doesn't belong in this list any more.
                 page_unlink(list, p)
@@ -416,19 +428,27 @@ pub fn pages_trim(want: u64) -> u64 needs { Hw } {
             }
             if p != 0 {
                 let state = page_flags_now(p)
-                // One that programs have mapped stays too: a second copy would go its own way.
-                if state & (PAGE_USED | PAGE_LOCKED | PAGE_DIRTY | PAGE_WRITING) == 0 && frame_mine(Hw.r64(p + PG_FRAME)) && Hw.cas64(p + PG_COUNT, 0, PAGE_DEAD) == 0 {
+                let asked = g == 0 || group_within(payer_of(Hw.r64(p + PG_FRAME)), g)
+                // One that programs have mapped can't go: a second copy would go its own way. For a control group that has no
+                // room it is taken from them first, and goes at the next look if nobody wanted it back.
+                let idle = state & (PAGE_USED | PAGE_LOCKED | PAGE_DIRTY | PAGE_WRITING) == 0
+                mapped = asked && g != 0 && idle && !frame_mine(Hw.r64(p + PG_FRAME)) && page_keep(p)
+                if !mapped && asked && state & (PAGE_USED | PAGE_LOCKED | PAGE_DIRTY | PAGE_WRITING) == 0 && frame_mine(Hw.r64(p + PG_FRAME)) && Hw.cas64(p + PG_COUNT, 0, PAGE_DEAD) == 0 {
                     page_unlink(list, p)
                     gone = true
                 } else {
                     page_unlink(list, p)
                     page_link(list, p)
                     Hw.w64(p + PG_LIST, (me + i) % n + 1)
-                    if state & PAGE_USED != 0 { let _ = Hw.and64(p + PG_FLAGS, PAGE_USED ^ NONE) }
+                    if asked && state & PAGE_USED != 0 { let _ = Hw.and64(p + PG_FLAGS, PAGE_USED ^ NONE) }
                 }
             }
             unlock(list, flags)
             if p == 0 { break }
+            if mapped {
+                maps_leave(Hw.r64(p + PG_NODE), Hw.r64(p + PG_INDEX), Hw.r64(p + PG_FRAME))
+                page_drop(p)
+            }
             if gone {
                 // Between the look and its death someone may have written to it and left.
                 if page_flags_now(p) & (PAGE_DIRTY | PAGE_WRITING) != 0 {

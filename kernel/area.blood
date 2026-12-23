@@ -287,7 +287,13 @@ pub fn map_forget(x: u64) needs { Hw } {
 
 /// A file now ends at `size`: take the whole pages past that away from every program that maps it. The size must be
 /// set before, so that a fault that comes later finds the new end. The caller may hold the file's locks.
-pub fn maps_cut(node: u64, size: u64) needs { Hw } {
+pub fn maps_cut(node: u64, size: u64) needs { Hw } { maps_visit(node, size, 0) }
+
+/// Take page `index` of a file, which is in `frame`, away from every program that maps it, to drop it. Who still wants it
+/// asks the file again.
+pub fn maps_leave(node: u64, index: u64, frame: u64) needs { Hw } { maps_visit(node, index, frame) }
+
+fn maps_visit(node: u64, what: u64, frame: u64) needs { Hw } {
     let b = maps_of(node)
     if Hw.vr64(b + 16) == 0 { return }
     let round = Hw.add64(Hw.at_k_vars() + V_MAPS_ROUND, 1) + 1
@@ -303,7 +309,7 @@ pub fn maps_cut(node: u64, size: u64) needs { Hw } {
         }
         unlock(b, flags)
         if x == 0 { return }
-        space_cut(space, node, size)
+        if frame == 0 { space_cut(space, node, what) } else { space_leave(space, node, what * PAGE, frame) }
         let _ = Hw.add64(space + S_PINS, 0xffff_ffff_ffff_ffff)
     }
 }

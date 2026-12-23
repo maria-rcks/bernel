@@ -80,7 +80,7 @@ pub fn record(fs: u64, block: u64) -> u64 needs { Hw } fails { Errno } {
 pub fn record_new(fs: u64, block: u64) -> u64 needs { Hw } fails { Errno } {
     let meta = Hw.r64(fs + X4_META)
     if block >= Hw.r64(fs + X4_BLOCKS) { fail EUCLEAN }
-    let p = page_new(true)?
+    let p = page_new(meta, true, false)?
     let _ = page_set(p, PAGE_READY | PAGE_CHECKED)
     let put = try { page_insert(meta, block, p)? } catch { e => {
         page_discard(p)

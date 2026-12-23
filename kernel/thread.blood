@@ -473,6 +473,7 @@ fn schedule(ready: bool) needs { Hw } {
     let idle = this_cpu(C_IDLE)
     set_this_cpu(C_YIELD, 0)
     set_this_cpu(C_GAVE_WAY, nanos())
+    set_this_cpu(C_KEPT, 0)
     if this_cpu(C_WAITS) != 0 { panic("a thread gave way while it waited for a spin lock") }
     let goes_on = ready && old != idle
     let new = next_thread(old, goes_on)

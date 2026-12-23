@@ -185,12 +185,19 @@ pub fn shares_start() needs { Hw } {
 }
 
 /// How many owners a frame has beyond the first, 4 bytes, and which control group pays for it, 4 bytes: its address
-/// among all memory in units of 256 bytes, or 0.
+/// among all memory in units of 256 bytes, or 0. Groups lie at multiples of 1024, so two bits are left for what the page
+/// is for.
 @inline
 fn share_at(frame: u64) -> u64 needs { Hw } { global(V_SHARES) + frame / PAGE * 8 }
 
 /// Control group `g` pays for a new frame until it is free again.
-pub fn payer_note(frame: u64, g: u64) needs { Hw } { Hw.w32(share_at(frame) + 4, ((g - DIRECT) >> 8).to_u32()) }
+pub fn payer_note(frame: u64, g: u64, kind: u64) needs { Hw } { Hw.w32(share_at(frame) + 4, (((g - DIRECT) >> 8) | kind).to_u32()) }
+
+/// The control group that pays for a frame, or 0. Only for who knows that the frame stays.
+pub fn payer_of(frame: u64) -> u64 needs { Hw } {
+    let v = Hw.r32(share_at(frame) + 4).to_u64()
+    if v == 0 { 0 } else { DIRECT + (v >> 2 << 10) }
+}
 
 /// The last owner of a frame leaves. Interrupts are off.
 @inline
@@ -198,7 +205,7 @@ fn frame_ends(at: u64) needs { Hw } {
     let payer = Hw.r32(at + 4)
     if payer != 0 {
         Hw.w32(at + 4, 0)
-        group_paid_back(DIRECT + (payer.to_u64() << 8))
+        group_paid_back(DIRECT + (payer.to_u64() >> 2 << 10), payer.to_u64() & 3)
     }
 }
 

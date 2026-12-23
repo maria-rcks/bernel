@@ -135,7 +135,7 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 - Renames of folders, and from one folder to another, happen one at a time in the whole system.
 - Files in `tmpfs` share half of the memory. `size=` is ignored, and names and empty files don't count.
 
-- A control group pays for the memory its programs have to themselves, not for files in memory, `tmpfs` or what the kernel keeps for them. `memory.high`, `memory.low`, `memory.min` and `memory.swap.max` are only remembered. `cpu.weight` and `cpu.max` go by ticks of 4 ms, so they are right over some tenths of a second. There is no `io` controller, and groups can't be frozen.
+- A control group pays for its programs' own memory, cached files, `tmpfs`, page tables, stacks, descriptors and pipes, but not yet for packets that wait in sockets and for small objects of the kernel. `memory.high`, `memory.low`, `memory.min` and `memory.swap.max` are only remembered. `cpu.weight` and `cpu.max` go by ticks of 4 ms, so they are right over some tenths of a second. There is no `io` controller, and groups can't be frozen.
 - Root may do everything and nobody else anything special: there are no single capabilities, and calls that would give one up fail.
 - `/proc` has no counts of page faults, switches or input and output, and network files are missing.
 - Few mitigations for processor bugs. Against Meltdown programs get page tables of their own, tested only by forcing that on processors without the bug. Nothing keeps one program's branches from misleading another's. `DESIGN.md` says what exists.

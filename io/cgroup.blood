@@ -363,10 +363,17 @@ fn cg_text(x: u64, n: u64) needs { Hw } fails { Errno } {
             say_pair(x, "oom_kill ", Hw.vr64(g + G_KILLED))
             say(x, "oom_group_kill 0\n")
         }
-        // Only what programs have to themselves is counted so far.
         E_G_M_STAT => {
-            say_pair(x, "anon ", Hw.vr64(g + G_PAGES) * PAGE)
-            say(x, "file 0\nkernel 0\n")
+            let files = group_total(g, G_FILES)
+            let shared = group_total(g, G_SHARED)
+            let kernel = group_total(g, G_KERNELS)
+            let all = Hw.vr64(g + G_PAGES)
+            // With what processors paid in advance.
+            let others = files + shared + kernel
+            say_pair(x, "anon ", (if all > others { all - others } else { 0 }) * PAGE)
+            say_pair(x, "file ", (files + shared) * PAGE)
+            say_pair(x, "kernel ", kernel * PAGE)
+            say_pair(x, "shmem ", shared * PAGE)
         }
         E_G_C_WEIGHT => say_line(x, Hw.vr64(g + G_WEIGHT)),
         E_G_C_MAX => {
@@ -401,24 +408,13 @@ fn cg_members(x: u64, g: u64, threads: bool) needs { Hw } {
     }
 }
 
-/// The group after `c` in the tree below `g`, or 0. With the family locked.
-fn cg_after(c: u64, g: u64) -> u64 needs { Hw } {
-    if Hw.r64(c + G_CHILD) != 0 { return Hw.r64(c + G_CHILD) }
-    let at = c
-    while at != g {
-        if Hw.r64(at + G_NEXT) != 0 { return Hw.r64(at + G_NEXT) }
-        at = Hw.r64(at + G_PARENT)
-    }
-    0
-}
-
 fn cg_below(g: u64) -> u64 needs { Hw } {
     let n: u64 = 0
     let flags = family_lock()
-    let c = cg_after(g, g)
+    let c = group_after(g, g)
     while c != 0 {
         n += 1
-        c = cg_after(c, g)
+        c = group_after(c, g)
     }
     family_unlock(flags)
     n

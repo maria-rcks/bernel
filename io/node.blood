@@ -358,7 +358,7 @@ fn page_read(n: u64, index: u64, count: u64, mark: bool, ahead: u64) -> bool nee
 /// Put a new, locked page at `index`. False when there is nothing to read there; `more` becomes false when going on
 /// makes no sense, and `short` true when that is for lack of memory.
 fn page_add_locked(n: u64, index: u64, mark: bool, mut more: bool, mut short: bool) -> bool needs { Hw } {
-    let p = try { page_new(false)? } catch { Errno { .. } => {
+    let p = try { page_new(n, false, true)? } catch { Errno { .. } => {
         more = false
         short = true
         return false
@@ -491,7 +491,7 @@ fn write_page(n: u64, mut b: Buf, place: u64, k: u64, mut fresh: u64) needs { Hw
             } else {
                 // Copy before anyone can find the page. Copying may need a page of this very file, so it can't be
                 // locked meanwhile.
-                let new = page_new(k != PAGE)?
+                let new = page_new(n, k != PAGE, true)?
                 let from = b
                 let put = try {
                     buf_get(mut b, page_data(new) + off, k)?

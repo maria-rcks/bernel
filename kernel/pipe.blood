@@ -70,7 +70,7 @@ fn pipe_place(p: u64, n: u64, make: bool) -> u64 needs { Hw } {
     if f == 0 {
         if !make { return 0 }
         // Not cleared: nobody reads past what was written.
-        f = frame_unclean()
+        f = frame_for_program(false, FOR_KERNEL)
         if f == 0 { return 0 }
         Hw.w64(slot, f)
     }
