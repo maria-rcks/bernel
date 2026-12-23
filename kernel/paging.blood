@@ -72,7 +72,7 @@ pub fn reach(pa: u64, len: u64) -> u64 needs { Hw } {
 }
 
 fn map_image(from: u64, to: u64, flags: u64) needs { Hw } {
-    map(global(V_PML4), from, from - KBASE, round_up(to, PAGE_2M) - from, flags | PTE_G)
+    map(global(V_PML4), from, image_pa(from), round_up(to, PAGE_2M) - from, flags | PTE_G)
 }
 
 /// Build the tables from the usable ranges and switch to them.

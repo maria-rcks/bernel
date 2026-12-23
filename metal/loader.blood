@@ -1,0 +1,495 @@
+/// The boot program for PCs. The firmware starts it from the stick (UEFI 2.10, sections 4, 7, 12 and 13). It reads the
+/// kernel, its options and its first files, asks for the screen and the memory map, sends the firmware away, and enters
+/// the kernel in arch/boot.S.
+///
+/// It is built from the same Blood package as the kernel, by tools/stick.sh, but is a program of its own. Here memory is
+/// at its physical address. Nothing on any disk is written.
+namespace bernel
+
+// ---- UEFI: where things are in its tables
+
+const SYS_OUT: u64 = 64
+const SYS_BOOT: u64 = 96
+const SYS_COUNT: u64 = 104
+const SYS_TABLES: u64 = 112
+const BOOT_ALLOCATE: u64 = 40
+const BOOT_MAP: u64 = 56
+const BOOT_PROTOCOL: u64 = 152
+const BOOT_EXIT: u64 = 232
+const BOOT_STALL: u64 = 248
+const BOOT_WATCHDOG: u64 = 256
+const BOOT_LOCATE: u64 = 320
+
+const LOADER_DATA: u64 = 2
+const ANY: u64 = 0
+const BELOW: u64 = 1
+const EXACTLY: u64 = 2
+
+// ---- the boot program's own page: who we are, room for answers, and room for text
+
+const LP_SYSTEM: u64 = 0
+const LP_IMAGE: u64 = 8
+const LP_STATUS: u64 = 16
+const LP_ANSWER: u64 = 32
+const LP_GUID: u64 = 80
+const LP_TEXT: u64 = 1024
+const LP_TEXT_MAX: u64 = 1000
+
+/// What went wrong, as a number for [[step_name]].
+@derive(Copy)
+struct Stop { step: u64 }
+
+const AT_VOLUME: Stop = Stop { step: 1 }
+const AT_KERNEL: Stop = Stop { step: 2 }
+const AT_ELF: Stop = Stop { step: 3 }
+const AT_MEMORY: Stop = Stop { step: 4 }
+const AT_MAP: Stop = Stop { step: 5 }
+const AT_LEVELS: Stop = Stop { step: 6 }
+const AT_FILES: Stop = Stop { step: 7 }
+
+fn step_name(step: u64) -> str {
+    match step {
+        1 => "the stick can't be opened",
+        2 => "\\bernel\\kernel can't be read",
+        3 => "\\bernel\\kernel isn't a kernel this program can start",
+        4 => "there isn't enough free memory",
+        5 => "the firmware gives no memory map",
+        6 => "the firmware uses five levels of page tables, which bernel can't leave yet",
+        _ => "\\bernel\\files can't be read",
+    }
+}
+
+@inline
+fn page(at: u64) -> u64 needs { Hw } { Hw.at_loader_page() + at }
+
+/// Function `at` of the firmware's boot services.
+fn firmware(at: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 needs { Hw } {
+    let r = Hw.efi(Hw.r64(Hw.r64(Hw.r64(page(LP_SYSTEM)) + SYS_BOOT) + at), a, b, c, d, e)
+    Hw.w64(page(LP_STATUS), r)
+    r
+}
+
+/// Function `at` of an object of the firmware, which wants itself as the first argument.
+fn method(object: u64, at: u64, a: u64, b: u64, c: u64, d: u64) -> u64 needs { Hw } {
+    let r = Hw.efi(Hw.r64(object + at), object, a, b, c, d)
+    Hw.w64(page(LP_STATUS), r)
+    r
+}
+
+/// `s` as the firmware wants text: 16 bits a letter and a zero.
+fn wide(s: str) -> u64 needs { Hw } {
+    let at = page(LP_TEXT)
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if n + 2 >= LP_TEXT_MAX { break }
+        if s.byte(i) == 10 { Hw.w16(at + n * 2, 13); n += 1 }
+        Hw.w16(at + n * 2, s.byte(i).to_u16())
+        n += 1
+    }
+    Hw.w16(at + n * 2, 0)
+    at
+}
+
+fn tell(s: str) needs { Hw } {
+    let out = Hw.r64(Hw.r64(page(LP_SYSTEM)) + SYS_OUT)
+    if out != 0 { let _ = Hw.efi(Hw.r64(out + 8), out, wide(s), 0, 0, 0) }
+}
+
+fn tell_hex(n: u64) needs { Hw } {
+    let at = page(LP_TEXT)
+    for i in 0..16 {
+        let d = (n >> (60 - i * 4)) & 15
+        Hw.w16(at + i * 2, (if d < 10 { d + 48 } else { d + 87 }).to_u16())
+    }
+    Hw.w16(at + 32, 0)
+    let out = Hw.r64(Hw.r64(page(LP_SYSTEM)) + SYS_OUT)
+    if out != 0 { let _ = Hw.efi(Hw.r64(out + 8), out, at, 0, 0, 0) }
+}
+
+/// The firmware enters here. Coming back gives it the machine again.
+@c_fn("bn_loader", signal_safe: true)
+pub fn loader(image: u64, system: u64) -> u64 needs { Hw } {
+    Hw.w64(page(LP_SYSTEM), system)
+    Hw.w64(page(LP_IMAGE), image)
+    tell("bernel\n")
+    // The firmware restarts a machine whose boot program takes five minutes. Ours may wait for a person.
+    let _ = firmware(BOOT_WATCHDOG, 0, 0, 0, 0, 0)
+    let step = try { load(image, system)?; 0 } catch { Stop { step } => step }
+    tell("can't start: ")
+    tell(step_name(step))
+    tell("\nthe firmware's last answer: 0x")
+    tell_hex(Hw.r64(page(LP_STATUS)))
+    tell("\n")
+    let _ = firmware(BOOT_STALL, 30_000_000, 0, 0, 0, 0)
+    // "Load error", so the firmware tries the next thing it can boot.
+    0x8000_0000_0000_0001
+}
+
+/// A check of Blood's failed in the boot program.
+@c_fn("bn_loader_trap", signal_safe: true)
+pub fn loader_trap(site: u64, a: u64, b: u64, kind: u64) needs { Hw } {
+    tell("the boot program has a bug: check ")
+    tell_hex(kind)
+    tell(" failed at ")
+    tell_hex(site - Hw.at_loader_page())
+    tell("\n")
+    while true { Hw.pause() }
+}
+
+fn load(image: u64, system: u64) needs { Hw } fails { Stop } {
+    if Hw.cr4() & 0x1000 != 0 { fail AT_LEVELS }
+    let volume = volume_open(image)?
+    let elf = file_load(volume, "\\bernel\\kernel")
+    if elf.at == 0 { fail AT_KERNEL }
+    let kernel = kernel_place(elf)?
+    // A stick without first files still boots; one whose files can't be read says so.
+    let files = file_load(volume, "\\bernel\\files")
+    if files.at == 0 && files.len != 0 { fail AT_FILES }
+    let options = file_load(volume, "\\bernel\\options")
+
+    let screen = screen_find()
+    let cells = if screen.at == 0 { 0 } else { round_up(screen.width / CELL_WIDTH * (screen.height / CELL_HEIGHT) * 4, PAGE) }
+    let map_top = memory_top()?
+    let tables = tables_need(map_top)
+    let len = BLOCK_CELLS + cells + tables * PAGE
+    let block = allocate(BELOW, 0xffff_ffff, len)?
+    Hw.zero(block, len)
+
+    let info = block
+    Hw.w32(info, PVH_MAGIC)
+    Hw.w32(info + 4, 1)
+    if files.at != 0 {
+        Hw.w32(info + 12, 1)
+        Hw.w64(info + 16, block + BLOCK_MODULE)
+        Hw.w64(block + BLOCK_MODULE, files.at)
+        Hw.w64(block + BLOCK_MODULE + 8, files.len)
+    }
+    options_copy(options, block + BLOCK_OPTIONS)
+    Hw.w64(info + 24, block + BLOCK_OPTIONS)
+    Hw.w64(info + 32, table_find(system, 0x11d3_e4f1_8868_e871, 0x8188_3cc7_8000_22bc))
+    if Hw.r64(info + 32) == 0 { Hw.w64(info + 32, table_find(system, 0x11d3_2d88_eb9d_2d30, 0x4dc1_3f27_9000_169a)) }
+    Hw.w64(info + 40, block + BLOCK_MAP)
+
+    let metal = block + BLOCK_METAL
+    Hw.w64(metal + M_MAGIC, METAL_MAGIC)
+    Hw.w64(metal + M_MOVED, kernel.moved)
+    Hw.w64(metal + M_BLOCK, block)
+    Hw.w64(metal + M_BLOCK_LEN, len)
+    Hw.w64(metal + M_CELLS, block + BLOCK_CELLS)
+    Hw.w64(metal + M_CELLS_LEN, cells)
+    Hw.w64(metal + M_TRAMPOLINE, allocate(BELOW, 0x9_ffff, PAGE)?)
+    Hw.w64(metal + M_SMBIOS, table_find(system, 0x4a2c_9794_f2fd_1544, 0x94e3_20cf_bbe5_2e99))
+    Hw.w64(metal + M_SCREEN, screen.at)
+    Hw.w64(metal + M_SCREEN_LEN, screen.len)
+    Hw.w64(metal + M_WIDTH, screen.width)
+    Hw.w64(metal + M_HEIGHT, screen.height)
+    Hw.w64(metal + M_STRIDE, screen.stride)
+    Hw.w64(metal + M_RED_FIRST, screen.red_first)
+
+    let pml4 = tables_make(block + BLOCK_CELLS + cells, map_top, kernel, screen)
+    firmware_leave(image, block)?
+    // From here on there is no firmware to ask, to print with or to go back to.
+    Hw.cli()
+    Hw.set_cr4(0x20)
+    Hw.kernel_enter(pml4, kernel.entry, info, metal)
+}
+
+/// `len` bytes of memory in whole pages, `how` as the firmware counts: anywhere, below `at`, or at it.
+fn allocate(how: u64, at: u64, len: u64) -> u64 needs { Hw } fails { Stop } {
+    Hw.w64(page(LP_ANSWER), at)
+    if firmware(BOOT_ALLOCATE, how, LOADER_DATA, round_up(len, PAGE) / PAGE, page(LP_ANSWER), 0) != 0 { fail AT_MEMORY }
+    Hw.r64(page(LP_ANSWER))
+}
+
+fn guid(low: u64, high: u64) -> u64 needs { Hw } {
+    Hw.w64(page(LP_GUID), low)
+    Hw.w64(page(LP_GUID) + 8, high)
+    page(LP_GUID)
+}
+
+/// The address of a table the firmware publishes, such as ACPI's, or 0.
+fn table_find(system: u64, low: u64, high: u64) -> u64 needs { Hw } {
+    let tables = Hw.r64(system + SYS_TABLES)
+    for i in 0..Hw.r64(system + SYS_COUNT) {
+        let t = tables + i * 24
+        if Hw.r64(t) == low && Hw.r64(t + 8) == high { return Hw.r64(t + 16) }
+    }
+    0
+}
+
+// ---- files
+
+/// The root folder of the partition this program was read from.
+fn volume_open(image: u64) -> u64 needs { Hw } fails { Stop } {
+    let answer = page(LP_ANSWER)
+    if firmware(BOOT_PROTOCOL, image, guid(0x11d2_9562_5b1b_31a1, 0x3b72_69c9_a000_3f8e), answer, 0, 0) != 0 { fail AT_VOLUME }
+    let device = Hw.r64(Hw.r64(answer) + 24)
+    if firmware(BOOT_PROTOCOL, device, guid(0x11d2_6459_964e_5b22, 0x3b72_69c9_a000_398e), answer, 0, 0) != 0 { fail AT_VOLUME }
+    if method(Hw.r64(answer), 8, answer, 0, 0, 0) != 0 { fail AT_VOLUME }
+    Hw.r64(answer)
+}
+
+/// A whole file in memory. Without one, address and length are 0; when it is there but can't be read, only the address is.
+fn file_load(volume: u64, name: str) -> Bytes needs { Hw } {
+    let answer = page(LP_ANSWER)
+    if method(volume, 8, answer, wide(name), 1, 0) != 0 { return Bytes { at: 0, len: 0 } }
+    let file = Hw.r64(answer)
+    // The position past everything is the end, and so the size.
+    if method(file, 56, 0xffff_ffff_ffff_ffff, 0, 0, 0) != 0 || method(file, 48, answer, 0, 0, 0) != 0 { return Bytes { at: 0, len: 1 } }
+    let len = Hw.r64(answer)
+    if len == 0 || len > 1 << 32 || method(file, 56, 0, 0, 0, 0) != 0 { return Bytes { at: 0, len: 1 } }
+    let at = try { allocate(ANY, 0, len)? } catch { Stop { .. } => 0 }
+    if at == 0 { return Bytes { at: 0, len } }
+    let done: u64 = 0
+    while done < len {
+        // In pieces, because some firmware fails at long reads.
+        let want: u64 = if len - done < 0x10_0000 { len - done } else { 0x10_0000 }
+        Hw.w64(answer, want)
+        if method(file, 32, answer, at + done, 0, 0) != 0 { return Bytes { at: 0, len } }
+        let got = Hw.r64(answer)
+        if got == 0 || got > want { return Bytes { at: 0, len } }
+        done += got
+    }
+    let _ = method(file, 16, 0, 0, 0, 0)
+    Bytes { at, len }
+}
+
+/// The options file as one line. Lines that start with `#` are for people.
+fn options_copy(from: Bytes, to: u64) needs { Hw } {
+    let n: u64 = 0
+    let comment = false
+    let fresh = true
+    for i in 0..from.len {
+        if from.at == 0 || n + 1 >= CMDLINE_MAX { return }
+        let b = Hw.r8(from.at + i)
+        if fresh && b == 35 { comment = true }
+        fresh = b == 10
+        if fresh { comment = false }
+        if comment { continue }
+        Hw.w8(to + n, if b < 32 { 32 } else { b })
+        n += 1
+    }
+}
+
+// ---- the kernel
+
+/// Where it went: how far from where it is linked, its last byte, and where to enter.
+@derive(Copy)
+struct Placed { moved: u64, top: u64, entry: u64 }
+
+/// Copy the kernel's parts to memory, all as far apart as the file says. Anywhere on a 2 MiB boundary will do.
+fn kernel_place(elf: Bytes) -> Placed needs { Hw } fails { Stop } {
+    let e = elf.at
+    if elf.len < 4096 || Hw.r32(e) != 0x464c_457f || Hw.r16(e + 18) != 62 { fail AT_ELF }
+    let headers = Hw.r64(e + 32)
+    let count = Hw.r16(e + 56).to_u64()
+    if headers > elf.len || count > 16 || headers + count * 56 > elf.len { fail AT_ELF }
+    let from: u64 = 0xffff_ffff_ffff
+    let to: u64 = 0
+    let entry: u64 = 0
+    for i in 0..count {
+        let h = e + headers + i * 56
+        let kind = Hw.r32(h)
+        let at = Hw.r64(h + 8)
+        let len = Hw.r64(h + 32)
+        if at > elf.len || len > elf.len - at { fail AT_ELF }
+        if kind == PT_LOAD {
+            let pa = Hw.r64(h + 24)
+            let size = Hw.r64(h + 40)
+            if pa > 1 << 30 || size > 1 << 30 || len > size { fail AT_ELF }
+            if pa < from { from = pa }
+            if pa + size > to { to = pa + size }
+        }
+        if kind == 4 { entry = entry_find(e + at, len) }
+    }
+    if entry == 0 || from >= to || from % PAGE_2M != 0 { fail AT_ELF }
+    let size = round_up(to, PAGE_2M) - from
+    // Where it is linked, if that is free. Otherwise anywhere, with room to find a boundary in.
+    let at = try { allocate(EXACTLY, from, size)? } catch { Stop { .. } => round_up(allocate(BELOW, 0xffff_ffff, size + PAGE_2M)?, PAGE_2M) }
+    if at < from { fail AT_MEMORY }
+    Hw.zero(at, size)
+    for i in 0..count {
+        let h = e + headers + i * 56
+        if Hw.r32(h) == PT_LOAD { Hw.copy(at + Hw.r64(h + 24) - from, e + Hw.r64(h + 8), Hw.r64(h + 32)) }
+    }
+    Placed { moved: at - from, top: to, entry }
+}
+
+/// The address in the note called "bernel", or 0.
+fn entry_find(notes: u64, len: u64) -> u64 needs { Hw } {
+    let at: u64 = 0
+    while at + 12 <= len {
+        let name = Hw.r32(notes + at).to_u64()
+        let size = Hw.r32(notes + at + 4).to_u64()
+        let body = at + 12 + round_up(name, 4)
+        if body + size > len { return 0 }
+        if name == 7 && size == 8 && Hw.r32(notes + at + 12) == 0x6e72_6562 { return Hw.r64(notes + body) }
+        at = body + round_up(size, 4)
+    }
+    0
+}
+
+// ---- the screen
+
+@derive(Copy)
+struct Screen { at: u64, len: u64, width: u64, height: u64, stride: u64, red_first: u64 }
+
+/// The picture memory in the mode the firmware chose, which on a flat screen is its own. All zero when there is none
+/// with 32 bits a dot.
+fn screen_find() -> Screen needs { Hw } {
+    let none = Screen { at: 0, len: 0, width: 0, height: 0, stride: 0, red_first: 0 }
+    if firmware(BOOT_LOCATE, guid(0x4a38_23dc_9042_a9de, 0x6a51_80d0_de7a_fb96), 0, page(LP_ANSWER), 0, 0) != 0 { return none }
+    let mode = Hw.r64(Hw.r64(page(LP_ANSWER)) + 24)
+    if mode == 0 { return none }
+    let m = Hw.r64(mode + 8)
+    let format = Hw.r32(m + 12)
+    let red_first: u64 = match format {
+        0 => 1,
+        1 => 0,
+        2 => if Hw.r32(m + 20) != 0xff00 { return none } else if Hw.r32(m + 16) == 0xff { 1 } else { 0 },
+        _ => return none,
+    }
+    let width = Hw.r32(m + 4).to_u64()
+    let height = Hw.r32(m + 8).to_u64()
+    let stride = Hw.r32(m + 32).to_u64() * 4
+    let at = Hw.r64(mode + 24)
+    if at == 0 || width < 320 || height < 200 || width > 16384 || height > 16384 || stride < width * 4 || stride > 0x4_0000 { return none }
+    Screen { at, len: stride * height, width, height, stride, red_first }
+}
+
+// ---- memory
+
+/// The end of all memory the firmware lists as such, at least 4 GiB.
+fn memory_top() -> u64 needs { Hw } fails { Stop } {
+    let room = allocate(ANY, 0, BLOCK_RAW_LEN)?
+    let (len, step) = map_ask(room)?
+    let top: u64 = 1 << 32
+    let at: u64 = 0
+    while at + 40 <= len {
+        let end = Hw.r64(room + at + 8) + Hw.r64(room + at + 24) * PAGE
+        if memory_kind(room + at) == 1 && end > top { top = end }
+        at += step
+    }
+    top
+}
+
+/// The firmware's memory map at `room`: its length, and how far apart its entries are. Its key stays behind [[LP_ANSWER]].
+fn map_ask(room: u64) -> (u64, u64) needs { Hw } fails { Stop } {
+    let answer = page(LP_ANSWER)
+    Hw.w64(answer, BLOCK_RAW_LEN)
+    if firmware(BOOT_MAP, answer, room, answer + 8, answer + 16, answer + 24) != 0 { fail AT_MAP }
+    let step = Hw.r64(answer + 16)
+    if step < 40 || step > 4096 { fail AT_MAP }
+    (Hw.r64(answer), step)
+}
+
+/// What an entry of the firmware's map is to the kernel: 1 usable, 2 not, 3 ACPI's tables, 4 ACPI's own memory, 0 not
+/// memory. What the firmware used for booting is free once it is gone.
+fn memory_kind(d: u64) -> u64 needs { Hw } {
+    match Hw.r32(d) {
+        // Only memory that can be cached, and none set aside for a special purpose.
+        1 | 2 | 3 | 4 | 7 => if Hw.r64(d + 32) & 0x4_0008 == 8 { 1 } else { 2 },
+        9 => 3,
+        10 => 4,
+        11 | 12 => 0,
+        _ => 2,
+    }
+}
+
+/// Take the final memory map and end the firmware's services. Each try needs a new map, because the first attempt may
+/// itself change it.
+fn firmware_leave(image: u64, block: u64) needs { Hw } fails { Stop } {
+    let raw = block + BLOCK_RAW
+    for _ in 0..8 {
+        let (len, step) = map_ask(raw)?
+        if firmware(BOOT_EXIT, image, Hw.r64(page(LP_ANSWER) + 8), 0, 0, 0) == 0 {
+            Hw.w32(block + 48, map_turn(raw, len, step, block + BLOCK_MAP).to_u32())
+            return
+        }
+    }
+    fail AT_MAP
+}
+
+/// The firmware's map as the kernel reads one: sorted, and neighbours of one kind joined. Returns how many entries.
+fn map_turn(raw: u64, len: u64, step: u64, to: u64) -> u64 needs { Hw } {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at + 40 <= len && n < BLOCK_MAP_MAX {
+        let kind = memory_kind(raw + at)
+        let from = Hw.r64(raw + at + 8)
+        let size = Hw.r64(raw + at + 24) * PAGE
+        at += step
+        if kind == 0 || size == 0 { continue }
+        let i = n
+        while i > 0 && Hw.r64(to + (i - 1) * 24) > from {
+            Hw.copy(to + i * 24, to + (i - 1) * 24, 24)
+            i -= 1
+        }
+        Hw.w64(to + i * 24, from)
+        Hw.w64(to + i * 24 + 8, size)
+        Hw.w64(to + i * 24 + 16, kind)
+        n += 1
+    }
+    let last: u64 = 0
+    for i in 1..n {
+        let e = to + i * 24
+        let l = to + last * 24
+        if Hw.r64(l) + Hw.r64(l + 8) == Hw.r64(e) && Hw.r64(l + 16) == Hw.r64(e + 16) {
+            Hw.w64(l + 8, Hw.r64(l + 8) + Hw.r64(e + 8))
+        } else {
+            last += 1
+            Hw.copy(to + last * 24, e, 24)
+        }
+    }
+    if n == 0 { 0 } else { last + 1 }
+}
+
+// ---- the page tables the kernel starts on. It makes its own soon after
+
+fn has_huge() -> bool needs { Hw } { (Hw.cpuid_cd(0x8000_0001, 0) >> 58) & 1 == 1 }
+
+/// How many pages the tables take: the top, the image's two, and for memory and the screen one for each 512 GiB and,
+/// without huge pages, one for each GiB.
+fn tables_need(top: u64) -> u64 needs { Hw } {
+    let gib = top / PAGE_1G + 1
+    3 + (gib / 512 + 1) + 2 + if has_huge() { 0 } else { gib + 2 }
+}
+
+fn tables_make(at: u64, top: u64, kernel: Placed, screen: Screen) -> u64 needs { Hw } {
+    let next = at + PAGE
+    let pa: u64 = 0
+    while pa < top {
+        gib_map(at, pa, mut next)
+        pa += PAGE_1G
+    }
+    if screen.at != 0 {
+        gib_map(at, round_down(screen.at, PAGE_1G), mut next)
+        gib_map(at, round_down(screen.at + screen.len - 1, PAGE_1G), mut next)
+    }
+    // The image, from its link address to where it is.
+    let pdpt = next
+    let pd = next + PAGE
+    Hw.w64(at + 511 * 8, pdpt | PTE_P | PTE_W)
+    Hw.w64(pdpt + 510 * 8, pd | PTE_P | PTE_W)
+    for i in 1..round_up(kernel.top, PAGE_2M) / PAGE_2M { Hw.w64(pd + i * 8, (kernel.moved + i * PAGE_2M) | PTE_P | PTE_W | PTE_LARGE) }
+    at
+}
+
+/// Map one GiB at its own address and in the direct map, which share their lower tables.
+fn gib_map(pml4: u64, pa: u64, mut next: u64) needs { Hw } {
+    let top = pml4 + (pa >> 39) * 8
+    if Hw.r64(top) == 0 {
+        Hw.w64(top, next | PTE_P | PTE_W)
+        Hw.w64(top + 2048, next | PTE_P | PTE_W)
+        next += PAGE
+    }
+    let slot = (Hw.r64(top) & PTE_ADDR) + ((pa >> 30) & 511) * 8
+    if Hw.r64(slot) != 0 { return }
+    if has_huge() {
+        Hw.w64(slot, pa | PTE_P | PTE_W | PTE_LARGE)
+        return
+    }
+    Hw.w64(slot, next | PTE_P | PTE_W)
+    for i in 0..512 { Hw.w64(next + i * 8, (pa + i * PAGE_2M) | PTE_P | PTE_W | PTE_LARGE) }
+    next += PAGE
+}

@@ -1,0 +1,84 @@
+/// What the boot program hands to the kernel, and the globals of `metal/`.
+namespace bernel
+
+// ---- the block the boot program leaves in memory, by offset: PVH's start info first, as QEMU's loader makes one
+
+pub const BLOCK_MODULE: u64 = 128
+pub const BLOCK_OPTIONS: u64 = 256
+pub const BLOCK_METAL: u64 = 1024
+pub const BLOCK_MAP: u64 = 4096
+/// Entries of 24 bytes that fit there.
+pub const BLOCK_MAP_MAX: u64 = 680
+/// The firmware's own memory map.
+pub const BLOCK_RAW: u64 = 0x5000
+pub const BLOCK_RAW_LEN: u64 = 0x1_0000
+/// What is on the screen, then the first page tables.
+pub const BLOCK_CELLS: u64 = 0x1_5000
+
+// ---- a page of globals, reserved in arch/boot.S. Its first 256 bytes are a copy of what the boot program says at
+// BLOCK_METAL; all of it is 0 when another loader started the kernel
+
+pub const M_MAGIC: u64 = 0
+/// How far the image is from where it is linked, in physical memory.
+pub const M_MOVED: u64 = 8
+pub const M_BLOCK: u64 = 16
+pub const M_BLOCK_LEN: u64 = 24
+pub const M_CELLS: u64 = 32
+pub const M_CELLS_LEN: u64 = 40
+/// A page below 1 MiB for the other processors' first instructions.
+pub const M_TRAMPOLINE: u64 = 48
+pub const M_SMBIOS: u64 = 56
+/// The picture memory: physical address, length, size in dots, bytes from line to line, and whether red comes first.
+pub const M_SCREEN: u64 = 64
+pub const M_SCREEN_LEN: u64 = 72
+pub const M_WIDTH: u64 = 80
+pub const M_HEIGHT: u64 = 88
+pub const M_STRIDE: u64 = 96
+pub const M_RED_FIRST: u64 = 104
+const M_COPY_LEN: u64 = 256
+
+/// Where the picture memory is mapped, or 0 without a screen. Text goes there only while this is set.
+pub const M_SCREEN_AT: u64 = 256
+/// 256 to 511 belong to the screen, 2048 to 2815 to its letters.
+pub const M_LETTERS: u64 = 2048
+
+pub const METAL_MAGIC: u64 = 0x6c61_7465_6d6e_7265
+
+/// Device registers and picture memory that `metal/` maps, away from those of `io/`.
+pub const METAL_DEVICES: u64 = DEVICES + 0x10_0000_0000
+
+@inline
+pub fn metal(at: u64) -> u64 needs { Hw } { Hw.r64(Hw.at_k_metal() + at) }
+
+@inline
+pub fn set_metal(at: u64, v: u64) needs { Hw } { Hw.w64(Hw.at_k_metal() + at, v) }
+
+/// The physical address of something in the kernel's image.
+pub fn image_pa(va: u64) -> u64 needs { Hw } { va - KBASE + metal(M_MOVED) }
+
+/// First of all: keep what the boot program says. `from` is 0 when another loader was here.
+pub fn metal_first(from: u64) needs { Hw } {
+    if from == 0 || Hw.r64(DIRECT + from) != METAL_MAGIC { return }
+    Hw.copy(Hw.at_k_metal(), DIRECT + from, M_COPY_LEN)
+    frames_keep(metal(M_BLOCK), metal(M_BLOCK) + metal(M_BLOCK_LEN))
+    if metal(M_SCREEN) != 0 {
+        set_metal(M_SCREEN_AT, DIRECT + metal(M_SCREEN))
+        screen_start()
+    }
+}
+
+/// The kernel's own page tables are in use from here on, and they don't have the picture memory yet.
+pub fn metal_mapped() needs { Hw } {
+    let screen = metal(M_SCREEN)
+    if screen == 0 { return }
+    let from = round_down(screen, PAGE_2M)
+    map(global(V_PML4), METAL_DEVICES, from, round_up(screen + metal(M_SCREEN_LEN), PAGE_2M) - from, PTE_W | PTE_NX | PTE_COMBINE)
+    set_metal(M_SCREEN_AT, METAL_DEVICES + screen - from)
+}
+
+/// How a processor treats memory that is written to a screen: collect writes and send them in one piece. That is entry 1
+/// of its table (Intel's manual, volume 3, 12.12), which `PTE_COMBINE` picks. Every processor must have the same table.
+pub fn metal_cpu_start() needs { Hw } { Hw.wrmsr(0x277, 0x0007_0406_0007_0106) }
+
+/// Bit 3 of a page table entry: entry 1 of the table above.
+pub const PTE_COMBINE: u64 = 8

@@ -87,6 +87,8 @@ pub extern service Hw {
     fn cpu_w64(at: u64, v: u64) = "bn_cpu_w64";
     fn rbp() -> u64 = "bn_rbp";
     fn breakpoint() = "bn_breakpoint";
+    fn efi(at: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 = "bn_efi";
+    fn kernel_enter(tables: u64, entry: u64, info: u64, metal: u64) = "bn_kernel_enter";
     fn at_k_text() -> u64 = "bn_at_k_text";
     fn at_k_text_end() -> u64 = "bn_at_k_text_end";
     fn at_k_rodata() -> u64 = "bn_at_k_rodata";
@@ -109,5 +111,7 @@ pub extern service Hw {
     fn at_k_smap_sites() -> u64 = "bn_at_k_smap_sites";
     fn at_k_smap_sites_end() -> u64 = "bn_at_k_smap_sites_end";
     fn at_k_thread_start() -> u64 = "bn_at_k_thread_start";
+    fn at_k_metal() -> u64 = "bn_at_k_metal";
+    fn at_loader_page() -> u64 = "bn_at_loader_page";
     fn at_bn_ap_run() -> u64 = "bn_at_bn_ap_run";
 }

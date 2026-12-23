@@ -12,6 +12,11 @@
     .long 4, 4, 18                  // name size, value size, XEN_ELFNOTE_PHYS32_ENTRY
     .asciz "Xen"
     .long PHYS(pvh_start)
+    .align 4
+    .long 7, 8, 1                   // for our own boot program: where it enters, see metal_start
+    .asciz "bernel"
+    .align 4
+    .quad metal_start
 
 // ---- first processor: 32-bit entry to 64-bit high half
 
@@ -64,8 +69,10 @@ pvh_start:
     movw %ax, %gs
     movabsq $2f, %rax
     jmpq *%rax
-2:  movq $k_boot_stack_top, %rsp
-    movl %ebp, %edi
+2:  movl %ebp, %edi
+    xorl %esi, %esi
+boot_common:
+    movq $k_boot_stack_top, %rsp
     xorl %ebp, %ebp                 // ends the frame chain
     pushq $0
     call bn_main
@@ -74,6 +81,30 @@ pvh_start:
     pushq $0
     call bn_run
     ud2
+
+// The boot program for PCs (metal/loader.blood) enters here in 64-bit mode, on tables that map all memory at its own
+// address and in the direct map, and the image where it is linked. %rdi and %rsi are for bn_main.
+metal_start:
+    cli
+    cld
+    movl $0xc0000080, %ecx          // EFER
+    rdmsr
+    orl $0x800, %eax                // NXE
+    wrmsr
+    movl $0x80010033, %eax          // PG, WP, NE, ET, MP, PE
+    movq %rax, %cr0
+    lgdt boot_gdt_ptr64(%rip)
+    movw $16, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    xorl %eax, %eax
+    movw %ax, %fs
+    movw %ax, %gs
+    movq $k_boot_stack_top, %rsp
+    pushq $8
+    pushq $boot_common
+    lretq
 
 // ---- other processors: 16-bit entry at a page below 1 MiB, where Blood copies k_tramp
 
@@ -500,10 +531,13 @@ boot_gdt:
 boot_gdt_ptr:
     .word 23
     .long PHYS(boot_gdt)
+boot_gdt_ptr64:
+    .word 23
+    .quad boot_gdt
 
     .bss
     .balign 4096
-    .globl k_boot_pml4, k_boot_stack_top, k_vars
+    .globl k_boot_pml4, k_boot_stack_top, k_vars, k_metal
 k_boot_pml4: .skip 4096
 k_boot_pdpt: .skip 4096
 k_boot_pd:   .skip 4096
@@ -511,5 +545,6 @@ k_boot_pd:   .skip 4096
 k_boot_stack_top:
     .balign 4096
 k_vars:      .skip 8192             // the kernel's globals, laid out in kernel/layout.blood
+k_metal:     .skip 4096             // the same for real machines, laid out in metal/state.blood
 
     .section .note.GNU-stack, "", @progbits

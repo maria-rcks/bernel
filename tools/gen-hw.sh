@@ -81,10 +81,14 @@ echo 'cpu_r64|at: u64|u64|i64 %a|i64|%p = inttoptr i64 %a to ptr addrspace(256);
 echo 'cpu_w64|at: u64, v: u64||i64 %a, i64 %v|void|%p = inttoptr i64 %a to ptr addrspace(256);;store i64 %v, ptr addrspace(256) %p, align 8;;ret void'
 echo 'rbp||u64||i64|%v = call i64 asm sideeffect "movq %rbp, $0", "=r"();;ret i64 %v'
 echo 'breakpoint||||void|call void asm sideeffect "int3", "~{memory}"();;ret void'
+# A call to UEFI, which has its own way to pass arguments. A function that wants fewer ignores the rest.
+echo 'efi|at: u64, a: u64, b: u64, c: u64, d: u64, e: u64|u64|i64 %f, i64 %a, i64 %b, i64 %c, i64 %d, i64 %e|i64|%p = inttoptr i64 %f to ptr;;%v = call win64cc i64 %p(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e);;ret i64 %v'
+# From the boot program into the kernel: its page tables, its entry, and the two addresses that wants.
+echo 'kernel_enter|tables: u64, entry: u64, info: u64, metal: u64||i64 %t, i64 %e, i64 %i, i64 %m|void|call void asm sideeffect "movq $0, %cr3; jmpq *$1", "r,r,{di},{si},~{memory}"(i64 %t, i64 %e, i64 %i, i64 %m);;ret void'
 # Addresses the linker script and arch/boot.S define.
 for s in $SYMBOLS; do echo "at_$s||u64||i64|ret i64 ptrtoint (ptr @$s to i64)"; done
 }
-SYMBOLS='k_text k_text_end k_rodata k_rodata_end k_data k_end k_vars k_boot_stack_top k_boot_pml4 k_vectors k_syms k_tramp k_tramp_end k_tramp_args k_ap_entry k_syscall k_user_copy k_user_copy_end k_user_copy_fix k_smap_sites k_smap_sites_end k_thread_start bn_ap_run'
+SYMBOLS='k_text k_text_end k_rodata k_rodata_end k_data k_end k_vars k_boot_stack_top k_boot_pml4 k_vectors k_syms k_tramp k_tramp_end k_tramp_args k_ap_entry k_syscall k_user_copy k_user_copy_end k_user_copy_fix k_smap_sites k_smap_sites_end k_thread_start k_metal loader_page bn_ap_run'
 
 # LLVM ignores a clobber it doesn't know, and then keeps a comparison across an instruction that destroys it.
 # The flags are called ~{flags} here, not ~{cc} as in C.

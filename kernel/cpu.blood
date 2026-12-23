@@ -33,6 +33,7 @@ pub fn cpu_adopt(cpu: u64) needs { Hw } {
 
 /// Load this processor's descriptor tables and turn on the protections it has.
 pub fn cpu_start(cpu: u64) needs { Hw } {
+    metal_cpu_start()
     let gdt = cpu + C_GDT
     let tss = cpu + C_TSS
     Hw.w64(gdt + 8, 0x00af_9a00_0000_ffff)

@@ -5,10 +5,11 @@ const PVH_MAGIC: u32 = 0x336e_c578
 
 /// First Blood code, on the assembly's tables and stack. Returns the stack to go on with.
 @c_fn("bn_main", signal_safe: true)
-pub fn main(start_info: u64) -> u64 needs { Hw } {
+pub fn main(start_info: u64, metal: u64) -> u64 needs { Hw } {
     set_global(V_BOOT_TSC, Hw.rdtsc())
     mark(MARK_BLOOD)
     serial_init()
+    metal_first(metal)
     let info = DIRECT + start_info
     if Hw.r32(info) != PVH_MAGIC || Hw.r32(info + 4) < 1 {
         put("not started through PVH with a memory map\n")
@@ -20,7 +21,7 @@ pub fn main(start_info: u64) -> u64 needs { Hw } {
     keep_cmdline(Hw.r64(info + 24))
     set_global(V_QUIET, if has_word("quiet") { 1 } else { 0 })
     if global(V_QUIET) == 0 { put("bernel\n") }
-    frames_keep(Hw.at_k_text() - KBASE, Hw.at_k_end() - KBASE)
+    frames_keep(image_pa(Hw.at_k_text()), image_pa(Hw.at_k_end()))
     if Hw.r32(info + 12) > 0 {
         let module = DIRECT + Hw.r64(info + 16)
         set_global(V_ARCHIVE, DIRECT + Hw.r64(module))
@@ -47,6 +48,7 @@ pub fn main(start_info: u64) -> u64 needs { Hw } {
     idt_new()
     cpu_start(cpu)
     paging_start(map_at, entries)
+    metal_mapped()
     shares_start()
     if global(V_QUIET) == 0 { put_map(map_at, entries) }
     let stack = stack_new(0)
@@ -274,6 +276,8 @@ extern service Entries {
     @c_symbol("bn_syscall") fn syscall() -> std.ffi.CFn<u64>;
     @c_symbol("bn_thread") fn thread() -> std.ffi.CFn<u64>;
     @c_symbol("bn_blood_trap") fn blood_trap() -> std.ffi.CFn<u64>;
+    @c_symbol("bn_loader") fn loader() -> std.ffi.CFn<u64>;
+    @c_symbol("bn_loader_trap") fn loader_trap() -> std.ffi.CFn<u64>;
 }
 
 /// Never called. Blood builds a library around an `@export`, and wraps one in `setjmp` if it can fail a check.
@@ -281,6 +285,6 @@ extern service Entries {
 @export("bn_library")
 pub fn library() -> u64 {
     provide { Entries } {
-        Entries.main().raw() ^ Entries.run().raw() ^ Entries.ap_main().raw() ^ Entries.ap_run().raw() ^ Entries.trap().raw() ^ Entries.blood_trap().raw() ^ Entries.syscall().raw() ^ Entries.thread().raw()
+        Entries.main().raw() ^ Entries.run().raw() ^ Entries.ap_main().raw() ^ Entries.ap_run().raw() ^ Entries.trap().raw() ^ Entries.blood_trap().raw() ^ Entries.syscall().raw() ^ Entries.thread().raw() ^ Entries.loader().raw() ^ Entries.loader_trap().raw()
     }
 }

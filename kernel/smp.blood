@@ -1,8 +1,9 @@
 /// Finding the other processors in the ACPI tables and starting them.
 namespace bernel
 
-/// Where the other processors begin: a page below 1 MiB, as real mode needs.
-const TRAMPOLINE: u64 = 0x8000
+/// Where the other processors begin: a page below 1 MiB, as real mode needs. The boot program for PCs asks the firmware
+/// for a free one.
+fn trampoline() -> u64 needs { Hw } { if metal(M_TRAMPOLINE) != 0 { metal(M_TRAMPOLINE) } else { 0x8000 } }
 
 fn is_table(at: u64, name: u32) -> bool needs { Hw } { Hw.r32(at) == name }
 
@@ -68,12 +69,13 @@ pub fn cpus_start() needs { Hw } {
     let n = global(V_CPUS)
     let _ = Hw.add64(Hw.at_k_vars() + V_ONLINE, 1)
     if n < 2 { return }
-    let to = DIRECT + TRAMPOLINE
+    let start = trampoline()
+    let to = DIRECT + start
     let args = to + (Hw.at_k_tramp_args() - Hw.at_k_tramp())
     Hw.copy(to, Hw.at_k_tramp(), Hw.at_k_tramp_end() - Hw.at_k_tramp())
     for i in 0..3 {
         let word = to + Hw.r32(args + 32 + i * 4).to_u64()
-        Hw.w32(word, Hw.r32(word) + TRAMPOLINE.to_u32())
+        Hw.w32(word, Hw.r32(word) + start.to_u32())
     }
     Hw.w64(args, identity_new())
     Hw.w64(args + 8, 1)
@@ -84,10 +86,10 @@ pub fn cpus_start() needs { Hw } {
     // Real processors want time between the two, and may miss the first start. KVM's need neither.
     let real = !on_kvm()
     if real { wait_micros(10000) }
-    for i in 1..n { apic_send(Hw.r64(cpu_at(i) + C_FOUND), 0x4600 | (TRAMPOLINE >> 12)) }
+    for i in 1..n { apic_send(Hw.r64(cpu_at(i) + C_FOUND), 0x4600 | (start >> 12)) }
     if real {
         wait_micros(200)
-        for i in 1..n { apic_send(Hw.r64(cpu_at(i) + C_FOUND), 0x4600 | (TRAMPOLINE >> 12)) }
+        for i in 1..n { apic_send(Hw.r64(cpu_at(i) + C_FOUND), 0x4600 | (start >> 12)) }
     }
 }
 

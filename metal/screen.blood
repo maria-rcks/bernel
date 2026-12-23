@@ -1,0 +1,359 @@
+/// Text on the picture memory the firmware left us, with the escape sequences programs expect of a terminal.
+///
+/// Reading that memory is very slow, so what each place shows is also kept in ordinary memory, and moving lines up only
+/// draws the places that change. Everything here runs with the log's lock held, or in a panic. Nothing allocates.
+namespace bernel
+
+pub const CELL_WIDTH: u64 = 6
+pub const CELL_HEIGHT: u64 = 10
+
+const SC_COLUMNS: u64 = 264
+const SC_ROWS: u64 = 272
+const SC_COLUMN: u64 = 280
+const SC_ROW: u64 = 288
+/// Dots per dot of a letter.
+const SC_SCALE: u64 = 296
+/// Colors of what comes next: letters in bits 0 to 3, ground in 4 to 7, 256 to swap them, 512 for bright.
+const SC_LOOK: u64 = 304
+/// Inside an escape sequence: 0 no, 1 after ESC, 2 in its numbers, 3 in a title, 4 one more byte to skip.
+const SC_STATE: u64 = 312
+const SC_COUNT: u64 = 320
+const SC_PRIVATE: u64 = 328
+/// The first and the last line that move.
+const SC_TOP: u64 = 336
+const SC_BOTTOM: u64 = 344
+const SC_SAVED_COLUMN: u64 = 352
+const SC_SAVED_ROW: u64 = 360
+const SC_NO_CURSOR: u64 = 368
+/// The last column has a letter, and the next one goes to a new line.
+const SC_FULL: u64 = 376
+/// Bytes of a character outside ASCII still to come.
+const SC_MORE: u64 = 384
+const SC_NUMBERS: u64 = 392
+const SC_NUMBERS_MAX: u64 = 8
+
+const LOOK_PLAIN: u64 = 7
+
+fn cells() -> u64 needs { Hw } { DIRECT + metal(M_CELLS) }
+
+/// Choose the size of the letters, and clear everything.
+fn screen_start() needs { Hw } {
+    letters_start()
+    let width = metal(M_WIDTH)
+    let height = metal(M_HEIGHT)
+    // As large as leaves 80 columns and 36 lines, so a photo of the screen can be read.
+    let scale = larger(1, smaller(width / (CELL_WIDTH * 80), height / (CELL_HEIGHT * 36)))
+    set_metal(SC_SCALE, scale)
+    set_metal(SC_COLUMNS, width / (CELL_WIDTH * scale))
+    set_metal(SC_ROWS, height / (CELL_HEIGHT * scale))
+    set_metal(SC_BOTTOM, metal(SC_ROWS) - 1)
+    set_metal(SC_LOOK, LOOK_PLAIN)
+    for y in 0..height { Hw.zero(metal(M_SCREEN_AT) + y * metal(M_STRIDE), width * 4) }
+    for i in 0..metal(SC_COLUMNS) * metal(SC_ROWS) { Hw.w32(cells() + i * 4, blank()) }
+}
+
+/// An empty place in the current color.
+fn blank() -> u32 needs { Hw } { (32 | ((metal(SC_LOOK) & 0xf0) << 16)).to_u32() }
+
+fn color(n: u64) -> u64 needs { Hw } {
+    let c: u64 = match n & 15 {
+        0 => 0x000000, 1 => 0xc0392b, 2 => 0x3fa34d, 3 => 0xc9a227, 4 => 0x3b6fd4, 5 => 0xa349a4, 6 => 0x2aa1a8, 7 => 0xc8c8c8,
+        8 => 0x6c6c6c, 9 => 0xff6b5e, 10 => 0x7bd88f, 11 => 0xffd866, 12 => 0x7aa7ff, 13 => 0xe28cf0, 14 => 0x78dce8, _ => 0xffffff,
+    }
+    if metal(M_RED_FIRST) == 0 { c } else { ((c & 0xff) << 16) | (c & 0xff00) | (c >> 16) }
+}
+
+/// Draw what the cell at `column`, `row` holds, as the cursor if asked.
+fn cell_draw(column: u64, row: u64, cursor: bool) needs { Hw } {
+    let cell = Hw.r32(cells() + (row * metal(SC_COLUMNS) + column) * 4).to_u64()
+    let ink = color((cell >> 16) & 15)
+    let ground = color((cell >> 20) & 15)
+    if cursor { let was = ink; ink = ground; ground = if was == ground { color(7) } else { was } }
+    let scale = metal(SC_SCALE)
+    let stride = metal(M_STRIDE)
+    let line = metal(M_SCREEN_AT) + row * CELL_HEIGHT * scale * stride + column * CELL_WIDTH * scale * 4
+    let letter = letter_dots(cell & 0xff)
+    for y in 0..CELL_HEIGHT {
+        for _ in 0..scale {
+            let bits = if y < 9 { letter >> (y * 5) } else { 0 }
+            let at = line
+            for x in 0..CELL_WIDTH {
+                let dot = (if x < 5 && (bits >> x) & 1 == 1 { ink } else { ground }).to_u32()
+                for _ in 0..scale { Hw.vw32(at, dot); at += 4 }
+            }
+            line += stride
+        }
+    }
+}
+
+fn cell_set(column: u64, row: u64, cell: u32) needs { Hw } {
+    let at = cells() + (row * metal(SC_COLUMNS) + column) * 4
+    if Hw.r32(at) == cell { return }
+    Hw.w32(at, cell)
+    cell_draw(column, row, false)
+}
+
+fn cursor_draw(on: bool) needs { Hw } { if metal(SC_NO_CURSOR) == 0 { cell_draw(metal(SC_COLUMN), metal(SC_ROW), on) } }
+
+/// Empty the places from `from` up to `to`, counted along the lines.
+fn cells_clear(from: u64, to: u64) needs { Hw } {
+    let columns = metal(SC_COLUMNS)
+    for i in from..to { cell_set(i % columns, i / columns, blank()) }
+}
+
+/// Move lines `top` to `bottom` up by `n`, or down, and empty those that come free.
+fn lines_move(top: u64, bottom: u64, n: u64, up: bool) needs { Hw } {
+    let columns = metal(SC_COLUMNS)
+    let count = bottom - top + 1
+    let by = smaller(n, count)
+    for i in 0..count - by {
+        let row = if up { top + i } else { bottom - i }
+        let from = if up { row + by } else { row - by }
+        for c in 0..columns { cell_set(c, row, Hw.r32(cells() + (from * columns + c) * 4)) }
+    }
+    if up { cells_clear((bottom + 1 - by) * columns, (bottom + 1) * columns) } else { cells_clear(top * columns, (top + by) * columns) }
+}
+
+fn line_next() needs { Hw } {
+    let row = metal(SC_ROW)
+    if row == metal(SC_BOTTOM) { lines_move(metal(SC_TOP), row, 1, true) } else { if row + 1 < metal(SC_ROWS) { set_metal(SC_ROW, row + 1) } }
+}
+
+/// One byte of text for the screen.
+pub fn screen_byte(b: u8) needs { Hw } {
+    if metal(M_SCREEN_AT) == 0 { return }
+    let c = b.to_u64()
+    if metal(SC_STATE) != 0 && c != 27 {
+        escape_byte(c)
+        return
+    }
+    // A character of several bytes shows as one box.
+    if c >= 0x80 && c < 0xc0 { return }
+    if c >= 0xc0 { c = 127 } else { if c == 127 { return } }
+    match c {
+        7 => {},
+        8 => {
+            cursor_draw(false)
+            if metal(SC_COLUMN) > 0 { set_metal(SC_COLUMN, metal(SC_COLUMN) - 1) }
+        },
+        9 => {
+            cursor_draw(false)
+            set_metal(SC_COLUMN, smaller(round_up(metal(SC_COLUMN) + 1, 8), metal(SC_COLUMNS) - 1))
+        },
+        10 | 11 | 12 => {
+            cursor_draw(false)
+            line_next()
+            // The log and programs without a terminal's line rules send no carriage return.
+            set_metal(SC_COLUMN, 0)
+        },
+        13 => {
+            cursor_draw(false)
+            set_metal(SC_COLUMN, 0)
+        },
+        27 => {
+            set_metal(SC_STATE, 1)
+            return
+        },
+        _ => if c >= 32 {
+            if metal(SC_FULL) != 0 {
+                cursor_draw(false)
+                set_metal(SC_COLUMN, 0)
+                line_next()
+            }
+            letter_put(c)
+            return
+        },
+    }
+    set_metal(SC_FULL, 0)
+    cursor_draw(true)
+}
+
+fn letter_put(c: u64) needs { Hw } {
+    let column = metal(SC_COLUMN)
+    let look = metal(SC_LOOK)
+    let ink = (look & 15) | (if look & 512 != 0 { 8 } else { 0 })
+    let ground = (look >> 4) & 15
+    if look & 256 != 0 { let was = ink; ink = ground; ground = was }
+    Hw.w32(cells() + (metal(SC_ROW) * metal(SC_COLUMNS) + column) * 4, (c | (ink << 16) | (ground << 20)).to_u32())
+    cell_draw(column, metal(SC_ROW), false)
+    let last = column + 1 == metal(SC_COLUMNS)
+    set_metal(SC_FULL, if last { 1 } else { 0 })
+    if !last { set_metal(SC_COLUMN, column + 1) }
+    cursor_draw(true)
+}
+
+// ---- escape sequences
+
+fn number(i: u64, otherwise: u64) -> u64 needs { Hw } {
+    if i >= SC_NUMBERS_MAX || i > metal(SC_COUNT) { return otherwise }
+    let n = metal(SC_NUMBERS + i * 8)
+    if n == 0 { otherwise } else { n }
+}
+
+fn escape_byte(c: u64) needs { Hw } {
+    match metal(SC_STATE) {
+        1 => {
+            set_metal(SC_STATE, 0)
+            match c {
+                91 => {
+                    set_metal(SC_STATE, 2)
+                    set_metal(SC_COUNT, 0)
+                    set_metal(SC_PRIVATE, 0)
+                    for i in 0..SC_NUMBERS_MAX { set_metal(SC_NUMBERS + i * 8, 0) }
+                },
+                93 => set_metal(SC_STATE, 3),
+                35 | 37 | 40 | 41 => set_metal(SC_STATE, 4),
+                55 => cursor_save(),
+                56 => cursor_go(metal(SC_SAVED_COLUMN), metal(SC_SAVED_ROW)),
+                68 => { cursor_draw(false); line_next(); cursor_draw(true) },
+                69 => screen_byte(10),
+                77 => {
+                    cursor_draw(false)
+                    if metal(SC_ROW) == metal(SC_TOP) { lines_move(metal(SC_TOP), metal(SC_BOTTOM), 1, false) } else { if metal(SC_ROW) > 0 { set_metal(SC_ROW, metal(SC_ROW) - 1) } }
+                    cursor_draw(true)
+                },
+                99 => screen_reset(),
+                _ => {},
+            }
+        },
+        2 => {
+            if c >= 48 && c <= 57 {
+                let at = SC_NUMBERS + smaller(metal(SC_COUNT), SC_NUMBERS_MAX - 1) * 8
+                set_metal(at, smaller(metal(at) * 10 + c - 48, 9999))
+                return
+            }
+            if c == 59 || c == 58 {
+                set_metal(SC_COUNT, smaller(metal(SC_COUNT) + 1, SC_NUMBERS_MAX - 1))
+                return
+            }
+            if c >= 32 && c < 64 {
+                set_metal(SC_PRIVATE, c)
+                return
+            }
+            set_metal(SC_STATE, 0)
+            if c >= 64 { escape_do(c) }
+        },
+        // A title ends with a bell, or with the backslash of ESC \.
+        3 => if c == 7 || c == 92 { set_metal(SC_STATE, 0) },
+        _ => set_metal(SC_STATE, 0),
+    }
+}
+
+fn screen_reset() needs { Hw } {
+    set_metal(SC_LOOK, LOOK_PLAIN)
+    set_metal(SC_TOP, 0)
+    set_metal(SC_BOTTOM, metal(SC_ROWS) - 1)
+    set_metal(SC_NO_CURSOR, 0)
+    cells_clear(0, metal(SC_ROWS) * metal(SC_COLUMNS))
+    cursor_go(0, 0)
+}
+
+fn cursor_save() needs { Hw } {
+    set_metal(SC_SAVED_COLUMN, metal(SC_COLUMN))
+    set_metal(SC_SAVED_ROW, metal(SC_ROW))
+}
+
+fn cursor_go(column: u64, row: u64) needs { Hw } {
+    cursor_draw(false)
+    set_metal(SC_COLUMN, smaller(column, metal(SC_COLUMNS) - 1))
+    set_metal(SC_ROW, smaller(row, metal(SC_ROWS) - 1))
+    set_metal(SC_FULL, 0)
+    cursor_draw(true)
+}
+
+fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+fn escape_do(c: u64) needs { Hw } {
+    let column = metal(SC_COLUMN)
+    let row = metal(SC_ROW)
+    let columns = metal(SC_COLUMNS)
+    let rows = metal(SC_ROWS)
+    let here = row * columns + column
+    let n = number(0, 1)
+    if metal(SC_PRIVATE) != 0 {
+        // Of the private ones, only whether the cursor shows.
+        if metal(SC_PRIVATE) == 63 && n == 25 && (c == 104 || c == 108) {
+            cursor_draw(false)
+            set_metal(SC_NO_CURSOR, if c == 108 { 1 } else { 0 })
+            cursor_draw(true)
+        }
+        return
+    }
+    match c {
+        65 => cursor_go(column, less(row, n)),
+        66 | 101 => cursor_go(column, row + n),
+        67 | 97 => cursor_go(column + n, row),
+        68 => cursor_go(less(column, n), row),
+        69 => cursor_go(0, row + n),
+        70 => cursor_go(0, less(row, n)),
+        71 | 96 => cursor_go(n - 1, row),
+        72 | 102 => cursor_go(number(1, 1) - 1, n - 1),
+        100 => cursor_go(column, n - 1),
+        74 => match number(0, 0) {
+            0 => cells_clear(here, rows * columns),
+            1 => cells_clear(0, here + 1),
+            _ => cells_clear(0, rows * columns),
+        },
+        75 => match number(0, 0) {
+            0 => cells_clear(here, (row + 1) * columns),
+            1 => cells_clear(row * columns, here + 1),
+            _ => cells_clear(row * columns, (row + 1) * columns),
+        },
+        88 => cells_clear(here, smaller(here + n, (row + 1) * columns)),
+        64 => {
+            let by = smaller(n, columns - column)
+            let i = columns
+            while i > column + by { i -= 1; cell_set(i, row, Hw.r32(cells() + (row * columns + i - by) * 4)) }
+            cells_clear(here, here + by)
+        },
+        80 => {
+            let by = smaller(n, columns - column)
+            for i in column..columns - by { cell_set(i, row, Hw.r32(cells() + (row * columns + i + by) * 4)) }
+            cells_clear((row + 1) * columns - by, (row + 1) * columns)
+        },
+        76 => if row >= metal(SC_TOP) && row <= metal(SC_BOTTOM) { lines_move(row, metal(SC_BOTTOM), n, false) },
+        77 => if row >= metal(SC_TOP) && row <= metal(SC_BOTTOM) { lines_move(row, metal(SC_BOTTOM), n, true) },
+        83 => lines_move(metal(SC_TOP), metal(SC_BOTTOM), n, true),
+        84 => lines_move(metal(SC_TOP), metal(SC_BOTTOM), n, false),
+        114 => {
+            let bottom = smaller(number(1, rows), rows)
+            if n < bottom {
+                set_metal(SC_TOP, n - 1)
+                set_metal(SC_BOTTOM, bottom - 1)
+                cursor_go(0, 0)
+            }
+        },
+        115 => cursor_save(),
+        117 => cursor_go(metal(SC_SAVED_COLUMN), metal(SC_SAVED_ROW)),
+        109 => for i in 0..metal(SC_COUNT) + 1 { if look_set(number(i, 0), i) { break } },
+        _ => {},
+    }
+    // Clearing leaves the cursor where it was, but may have drawn over it.
+    cursor_draw(true)
+}
+
+/// One number of a color sequence. True when the rest belongs to it.
+fn look_set(n: u64, i: u64) -> bool needs { Hw } {
+    let look = metal(SC_LOOK)
+    let rest = false
+    if n == 0 { look = LOOK_PLAIN }
+    if n == 1 { look = look | 512 }
+    if n == 22 { look = look & 0x1ff }
+    if n == 7 { look = look | 256 }
+    if n == 27 { look = look & 0x2ff }
+    if n >= 30 && n <= 37 { look = (look & 0x3f0) | (n - 30) }
+    if n == 39 { look = (look & 0x3f0) | 7 }
+    if n >= 40 && n <= 47 { look = (look & 0x30f) | ((n - 40) << 4) }
+    if n == 49 { look = look & 0x30f }
+    if n >= 90 && n <= 97 { look = (look & 0x3f0) | (n - 82) }
+    if n >= 100 && n <= 107 { look = (look & 0x30f) | ((n - 92) << 4) }
+    if n == 38 || n == 48 {
+        // From 256 colors the first 16; the others stay as they are.
+        rest = true
+        if number(i + 1, 0) == 5 && number(i + 2, 0) < 16 {
+            look = if n == 38 { (look & 0x3f0) | number(i + 2, 0) } else { (look & 0x30f) | (number(i + 2, 0) << 4) }
+        }
+    }
+    set_metal(SC_LOOK, look)
+    rest
+}
