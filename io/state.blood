@@ -1,0 +1,33 @@
+/// The globals of `io/`, and what each processor keeps for it. The first processor sets them up in [[state_start]].
+namespace bernel
+
+/// Bytes 7168 to 8191 of the kernel's globals belong to `io/`.
+const V_IO: u64 = 7168
+/// The next free address for device registers.
+const V_DEVICE_NEXT: u64 = V_IO
+/// What each interrupt vector from [[VECTOR_IO]] on belongs to: a frame of addresses, and how many are given out.
+const V_VECTORS: u64 = V_IO + 8
+const V_VECTOR_COUNT: u64 = V_IO + 16
+pub const V_DISKS: u64 = V_IO + 24
+pub const V_DISK_TABLE: u64 = V_IO + 32
+pub const DISKS_MAX: u64 = 8
+
+/// Kinds of objects, from [[K_IO]] on, see [[io_object_size]]. Written out, because `match` wants plain numbers.
+pub const K_VIRTIO: u64 = 32
+pub const K_RING: u64 = 33
+pub const K_DISK: u64 = 34
+pub const K_REQUEST: u64 = 35
+pub const K_BATCH: u64 = 36
+
+/// Set up before any device.
+pub fn state_start() needs { Hw } {
+    // The interrupt controller has the first page there.
+    set_global(V_DEVICE_NEXT, DEVICES + 0x10_0000)
+    set_global(V_VECTORS, DIRECT + frame())
+}
+
+@inline
+pub fn smaller(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@inline
+pub fn larger(a: u64, b: u64) -> u64 { if a > b { a } else { b } }

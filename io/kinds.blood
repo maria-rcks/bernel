@@ -98,16 +98,36 @@ fn archive_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno }
 
 /// The size of the object kinds of `io/`, from [[K_IO]] on.
 @inline
-pub fn io_object_size(kind: u64) -> u64 { 64 }
+pub fn io_object_size(kind: u64) -> u64 {
+    match kind {
+        K_VIRTIO => 128,
+        K_RING => 192,
+        K_DISK => 2048,
+        K_REQUEST => 2048,
+        _ => 64,
+    }
+}
 
 /// Called once by the first thread, before any program.
-pub fn io_start() needs { Hw } {}
+pub fn io_start() needs { Hw } {
+    state_start()
+    pci_scan(0)
+    if has_word("test=disk") { disk_test() }
+}
 
 /// A thread started with `what` from [[RUN_IO]] on.
-pub fn io_thread(what: u64, arg: u64) needs { Hw } {}
+pub fn io_thread(what: u64, arg: u64) needs { Hw } {
+    match what {
+        RUN_DISK_TEST => disk_test_thread(arg),
+        _ => panic("an unknown kind of thread"),
+    }
+}
 
 /// An interrupt at `vector`, from [[VECTOR_IO]] on. Interrupts are off, and nothing here may sleep or allocate.
-pub fn io_interrupt(vector: u64) needs { Hw } {}
+pub fn io_interrupt(vector: u64) needs { Hw } {
+    let g = vector_owner(vector)
+    if g != 0 { disk_interrupt(g) }
+}
 
 /// A waiter that isn't a thread was woken. The queue is locked, so only note it and wake someone else.
 pub fn io_fired(who: u64, events: u64) needs { Hw } {}

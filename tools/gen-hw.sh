@@ -13,9 +13,12 @@ for b in 8 16 32 64; do
 echo "r$b|at: u64|u$b|i64 %a|i$b|%p = inttoptr i64 %a to ptr;;%v = load i$b, ptr %p, align 1;;ret i$b %v"
 echo "w$b|at: u64, v: u$b||i64 %a, i$b %v|void|%p = inttoptr i64 %a to ptr;;store i$b %v, ptr %p, align 1;;ret void"
 done
+for b in 8 16 32 64; do
+[ $b = 64 ] && align=4 || align=$((b/8))
+echo "vr$b|at: u64|u$b|i64 %a|i$b|%p = inttoptr i64 %a to ptr;;%v = load volatile i$b, ptr %p, align $align;;ret i$b %v"
+echo "vw$b|at: u64, v: u$b||i64 %a, i$b %v|void|%p = inttoptr i64 %a to ptr;;store volatile i$b %v, ptr %p, align $align;;ret void"
+done
 for b in 32 64; do
-echo "vr$b|at: u64|u$b|i64 %a|i$b|%p = inttoptr i64 %a to ptr;;%v = load volatile i$b, ptr %p, align 4;;ret i$b %v"
-echo "vw$b|at: u64, v: u$b||i64 %a, i$b %v|void|%p = inttoptr i64 %a to ptr;;store volatile i$b %v, ptr %p, align 4;;ret void"
 echo "load_acq$b|at: u64|u$b|i64 %a|i$b|%p = inttoptr i64 %a to ptr;;%v = load atomic i$b, ptr %p acquire, align $((b/8));;ret i$b %v"
 echo "store_rel$b|at: u64, v: u$b||i64 %a, i$b %v|void|%p = inttoptr i64 %a to ptr;;store atomic i$b %v, ptr %p release, align $((b/8));;ret void"
 echo "swap$b|at: u64, v: u$b|u$b|i64 %a, i$b %v|i$b|%p = inttoptr i64 %a to ptr;;%o = atomicrmw xchg ptr %p, i$b %v seq_cst;;ret i$b %o"
@@ -37,6 +40,8 @@ echo 'stack_switch|top: u64, entry: u64, arg: u64||i64, i64, i64|void|'
 echo "fence||||void|fence seq_cst;;ret void"
 echo 'or64|at: u64, v: u64|u64|i64 %a, i64 %v|i64|%p = inttoptr i64 %a to ptr;;%o = atomicrmw or ptr %p, i64 %v seq_cst;;ret i64 %o'
 echo 'and64|at: u64, v: u64|u64|i64 %a, i64 %v|i64|%p = inttoptr i64 %a to ptr;;%o = atomicrmw and ptr %p, i64 %v seq_cst;;ret i64 %o'
+echo 'crc32c|crc: u64, v: u64|u64|i64 %c, i64 %v|i64|%r = call i64 asm "crc32q $1, $0", "=r,r,0,~{cc}"(i64 %v, i64 %c);;ret i64 %r'
+echo 'crc32c8|crc: u64, v: u8|u64|i64 %c, i8 %v|i64|%r = call i64 asm "crc32b $1, $0", "=r,q,0,~{cc}"(i8 %v, i64 %c);;ret i64 %r'
 echo 'rdrand||u64||i64|%v = call i64 asm sideeffect "1: rdrand $0; jnc 1b", "=r,~{cc}"();;ret i64 %v'
 echo 'xsetbv|v: u64||i64 %v|void|%l = trunc i64 %v to i32;;%s = lshr i64 %v, 32;;%h = trunc i64 %s to i32;;call void asm sideeffect "xsetbv", "{cx},{ax},{dx}"(i32 0, i32 %l, i32 %h);;ret void'
 echo 'xsave|at: u64||i64 %a|void|call void asm sideeffect "xsave64 ($0)", "r,{ax},{dx},~{memory}"(i64 %a, i32 -1, i32 -1);;ret void'

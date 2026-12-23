@@ -1,0 +1,80 @@
+/// Tests of `io/` that run inside the kernel, when the command line asks for them.
+namespace bernel
+
+/// From [[RUN_IO]] on.
+pub const RUN_DISK_TEST: u64 = 16
+
+const X_DISK: u64 = 0
+const X_FIRST: u64 = 8
+const X_BLOCKS: u64 = 16
+const X_ENDED: u64 = 24
+const X_BAD: u64 = 32
+const X_MOVED: u64 = 40
+const X_END: u64 = 48
+
+/// `test=disk`: each processor's thread owns a part of the disk, writes blocks that say where they belong and in which
+/// round, and reads them back. Destroys what is on the disk.
+pub fn disk_test() needs { Hw } {
+    let disk = disk_at(0)
+    if disk == 0 { panic("no disk to test") }
+    let n = global(V_ONLINE)
+    let shared = DIRECT + frame()
+    Hw.w64(shared + X_DISK, disk)
+    Hw.w64(shared + X_BLOCKS, Hw.r64(disk + DISK_BLOCKS) / n)
+    Hw.w64(shared + X_END, nanos() + option_number("seconds=", 3) * 1_000_000_000)
+    for i in 0..n {
+        let own = DIRECT + frame()
+        Hw.w64(own, shared)
+        Hw.w64(own + 8, i)
+        Hw.w64(own + 16, i ^ nanos())
+        let ok = try { thread_start(thread_new(RUN_DISK_TEST, own)?); true } catch { Errno { .. } => false }
+        if !ok { panic("no memory for the disk test") }
+    }
+    while Hw.load_acq64(shared + X_ENDED) < n {
+        sleep_prepare()
+        sleep_until(nanos() + 10_000_000)
+    }
+    log_num("disk test: MiB moved ", Hw.r64(shared + X_MOVED) / 256, "")
+    log_num("disk test: wrong ", Hw.r64(shared + X_BAD), "")
+    if Hw.r64(shared + X_BAD) != 0 { finish(false) }
+    frame_free(shared - DIRECT)
+}
+
+pub fn disk_test_thread(own: u64) needs { Hw } {
+    let shared = Hw.r64(own)
+    let blocks = Hw.r64(shared + X_BLOCKS)
+    let first = Hw.r64(own + 8) * blocks
+    let disk = Hw.r64(shared + X_DISK)
+    let most: u64 = 100
+    let mem = frames_run(most)
+    if mem == 0 { panic("no memory for the disk test") }
+    let round: u64 = 1
+    while nanos() < Hw.r64(shared + X_END) {
+        let count = 1 + draw(own + 16) % smaller(most, blocks)
+        let at = first + draw(own + 16) % (blocks - count + 1)
+        for i in 0..count {
+            for w in 0..512 { Hw.w64(DIRECT + mem + i * PAGE + w * 8, mix((at + i) * 512 + w) ^ round) }
+        }
+        let ok = try {
+            disk_move(disk, true, at, mem, count)?
+            Hw.zero(DIRECT + mem, count * PAGE)
+            if round % 8 == 0 { disk_flush(disk)? }
+            disk_move(disk, false, at, mem, count)?
+            true
+        } catch { Errno { .. } => false }
+        let bad: u64 = if ok { 0 } else { 1 }
+        for i in 0..count {
+            for w in 0..512 { if Hw.r64(DIRECT + mem + i * PAGE + w * 8) != mix((at + i) * 512 + w) ^ round { bad += 1 } }
+        }
+        if bad != 0 { let _ = Hw.add64(shared + X_BAD, bad) }
+        let _ = Hw.add64(shared + X_MOVED, count * 2)
+        round += 1
+        give_way()
+    }
+    for i in 0..most { frame_free(mem + i * PAGE) }
+    frame_free(own - DIRECT)
+    let _ = Hw.add64(shared + X_ENDED, 1)
+}
+
+/// Until there is a cache.
+pub fn pages_filled(r: u64, ok: bool) needs { Hw } {}

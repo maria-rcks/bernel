@@ -1,0 +1,126 @@
+/// PCI devices: finding them, mapping their registers, and interrupts sent as messages (MSI-X).
+///
+/// From the PCI Local Bus 3.0 and PCI Express specifications. Configuration space goes through ports 0xcf8 and 0xcfc.
+/// Only the first thread uses this, before any program, so there is no lock.
+namespace bernel
+
+/// A device is its bus, slot and function as one number, as the configuration address has them.
+fn pci_select(dev: u64, at: u64) needs { Hw } { Hw.out32(0xcf8, (0x8000_0000 | (dev << 8) | (at & 0xfc)).to_u32()) }
+
+pub fn pci_r32(dev: u64, at: u64) -> u64 needs { Hw } {
+    pci_select(dev, at)
+    Hw.in32(0xcfc).to_u64()
+}
+
+pub fn pci_w32(dev: u64, at: u64, v: u64) needs { Hw } {
+    pci_select(dev, at)
+    Hw.out32(0xcfc, (v & 0xffff_ffff).to_u32())
+}
+
+pub fn pci_r16(dev: u64, at: u64) -> u64 needs { Hw } { (pci_r32(dev, at) >> ((at & 2) * 8)) & 0xffff }
+
+pub fn pci_r8(dev: u64, at: u64) -> u64 needs { Hw } { (pci_r32(dev, at) >> ((at & 3) * 8)) & 0xff }
+
+/// Look at every device on `bus` and behind its bridges.
+pub fn pci_scan(bus: u64) needs { Hw } {
+    for slot in 0..32 {
+        let functions: u64 = 1
+        let fun: u64 = 0
+        while fun < functions {
+            let dev = (bus << 8) | (slot << 3) | fun
+            let id = pci_r32(dev, 0)
+            if id & 0xffff != 0xffff {
+                let header = pci_r8(dev, 14)
+                if fun == 0 && header & 0x80 != 0 { functions = 8 }
+                if header & 0x7f == 1 {
+                    // Buses are numbered away from the first, so a bridge that says otherwise can't make a loop.
+                    let behind = pci_r8(dev, 0x19)
+                    if behind > bus { pci_scan(behind) }
+                }
+                if header & 0x7f == 0 { device_found(dev, id & 0xffff, id >> 16) }
+            }
+            fun += 1
+        }
+    }
+}
+
+fn device_found(dev: u64, vendor: u64, device: u64) needs { Hw } {
+    if vendor != 0x1af4 { return }
+    let ok = try {
+        // The modern numbers are 0x1040 and the kind; the old ones, for devices that speak both, say it elsewhere.
+        if device == 0x1042 || device == 0x1001 { disk_start(dev)? }
+        true
+    } catch { Errno { code } => {
+        log_num("a virtio device doesn't work: error ", code, "")
+        false
+    } }
+    if !ok { pci_w32(dev, 4, pci_r32(dev, 4) & 0xfffb) }
+}
+
+/// The next capability with number `id` after `after`, or the first when that is 0. 0 when there is none.
+pub fn pci_capability(dev: u64, id: u64, after: u64) -> u64 needs { Hw } {
+    if (pci_r16(dev, 6) >> 4) & 1 == 0 { return 0 }
+    let at = (if after == 0 { pci_r8(dev, 0x34) } else { pci_r8(dev, after + 1) }) & 0xfc
+    // At most as many as fit, so a list that bites its tail ends.
+    for _ in 0..48 {
+        if at < 0x40 { return 0 }
+        if pci_r8(dev, at) == id { return at }
+        at = pci_r8(dev, at + 1) & 0xfc
+    }
+    0
+}
+
+/// The registers `offset..offset + len` of base address register `bar`, mapped.
+pub fn pci_map(dev: u64, bar: u64, offset: u64, len: u64) -> u64 needs { Hw } fails { Errno } {
+    if bar > 5 || len == 0 || len > 0x10_0000 || offset > 0xffff_ffff { fail ENODEV }
+    let low = pci_r32(dev, 0x10 + bar * 4)
+    if low & 1 != 0 { fail ENODEV }
+    let base = low & 0xffff_fff0
+    if low & 6 == 4 {
+        if bar == 5 { fail ENODEV }
+        base = base | (pci_r32(dev, 0x14 + bar * 4) << 32)
+    }
+    // Firmware gives out the addresses, and 52 bits is all a page table holds.
+    if base == 0 || base >= 1 << 51 { fail ENODEV }
+    device_map(base + offset, len)
+}
+
+/// Physical addresses that are registers and not memory.
+fn device_map(pa: u64, len: u64) -> u64 needs { Hw } {
+    let from = round_down(pa, PAGE)
+    let size = round_up(pa + len, PAGE) - from
+    let at = global(V_DEVICE_NEXT)
+    set_global(V_DEVICE_NEXT, at + size)
+    map(global(V_PML4), at, from, size, PTE_W | PTE_NX | PTE_NOCACHE)
+    at + (pa - from)
+}
+
+/// Turn on message interrupts, all of them masked. Returns the table, and how many there are.
+pub fn msix_start(dev: u64) -> (u64, u64) needs { Hw } fails { Errno } {
+    let cap = pci_capability(dev, 0x11, 0)
+    if cap == 0 { fail ENODEV }
+    let count = (pci_r16(dev, cap + 2) & 0x7ff) + 1
+    let place = pci_r32(dev, cap + 4)
+    let table = pci_map(dev, place & 7, place & 0xffff_fff8, count * 16)?
+    for i in 0..count { Hw.vw32(table + i * 16 + 12, 1) }
+    pci_w32(dev, cap, pci_r32(dev, cap) | 0x8000_0000)
+    (table, count)
+}
+
+/// Send interrupt `i` of the table to processor `cpu`, where it means `owner`.
+pub fn msix_route(table: u64, i: u64, cpu: u64, owner: u64) needs { Hw } fails { Errno } {
+    let n = global(V_VECTOR_COUNT)
+    let apic = Hw.r64(cpu_at(cpu) + C_APIC)
+    // The message has room for 8 bits of the processor's id.
+    if n >= VECTOR_IGNORED - VECTOR_IO || apic > 255 { fail ENOSPC }
+    set_global(V_VECTOR_COUNT, n + 1)
+    Hw.store_rel64(global(V_VECTORS) + n * 8, owner)
+    let entry = table + i * 16
+    Hw.vw32(entry, (0xfee0_0000 | (apic << 12)).to_u32())
+    Hw.vw32(entry + 4, 0)
+    Hw.vw32(entry + 8, (VECTOR_IO + n).to_u32())
+    Hw.vw32(entry + 12, 0)
+}
+
+/// What [[msix_route]] was told about a vector, or 0.
+pub fn vector_owner(vector: u64) -> u64 needs { Hw } { Hw.load_acq64(global(V_VECTORS) + (vector - VECTOR_IO) * 8) }

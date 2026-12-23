@@ -1,0 +1,241 @@
+/// Virtio 1.x devices on PCI, and their split rings. From the OASIS specification, version 1.2.
+///
+/// Every message is one indirect descriptor: its pieces are in a table the caller owns, so a ring of 256 holds 256
+/// messages of any length. A device without that feature isn't used.
+namespace bernel
+
+// ---- the device: 128 bytes
+
+const D_COMMON: u64 = 0
+const D_NOTIFY: u64 = 8
+const D_NOTIFY_STEP: u64 = 16
+pub const D_CONFIG: u64 = 24
+const D_MSIX: u64 = 32
+const D_MSIX_COUNT: u64 = 40
+pub const D_FEATURES: u64 = 48
+const D_NOTIFY_LEN: u64 = 56
+const D_CONFIG_LEN: u64 = 64
+
+const F_INDIRECT: u64 = 1 << 28
+const F_VERSION_1: u64 = 1 << 32
+
+/// Find a device's registers, and agree on features: those of `want` it has. Queues come next, then [[virtio_ready]].
+pub fn virtio_start(dev: u64, want: u64) -> u64 needs { Hw } fails { Errno } {
+    // Memory registers, reading and writing memory by itself, and no old-style interrupts.
+    pci_w32(dev, 4, (pci_r32(dev, 4) & 0xffff) | 0x406)
+    let d = object_new(K_VIRTIO)?
+    let cap = pci_capability(dev, 9, 0)
+    while cap != 0 {
+        let what = pci_r8(dev, cap + 3)
+        if what >= 1 && what <= 4 && what != 3 {
+            let len = smaller(pci_r32(dev, cap + 12), 0x10_0000)
+            let at = pci_map(dev, pci_r8(dev, cap + 4), pci_r32(dev, cap + 8), len)?
+            if what == 1 && len >= 56 && Hw.r64(d + D_COMMON) == 0 { Hw.w64(d + D_COMMON, at) }
+            if what == 2 && Hw.r64(d + D_NOTIFY) == 0 {
+                Hw.w64(d + D_NOTIFY, at)
+                Hw.w64(d + D_NOTIFY_LEN, len)
+                Hw.w64(d + D_NOTIFY_STEP, pci_r32(dev, cap + 16))
+            }
+            if what == 4 && Hw.r64(d + D_CONFIG) == 0 {
+                Hw.w64(d + D_CONFIG, at)
+                Hw.w64(d + D_CONFIG_LEN, len)
+            }
+        }
+        cap = pci_capability(dev, 9, cap)
+    }
+    let c = Hw.r64(d + D_COMMON)
+    if c == 0 || Hw.r64(d + D_NOTIFY) == 0 { fail ENODEV }
+    // Reset, and wait until it is done.
+    Hw.vw8(c + 20, 0)
+    let end = micros() + 1_000_000
+    while Hw.vr8(c + 20) != 0 { if micros() > end { fail ENODEV } }
+    Hw.vw8(c + 20, 1)
+    Hw.vw8(c + 20, 3)
+    Hw.vw32(c, 0)
+    let low = Hw.vr32(c + 4).to_u64()
+    Hw.vw32(c, 1)
+    let offered = low | (Hw.vr32(c + 4).to_u64() << 32)
+    let need = F_VERSION_1 | F_INDIRECT
+    if offered & need != need { fail ENODEV }
+    let have = offered & (want | need)
+    Hw.vw32(c + 8, 0)
+    Hw.vw32(c + 12, (have & 0xffff_ffff).to_u32())
+    Hw.vw32(c + 8, 1)
+    Hw.vw32(c + 12, (have >> 32).to_u32())
+    Hw.vw8(c + 20, 11)
+    if Hw.vr8(c + 20) & 8 == 0 { fail ENODEV }
+    Hw.w64(d + D_FEATURES, have)
+    let (table, count) = msix_start(dev)?
+    Hw.w64(d + D_MSIX, table)
+    Hw.w64(d + D_MSIX_COUNT, count)
+    // No interrupt for changes of the configuration.
+    Hw.vw16(c + 16, 0xffff)
+    d
+}
+
+/// Let the device work.
+pub fn virtio_ready(d: u64) needs { Hw } { Hw.vw8(Hw.r64(d + D_COMMON) + 20, 15) }
+
+pub fn virtio_queues(d: u64) -> u64 needs { Hw } { Hw.vr16(Hw.r64(d + D_COMMON) + 18).to_u64() }
+
+/// A word of the device's own configuration, or 0 past its end.
+pub fn virtio_config32(d: u64, at: u64) -> u64 needs { Hw } {
+    if Hw.r64(d + D_CONFIG) == 0 || at + 4 > Hw.r64(d + D_CONFIG_LEN) { return 0 }
+    Hw.vr32(Hw.r64(d + D_CONFIG) + at).to_u64()
+}
+
+// ---- a ring: 192 bytes, and three frames
+
+const G_LOCK: u64 = 0
+const G_SIZE: u64 = 16
+/// What the driver writes: messages, and the order they were offered in. What the device writes: the ones it is done with.
+const G_MESSAGES: u64 = 24
+const G_OFFERED: u64 = 32
+const G_DONE: u64 = 40
+const G_OFFERED_COUNT: u64 = 48
+const G_DONE_SEEN: u64 = 56
+/// The caller's word for each message under way, and a stack of the numbers that are free.
+const G_WORDS: u64 = 64
+const G_FREE: u64 = 72
+const G_FREE_COUNT: u64 = 80
+const G_BELL: u64 = 88
+const G_INDEX: u64 = 96
+/// Set when the device broke the rules. It gets nothing more.
+const G_BROKEN: u64 = 104
+/// Who waits for a free number.
+const G_ROOM: u64 = 128
+
+const RING_MAX: u64 = 256
+
+/// Ring `index` of a device, whose interrupts go to processor `cpu`.
+pub fn ring_start(d: u64, index: u64, cpu: u64) -> u64 needs { Hw } fails { Errno } {
+    let c = Hw.r64(d + D_COMMON)
+    Hw.vw16(c + 22, index.to_u16())
+    let size = smaller(Hw.vr16(c + 24).to_u64(), RING_MAX)
+    if size < 2 || size & (size - 1) != 0 { fail ENODEV }
+    if index >= Hw.r64(d + D_MSIX_COUNT) { fail ENODEV }
+    let step = Hw.vr16(c + 30).to_u64() * Hw.r64(d + D_NOTIFY_STEP)
+    if step + 2 > Hw.r64(d + D_NOTIFY_LEN) { fail ENODEV }
+    let g = object_new(K_RING)?
+    let messages = frame()
+    let rings = frame()
+    let own = DIRECT + frame()
+    Hw.w64(g + G_SIZE, size)
+    Hw.w64(g + G_MESSAGES, DIRECT + messages)
+    Hw.w64(g + G_OFFERED, DIRECT + rings)
+    Hw.w64(g + G_DONE, DIRECT + rings + 1024)
+    Hw.w64(g + G_WORDS, own)
+    Hw.w64(g + G_FREE, own + 2048)
+    Hw.w64(g + G_FREE_COUNT, size)
+    for i in 0..size { Hw.w16(own + 2048 + i * 2, i.to_u16()) }
+    Hw.w64(g + G_BELL, Hw.r64(d + D_NOTIFY) + step)
+    Hw.w64(g + G_INDEX, index)
+    Hw.vw16(c + 24, size.to_u16())
+    virtio_address(c + 32, messages)
+    virtio_address(c + 40, rings)
+    virtio_address(c + 48, rings + 1024)
+    msix_route(Hw.r64(d + D_MSIX), index, cpu, g)?
+    Hw.vw16(c + 26, index.to_u16())
+    if Hw.vr16(c + 26).to_u64() != index { fail ENODEV }
+    Hw.vw16(c + 28, 1)
+    g
+}
+
+fn virtio_address(at: u64, pa: u64) needs { Hw } {
+    Hw.vw32(at, (pa & 0xffff_ffff).to_u32())
+    Hw.vw32(at + 4, (pa >> 32).to_u32())
+}
+
+/// One piece of a message in the caller's table: the device reads it, or fills it with `fill`.
+pub fn piece_put(table: u64, i: u64, pa: u64, len: u64, fill: bool, last: bool) needs { Hw } {
+    let at = table + i * 16
+    Hw.w64(at, pa)
+    Hw.w32(at + 8, len.to_u32())
+    Hw.w16(at + 12, (if fill { 2 } else { 0 }) | (if last { 0 } else { 1 }))
+    Hw.w16(at + 14, if last { 0 } else { (i + 1).to_u16() })
+}
+
+/// Offer a message of `count` pieces. `word` comes back from [[ring_take]] when the device is done with it. Waits
+/// while the ring is full. Fails when the device is broken.
+pub fn ring_offer(g: u64, table: u64, count: u64, word: u64) needs { Hw } fails { Errno } {
+    while !ring_try(g, table, count, word)? {
+        wait_add(g + G_ROOM, thread_waiter(), OUT, this_thread())
+        sleep_prepare()
+        if Hw.vr64(g + G_FREE_COUNT) == 0 && Hw.vr64(g + G_BROKEN) == 0 { wait_sleep(thread_waiter(), NEVER) } else { sleep_cancel() }
+        let _ = wait_remove(thread_waiter())
+    }
+}
+
+fn ring_try(g: u64, table: u64, count: u64, word: u64) -> bool needs { Hw } fails { Errno } {
+    let flags = lock_irq(g + G_LOCK)
+    let free = Hw.r64(g + G_FREE_COUNT)
+    let broken = Hw.r64(g + G_BROKEN) != 0
+    if broken || free == 0 {
+        unlock(g + G_LOCK, flags)
+        if broken { fail EIO }
+        return false
+    }
+    let id = Hw.r16(Hw.r64(g + G_FREE) + (free - 1) * 2).to_u64()
+    Hw.w64(g + G_FREE_COUNT, free - 1)
+    Hw.w64(Hw.r64(g + G_WORDS) + id * 8, word)
+    let m = Hw.r64(g + G_MESSAGES) + id * 16
+    Hw.w64(m, table - DIRECT)
+    Hw.w32(m + 8, (count * 16).to_u32())
+    Hw.w16(m + 12, 4)
+    Hw.w16(m + 14, 0)
+    let offered = Hw.r64(g + G_OFFERED)
+    let n = Hw.r64(g + G_OFFERED_COUNT)
+    Hw.w16(offered + 4 + n % Hw.r64(g + G_SIZE) * 2, id.to_u16())
+    Hw.w64(g + G_OFFERED_COUNT, n + 1)
+    // The message must be there before the count that shows it, and the count before the look at whether to ring.
+    Hw.fence()
+    Hw.vw16(offered + 2, ((n + 1) & 0xffff).to_u16())
+    Hw.fence()
+    let ring = Hw.vr16(Hw.r64(g + G_DONE)) & 1 == 0
+    unlock(g + G_LOCK, flags)
+    if ring { Hw.vw16(Hw.r64(g + G_BELL), Hw.r64(g + G_INDEX).to_u16()) }
+    true
+}
+
+/// The word of one message the device is done with, or 0. Meant for its interrupt.
+pub fn ring_take(g: u64) -> u64 needs { Hw } {
+    let flags = lock_irq(g + G_LOCK)
+    let seen = Hw.r64(g + G_DONE_SEEN)
+    let done = Hw.r64(g + G_DONE)
+    let word: u64 = 0
+    if Hw.vr16(done + 2).to_u64() != seen & 0xffff && Hw.r64(g + G_BROKEN) == 0 {
+        // The count must be read before what it counts.
+        Hw.fence()
+        let size = Hw.r64(g + G_SIZE)
+        let id = Hw.vr32(done + 4 + seen % size * 8).to_u64()
+        if id < size { word = Hw.r64(Hw.r64(g + G_WORDS) + id * 8) }
+        if word == 0 { Hw.w64(g + G_BROKEN, 1) } else {
+            Hw.w64(Hw.r64(g + G_WORDS) + id * 8, 0)
+            let free = Hw.r64(g + G_FREE_COUNT)
+            Hw.w16(Hw.r64(g + G_FREE) + free * 2, id.to_u16())
+            Hw.w64(g + G_FREE_COUNT, free + 1)
+            Hw.w64(g + G_DONE_SEEN, seen + 1)
+        }
+    }
+    unlock(g + G_LOCK, flags)
+    word
+}
+
+/// After [[ring_take]] found something: let in who waits for room.
+pub fn ring_room(g: u64) needs { Hw } { wake(g + G_ROOM, OUT, EVERYONE) }
+
+/// Every word still under way on a device that broke the rules, one per call, then 0.
+pub fn ring_abandon(g: u64) -> u64 needs { Hw } {
+    if Hw.vr64(g + G_BROKEN) == 0 { return 0 }
+    let flags = lock_irq(g + G_LOCK)
+    let word: u64 = 0
+    for id in 0..Hw.r64(g + G_SIZE) {
+        let at = Hw.r64(g + G_WORDS) + id * 8
+        if word == 0 && Hw.r64(at) != 0 {
+            word = Hw.r64(at)
+            Hw.w64(at, 0)
+        }
+    }
+    unlock(g + G_LOCK, flags)
+    word
+}
