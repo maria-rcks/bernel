@@ -27,9 +27,17 @@ pub fn main(start_info: u64) -> u64 needs { Hw } {
         set_global(V_ARCHIVE_LEN, Hw.r64(module + 8))
         frames_keep(Hw.r64(module), Hw.r64(module) + Hw.r64(module + 8))
     }
-    for i in 0..entries {
-        let e = map_at + i * 24
-        if Hw.r32(e + 16) == 1 { frames_add(Hw.r64(e), Hw.r64(e) + Hw.r64(e + 8)) }
+    // The first 2 MiB come last. A host gives memory out when it is first touched, 2 MiB at a time where it can, but there
+    // the old video memory is in the way and every page is a trip to the host. Right behind the kernel is the rest of a
+    // piece that loading it has touched already.
+    for low in 0..2 {
+        for i in 0..entries {
+            let e = map_at + i * 24
+            if Hw.r32(e + 16) != 1 { continue }
+            let from = Hw.r64(e)
+            let to = from + Hw.r64(e + 8)
+            if low == 0 { frames_add(if from < PAGE_2M { PAGE_2M } else { from }, to) } else { frames_add(from, if to > PAGE_2M { PAGE_2M } else { to }) }
+        }
     }
 
     let cpu = cpu_new(0, 0, frame_first())
