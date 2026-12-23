@@ -1,4 +1,7 @@
-# bernel
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="logo/wordmark-dark.svg">
+  <img src="logo/wordmark-light.svg" alt="bernel" height="56">
+</picture>
 
 A kernel that runs Linux programs, written in [Blood](https://blood-lang.org). Part of an experiment in building a Linux system from the bottom up.
 
