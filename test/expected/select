@@ -34,4 +34,35 @@ an event: 1
 nothing typed: 0 
 half a line: 0 
 a line: 1 
+holds: 65536 
+asked for 0, got: 4096 
+then 4096
+asked for 1, got: 4096 
+then 4096
+asked for 5000, got: 8192 
+then 8192
+asked for 65537, got: 131072 
+then 131072
+asked for 1048576, got: 1048576 
+then 1048576
+asked for 1048577, got: 2097152 
+then 2097152
+asked for 2147483649, got: -1 Invalid argument
+then 2097152
+not a pipe: -1 Bad file descriptor
+a file: -1 Bad file descriptor
+a file, set: -1 Bad file descriptor
+all at once: 1048576 
+full: -1 Resource temporarily unavailable
+too small: -1 Resource busy
+back: 1048576 
+right 1
+sizes changed all the time, wrong 0
+room comes by growing: 4096 
+a user, a lot: 1048576 
+a user, too much: -1 Operation not permitted
+with a name: 262144 
+holds it: 262144 
+reads it: 262144 
+right 1
 done

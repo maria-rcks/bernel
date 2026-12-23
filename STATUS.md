@@ -44,7 +44,7 @@
 - netlink for links, addresses, routes and neighbors, so `ip` and `getifaddrs` work; packet sockets and raw IPv4 sockets, so a DHCP client and `ping` do
 - a program that runs can't be written to, nor one run that is open for writing
 - locks on files: records of a process and of an open file, `flock`, waiting with a look for circles
-- pipes with names in the file system
+- pipes with names in the file system, and pipes that hold as much as a program asks for, up to 2 MiB
 - `inotify`, for files, directories and what is unmounted
 - `readv`, `writev` and their four relatives; up to 4 KiB is written in one go, so lines of two programs don't mix
 

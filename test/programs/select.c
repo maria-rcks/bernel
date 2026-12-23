@@ -25,6 +25,22 @@ static void look(const char *what, int n, const char *r, const char *w, long us)
     printf("%s: %ld", what, k); if (k < 0) printf(" %s", strerror(errno)); printf(" [");
     for (int i = 3; i < 20; i++) if (FD_ISSET(i, &a)) putchar('a' + i - 3); printf("] ["); for (int i = 3; i < 20; i++) if (FD_ISSET(i, &b)) putchar('a' + i - 3); puts("]");
 }
+static unsigned char out[1 << 21], in[1 << 21];
+static void sizes(void) { // How much a pipe holds, and that nothing is lost when that changes.
+    int p[2]; signal(SIGPIPE, SIG_IGN), pipe2(p, O_NONBLOCK), say("holds", fcntl(p[0], F_GETPIPE_SZ)); for (long i = 0; i < sizeof out; i++) out[i] = i * 7 + i / 4096;
+    long ask[] = {0, 1, 5000, 65537, 1 << 20, (1 << 20) + 1, 0x80000001}; for (int i = 0; i < 7; i++) printf("asked for %ld, ", ask[i]), say("got", fcntl(p[1], F_SETPIPE_SZ, ask[i])), printf("then %d\n", fcntl(p[0], F_GETPIPE_SZ));
+    say("not a pipe", fcntl(0x7fff, F_GETPIPE_SZ)); int f = open("/f", O_RDWR | O_CREAT, 0600); say("a file", fcntl(f, F_GETPIPE_SZ)), say("a file, set", fcntl(f, F_SETPIPE_SZ, 4096)), close(f);
+    fcntl(p[0], F_SETPIPE_SZ, 1 << 20), say("all at once", write(p[1], out, sizeof out)), say("full", write(p[1], out, 1)), say("too small", fcntl(p[0], F_SETPIPE_SZ, 1 << 19)), say("back", read(p[0], in, sizeof in)), printf("right %d\n", !memcmp(in, out, 1 << 20)), close(p[0]), close(p[1]);
+    long wrong = 0; for (int seed = 0; seed < 40; seed++) { srand(seed), pipe2(p, O_NONBLOCK); long w = 0, r = 0, z; for (int i = 0; i < 400; i++) switch (rand() % 3) {
+        case 0: if (w < 1 << 20 && (z = write(p[1], out + w, 1 + rand() % (rand() % 4 ? 9000 : 200000))) > 0) w += z; break;
+        case 1: if ((z = read(p[0], in + r, 1 + rand() % (rand() % 4 ? 9000 : 200000))) > 0) r += z; break;
+        default: if (rand() % 4 == 0) fcntl(p[0], F_SETPIPE_SZ, 4096 << rand() % 9); }
+        while ((z = read(p[0], in + r, sizeof in - r)) > 0) r += z; wrong += r != w || memcmp(in, out, w); close(p[0]), close(p[1]); }
+    printf("sizes changed all the time, wrong %ld\n", wrong);
+    pipe(p), fcntl(p[1], F_SETPIPE_SZ, 4096), write(p[1], out, 4096); if (!fork()) { usleep(30000), fcntl(p[1], F_SETPIPE_SZ, 8192), _exit(0); } say("room comes by growing", write(p[1], out, 4096)), wait(0);
+    if (!fork()) { setuid(1000), say("a user, a lot", fcntl(p[0], F_SETPIPE_SZ, 1 << 20)), say("a user, too much", fcntl(p[0], F_SETPIPE_SZ, 1 << 21)), _exit(0); } wait(0), close(p[0]), close(p[1]);
+    mkfifo("/named", 0600), f = open("/named", O_RDWR | O_NONBLOCK), say("with a name", fcntl(f, F_SETPIPE_SZ, 1 << 18)), say("holds it", write(f, out, sizeof out)), say("reads it", read(f, in, sizeof in)), printf("right %d\n", !memcmp(in, out, 1 << 18)), close(f), unlink("/named"), signal(SIGPIPE, SIG_DFL);
+}
 int main(void) {
     setvbuf(stdout, 0, _IOLBF, 0);
     int p[2], q[2]; pipe(p), pipe(q); // a reads what b writes, c what d writes
@@ -50,6 +66,6 @@ int main(void) {
     mkdir("/dev", 0755), mount("dev", "/dev", "devtmpfs", 0, 0), mkdir("/dev/pts", 0755), mount("pts", "/dev/pts", "devpts", 0, 0);
     int m = open("/dev/ptmx", O_RDWR | O_NOCTTY), zero = 0, no; char name[32]; ioctl(m, TIOCSPTLCK, &zero), ioctl(m, TIOCGPTN, &no), sprintf(name, "/dev/pts/%d", no); int s = open(name, O_RDWR | O_NOCTTY);
     FD_ZERO(&r); FD_SET(s, &r), say("nothing typed", select(s + 1, &r, 0, 0, &tv)), write(m, "li", 2), usleep(20000), FD_SET(s, &r), say("half a line", select(s + 1, &r, 0, 0, &tv)), write(m, "ne\n", 3), usleep(20000), FD_SET(s, &r), say("a line", select(s + 1, &r, 0, 0, &tv));
-    puts("done"), tcdrain(1);
+    sizes(), puts("done"), tcdrain(1);
     return 0;
 }

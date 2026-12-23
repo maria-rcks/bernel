@@ -657,6 +657,17 @@ fn fcntl(fd: u64, what: u64, value: u64) -> u64 needs { Hw } fails { Errno } {
             0
         }
         5 | 6 | 7 | 36 | 37 | 38 => lock_control(fd, what, value)?,
+        1031 | 1032 => {
+            let f = fd_file(fd)?
+            let p = match file_kind(f) {
+                KIND_PIPE => file_data(f),
+                KIND_FIFO => fifo_pipe(f),
+                _ => 0,
+            }
+            let r = try { if p == 0 { fail EBADF }; if what == 1032 { pipe_limit(p) } else { pipe_resize(p, value & 0xffff_ffff)? } }
+            file_drop(f)
+            unpack(r)?
+        }
         _ => fail EINVAL,
     }
 }
