@@ -219,6 +219,10 @@ pub fn power_off(code: u32) needs { Hw } {
         for _ in 0..wait { wait_micros(1_000_000) }
         machine_restart()
     }
+    if code == 0x10 && metal(M_MAGIC) != 0 { log("this machine can't switch itself off. It is safe to do that by hand") }
+    // The others stop too, as in a panic. Their watchdogs would take this processor's rest for a fault.
+    Hw.cli()
+    if Hw.cas64(Hw.at_k_vars() + V_PANIC, 0, apic_id() + 1) == 0 { apic_stop_others() }
     while true { Hw.cli(); Hw.hlt() }
 }
 
