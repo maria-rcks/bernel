@@ -125,10 +125,11 @@ pub fn fs_rename(from: u64, was: Bytes, to: u64, t: Bytes, n: u64, old: u64) nee
     }
 }
 
-/// Add names of `dir` from place `at` on to the listing until it is full. Leaves `at` where to go on.
-pub fn fs_names(dir: u64, mut at: u64, mut l: Listing) needs { Hw } fails { Errno } {
+/// Add names of `dir` from place `at` on to the listing until it is full. Leaves `at` where to go on. The word at
+/// `next` belongs to the open directory, for whoever wants to remember more than a number.
+pub fn fs_names(dir: u64, mut at: u64, mut l: Listing, next: u64) needs { Hw } fails { Errno } {
     match kind_of(dir) {
-        FS_MEMORY => memory_names(dir, mut at, mut l),
+        FS_MEMORY => memory_names(dir, mut at, mut l, next),
         FS_EXT4 => ext4_names(dir, mut at, mut l)?,
         _ => fail ENOTDIR,
     }

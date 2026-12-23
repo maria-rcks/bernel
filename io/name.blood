@@ -329,6 +329,11 @@ pub fn name_look(parent: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
     nm
 }
 
+/// Whether a name the caller holds still is in directory `dir`, whose `N_LOCK` is held.
+pub fn name_is_here(nm: u64, dir: u64) -> bool needs { Hw } {
+    Hw.vr64(nm + NM_FLAGS) & NAME_GONE == 0 && Hw.r64(Hw.r64(nm + NM_PARENT) + NM_NODE) == dir
+}
+
 /// A file was made under a name that stood for nothing. Takes over the caller's reference to the node.
 pub fn name_fill(nm: u64, node: u64) needs { Hw } {
     Hw.store_rel64(nm + NM_NODE, node)

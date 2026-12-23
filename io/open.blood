@@ -9,6 +9,8 @@ pub const OP_NAME: u64 = 8
 pub const OP_NODE: u64 = 32
 /// For [[page_ready]]: three words.
 const OP_AHEAD: u64 = 40
+/// For a directory in memory: the name a listing goes on with, held, or 0. See [[memory_names]].
+pub const OP_NEXT: u64 = 64
 
 /// Open `at` as `flags` say. Takes over its references. `made` says this caller just created it, so its mode doesn't
 /// matter yet.
@@ -102,6 +104,7 @@ fn open_file(kind: u64, at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails
 
 pub fn open_close(o: u64) needs { Hw } {
     if o == 0 { return }
+    if Hw.r64(o + OP_NEXT) != 0 { name_drop(Hw.r64(o + OP_NEXT)) }
     node_drop(Hw.r64(o + OP_NODE))
     place_let_go(Place { mount: Hw.r64(o + OP_MOUNT), name: Hw.r64(o + OP_NAME) })
     object_free(K_OPEN, o)

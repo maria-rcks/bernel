@@ -98,17 +98,27 @@ fn memory_rename(from: u64, to: u64, n: u64, old: u64) needs { Hw } fails { Errn
     node_touched(to)
 }
 
-fn memory_names(dir: u64, mut at: u64, mut l: Listing) needs { Hw } {
+/// The list is in the order of the names' numbers. A listing that comes in pieces goes on at the name it held at the end
+/// of the last piece, so a big directory isn't searched from its start every time. If that name was taken away
+/// meanwhile, or the program went to another place, it is.
+fn memory_names(dir: u64, mut at: u64, mut l: Listing, next: u64) needs { Hw } {
+    let held = Hw.r64(next)
     let nm = Hw.r64(dir + N_NAMES)
+    if held != 0 && Hw.r64(held + NM_ORDER) == at && name_is_here(held, dir) { nm = held }
     while nm != 0 {
         let order = Hw.r64(nm + NM_ORDER)
         if order >= at {
             let n = Hw.r64(nm + NM_NODE)
-            if !listing_add(mut l, Hw.r64(n + N_NUMBER), node_kind(n), order + 1, name_text(nm)) { return }
+            // Its own number, not the one before it plus 1: some may be gone in between.
+            at = order
+            if !listing_add(mut l, Hw.r64(n + N_NUMBER), node_kind(n), order + 1, name_text(nm)) { break }
             at = order + 1
         }
         nm = Hw.r64(nm + NM_NEXT)
     }
+    if nm != 0 { name_keep(nm) }
+    Hw.w64(next, nm)
+    if held != 0 { name_drop(held) }
 }
 
 /// Let go of every name, the deepest first. Without recursion, because programs decide how deep a tree is.
