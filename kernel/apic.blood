@@ -77,8 +77,17 @@ pub fn apic_id_early() -> u64 needs { Hw } {
     Hw.cpuid_ab(1, 0) >> 56
 }
 
+/// Behind the 64 bytes about stolen time: a word in which KVM says that it needn't hear of the end of this interrupt.
+const S_QUIET_END: u64 = 128
+
+/// The end of an interrupt. In a virtual machine writing the register is a trip to the host, so first look whether that
+/// can be left out. In one step, since the host may look at the word in between.
 @inline
-pub fn apic_done() needs { Hw } { apic_write(R_EOI, 0) }
+pub fn apic_done() needs { Hw } {
+    let at = this_cpu(C_STEAL)
+    if at != 0 && Hw.swap32(at + S_QUIET_END, 0) & 1 == 1 { return }
+    apic_write(R_EOI, 0)
+}
 
 /// Send `command` (delivery mode and vector) to one processor.
 pub fn apic_send(to: u64, command: u64) needs { Hw } {
@@ -168,6 +177,7 @@ pub fn steal_start() needs { Hw } {
     let page = frame_for_good()
     Hw.wrmsr(0x4b56_4d03, page | 1)
     set_this_cpu(C_STEAL, DIRECT + page)
+    if (Hw.cpuid_ab(0x4000_0001, 0) >> 6) & 1 == 1 { Hw.wrmsr(0x4b56_4d04, (page + S_QUIET_END) | 1) }
 }
 
 /// Nanoseconds the host kept this processor from running since the start; 0 when it doesn't say.

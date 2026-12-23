@@ -96,6 +96,15 @@ Looking alone is a loss, because the interrupt then stops a processor that runs.
 | 8 or 30 pauses between two looks | nothing | no |
 | leave a woken thread here only if the one that wakes sleeps within 2 or 4 µs, not 10 | nothing | no |
 
+## The end of an interrupt
+
+Telling the interrupt controller that an interrupt is over is a trip to the host as well. KVM offers a word in memory instead, in which it says that it needn't hear of it. No row of the kernel's own benchmark moves. Over a network card, 16 boots each in turn, the middle and the range:
+
+| | Before | After | Linux |
+|---|---|---|---|
+| a byte there and back | 38.1 µs (33.5 to 47.6) | 31.3 µs (25.5 to 36.8) | 33.3 µs |
+| the same with 4 connections | 10.7 µs (9.7 to 11.3) | 9.0 µs (8.2 to 10.8) | 10.0 µs |
+
 ## Fences
 
 Where one processor writes a word and then looks at another's, it needs a fence in between. LLVM makes `mfence` of that. On this processor that takes about 30 ns, and any instruction with `lock` takes a fourth of it and orders ordinary memory just as well. `mfence` was in every wake-up, every change of a program's memory and every pipe.
