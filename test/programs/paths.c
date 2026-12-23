@@ -111,6 +111,7 @@ int main(int argc, char **argv) {
     say("seek", lseek(f, 0, SEEK_CUR)), say("read back", pread(f, back, sizeof back, 0)), say("same", memcmp(big, back, sizeof big));
     say("past the end", pread(f, back, 10, 400000)), say("seek to the end", lseek(f, -10, SEEK_END)), say("the rest", read(f, back, 100)), say("then", read(f, back, 100));
     say("seek before the start", lseek(f, -1, SEEK_SET)), say("seek badly", lseek(f, 0, 9));
+    say("read nothing", pread(f, back, 0, 0)), say("write nothing", pwrite(f, big, 0, 0));
     say("a hole", pwrite(f, "end", 3, 1000000)), say("read it", pread(f, back, 100, 500000)), say("zeros", back[0] | back[99]), show("big");
     say("cut", ftruncate(f, 5001)), say("grow", ftruncate(f, 9000)), say("read", pread(f, back, 10000, 0)), say("kept", memcmp(big, back, 5001));
     int z = 0;

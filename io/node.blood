@@ -247,7 +247,7 @@ pub fn page_ready(n: u64, index: u64, want: u64, ahead: u64) -> u64 needs { Hw }
             if flags & PAGE_AHEAD != 0 && ahead != 0 {
                 let _ = Hw.and64(p + PG_FLAGS, PAGE_AHEAD ^ NONE)
                 let from = Hw.r64(ahead + 16)
-                if from > index && from - index <= AHEAD_MOST * 2 { page_read(n, from, ahead_grow(ahead), true, ahead) }
+                if from > index && from - index <= AHEAD_MOST * 2 { let _ = page_read(n, from, ahead_grow(ahead), true, ahead) }
             }
             if flags & PAGE_READY != 0 { return p }
             page_wait(p, PAGE_LOCKED)
@@ -277,7 +277,9 @@ pub fn page_ready(n: u64, index: u64, want: u64, ahead: u64) -> u64 needs { Hw }
                 mark = true
             } else { Hw.w64(ahead + 8, 0) }
         }
-        page_read(n, index, smaller(count, AHEAD_MOST), mark, ahead)
+        // Without a page after this, there never will be one: looking again would go on forever.
+        if !page_read(n, index, smaller(count, AHEAD_MOST), mark, ahead) { fail ENOMEM }
+        give_way()
     }
     0
 }
@@ -288,12 +290,13 @@ fn ahead_grow(ahead: u64) -> u64 needs { Hw } {
     next
 }
 
-/// Start reading those of `count` pages from `index` on that aren't there. Whoever needs one waits for it. Failing is
-/// fine: then they aren't there either.
-fn page_read(n: u64, index: u64, count: u64, mark: bool, ahead: u64) needs { Hw } {
+/// Start reading those of `count` pages from `index` on that aren't there. Whoever needs one waits for it. False when
+/// there was no memory for even one.
+fn page_read(n: u64, index: u64, count: u64, mark: bool, ahead: u64) -> bool needs { Hw } {
     let end = smaller(index + count, (Hw.vr64(n + N_SIZE) + PAGE - 1) / PAGE)
     let i = index
     let more = true
+    let short = false
     while more && i < end {
         if tree_get(n, i) != 0 {
             i += 1
@@ -301,22 +304,25 @@ fn page_read(n: u64, index: u64, count: u64, mark: bool, ahead: u64) needs { Hw 
         }
         // Everything new in a row goes to the file system together.
         let first = i
-        while more && i < end && page_add_locked(n, i, mark && i == index + count / 2, mut more) { i += 1 }
+        while more && i < end && page_add_locked(n, i, mark && i == index + count / 2, mut more, mut short) { i += 1 }
         if i != first { fs_read(n, first, i - first) }
     }
     if ahead != 0 { Hw.w64(ahead + 16, i) }
+    !(short && i == index)
 }
 
 /// Put a new, locked page at `index`. False when there is nothing to read there; `more` becomes false when going on
-/// makes no sense.
-fn page_add_locked(n: u64, index: u64, mark: bool, mut more: bool) -> bool needs { Hw } {
+/// makes no sense, and `short` true when that is for lack of memory.
+fn page_add_locked(n: u64, index: u64, mark: bool, mut more: bool, mut short: bool) -> bool needs { Hw } {
     let p = try { page_new()? } catch { Errno { .. } => {
         more = false
+        short = true
         return false
     } }
     let _ = page_set(p, PAGE_LOCKED | (if mark { PAGE_AHEAD } else { 0 }))
     let put = try { page_insert(n, index, p)? } catch { Errno { .. } => {
         more = false
+        short = true
         false
     } }
     if !put {
@@ -339,7 +345,7 @@ fn page_add_locked(n: u64, index: u64, mark: bool, mut more: bool) -> bool needs
 /// Read from a file's pages. 0 is the end.
 pub fn node_read(n: u64, mut b: Buf, at: u64, ahead: u64) -> u64 needs { Hw } fails { Errno } {
     let size = Hw.vr64(n + N_SIZE)
-    if at >= size { return 0 }
+    if at >= size || b.left == 0 { return 0 }
     let left = smaller(b.left, size - at)
     let last = (at + left - 1) / PAGE
     let done: u64 = 0
