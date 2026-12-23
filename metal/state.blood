@@ -42,16 +42,23 @@ pub const M_KEPT: u64 = 112
 pub const M_LAST: u64 = 120
 pub const M_LAST_LEN: u64 = 128
 pub const M_LAST_END: u64 = 136
+/// The number of the stick we started from, as 16 letters, and 0 when it has no file for a report.
+pub const M_STICK: u64 = 144
+/// An older table about the machine, for firmware without the newer one.
+pub const M_SMBIOS_OLD: u64 = 160
 const M_COPY_LEN: u64 = 256
 
 /// Where the picture memory is mapped, or 0 without a screen. Text goes there only while this is set.
 pub const M_SCREEN_AT: u64 = 256
 /// 256 to 511 belong to the screen, 512 to 767 to USB and keyboards, 768 to 831 to the kept log and the
-/// processors, 832 to 895 to disks and interrupts, 2048 to 2815 to the letters, 2816 to 3071 to what
+/// processors, 832 to 895 to disks and interrupts, 896 to 1535 to the stick and what it finds, 2048 to 2815 to the letters, 2816 to 3071 to what
 /// was typed.
 pub const M_LETTERS: u64 = 2048
 
 pub const METAL_MAGIC: u64 = 0x6c61_7465_6d6e_7265
+
+/// The lock of PCI's configuration ports.
+pub const M_PCI_LOCK: u64 = 1536
 
 /// Device registers and picture memory that `metal/` maps, away from those of `io/`.
 pub const METAL_DEVICES: u64 = DEVICES + 0x10_0000_0000

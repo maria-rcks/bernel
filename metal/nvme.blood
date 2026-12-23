@@ -19,6 +19,7 @@ const NC_FLUSHES: u64 = 56
 /// Most frames one command moves.
 const NC_FRAMES: u64 = 64
 const NC_WRITES: u64 = 72
+const NC_NAME: u64 = 128
 const NC_QUEUE_TABLE: u64 = 1024
 const NVME_QUEUES_MAX: u64 = 128
 
@@ -116,6 +117,7 @@ fn nvme_start(dev: u64) needs { Hw } fails { Errno } {
     let most = Hw.r8(room + 77).to_u64()
     Hw.w64(c + NC_FRAMES, if most == 0 || most > 6 { REQUEST_FRAMES } else { 1 << most })
     Hw.w64(c + NC_FLUSHES, (Hw.r8(room + 525) & 1).to_u64())
+    Hw.copy(c + NC_NAME, room + 24, K_MODEL_LEN)
     let count = smaller(Hw.r32(room + 516).to_u64(), 64)
     let serial = Bytes { at: room + 4, len: 20 }
     let writes = disk_may_write(serial)
@@ -159,7 +161,7 @@ fn nvme_start(dev: u64) needs { Hw } fails { Errno } {
             log_num("  its blocks have a size bernel can't use: 2 to the power of ", shift, "")
             continue
         }
-        let disk = metal_disk(DRIVER_NVME, c, name | (shift << 32), size << (shift - 9), !writes || Hw.r8(room + 99) & 1 != 0, Hw.r64(c + NC_FRAMES))?
+        let disk = metal_disk(c + NC_NAME, DRIVER_NVME, c, name | (shift << 32), size << (shift - 9), !writes || Hw.r8(room + 99) & 1 != 0, Hw.r64(c + NC_FRAMES))?
         Hw.w64(disk + K_CAN_FLUSH, Hw.r64(c + NC_FLUSHES))
     }
     metal_frame_free(room)

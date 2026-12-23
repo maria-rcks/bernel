@@ -1,0 +1,395 @@
+/// `look` among the kernel's options: say what this machine is, check what works, save it all on the stick, and end with
+/// one screen that a photo can hold. No disk is written.
+namespace bernel
+
+// ---- what each processor says about itself when it starts
+
+/// How many are of the fast sort and of the frugal one, on processors that have both.
+const M_FAST: u64 = 920
+const M_FRUGAL: u64 = 928
+const M_MICROCODE: u64 = 936
+
+/// 1 when the first tests failed, which run before there are threads.
+pub const M_SELF_FAILED: u64 = 944
+/// What the checks found: disks that read badly, their slowest rate, and what the clock is off by.
+const M_DISKS_BAD: u64 = 952
+const M_CLOCK_OFF: u64 = 960
+const M_MEMORY_BAD: u64 = 968
+const M_SPEED: u64 = 976
+
+pub fn look_cpu_start() needs { Hw } {
+    if (Hw.cpuid_cd(7, 0) >> 47) & 1 == 1 && Hw.cpuid_ab(0, 0) & 0xffff_ffff >= 0x1a {
+        let sort = (Hw.cpuid_ab(0x1a, 0) >> 24) & 0xff
+        if sort == 0x40 { let _ = Hw.add64(Hw.at_k_metal() + M_FAST, 1) }
+        if sort == 0x20 { let _ = Hw.add64(Hw.at_k_metal() + M_FRUGAL, 1) }
+    }
+    // The number of its microcode. Intel's want to be asked for it first.
+    if is_intel() { Hw.wrmsr(0x8b, 0); let _ = Hw.cpuid_ab(1, 0) }
+    set_metal(M_MICROCODE, Hw.rdmsr(0x8b))
+}
+
+fn is_intel() -> bool needs { Hw } { Hw.cpuid_ab(0, 0) >> 32 == 0x756e_6547 }
+
+/// Degrees Celsius of this processor, or 0 when it doesn't say.
+fn temperature() -> u64 needs { Hw } {
+    if is_virtual() { return 0 }
+    if is_intel() {
+        // Digital sensor: how far below the temperature where it slows down.
+        if Hw.cpuid_ab(0, 0) & 0xffff_ffff < 6 || Hw.cpuid_ab(6, 0) & 1 == 0 { return 0 }
+        let now = Hw.rdmsr(0x19c)
+        let most = (Hw.rdmsr(0x1a2) >> 16) & 0xff
+        return if (now >> 31) & 1 == 1 && most > (now >> 16) & 0x7f { most - ((now >> 16) & 0x7f) } else { 0 }
+    }
+    let family = (Hw.cpuid_ab(1, 0) >> 8) & 15
+    if family != 15 || (Hw.cpuid_ab(1, 0) >> 20) & 0xff < 8 { return 0 }
+    // AMD's since 2017, through a window of the first bridge: eighths of a degree, on one of two scales.
+    pci_w32(0, 0x60, 0x5_9800)
+    let v = pci_r32(0, 0x64)
+    if v == 0xffff_ffff { return 0 }
+    let t = (v >> 21) / 8
+    if (v >> 19) & 1 == 1 && t >= 49 { t - 49 } else { t }
+}
+
+/// MHz this processor really runs at while it works for a tenth of a second, or 0.
+fn speed() -> u64 needs { Hw } {
+    if is_virtual() || Hw.cpuid_ab(0, 0) & 0xffff_ffff < 6 || Hw.cpuid_cd(6, 0) & 1 == 0 { return 0 }
+    let a = Hw.rdmsr(0xe8)
+    let m = Hw.rdmsr(0xe7)
+    let end = nanos() + 100_000_000
+    while nanos() < end {}
+    let steady = Hw.rdmsr(0xe7) - m
+    if steady == 0 { return 0 }
+    global(V_TSC_KHZ) / 1000 * ((Hw.rdmsr(0xe8) - a) / 1000) / larger(steady / 1000, 1)
+}
+
+// ---- the firmware's table about the machine (SMBIOS 3.7). Serial numbers in it are not read
+
+/// Text `n` of the structure at `s`, or nothing.
+fn smbios_text(s: u64, n: u64, end: u64) -> Bytes needs { Hw } {
+    if n == 0 { return Bytes { at: 0, len: 0 } }
+    let at = s + Hw.r8(s + 1).to_u64()
+    let i: u64 = 1
+    while at < end {
+        let len: u64 = 0
+        while at + len < end && Hw.r8(at + len) != 0 { len += 1 }
+        if len == 0 { break }
+        if i == n { return Bytes { at, len } }
+        i += 1
+        at += len + 1
+    }
+    Bytes { at: 0, len: 0 }
+}
+
+/// Field `field` of the first structure of kind `kind`, as text.
+fn machine_text(kind: u8, field: u64) -> Bytes needs { Hw } {
+    let table: u64 = 0
+    let len: u64 = 0
+    if metal(M_SMBIOS) != 0 {
+        let e = reach(metal(M_SMBIOS), 24)
+        table = Hw.r64(e + 16)
+        len = Hw.r32(e + 12).to_u64()
+    } else {
+        if metal(M_SMBIOS_OLD) == 0 { return Bytes { at: 0, len: 0 } }
+        let e = reach(metal(M_SMBIOS_OLD), 31)
+        table = Hw.r32(e + 24).to_u64()
+        len = Hw.r16(e + 22).to_u64()
+    }
+    if table == 0 || len < 8 || len > 0x2_0000 { return Bytes { at: 0, len: 0 } }
+    let at = reach(table, len)
+    let end = at + len
+    while at + 4 < end {
+        let size = Hw.r8(at + 1).to_u64()
+        if size < 4 || at + size > end || Hw.r8(at) == 127 { break }
+        if Hw.r8(at) == kind { return if field < size { smbios_text(at, Hw.r8(at + field).to_u64(), end) } else { Bytes { at: 0, len: 0 } } }
+        at += size
+        // Behind it are its texts, and two zeros end them.
+        while at + 1 < end && !(Hw.r8(at) == 0 && Hw.r8(at + 1) == 0) { at += 1 }
+        at += 2
+    }
+    Bytes { at: 0, len: 0 }
+}
+
+// ---- checks
+
+/// Compare our clock with the one that runs on a battery, over two of its seconds. Parts in a thousand it is off by.
+fn clock_check() -> u64 needs { Hw } {
+    let from: u64 = 0
+    let second = clock_register(0)
+    let seen: u64 = 0
+    let end = nanos() + 5_000_000_000
+    while nanos() < end {
+        let now = clock_register(0)
+        if now != second && clock_register(10) & 0x80 == 0 {
+            second = now
+            seen += 1
+            if seen == 1 { from = nanos() }
+            if seen == 3 {
+                let took = nanos() - from
+                return (if took > 2_000_000_000 { took - 2_000_000_000 } else { 2_000_000_000 - took }) / 2_000_000
+            }
+        }
+        usb_sleep(1)
+    }
+    999
+}
+
+/// Write numbers to 64 MiB of free memory and read them back. How many pages were wrong.
+@overflow(wrap)
+fn memory_check() -> u64 needs { Hw } {
+    let wrong: u64 = 0
+    let list: u64 = 0
+    let count = smaller(16384, global(V_FRAMES_FREE) / 4)
+    for i in 0..count {
+        let f = frame_unclean()
+        if f == 0 { break }
+        let at = DIRECT + f
+        Hw.w64(at, list)
+        for j in 1..512 { Hw.w64(at + j * 8, (at + j) * 0x9e37_79b9_7f4a_7c15) }
+        list = at
+        if i % 256 == 0 { give_way() }
+    }
+    while list != 0 {
+        let next = Hw.r64(list)
+        let good = true
+        for j in 1..512 { if Hw.r64(list + j * 8) != (list + j) * 0x9e37_79b9_7f4a_7c15 { good = false } }
+        if !good { wrong += 1 }
+        frame_free(list - DIRECT)
+        list = next
+    }
+    wrong
+}
+
+/// Read the first 64 MiB of a disk and then some of it again. The rate in MB/s, or 0 when a read failed or differed.
+fn disk_check(disk: u64) -> u64 needs { Hw } {
+    let frames: u64 = 256
+    let room = frames_run(frames)
+    if room == 0 { return 0 }
+    let blocks = smaller(Hw.r64(disk + DISK_BLOCKS), 16384)
+    let sums: [u64; 64] = [0; 64]
+    let begun = nanos()
+    let took: u64 = 0
+    let ok = try {
+        for i in 0..blocks / frames {
+            disk_move(disk, false, i * frames, room, frames)?
+            took = nanos() - begun
+            sums[i] = crc(CRC_START, DIRECT + room, 65536)
+        }
+        // Backwards, so nothing the disk read ahead helps.
+        for i in 0..blocks / frames {
+            let j = blocks / frames - 1 - i
+            disk_move(disk, false, j * frames, room, 16)?
+            if crc(CRC_START, DIRECT + room, 65536) != sums[j] { fail EIO }
+        }
+        true
+    } catch { Errno { .. } => false }
+    for i in 0..frames { frame_free(room + i * PAGE) }
+    if !ok || took == 0 { 0 } else { larger(blocks / frames * 1_048_576 * 1000 / took, 1) }
+}
+
+// ---- the screen at the end
+
+/// To the screen only: colors and clearing mean nothing in a file.
+fn screen_only(s: str) needs { Hw } { for i in 0..s.len() { screen_byte(s.byte(i)) } }
+
+fn verdict(good: bool, what: str) needs { Hw } {
+    screen_only(if good { "\x1b[92m" } else { "\x1b[91m" })
+    put(if good { "  ok  " } else { "  NO  " })
+    screen_only("\x1b[0m")
+    put(what)
+}
+
+fn put_kind(class: u64) needs { Hw } {
+    let name: str = match class >> 8 {
+        0x0200 => "network card", 0x0280 => "wireless card", 0x0300 | 0x0302 | 0x0380 => "graphics", 0x0403 | 0x0401 => "sound",
+        0x0101 => "disks in IDE mode", 0x0104 => "disks behind RAID", 0x0100 | 0x0107 => "SCSI disks", 0x0106 => "SATA", 0x0108 => "NVMe",
+        0x0c03 => match class & 0xff { 0 | 0x10 => "old USB (1)", 0x20 => "old USB (2)", 0x40 => "USB 4", _ => "USB" },
+        0x0c05 => "SMBus", 0x0805 => "card reader", 0x0780 => "management", 0x1180 | 0x1101 => "sensors", 0x0880 => "system device",
+        0x0601 => "chipset", _ => if class >> 16 == 6 { "bridge" } else { "" },
+    }
+    if name.len() == 0 { put("class "); put_hex(class) } else { put(name) }
+}
+
+/// Whether a device has a driver here, or needs none. The firmware has set up the graphics.
+fn has_driver(vendor: u64, class: u64) -> bool {
+    if vendor == 0x1af4 { return true }
+    match class { 0x01_0802 | 0x01_0601 | 0x0c_0330 => true, _ => match class >> 16 { 6 | 5 | 0x11 | 3 => true, _ => class >> 8 == 0x0c05 } }
+}
+
+/// Go through every device on PCI. With `all`, each gets a line of the log; otherwise those without a driver, in a row.
+fn devices_put(all: bool) needs { Hw } {
+    let n: u64 = 0
+    for slot in 0..8192 {
+        let first = slot * 8
+        if pci_r32(first, 0) & 0xffff == 0xffff { continue }
+        for dev in first..first + (if pci_r8(first, 14) & 0x80 != 0 { 8 } else { 1 }) {
+            let id = pci_r32(dev, 0)
+            if id & 0xffff == 0xffff || id == 0 { continue }
+            let class = pci_r32(dev, 8) >> 8
+            if all {
+                let flags = log_start()
+                put("PCI ")
+                put_hex4(dev)
+                put(" ")
+                device_put(id, class)
+                log_end(flags)
+            } else {
+                if has_driver(id & 0xffff, class) || n == 12 { continue }
+                if n != 0 { put(", ") }
+                device_put(id, class)
+            }
+            n += 1
+        }
+    }
+    if !all { put(match n { 0 => "none", 12 => " and maybe more", _ => "" }) }
+}
+
+fn device_put(id: u64, class: u64) needs { Hw } {
+    put_kind(class)
+    put(" ")
+    put_hex4(id & 0xffff)
+    put(":")
+    put_hex4(id >> 16)
+}
+
+/// Text with a space in front, if there is any.
+fn put_more(t: Bytes) needs { Hw } { if t.len != 0 { put(" "); put_words(t) } }
+
+/// After the programs: check the rest, and show it all. Doesn't return to who called, because nothing comes after it.
+pub fn look_finish(programs_ok: bool) needs { Hw } {
+    log("looking at this machine")
+    devices_put(true)
+    set_metal(M_SPEED, speed())
+    let warm = temperature()
+    log("checking memory")
+    set_metal(M_MEMORY_BAD, memory_check())
+    log("checking the clock")
+    set_metal(M_CLOCK_OFF, clock_check())
+    let rates: [u64; 8] = [0; 8]
+    for i in 0..smaller(global(V_DISKS), 8) {
+        log_num("reading disk ", i, "")
+        rates[i] = disk_check(disk_at(i))
+        log_num("  MB/s: ", rates[i], "")
+    }
+    // Everything above ends by itself, and so does a stick that never comes.
+    let n = global(V_CPUS)
+    let up = Hw.load_acq64(Hw.at_k_vars() + V_SERVING)
+
+    screen_only("\x1b[2J\x1b[H")
+    put("\nbernel on")
+    put_more(machine_text(1, 4))
+    put_more(machine_text(1, 5))
+    put("\n  firmware")
+    put_more(machine_text(0, 5))
+    put(" of")
+    put_more(machine_text(0, 8))
+    if machine_text(2, 5).len != 0 {
+        put(", board")
+        put_more(machine_text(2, 4))
+        put_more(machine_text(2, 5))
+    }
+    put("\n  ")
+    cpu_name_put()
+    put("\n  ")
+    put_dec(global(V_FRAMES_ALL) / 256)
+    put(" MiB of memory, screen ")
+    put_dec(metal(M_WIDTH))
+    put(" x ")
+    put_dec(metal(M_HEIGHT))
+    if warm != 0 { put(", "); put_dec(warm); put(" degrees") }
+    put("\n\n")
+
+    verdict(up == n, "processors: ")
+    put_dec(up)
+    put(" of ")
+    put_dec(n)
+    if metal(M_FAST) + metal(M_FRUGAL) != 0 {
+        put(", ")
+        put_dec(metal(M_FAST))
+        put(" fast and ")
+        put_dec(metal(M_FRUGAL))
+        put(" frugal")
+    }
+    put(", clock ")
+    put_dec(global(V_TSC_KHZ) / 1000)
+    put(" MHz")
+    if metal(M_SPEED) != 0 { put(", working at "); put_dec(metal(M_SPEED)) }
+    put("\n")
+    verdict(metal(M_SELF_FAILED) == 0, "locks, timers and memory between processors\n")
+    verdict(metal(M_MEMORY_BAD) == 0, "64 MiB of memory written and read\n")
+    verdict(metal(M_CLOCK_OFF) < 5, "the time of day agrees with the processor's clock")
+    if metal(M_CLOCK_OFF) >= 5 { put(": off by "); put_dec(metal(M_CLOCK_OFF)); put(" in 1000") }
+    put("\n")
+    verdict(metal(M_OLD_ERRORS) == 0, "no hardware errors left from before\n")
+    verdict(programs_ok, "programs run\n")
+    usb_put()
+    for i in 0..smaller(global(V_DISKS), 8) {
+        verdict(rates[i] != 0, "disk ")
+        put_dec(i)
+        put(": ")
+        put_words(Bytes { at: disk_at(i) + K_MODEL, len: K_MODEL_LEN })
+        put(", ")
+        // Gigabytes as makers count them, so the number is the one on the label.
+        put_dec((Hw.r64(disk_at(i)) * 512 + 500_000_000) / 1_000_000_000)
+        put(" GB, read at ")
+        put_dec(rates[i])
+        put(" MB/s")
+        put(if Hw.r64(disk_at(i) + DISK_READ_ONLY) != 0 { ", never written\n" } else { ", MAY BE WRITTEN\n" })
+    }
+    if global(V_DISKS) == 0 { put("  --  no disk found\n") }
+    if metal(M_LAST_LEN) != 0 && metal(M_LAST_END) == END_PANIC { verdict(false, "the last run ended in a panic: the report has it\n") }
+    put("\n  without a driver: ")
+    devices_put(false)
+    put("\n\n")
+    let saved = report_write()
+    verdict(saved, if saved { "the report is on the stick, in bernel/report.txt\n" } else { "the report could NOT be saved on the stick\n" })
+    screen_only("\x1b[1;97;44m")
+    put(" DONE. Please take a photo of this screen. ")
+    screen_only("\x1b[0m")
+    put("\n\n Then try the keyboard: what you type shows here. Ctrl+Alt+Del restarts, and the power button is safe.\n ")
+}
+
+fn cpu_name_put() needs { Hw } {
+    if Hw.cpuid_ab(0x8000_0000, 0) & 0xffff_ffff >= 0x8000_0004 {
+        let room = DIRECT + frame()
+        for i in 0..3 {
+            Hw.w64(room + i * 16, Hw.cpuid_ab((0x8000_0002 + i).to_u32(), 0))
+            Hw.w64(room + i * 16 + 8, Hw.cpuid_cd((0x8000_0002 + i).to_u32(), 0))
+        }
+        put_words(Bytes { at: room, len: 48 })
+        frame_free(room - DIRECT)
+    }
+    let v = Hw.cpuid_ab(1, 0)
+    put(", model ")
+    put_hex(v & 0xffff_ffff)
+    put(", microcode ")
+    put_hex(if is_intel() { metal(M_MICROCODE) >> 32 } else { metal(M_MICROCODE) & 0xffff_ffff })
+}
+
+/// USB: how many controllers work, and what is on them.
+fn usb_put() needs { Hw } {
+    let good: u64 = 0
+    let bad: u64 = 0
+    let kinds: [u64; 4] = [0; 4]
+    let x = metal(M_USB)
+    while x != 0 {
+        if Hw.r64(x + XC_BROKEN) == 0 { good += 1 } else { bad += 1 }
+        for slot in 1..Hw.r64(x + XC_SLOTS) + 1 {
+            let u = Hw.r64(x + XC_SLOT_TABLE + slot * 8)
+            if u != 0 { kinds[Hw.r64(u + U_KIND) & 3] += 1 }
+        }
+        x = Hw.r64(x + XC_NEXT)
+    }
+    verdict(good != 0 && bad == 0, "USB: ")
+    put_dec(good)
+    put(if good == 1 { " controller, " } else { " controllers, " })
+    put_dec(kinds[1])
+    put(if kinds[1] == 1 { " keyboard, " } else { " keyboards, " })
+    put_dec(kinds[3])
+    put(" storage, ")
+    put_dec(kinds[2])
+    put(" hubs, ")
+    put_dec(kinds[0])
+    put(" others")
+    if metal(M_SILENT) != 0 { put(", without interrupts") }
+    put(if metal(M_OLD) != 0 { "; an old keyboard port\n" } else { "\n" })
+}

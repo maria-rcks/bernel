@@ -82,19 +82,29 @@ pub fn kept_save() needs { Hw } {
     Hw.wbinvd()
 }
 
-/// Say how the last run ended, if this is a restart. After a panic, also what it said.
+/// Say how the last run ended, if this is a restart, and when it didn't end well, what it said last.
 pub fn kept_tell() needs { Hw } {
     if metal(M_LAST_LEN) == 0 { return }
     let text = DIRECT + metal(M_LAST)
     let n = metal(M_LAST_LEN)
-    if metal(M_LAST_END) != END_PANIC {
-        note(if metal(M_LAST_END) == END_WELL { "the last run ended well" } else { "the last run stopped without a word" })
-        return
-    }
-    log("the last run ended in a panic:")
-    // From the last line that says so. The rest is before it.
     let from = n
-    while from > 0 && !text_is(text + from, n - from, "panic on") { from -= 1 }
+    if metal(M_LAST_END) == END_PANIC {
+        log("the last run ended in a panic:")
+        // From the last line that says so. The rest is before it.
+        while from > 0 && !text_is(text + from, n - from, "panic on") { from -= 1 }
+    } else {
+        if metal(M_LAST_END) == END_WELL || global(V_QUIET) != 0 {
+            note("the last run ended well")
+            return
+        }
+        // Someone cut the power, or it died too fast to say why. Then its last lines are all there is.
+        log("the last run stopped without a word, after:")
+        let lines: u64 = 0
+        while from > 0 && lines < 8 {
+            from -= 1
+            if from > 0 && Hw.r8(text + from - 1) == 10 { lines += 1 }
+        }
+    }
     let flags = lock(Hw.at_k_vars() + V_LOG_LOCK)
     put("    ")
     for i in from..n {

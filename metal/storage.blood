@@ -1,0 +1,285 @@
+/// USB sticks (Mass Storage Bulk-Only 1.0, and the few SCSI commands they know), for one purpose: to save what was printed
+/// in a file of the stick the machine started from.
+///
+/// **Nothing else is ever written.** The file is made with the stick and starts with a number of its own, which the boot
+/// program read too. Only a stick whose file has the same number is ours, and only the sectors of that file can be written.
+namespace bernel
+
+// More of a device than metal/usb.blood has.
+const U_OUT: u64 = 384
+const U_OUT_NUMBER: u64 = 408
+const U_BULK_ASKED: u64 = 416
+const U_BULK_CODE: u64 = 424
+const U_BULK_LEFT: u64 = 432
+const U_TAG: u64 = 440
+const U_DATA: u64 = 448
+const U_SECTORS: u64 = 456
+/// The sectors of our file: the first, and how many. 0 on a stick that isn't ours.
+const U_REPORT: u64 = 464
+const U_REPORT_LEN: u64 = 472
+
+const IS_STORAGE: u64 = 3
+
+/// The device with our file, what the thread for USB shall do, and how it went: 1 saved, 2 failed.
+const M_REPORT: u64 = 896
+const M_REPORT_GO: u64 = 904
+const M_REPORT_DONE: u64 = 912
+
+/// Look for storage among the interfaces of `len` bytes of description, and set up its two endpoints.
+fn storage_start(u: u64, configuration: u64, len: u64) needs { Hw } fails { Errno } {
+    let d = Hw.r64(u + U_ROOM)
+    let at: u64 = 0
+    let ours = false
+    let in_address: u64 = 0
+    let out_address: u64 = 0
+    let in_packet: u64 = 0
+    let out_packet: u64 = 0
+    let bursts: [u64; 2] = [0; 2]
+    let last: u64 = 2
+    while at + 2 <= len {
+        let size = Hw.r8(d + at).to_u64()
+        let kind = Hw.r8(d + at + 1)
+        if size < 2 || at + size > len { break }
+        if kind == 4 && size >= 9 { ours = in_address == 0 && Hw.r8(d + at + 5) == 8 && Hw.r8(d + at + 6) == 6 && Hw.r8(d + at + 7) == 0x50 && Hw.r8(d + at + 3) == 0 }
+        if kind == 5 && size >= 7 {
+            last = 2
+            if ours && Hw.r8(d + at + 3) & 3 == 2 {
+                let address = (Hw.r8(d + at + 2) & 15).to_u64()
+                let packet = Hw.r16(d + at + 4).to_u64() & 0x7ff
+                if Hw.r8(d + at + 2) & 0x80 != 0 { in_address = address; in_packet = packet; last = 0 } else { out_address = address; out_packet = packet; last = 1 }
+            }
+        }
+        if kind == 0x30 && size >= 6 && last < 2 { bursts[last] = smaller(Hw.r8(d + at + 2).to_u64(), 15) }
+        at += size
+    }
+    if in_address == 0 || out_address == 0 { return }
+    if in_packet < 8 || out_packet < 8 || in_packet > 1024 || out_packet > 1024 { fail EIO }
+    let inward = in_address * 2 + 1
+    let outward = out_address * 2
+    usb_ring_start(u + U_IN)?
+    usb_ring_start(u + U_OUT)?
+    Hw.w64(u + U_DATA, metal_frame()?)
+    describe_start(u, 1 | (1 << inward) | (1 << outward))
+    slot_describe(u, larger(inward, outward), 0)
+    endpoint_describe(u, inward, 6, u + U_IN, in_packet, bursts[0], 0)
+    endpoint_describe(u, outward, 2, u + U_OUT, out_packet, bursts[1], 0)
+    let _ = xhci_do(Hw.r64(u + U_CONTROLLER), DO_CONFIGURE, Hw.r64(u + U_SLOT), Hw.r64(u + U_INPUT) - DIRECT, 0)?
+    control(u, 0, 9, configuration, 0, 0)?
+    Hw.w64(u + U_IN_NUMBER, inward)
+    Hw.w64(u + U_OUT_NUMBER, outward)
+    Hw.w64(u + U_KIND, IS_STORAGE)
+    storage_size(u)?
+    let mine = try { report_find(u)?; true } catch { Errno { .. } => false }
+    if mine {
+        set_metal(M_REPORT, u)
+        log("this stick has a file for the report")
+    }
+}
+
+/// An event about one of the two endpoints.
+fn storage_moved(u: u64, entry: u64, code: u64, left: u64) needs { Hw } {
+    if entry != Hw.r64(u + U_BULK_ASKED) { return }
+    Hw.w64(u + U_BULK_LEFT, left)
+    Hw.w64(u + U_BULK_CODE, if code == 0 { 5 } else { code })
+}
+
+/// Move `len` bytes, and return how many came.
+fn bulk(u: u64, inward: bool, at: u64, len: u64) -> u64 needs { Hw } fails { Errno } {
+    let ring = u + (if inward { U_IN } else { U_OUT })
+    let number = Hw.r64(u + (if inward { U_IN_NUMBER } else { U_OUT_NUMBER }))
+    let x = Hw.r64(u + U_CONTROLLER)
+    Hw.w64(u + U_BULK_CODE, 0)
+    Hw.w64(u + U_BULK_ASKED, usb_ring_put(ring, at - DIRECT, len, (TRB_NORMAL << 10) | 0x24))
+    xhci_ring_bell(x, Hw.r64(u + U_SLOT), number)
+    let end = nanos() + 10_000_000_000
+    while Hw.r64(u + U_BULK_CODE) == 0 {
+        if xhci_events(x) { continue }
+        if Hw.r64(x + XC_BROKEN) != 0 || nanos() > end {
+            // It may still write to that memory, so the stick is left alone from here on.
+            Hw.w64(u + U_KIND, 0)
+            fail ETIMEDOUT
+        }
+        usb_pause()
+    }
+    let code = Hw.r64(u + U_BULK_CODE)
+    if code != CODE_DONE && code != CODE_SHORT {
+        endpoint_restart(u, number, ring)?
+        control(u, 2, 1, 0, (number / 2) | (if inward { 0x80 } else { 0 }), 0)?
+        fail EIO
+    }
+    len - smaller(Hw.r64(u + U_BULK_LEFT), len)
+}
+
+/// One SCSI command of up to 16 bytes, given as two words in the order they are sent, and `len` bytes from or to the
+/// device's data frame.
+fn scsi(u: u64, first: u64, second: u64, count: u64, inward: bool, len: u64) needs { Hw } fails { Errno } {
+    if Hw.r64(u + U_KIND) != IS_STORAGE { fail ENODEV }
+    let c = Hw.r64(u + U_ROOM) + 2048
+    let tag = Hw.r64(u + U_TAG) + 1
+    Hw.w64(u + U_TAG, tag & 0xffff_ffff)
+    Hw.zero(c, 128)
+    Hw.w32(c, 0x4342_5355)
+    Hw.w32(c + 4, tag.to_u32())
+    Hw.w32(c + 8, len.to_u32())
+    Hw.w8(c + 12, if inward { 0x80 } else { 0 })
+    Hw.w8(c + 14, count.to_u8())
+    Hw.w64(c + 15, first)
+    Hw.w64(c + 23, second)
+    if bulk(u, false, c, 31)? != 31 { fail EIO }
+    let moved = len == 0
+    if len != 0 { moved = try { bulk(u, inward, Hw.r64(u + U_DATA), len)? == len } catch { Errno { .. } => false } }
+    let got = try { bulk(u, true, c + 64, 13)? } catch { Errno { .. } => bulk(u, true, c + 64, 13)? }
+    if got != 13 || Hw.r32(c + 64) != 0x5342_5355 || Hw.r32(c + 68) != tag.to_u32() { fail EIO }
+    if Hw.r8(c + 76) != 0 {
+        // Ask why, which is also what makes it take the next command. The answer isn't needed.
+        if first & 0xff != 3 { let _ = try { scsi(u, 0x12_0000_0003, 0, 6, true, 18)?; true } catch { Errno { .. } => false } }
+        fail EIO
+    }
+    if !moved { fail EIO }
+}
+
+/// Wait until it is ready, and ask how large it is.
+fn storage_size(u: u64) needs { Hw } fails { Errno } {
+    let tries: u64 = 0
+    while !(try { scsi(u, 0, 0, 6, true, 0)?; true } catch { Errno { .. } => false }) {
+        tries += 1
+        if tries == 20 { fail EIO }
+        usb_sleep(100)
+    }
+    scsi(u, 0x25, 0, 10, true, 8)?
+    let d = Hw.r64(u + U_DATA)
+    if be32(d + 4) != 512 { fail ENOTSUP }
+    Hw.w64(u + U_SECTORS, be32(d) + 1)
+}
+
+/// Read or write `count` sectors, eight at most, through the data frame.
+fn sectors_move(u: u64, write: bool, sector: u64, count: u64) needs { Hw } fails { Errno } {
+    if count == 0 || count > 8 || sector >= Hw.r64(u + U_SECTORS) || count > Hw.r64(u + U_SECTORS) - sector { fail EINVAL }
+    // The last look before anything is written.
+    let ours = Hw.r64(u + U_REPORT)
+    if write && (ours == 0 || sector < ours || sector + count > ours + Hw.r64(u + U_REPORT_LEN)) { fail EROFS }
+    // The command, nothing, the sector and the count, each with its highest byte first.
+    let first = (if write { 0x2a } else { 0x28 }) | (swap4(sector) << 16) | ((count >> 8) << 56)
+    scsi(u, first, count & 0xff, 10, !write, count * 512)?
+}
+
+// ---- finding the file: a partition table (UEFI), and FAT32 on its first partition
+
+fn report_find(u: u64) needs { Hw } fails { Errno } {
+    if metal(M_STICK) == 0 { fail ENOENT }
+    let d = Hw.r64(u + U_DATA)
+    sectors_move(u, false, 1, 1)?
+    if Hw.r64(d) != 0x5452_4150_2049_4645 { fail ENOENT }
+    sectors_move(u, false, Hw.r64(d + 72), 1)?
+    let start = Hw.r64(d + 32)
+    sectors_move(u, false, start, 1)?
+    let each = Hw.r8(d + 13).to_u64()
+    let fat = start + Hw.r16(d + 14).to_u64()
+    let data = fat + Hw.r8(d + 16).to_u64() * Hw.r32(d + 36).to_u64()
+    if Hw.r16(d + 11) != 512 || each == 0 || each & (each - 1) != 0 || Hw.r32(d + 36) == 0 { fail ENOENT }
+    let v = Fat { fat, data, each }
+    let folder = fat_find(u, v, Hw.r32(d + 44).to_u64(), "BERNEL     ")?
+    let file = fat_find(u, v, folder, "REPORT  TXT")?
+    let len = Hw.r32(d + FOUND + 28).to_u64()
+    if len < 4096 || len > 1 << 24 || len % 4096 != 0 { fail ENOENT }
+    // All of it must lie in a row.
+    let clusters = round_up(len / 512, each) / each
+    for i in 0..clusters {
+        let next = fat_next(u, v, file + i)?
+        if (i + 1 < clusters && next != file + i + 1) || (i + 1 == clusters && next < 0xfff_fff8) { fail ENOENT }
+    }
+    let first = data + (file - 2) * each
+    sectors_move(u, false, first, 1)?
+    if !text_is(d, 14, "bernel report ") || Hw.r64(d + 14) != metal(M_STICK) || Hw.r64(d + 22) != metal(M_STICK + 8) { fail ENOENT }
+    Hw.w64(u + U_REPORT, first)
+    Hw.w64(u + U_REPORT_LEN, len / 512)
+}
+
+@derive(Copy)
+struct Fat { fat: u64, data: u64, each: u64 }
+
+/// Where [[fat_find]] leaves the entry it found, in the data frame.
+const FOUND: u64 = 2048
+
+fn fat_next(u: u64, v: Fat, cluster: u64) -> u64 needs { Hw } fails { Errno } {
+    if cluster < 2 || cluster >= 0xfff_fff0 { fail EIO }
+    sectors_move(u, false, v.fat + cluster / 128, 1)?
+    (Hw.r32(Hw.r64(u + U_DATA) + cluster % 128 * 4) & 0xfff_ffff).to_u64()
+}
+
+/// The first cluster of `name`, as folders store it: eleven letters.
+fn fat_find(u: u64, v: Fat, folder: u64, name: str) -> u64 needs { Hw } fails { Errno } {
+    let d = Hw.r64(u + U_DATA)
+    let cluster = folder
+    for _ in 0..64 {
+        if cluster < 2 || cluster >= 0xfff_fff0 { fail ENOENT }
+        for s in 0..v.each {
+            sectors_move(u, false, v.data + (cluster - 2) * v.each + s, 1)?
+            for i in 0..16 {
+                let e = d + i * 32
+                if Hw.r8(e) == 0 { fail ENOENT }
+                if Hw.r8(e + 11) & 8 == 0 && text_is(e, 11, name) {
+                    Hw.copy(d + FOUND, e, 32)
+                    return Hw.r16(e + 26).to_u64() | (Hw.r16(e + 20).to_u64() << 16)
+                }
+            }
+        }
+        cluster = fat_next(u, v, cluster)?
+    }
+    fail ENOENT
+}
+
+// ---- writing it
+
+/// The thread for USB, when asked: save what was printed so far.
+fn report_look() needs { Hw } {
+    if metal(M_REPORT_GO) == 0 || metal(M_REPORT) == 0 { return }
+    set_metal(M_REPORT_GO, 0)
+    let ok = try { report_save(metal(M_REPORT))?; true } catch { Errno { .. } => false }
+    Hw.store_rel64(Hw.at_k_metal() + M_REPORT_DONE, if ok { 1 } else { 2 })
+}
+
+/// Byte `i` of the file: its first line, what was printed, and spaces up to the end.
+fn report_byte(i: u64, len: u64, all: u64) -> u8 needs { Hw } {
+    if i < 14 { return "bernel report ".byte(i) }
+    if i < 30 { return Hw.r8(Hw.at_k_metal() + M_STICK + i - 14) }
+    if i == 30 || i + 1 == all { return 10 }
+    if i - 31 < len { Hw.vr8(metal(M_KEPT_AT) + KEPT_TEXT + i - 31) } else { 32 }
+}
+
+fn report_save(u: u64) needs { Hw } fails { Errno } {
+    let d = Hw.r64(u + U_DATA)
+    let first = Hw.r64(u + U_REPORT)
+    let all = Hw.r64(u + U_REPORT_LEN) * 512
+    if metal(M_KEPT_AT) == 0 { fail ENOENT }
+    let len = Hw.vr64(metal(M_KEPT_AT) + KEPT_LEN)
+    for piece in 0..all / PAGE {
+        for i in 0..PAGE { Hw.w8(d + i, report_byte(piece * PAGE + i, len, all)) }
+        sectors_move(u, true, first + piece * 8, 8)?
+    }
+    // Not every stick knows this one.
+    let _ = try { scsi(u, 0x35, 0, 10, true, 0)?; true } catch { Errno { .. } => false }
+    for piece in 0..all / PAGE {
+        sectors_move(u, false, first + piece * 8, 8)?
+        for i in 0..PAGE { if Hw.r8(d + i) != report_byte(piece * PAGE + i, len, all) { fail EIO } }
+    }
+}
+
+/// Save the report, and wait for that. False when there is nowhere to, or it failed.
+pub fn report_write() -> bool needs { Hw } {
+    // The stick may still be on its way.
+    let end = nanos() + 8_000_000_000
+    while Hw.vr64(Hw.at_k_metal() + M_REPORT) == 0 {
+        if nanos() > end || metal(M_STICK) == 0 { return false }
+        usb_sleep(20)
+    }
+    set_metal(M_REPORT_DONE, 0)
+    set_metal(M_REPORT_GO, 1)
+    usb_interrupt()
+    end = nanos() + 30_000_000_000
+    while Hw.load_acq64(Hw.at_k_metal() + M_REPORT_DONE) == 0 {
+        if nanos() > end { return false }
+        usb_sleep(20)
+    }
+    metal(M_REPORT_DONE) == 1
+}

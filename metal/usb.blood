@@ -124,6 +124,7 @@ pub fn usb_run() needs { Hw } {
             }
             x = Hw.r64(x + XC_NEXT)
         }
+        report_look()
         old_keyboard_look()
         keys_repeat()
         // Old keyboards and held keys can't call. Everything else does, or can wait.
@@ -282,10 +283,13 @@ fn usb_ask(u: u64) needs { Hw } fails { Errno } {
     if len < 9 { fail EIO }
     control_in(u, 0x80, 6, 0x200, 0, len)?
     let configuration = Hw.r8(d + 5).to_u64()
-    if class == 9 { hub_start(u, configuration)? } else { keyboard_start(u, configuration, len)? }
+    if class == 9 { hub_start(u, configuration)? } else {
+        keyboard_start(u, configuration, len)?
+        if Hw.r64(u + U_KIND) == 0 { storage_start(u, configuration, len)? }
+    }
     let flags = log_start()
     put("USB ")
-    put(match Hw.r64(u + U_KIND) { IS_KEYBOARD => "keyboard", IS_HUB => "hub", _ => "device" })
+    put(match Hw.r64(u + U_KIND) { IS_KEYBOARD => "keyboard", IS_HUB => "hub", IS_STORAGE => "storage", _ => "device" })
     put(" ")
     put_hex4(maker)
     put(":")
@@ -311,12 +315,13 @@ fn usb_gone(u: u64) needs { Hw } {
         if other != 0 && Hw.r64(other + U_HUB) == u { usb_gone(other) }
     }
     if Hw.r64(u + U_KIND) == IS_KEYBOARD { keys_none() }
+    if metal(M_REPORT) == u { set_metal(M_REPORT, 0) }
     let stopped = try { let _ = xhci_do(x, DO_DISABLE_SLOT, slot, 0, 0)?; true } catch { Errno { .. } => false }
     Hw.w64(x + XC_SLOT_TABLE + slot * 8, 0)
     // While the controller may still write there, the memory stays its own.
     if !stopped { return }
     Hw.w64(Hw.r64(x + XC_DEVICES) + slot * 8, 0)
-    for at in [U_INPUT, U_CONTEXTS, U_ROOM, U_CONTROL, U_IN] { metal_frame_free(Hw.r64(u + at)) }
+    for at in [U_INPUT, U_CONTEXTS, U_ROOM, U_CONTROL, U_IN, U_OUT, U_DATA] { metal_frame_free(Hw.r64(u + at)) }
     metal_frame_free(u)
 }
 
@@ -367,6 +372,7 @@ fn usb_moved(u: u64, number: u64, entry: u64, code: u64, left: u64) needs { Hw }
         if entry == Hw.r64(u + U_ASKED) || (code != CODE_DONE && code != CODE_SHORT) { Hw.w64(u + U_CODE, if code == 0 { 5 } else { code }) }
         return
     }
+    if Hw.r64(u + U_KIND) == IS_STORAGE { storage_moved(u, entry, code, left); return }
     if number != Hw.r64(u + U_IN_NUMBER) || Hw.r64(u + U_KIND) != IS_KEYBOARD { return }
     if code == CODE_DONE || code == CODE_SHORT {
         Hw.w64(u + U_IN_FAILED, 0)

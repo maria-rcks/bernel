@@ -2,7 +2,7 @@
 # Builds out/BOOTX64.EFI, the boot program for PCs, and out/stick.img, an image to write to a USB stick: one FAT32
 # partition with the boot program, the kernel, its options and its first files. Run tools/build.sh first.
 #   ARCHIVE=file.cpio   the first files (default: none)
-#   OPTIONS='...'       the kernel's options
+#   OPTIONS='...'       the kernel's options (default: look at the machine, check it, and save a report on the stick)
 #   IMAGE=file          where to write the image (default: out/stick.img)
 #
 # The boot program comes from the same LLVM bitcode as the kernel, compiled for UEFI's target instead.
@@ -30,7 +30,7 @@ fi
 mib=${STICK_MIB:-64}
 to=${IMAGE:-out/stick.img}
 img=$to.new
-trap 'rm -f "$img" "$img.options"' EXIT
+trap 'rm -f "$img" "$img.options" "$img.report"' EXIT
 rm -f $img
 truncate -s ${mib}M $img
 # One partition of the type the firmware looks for, from 1 MiB to the end.
@@ -39,10 +39,15 @@ sgdisk -o -n 1:2048:0 -t 1:ef00 -c 1:bernel $img > /dev/null
 part="$img@@1M"
 mformat -i "$part" -F -v BERNEL -T $((mib * 2048 - 2048 - 34)) -h 64 -s 32 ::
 mmd -i "$part" ::/EFI ::/EFI/BOOT ::/bernel
-printf '%s\n' '# Options for bernel, on one line.' "${OPTIONS:-}" > $img.options
+default=look
+[ -z "${ARCHIVE:-}" ] || default='look init=/bin/sh -- /script.sh a b'
+printf '%s\n' '# Options for bernel, on one line.' "${OPTIONS-$default}" > $img.options
+# The one file the kernel may write. Its number says which stick it started from.
+printf 'bernel report %s\n%131040s\n' "$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')" '' > $img.report
 mcopy -i "$part" out/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$part" out/bernel ::/bernel/kernel
 mcopy -i "$part" $img.options ::/bernel/options
+mcopy -i "$part" $img.report ::/bernel/report.txt
 [ -z "${ARCHIVE:-}" ] || mcopy -i "$part" "$ARCHIVE" ::/bernel/files
 mv $img "$to"
 ls -l out/BOOTX64.EFI "$to"

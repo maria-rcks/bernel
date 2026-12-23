@@ -5,6 +5,7 @@
 ## Works
 
 - PVH boot under QEMU with KVM and with plain emulation, on all processors
+- UEFI boot from a USB stick, so far only in QEMU: a console on the screen, USB and PS/2 keyboards, NVMe and SATA disks, restart and power off, and a report about the machine. [docs/metal.md](docs/metal.md)
 - memory map, frame allocator, page tables with 4 KiB, 2 MiB and 1 GiB pages, write or execute but never both
 - exceptions, a 250 Hz timer on every processor, and a panic that names the source line and the callers
 - queued spin locks, sleeping mutexes, wait queues, timed sleep

@@ -151,3 +151,30 @@ fn constant(d: u64, mut at: u64) -> u64 needs { Hw } {
 
 /// A register in memory that no driver has mapped.
 fn reach_device(pa: u64) -> u64 needs { Hw } { device_map(pa, 8) }
+
+/// Some firmware lets devices reach only the memory it chose, and leaves that switched on (Intel's *Virtualization Technology
+/// for Directed I/O*, 10.4). Our drivers need all of it, so switch that off until the kernel has rules of its own.
+pub fn remapping_off() needs { Hw } {
+    let pa = acpi_find(0x5241_4d44)
+    if pa == 0 { return }
+    let len = Hw.r32(reach(pa, 8) + 4).to_u64()
+    if len < 48 || len > 0x1_0000 { return }
+    let t = reach(pa, len)
+    let at: u64 = 48
+    while at + 16 <= len {
+        let size = Hw.r16(t + at + 2).to_u64()
+        if size < 4 || at + size > len { return }
+        if Hw.r16(t + at) == 0 && size >= 16 && Hw.r64(t + at + 8) != 0 {
+            let r = device_map(Hw.r64(t + at + 8), PAGE)
+            let state = Hw.vr32(r + 0x1c).to_u64()
+            if state != 0xffff_ffff && state >> 31 == 1 {
+                // What stays on is repeated, without the bits that only start something.
+                Hw.vw32(r + 0x18, (state & 0x16ff_ffff).to_u32())
+                let end = micros() + 100_000
+                while Hw.vr32(r + 0x1c) >> 31 == 1 && micros() < end { Hw.pause() }
+                log(if Hw.vr32(r + 0x1c) >> 31 == 1 { "the firmware keeps devices from memory, and that can't be switched off" } else { "the firmware kept devices from memory; switched off" })
+            }
+        }
+        at += size
+    }
+}

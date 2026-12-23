@@ -235,6 +235,7 @@ pub fn io_start() needs { Hw } {
     terminals_start()
     let timers = try { thread_start(thread_new(RUN_TIMERS, 0)?); true } catch { Errno { .. } => false }
     if !timers { panic("no memory for the thread of the timers") }
+    if metal(M_MAGIC) != 0 { remapping_off() }
     pci_scan(0)
     devices_enter()
     let root = try { root_start()?; true } catch { Errno { code } => {

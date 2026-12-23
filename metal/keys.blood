@@ -32,6 +32,12 @@ pub fn keys_none() needs { Hw } {
 pub fn key_up(key: u64) needs { Hw } { if metal(M_HELD) == key { set_metal(M_HELD, 0) } }
 
 pub fn key_down(key: u64) needs { Hw } {
+    // Control, alt and delete, on the real keys or the block of numbers.
+    if (key == 0x4c || key == 0x63) && metal(M_SHIFT) & 0x11 != 0 && metal(M_SHIFT) & 0x44 != 0 {
+        log("restarting")
+        io_stop()
+        machine_restart()
+    }
     if key == 0x39 { set_metal(M_LOCKS, metal(M_LOCKS) ^ 2); return }
     if key == 0x53 { set_metal(M_LOCKS, metal(M_LOCKS) ^ 1); return }
     if key >= 0xe0 { return }

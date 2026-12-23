@@ -72,7 +72,7 @@ pub fn run() needs { Hw } {
     mark(MARK_FOUND)
     timer_start()
     Hw.sti()
-    if !has_word("selftest") && option_number("soak=", 0) == 0 && option_number("fuzz=", 0) == 0 { set_global(V_TEST_GO, SKIP) }
+    if !has_word("selftest") && !has_word("look") && option_number("soak=", 0) == 0 && option_number("fuzz=", 0) == 0 { set_global(V_TEST_GO, SKIP) }
     cpus_start()
     mark(MARK_PROCESSORS)
     if global(V_QUIET) == 0 { Hw.breakpoint() }
@@ -80,7 +80,8 @@ pub fn run() needs { Hw } {
     mark(MARK_TESTED)
     try_death()
     if ok { note("boot ok") } else { log("boot FAILED") }
-    if !ok { finish(false) }
+    // Who looks at a machine wants to see the rest of it too.
+    if !ok && has_word("look") { set_metal(M_SELF_FAILED, 1) } else { if !ok { finish(false) } }
     let main = try { thread_new(RUN_MAIN, 0)? } catch { Errno { .. } => {
         panic("no memory for the first thread")
         0
@@ -111,6 +112,11 @@ pub fn main_thread() needs { Hw } {
 
 /// The end of a run: stop the machine and say whether all went well, or stay up with `stay`.
 pub fn finish(ok: bool) needs { Hw } {
+    if has_word("look") && this_cpu(C_THREAD) != 0 {
+        look_finish(ok)
+        kept_save()
+        while true { sleep_prepare(); sleep_until(NEVER) }
+    }
     if has_word("marks") { marks_show() }
     io_stop()
     log(if ok { "all ok" } else { "FAILED" })

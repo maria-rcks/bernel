@@ -2,13 +2,34 @@
 
 How bernel starts on a PC, and what it was written from.
 
+Not tried on a real machine yet. Everything here was checked in QEMU with OVMF only.
+
+## Trying a machine
+
+    tools/build.sh && tools/archive.sh
+    ARCHIVE=out/programs.cpio tools/stick.sh
+    sudo dd if=out/stick.img of=/dev/sdX bs=4M conv=fsync     # sdX is the stick. Everything on it is lost
+
+Switch Secure Boot off in the machine's setup, plug the stick and a keyboard into USB ports, and choose the stick in the boot menu (often F12). In about 15 seconds the screen says what the machine is, what works, and what has no driver, and ends with **DONE**. A photo of that screen is enough to go on with. The full report is on the stick, in `bernel/report.txt`.
+
+**It writes to no disk of the machine.** Disks are only read. On the stick itself it writes to one file, which `tools/stick.sh` made for it: the kernel looks for a stick whose `report.txt` has the number the boot program read, and refuses to write any sector outside that file. Serial numbers of the machine are not read; those of its disks are in the report.
+
+If it doesn't get that far:
+
+| What the screen shows | What it means |
+|---|---|
+| the machine's own menu again, or a message about security | the firmware didn't start the stick |
+| `can't start:` and a reason | the boot program gave up; it goes back to the firmware after half a minute |
+| `starting it` and nothing more | the kernel died before its first line |
+| lines, and then `panic` | a photo of it says why. After Ctrl+Alt+Del or the reset button, not the power switch, the next start repeats it and puts it in the report |
+
 ## From the stick to the kernel
 
-`tools/stick.sh` makes `out/stick.img`: one FAT32 partition with `\EFI\BOOT\BOOTX64.EFI`, and in `\bernel` the `kernel`, its `options` as text and its first `files`. The firmware starts the first of these by itself. Secure Boot must be off.
+`tools/stick.sh` makes `out/stick.img`: one FAT32 partition with `\EFI\BOOT\BOOTX64.EFI`, and in `\bernel` the `kernel`, its `options` as text, its first `files` and room for the report. Without options of your own it looks at the machine, as above (`look`). The firmware starts the first of these by itself. Secure Boot must be off.
 
 The boot program is `metal/loader.blood`, in the same Blood package as the kernel and built from the same bitcode for UEFI's target. It
 
-1. reads the three files with the firmware's own file functions,
+1. reads the files with the firmware's own file functions,
 2. puts the kernel at 2 MiB if that is free, or else anywhere on a 2 MiB boundary below 4 GiB,
 3. notes the picture memory, the ACPI and SMBIOS tables, and a page below 1 MiB for the other processors,
 4. builds the first page tables, takes the memory map and ends the firmware's services,
@@ -42,6 +63,8 @@ A disk that reports an error passes it on. One that doesn't answer for 20 second
 
 Not used yet: disks with sectors of other sizes than 512 bytes or, on NVMe, 4 KiB; SATA in the old IDE mode; drives behind RAID or Intel's VMD.
 
+Two things that real machines do and QEMU doesn't are handled without having been seen: Intel's chipsets of 2012 to 2014 give their USB ports to an older controller first, and some firmware leaves the protection of memory from devices switched on.
+
 ## What isn't Blood, and why
 
 | What | Why |
@@ -63,4 +86,4 @@ Opened while writing:
 | SATA | the register names and numbers in FreeBSD's `sys/dev/ahci/ahci.h` (BSD-2-Clause, Alexander Motin and Søren Schmidt) |
 | ACPI | the layout of the FADT in `actbl.h` of Intel's ACPICA, as FreeBSD has it |
 
-Written from general knowledge of the published documents, without them at hand, and checked against OVMF and QEMU: USB 2.0 and HID 1.11 (descriptors, hubs, the keyboard report), the key numbers of the HID usage tables, the PS/2 controller and its key numbers, ACPI's sleep and reset, Intel's registers for machine checks and the TSC, message interrupts of PCI, the working of AHCI and the ATA commands, UEFI (system table, boot services, file, graphics output and memory map), the PE and ELF formats, the memory type table of Intel's manual, and the VT100 and ECMA-48 escape sequences. The letters were drawn for bernel.
+Written from general knowledge of the published documents, without them at hand, and checked against OVMF and QEMU: USB 2.0 and HID 1.11 (descriptors, hubs, the keyboard report), the key numbers of the HID usage tables, the PS/2 controller and its key numbers, ACPI's sleep and reset, Intel's registers for machine checks and the TSC, message interrupts of PCI, the working of AHCI and the ATA commands, USB storage and its SCSI commands, GPT and FAT32, SMBIOS, the processors' sensors, Intel's DMA remapping, UEFI (system table, boot services, file, graphics output and memory map), the PE and ELF formats, the memory type table of Intel's manual, and the VT100 and ECMA-48 escape sequences. The letters were drawn for bernel.

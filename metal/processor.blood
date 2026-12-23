@@ -28,6 +28,7 @@ pub fn metal_cpu_start() needs { Hw } {
         }
     }
     errors_on()
+    look_cpu_start()
 }
 
 /// Report errors of the hardware as a trap. Without this, one switches the machine off without a word.

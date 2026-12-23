@@ -1,20 +1,25 @@
 /// PCI devices: finding them, mapping their registers, and interrupts sent as messages (MSI-X).
 ///
 /// Configuration space goes through ports 0xcf8 and 0xcfc.
-/// Only the first thread uses this, before any program, so there is no lock.
+/// The devices are found by the first thread, before any program. Drivers may come back later, so the ports have a lock.
 namespace bernel
 
 /// A device is its bus, slot and function as one number, as the configuration address has them.
 fn pci_select(dev: u64, at: u64) needs { Hw } { Hw.out32(0xcf8, (0x8000_0000 | (dev << 8) | (at & 0xfc)).to_u32()) }
 
 pub fn pci_r32(dev: u64, at: u64) -> u64 needs { Hw } {
+    let flags = lock_irq(Hw.at_k_metal() + M_PCI_LOCK)
     pci_select(dev, at)
-    Hw.in32(0xcfc).to_u64()
+    let v = Hw.in32(0xcfc).to_u64()
+    unlock(Hw.at_k_metal() + M_PCI_LOCK, flags)
+    v
 }
 
 pub fn pci_w32(dev: u64, at: u64, v: u64) needs { Hw } {
+    let flags = lock_irq(Hw.at_k_metal() + M_PCI_LOCK)
     pci_select(dev, at)
     Hw.out32(0xcfc, (v & 0xffff_ffff).to_u32())
+    unlock(Hw.at_k_metal() + M_PCI_LOCK, flags)
 }
 
 pub fn pci_r16(dev: u64, at: u64) -> u64 needs { Hw } { (pci_r32(dev, at) >> ((at & 2) * 8)) & 0xffff }

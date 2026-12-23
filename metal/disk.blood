@@ -1,8 +1,13 @@
 /// What all real disks share: whether one may be written, and its place among the disks of `io/`.
 namespace bernel
 
-/// Make a disk of `io/` from one of a controller. `sectors` are of 512 bytes, `frames` the most one request moves.
-fn metal_disk(driver: u64, controller: u64, which: u64, sectors: u64, read_only: bool, frames: u64) -> u64 needs { Hw } fails { Errno } {
+/// The model of a disk, in its object.
+const K_MODEL: u64 = 1120
+const K_MODEL_LEN: u64 = 40
+
+/// Make a disk of `io/` from one of a controller. `sectors` are of 512 bytes, `frames` the most one request moves. `name` is
+/// [[K_MODEL_LEN]] bytes.
+fn metal_disk(name: u64, driver: u64, controller: u64, which: u64, sectors: u64, read_only: bool, frames: u64) -> u64 needs { Hw } fails { Errno } {
     let n = global(V_DISKS)
     if n >= DISKS_MAX { fail ENOSPC }
     let disk = object_new(K_DISK)?
@@ -15,6 +20,7 @@ fn metal_disk(driver: u64, controller: u64, which: u64, sectors: u64, read_only:
     Hw.w64(disk + K_DRIVER, driver)
     Hw.w64(disk + K_CONTROLLER, controller)
     Hw.w64(disk + K_WHICH, which)
+    Hw.copy(disk + K_MODEL, name, K_MODEL_LEN)
     Hw.w64(Hw.at_k_vars() + V_DISK_TABLE + n * 8, disk)
     Hw.store_rel64(Hw.at_k_vars() + V_DISKS, n + 1)
     let flags = log_start()

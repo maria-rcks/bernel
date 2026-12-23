@@ -150,6 +150,7 @@ pub fn usb_sleep(ms: u64) needs { Hw } {
 
 /// Take a controller over from the firmware and start it.
 fn xhci_start(dev: u64) -> u64 needs { Hw } fails { Errno } {
+    ports_claim(dev)
     // Registers in memory, memory by itself, no old-style interrupts.
     pci_w32(dev, 4, (pci_r32(dev, 4) & 0xffff) | 0x406)
     let caps = pci_map(dev, 0, 0, 0x1_0000)?
@@ -227,6 +228,18 @@ fn xhci_start(dev: u64) -> u64 needs { Hw } fails { Errno } {
         for p in 1..ports + 1 { x_write(x, O_PORT + (p - 1) * 16, (x_read(x, O_PORT + (p - 1) * 16) & PORT_KEEP) | PORT_POWER) }
     }
     x
+}
+
+/// Intel's chipsets of 2012 to 2014 have an older controller too, and give it the ports until told otherwise (datasheet of
+/// the 7 series, 17.1). Each pair is a register and, behind it, the ports that may move.
+fn ports_claim(dev: u64) needs { Hw } {
+    match pci_r32(dev, 0) {
+        0x1e31_8086 | 0x8c31_8086 | 0x9c31_8086 | 0x8cb1_8086 | 0x9cb1_8086 => {
+            pci_w32(dev, 0xd8, pci_r32(dev, 0xdc))
+            pci_w32(dev, 0xd0, pci_r32(dev, 0xd4))
+        },
+        _ => {},
+    }
 }
 
 /// The firmware used the controller for its own keyboard. Ask for it, and switch off its hidden interrupts, whatever it

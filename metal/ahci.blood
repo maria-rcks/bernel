@@ -172,7 +172,7 @@ fn ahci_port(c: u64, p: u64, far: bool, depth: u64) needs { Hw } fails { Errno }
     Hw.vw32(r + PORT_IS, 0xffff_ffff)
     Hw.vw32(r + PORT_IE, 0x7c00_000f)
     // Every disk has had this command for twenty years, with a cache for writes or without.
-    let disk = metal_disk(DRIVER_AHCI, q, 0, sectors, !writes, REQUEST_FRAMES)?
+    let disk = metal_disk(room + 54, DRIVER_AHCI, q, 0, sectors, !writes, REQUEST_FRAMES)?
     Hw.w64(disk + K_CAN_FLUSH, 1)
     metal_frame_free(room)
 }

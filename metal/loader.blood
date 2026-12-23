@@ -139,6 +139,7 @@ pub fn loader_trap(site: u64, a: u64, b: u64, kind: u64) needs { Hw } {
 fn load(image: u64, system: u64) needs { Hw } fails { Stop } {
     if Hw.cr4() & 0x1000 != 0 { fail AT_LEVELS }
     let volume = volume_open(image)?
+    tell("loading the kernel\n")
     let elf = file_load(volume, "\\bernel\\kernel")
     if elf.at == 0 { fail AT_KERNEL }
     let kernel = kernel_place(elf)?
@@ -179,6 +180,9 @@ fn load(image: u64, system: u64) needs { Hw } fails { Stop } {
     Hw.w64(metal + M_CELLS_LEN, cells)
     Hw.w64(metal + M_TRAMPOLINE, allocate(BELOW, 0x9_ffff, PAGE)?)
     Hw.w64(metal + M_SMBIOS, table_find(system, 0x4a2c_9794_f2fd_1544, 0x94e3_20cf_bbe5_2e99))
+    Hw.w64(metal + M_SMBIOS_OLD, table_find(system, 0x11d3_2d88_eb9d_2d31, 0x4dc1_3f27_9000_169a))
+    let report = file_load(volume, "\\bernel\\report.txt")
+    if report.at != 0 && report.len >= 4096 { Hw.copy(metal + M_STICK, report.at + 14, 16) }
     Hw.w64(metal + M_SCREEN, screen.at)
     Hw.w64(metal + M_SCREEN_LEN, screen.len)
     Hw.w64(metal + M_WIDTH, screen.width)
@@ -188,6 +192,8 @@ fn load(image: u64, system: u64) needs { Hw } fails { Stop } {
 
     kept_find(block)
     let pml4 = tables_make(block + BLOCK_CELLS + cells, map_top, kernel, screen)
+    // The last words of the firmware's screen. Whoever still sees them knows that the kernel never got to its first line.
+    tell("starting it\n")
     firmware_leave(image, block)?
     // From here on there is no firmware to ask, to print with or to go back to.
     Hw.cli()
@@ -223,6 +229,8 @@ fn kept_find(block: u64) needs { Hw } {
         Hw.w64(metal + M_LAST_END, Hw.r64(at + KEPT_END))
         return
     }
+    // Anywhere else it is lost with a restart, but the stick's report still needs it.
+    if firmware(BOOT_ALLOCATE, ANY, 0, KEPT_SIZE / PAGE, page(LP_ANSWER), 0) == 0 { Hw.w64(metal + M_KEPT, Hw.r64(page(LP_ANSWER))) }
 }
 
 fn guid(low: u64, high: u64) -> u64 needs { Hw } {
