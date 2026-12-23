@@ -1,0 +1,154 @@
+// Paths, links, renames, directories and sizes, printed so that the output can be compared with Linux. With an argument
+// it does all of it in a file system of that kind on /dev/vda, else in tmpfs.
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <termios.h>
+#include <unistd.h>
+static void say(const char *what, long r) { printf("%s: %ld %s\n", what, r < 0 ? -1 : r, r < 0 ? strerror(errno) : ""); }
+static void show(const char *p) {
+    struct stat s;
+    if (lstat(p, &s)) { say(p, -1); return; }
+    printf("%s: mode %o links %ld size %ld uid %d gid %d\n", p, s.st_mode, (long)s.st_nlink, S_ISDIR(s.st_mode) ? 0 : (long)s.st_size, s.st_uid, s.st_gid);
+}
+static void put(const char *p, const char *t) {
+    int f = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (f < 0) { say(p, -1); return; }
+    if (write(f, t, strlen(t)) != (long)strlen(t)) say("short write", -1);
+    close(f);
+}
+static void get(const char *p) {
+    char b[100];
+    int f = open(p, O_RDONLY);
+    if (f < 0) { say(p, -1); return; }
+    long n = read(f, b, 99);
+    printf("%s holds '%.*s'\n", p, n < 0 ? 0 : (int)n, b);
+    close(f);
+}
+static int order(const void *a, const void *b) { return strcmp(*(char **)a, *(char **)b); }
+static void list(const char *p) {
+    DIR *d = opendir(p);
+    if (!d) { say(p, -1); return; }
+    char *n[5000];
+    int k = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) && k < 5000) { char t[300]; sprintf(t, "%s/%d", e->d_name, e->d_type); n[k++] = strdup(t); }
+    closedir(d);
+    qsort(n, k, sizeof *n, order);
+    printf("%s has %d:", p, k);
+    for (int i = 0; i < k && i < 12; i++) printf(" %s", n[i]);
+    puts("");
+    for (int i = 0; i < k; i++) free(n[i]);
+}
+static char big[300000], back[300000];
+int main(int argc, char **argv) {
+    setvbuf(stdout, 0, _IONBF, 0);
+    mkdir("/dev", 0755);
+    say("mount /dev", mount("dev", "/dev", "devtmpfs", 0, 0) < 0 && errno != EBUSY ? -1 : 0);
+    say("mkdir", mkdir("/w", 0755));
+    if (argc > 1) say("mount the disk", mount("/dev/vda", "/w", argv[1], 0, 0));
+    else say("mount tmpfs", mount("w", "/w", "tmpfs", 0, 0));
+    say("mount a bad kind", mount("w", "/w", "nothing", 0, 0));
+    say("chdir", chdir("/w"));
+    char cwd[200];
+    puts(getcwd(cwd, sizeof cwd) ? cwd : "none");
+    umask(022);
+    // making things
+    say("mkdir a", mkdir("a", 0777)), say("again", mkdir("a", 0777)), say("with a slash", mkdir("b/", 0700));
+    say("in nothing", mkdir("x/y", 0777)), say("the root", mkdir("/", 0777)), say("a dot", mkdir("a/.", 0777));
+    put("a/f", "hello"), get("a/f"), show("a/f"), show("a"), show("b");
+    say("exclusive", open("a/f", O_CREAT | O_EXCL | O_RDWR, 0600));
+    say("below a file", open("a/f/g", O_RDONLY)), say("a file with a slash", open("a/f/", O_RDONLY));
+    say("make with a slash", open("a/new/", O_CREAT | O_RDWR, 0600));
+    say("write a directory", open("a", O_RDWR)), say("not a directory", open("a/f", O_DIRECTORY));
+    say("an empty path", open("", O_RDONLY)), say("dots", access("a/../a/./f", R_OK));
+    say("up from the top", access("/../../w/a/f", F_OK));
+    char longer[300];
+    memset(longer, 'n', 299), longer[299] = 0;
+    say("too long a name", open(longer, O_CREAT | O_RDWR, 0600)), longer[255] = 0;
+    say("the longest", close(open(longer, O_CREAT | O_RDWR, 0600))), say("find it", access(longer, F_OK)), say("drop it", unlink(longer));
+    // links
+    say("link", link("a/f", "b/f2")), show("b/f2"), say("link a directory", link("a", "c"));
+    say("symlink", symlink("a/f", "s")), show("s"), get("s");
+    say("symlink to a directory", symlink("/w/a", "d")), get("d/f"), show("d/f"), show("d");
+    char t[100] = {0};
+    say("readlink", readlink("s", t, 99)), puts(t), say("readlink of a file", readlink("a/f", t, 99)), say("cut short", readlink("d", t, 3));
+    say("a loop", symlink("loop", "loop")), say("open it", open("loop", O_RDONLY)), say("don't follow", open("s", O_RDONLY | O_NOFOLLOW));
+    say("dangling", symlink("nowhere", "dang")), say("open it", open("dang", O_RDONLY)), say("make through it", close(open("dang", O_CREAT | O_WRONLY, 0644))), show("nowhere");
+    say("exclusive at a link", open("dang", O_CREAT | O_EXCL | O_WRONLY, 0644));
+    char far[700] = "";
+    for (int i = 0; i < 45; i++) strcat(far, "d/../");
+    say("too many links", access(far, F_OK));
+    // renames
+    say("rename", rename("a/f", "a/g")), say("gone", access("a/f", F_OK)), get("a/g");
+    put("a/h", "other"), say("over a file", rename("a/g", "a/h")), get("a/h"), show("b/f2");
+    say("to its other name", rename("a/h", "b/f2")), show("a/h"), show("b/f2");
+    say("directory over a file", rename("b", "a/h")), say("file over a directory", rename("a/h", "b"));
+    say("into itself", rename("a", "a/b/c")), mkdir("a/sub", 0755), say("really into itself", rename("a", "a/sub/x"));
+    mkdir("e", 0755), say("over an empty directory", rename("a/sub", "e")), show("a"), say("over a full one", rename("e", "b"));
+    say("move a directory", rename("b", "e/b")), show("e"), show("."), get("e/b/f2"), say("no replace", syscall(SYS_renameat2, AT_FDCWD, "s", AT_FDCWD, "d", 1));
+    say("the parent", rename("e", "e/b/..")), say("over its parent", rename("e/b/f2", "e"));
+    // taking away
+    say("rmdir a full one", rmdir("e")), say("unlink a directory", unlink("e")), say("rmdir a file", rmdir("a/h")), say("rmdir .", rmdir("e/.")), say("rmdir ..", rmdir("e/.."));
+    int f = open("a/h", O_RDWR);
+    say("unlink while open", unlink("a/h")), say("once more", unlink("a/h")), show("e/b/f2"), say("unlink the last", unlink("e/b/f2"));
+    struct stat s;
+    fstat(f, &s), printf("open and gone: links %ld size %ld\n", (long)s.st_nlink, (long)s.st_size);
+    say("still readable", read(f, t, 99)), close(f);
+    say("cd to one that goes", chdir("e/b")), say("rmdir", rmdir("../b")), say("make there", open("z", O_CREAT | O_RDWR, 0600)), say("cwd", (long)getcwd(cwd, 200) > 0 ? 0 : -1);
+    chdir("/w"), list("."), list("e"), say("mounted", rmdir("/w"));
+    // bytes
+    for (int i = 0; i < (int)sizeof big; i++) big[i] = i * 7 + i / 4096;
+    f = open("big", O_CREAT | O_RDWR | O_TRUNC, 0640);
+    say("write", write(f, big, sizeof big)), say("at an odd place", pwrite(f, big, 5000, 4000)), memcpy(big + 4000, big, 5000);
+    say("seek", lseek(f, 0, SEEK_CUR)), say("read back", pread(f, back, sizeof back, 0)), say("same", memcmp(big, back, sizeof big));
+    say("past the end", pread(f, back, 10, 400000)), say("seek to the end", lseek(f, -10, SEEK_END)), say("the rest", read(f, back, 100)), say("then", read(f, back, 100));
+    say("seek before the start", lseek(f, -1, SEEK_SET)), say("seek badly", lseek(f, 0, 9));
+    say("a hole", pwrite(f, "end", 3, 1000000)), say("read it", pread(f, back, 100, 500000)), say("zeros", back[0] | back[99]), show("big");
+    say("cut", ftruncate(f, 5001)), say("grow", ftruncate(f, 9000)), say("read", pread(f, back, 10000, 0)), say("kept", memcmp(big, back, 5001));
+    int z = 0;
+    for (int i = 5001; i < 9000; i++) z |= back[i];
+    say("the rest is zero", z), say("cut to nothing", truncate("big", 0)), show("big"), say("cut a directory", truncate("a", 0));
+    say("write to nowhere", write(f, (void *)8, 10)), say("half a buffer", pwrite(f, big, 100, 1l << 62)), close(f);
+    f = open("big", O_WRONLY | O_APPEND);
+    say("append", write(f, "one", 3)), lseek(f, 0, SEEK_SET), say("append", write(f, "two", 3)), say("read a write-only one", read(f, t, 1)), close(f), get("big");
+    f = open("big", O_RDONLY), say("write a read-only one", write(f, "x", 1)), say("truncate it", ftruncate(f, 1)), say("fsync", fsync(f)), close(f);
+    // what files are
+    say("chmod", chmod("big", 04755)), show("big"), say("chown", chown("big", 5, 6)), show("big"), say("fchmodat", fchmodat(AT_FDCWD, "big", 0600, 0)), show("big");
+    struct timespec ts[2] = {{1000000000, 123456789}, {1100000000, 987654321}};
+    say("utimens", utimensat(AT_FDCWD, "big", ts, 0)), stat("big", &s);
+    printf("times %ld.%09ld %ld.%09ld\n", s.st_atim.tv_sec, s.st_atim.tv_nsec, s.st_mtim.tv_sec, s.st_mtim.tv_nsec);
+    ts[0].tv_nsec = UTIME_OMIT, ts[1].tv_sec = 1200000000, utimensat(AT_FDCWD, "big", ts, 0), stat("big", &s), printf("times %ld %ld\n", s.st_atim.tv_sec, s.st_mtim.tv_sec);
+    // relative to a directory
+    int d = open("a", O_RDONLY | O_DIRECTORY);
+    f = openat(d, "rel", O_CREAT | O_RDWR, 0644), say("openat", f >= 0), close(f), list("a"), say("unlinkat", unlinkat(d, "rel", 0)), say("mkdirat", mkdirat(d, "m", 0755)), say("rmdir", unlinkat(d, "m", AT_REMOVEDIR));
+    say("from a file", openat(open("big", O_RDONLY), "x", O_RDONLY)), say("from nothing", openat(77, "x", O_RDONLY)), say("absolute anyway", openat(77, "/w/big", O_RDONLY) >= 0);
+    say("read a directory", read(d, t, 1)), say("fstat empty path", fstatat(d, "", &s, AT_EMPTY_PATH)), printf("%o\n", s.st_mode), say("fchdir", fchdir(d)), puts(getcwd(cwd, 200)), chdir("/w"), close(d);
+    // many names
+    mkdir("many", 0755);
+    int bad = 0;
+    for (int i = 0; i < 3000; i++) { char n[60]; sprintf(n, "many/a file with number %d", i); int g = open(n, O_CREAT | O_EXCL | O_WRONLY, 0644); if (g < 0) bad++; close(g); }
+    say("many made badly", bad), list("many");
+    for (int i = 0; i < 3000; i += 2) { char n[60]; sprintf(n, "many/a file with number %d", i); if (unlink(n)) bad++; }
+    for (int i = 0; i < 3000; i++) { char n[60]; sprintf(n, "many/a file with number %d", i); if (access(n, F_OK) != (i % 2 ? 0 : -1)) bad++; }
+    say("half gone, wrong", bad), list("many"), say("rmdir", rmdir("many"));
+    for (int i = 1; i < 3000; i += 2) { char n[60]; sprintf(n, "many/a file with number %d", i); if (unlink(n)) bad++; }
+    say("all gone, wrong", bad), say("rmdir", rmdir("many"));
+    // devices
+    f = open("/dev/null", O_RDWR), say("null", write(f, big, 1000)), say("empty", read(f, t, 9)), close(f);
+    f = open("/dev/zero", O_RDWR), t[0] = 1, say("zero", read(f, t, 99)), say("is", t[0]), close(f);
+    f = open("/dev/full", O_RDWR), say("full", write(f, big, 1000)), close(f);
+    say("mknod", mknod("nod", S_IFCHR | 0666, 0x103)), f = open("nod", O_WRONLY), say("write it", write(f, "x", 1)), close(f), unlink("nod"), say("fifo", mkfifo("ff", 0644)), show("ff"), unlink("ff");
+    // unmounting
+    unlink("s"), unlink("d"), unlink("loop"), unlink("dang"), unlink("nowhere"), list(".");
+    say("busy", umount("/w")), chdir("/"), f = open("/w/big", O_RDONLY), say("still busy", umount("/w")), close(f), say("free", umount("/w")), say("gone", access("/w/big", F_OK)), say("twice", umount("/w")), say("rmdir", rmdir("/w"));
+    tcdrain(1);
+    return 0;
+}

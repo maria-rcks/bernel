@@ -76,5 +76,3 @@ pub fn disk_test_thread(own: u64) needs { Hw } {
     let _ = Hw.add64(shared + X_ENDED, 1)
 }
 
-/// Until there is a cache.
-pub fn pages_filled(r: u64, ok: bool) needs { Hw } {}

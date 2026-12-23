@@ -1,0 +1,201 @@
+/// Open files that have a path, and who may do what with a file.
+namespace bernel
+
+// ---- what an open file of `io/` keeps: 128 bytes
+
+pub const OP_MOUNT: u64 = 0
+pub const OP_NAME: u64 = 8
+/// The file's bytes. For a disk in `/dev` that is the disk's node, not that of its name.
+pub const OP_NODE: u64 = 32
+/// For [[page_ready]]: three words.
+const OP_AHEAD: u64 = 40
+
+/// Open `at` as `flags` say. Takes over its references. `made` says this caller just created it, so its mode doesn't
+/// matter yet.
+pub fn open_new(at: Place, flags: u64, made: bool) -> u64 needs { Hw } fails { Errno } {
+    let r: Result<u64, Errno> = try { open_place(at, flags, made)? }
+    if r is .Err(_) { place_let_go(at) }
+    unpack(r)?
+}
+
+const O_ACCESS: u64 = 3
+pub const O_CREAT: u64 = 0x40
+pub const O_EXCL: u64 = 0x80
+const O_TRUNC: u64 = 0x200
+const O_DIRECTORY: u64 = 0x1_0000
+const O_NOFOLLOW: u64 = 0x2_0000
+const O_PATH: u64 = 0x20_0000
+
+fn open_place(at: Place, flags: u64, made: bool) -> u64 needs { Hw } fails { Errno } {
+    let n = Hw.r64(at.name + NM_NODE)
+    let what = node_kind(n)
+    let access = flags & O_ACCESS
+    if flags & O_PATH != 0 { return open_file(KIND_PATH, at, n, flags)? }
+    if what == S_IFLNK { fail ELOOP }
+    if what == S_IFDIR && access != 0 { fail EISDIR }
+    if flags & O_DIRECTORY != 0 && what != S_IFDIR { fail ENOTDIR }
+    if !made {
+        let want: u64 = match access { 0 => MAY_READ, 1 => MAY_WRITE, _ => MAY_READ | MAY_WRITE }
+        if !may(n, want | (if flags & O_TRUNC != 0 { MAY_WRITE } else { 0 })) { fail EACCES }
+    }
+    if access != 0 && (what == S_IFREG || what == S_IFDIR) && mount_reads_only(at.mount) { fail EROFS }
+    match what {
+        S_IFREG => {
+            let f = open_file(KIND_FILE, at, n, flags)?
+            if flags & O_TRUNC != 0 && Hw.vr64(n + N_SIZE) != 0 {
+                mutex_lock(n + N_LOCK)
+                let r: Result<u64, Errno> = try { node_resize(n, 0)?; 0 }
+                mutex_unlock(n + N_LOCK)
+                if r is .Err(e) {
+                    // The caller still has its references to the place.
+                    place_hold(at)
+                    file_drop(f)
+                    fail e
+                }
+            }
+            f
+        }
+        S_IFDIR => open_file(KIND_DIRECTORY, at, n, flags)?,
+        S_IFCHR => open_device(at, n, flags)?,
+        S_IFBLK => {
+            let device = Hw.r64(n + N_DEVICE)
+            let disk: u64 = if device >> 8 == DISK_MAJOR { disk_at((device & 0xff) / 16) } else { 0 }
+            if disk == 0 { fail ENXIO }
+            if access != 0 && Hw.r64(disk + DISK_READ_ONLY) != 0 { fail EROFS }
+            let bytes = disk_node(disk)?
+            let r: Result<u64, Errno> = try { open_file(KIND_FILE, at, bytes, flags)? }
+            node_drop(bytes)
+            unpack(r)?
+        }
+        _ => fail ENXIO,
+    }
+}
+
+pub const DISK_MAJOR: u64 = 254
+
+fn open_device(at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    let kind: u64 = match Hw.r64(n + N_DEVICE) {
+        0x103 => KIND_NULL,
+        0x105 => KIND_ZERO,
+        0x107 => KIND_FULL,
+        0x108 | 0x109 => KIND_RANDOM,
+        0x500 | 0x501 | 0x440 => KIND_CONSOLE,
+        _ => fail ENXIO,
+    }
+    open_file(kind, at, n, flags)?
+}
+
+/// A file with an object of ours behind it. Takes over the references of `at` when it succeeds.
+fn open_file(kind: u64, at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    let o = object_new(K_OPEN)?
+    Hw.w64(o + OP_MOUNT, at.mount)
+    Hw.w64(o + OP_NAME, at.name)
+    Hw.w64(o + OP_NODE, n)
+    // What opening was about doesn't stay.
+    let f = try { file_new(kind, o, flags & ((O_CREAT | O_EXCL | O_TRUNC | O_NOFOLLOW | O_CLOEXEC | 0x100) ^ NONE))? } catch { e => {
+        object_free(K_OPEN, o)
+        fail e
+    } }
+    node_keep(n)
+    f
+}
+
+pub fn open_close(o: u64) needs { Hw } {
+    if o == 0 { return }
+    node_drop(Hw.r64(o + OP_NODE))
+    place_let_go(Place { mount: Hw.r64(o + OP_MOUNT), name: Hw.r64(o + OP_NAME) })
+    object_free(K_OPEN, o)
+}
+
+/// The kinds of file whose data is such an object. A console the kernel opened itself has none.
+pub fn open_of(f: u64) -> u64 needs { Hw } {
+    let kind = file_kind(f)
+    if kind == KIND_CONSOLE || (kind >= KIND_FILE && kind <= KIND_RANDOM) { file_data(f) } else { 0 }
+}
+
+/// The node an open file reads and writes, or 0.
+pub fn file_node(f: u64) -> u64 needs { Hw } {
+    let o = open_of(f)
+    if o == 0 { 0 } else { Hw.r64(o + OP_NODE) }
+}
+
+/// Where an open directory is, for a walk that starts there. The caller holds the file.
+pub fn file_place(f: u64) -> Place needs { Hw } fails { Errno } {
+    let o = open_of(f)
+    if o == 0 || node_kind(Hw.r64(o + OP_NODE)) != S_IFDIR { fail ENOTDIR }
+    Place { mount: Hw.r64(o + OP_MOUNT), name: Hw.r64(o + OP_NAME) }
+}
+
+pub fn mount_reads_only(m: u64) -> bool needs { Hw } {
+    Hw.vr64(m + MT_FLAGS) & MOUNT_READ_ONLY != 0 || Hw.r64(Hw.r64(m + MT_FS) + FS_READ_ONLY) != 0
+}
+
+// ---- reading and writing through one
+
+pub fn open_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {
+    let o = file_data(f)
+    let n = Hw.r64(o + OP_NODE)
+    let got = node_read(n, mut b, at, o + OP_AHEAD)?
+    if got != 0 { node_was_read(n, Hw.r64(o + OP_MOUNT)) }
+    got
+}
+
+pub fn open_write(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {
+    let o = file_data(f)
+    let n = Hw.r64(o + OP_NODE)
+    let place: u64 = 0
+    let want: u64 = if file_flags(f) & O_APPEND != 0 { HERE } else { at }
+    let done = node_write(n, mut b, want, mut place)?
+    // `O_SYNC` has two bits, of which `O_DSYNC` is one.
+    if file_flags(f) & 0x1000 != 0 { fs_sync_node(n, file_flags(f) & 0x10_0000 == 0)? }
+    done
+}
+
+/// Note the time of a read, as `relatime` does: only when it is older than the last change, or than a day.
+fn node_was_read(n: u64, m: u64) needs { Hw } {
+    let was = Hw.vr64(n + N_ACCESSED)
+    let now = wall_nanos()
+    if was > Hw.vr64(n + N_MODIFIED) && was > Hw.vr64(n + N_CHANGED) && now < was + 86_400_000_000_000 { return }
+    if mount_reads_only(m) || node_kind(n) == S_IFBLK { return }
+    Hw.vw64(n + N_ACCESSED, now)
+    node_changed(n)
+}
+
+// ---- rights
+
+pub const MAY_SEARCH: u64 = 1
+pub const MAY_WRITE: u64 = 2
+pub const MAY_READ: u64 = 4
+
+/// The running process's user and group. A thread of the kernel is root.
+pub fn my_uid() -> u64 needs { Hw } { my_id(R_EUID) }
+
+pub fn my_gid() -> u64 needs { Hw } { my_id(R_EGID) }
+
+fn my_id(at: u64) -> u64 needs { Hw } {
+    let r = this_process()
+    if r == 0 { 0 } else { Hw.vr64(r + at) & 0xffff_ffff }
+}
+
+/// Whether the running program may do all of `want` with a file. Root may do anything, but run only what has a right to
+/// run for someone.
+pub fn may(n: u64, want: u64) -> bool needs { Hw } {
+    let mode = Hw.vr64(n + N_MODE)
+    if my_uid() == 0 { return want & MAY_SEARCH == 0 || mode & S_IFMT == S_IFDIR || mode & 0x49 != 0 }
+    let bits = if my_uid() == Hw.vr64(n + N_UID) { mode >> 6 } else { if my_gid() == Hw.vr64(n + N_GID) { mode >> 3 } else { mode } }
+    bits & want == want
+}
+
+/// Whether it may change the mode, owner and times.
+pub fn owns(n: u64) -> bool needs { Hw } { my_uid() == 0 || my_uid() == Hw.vr64(n + N_UID) }
+
+/// A new file is its maker's. In a directory with the set-group bit it has that directory's group.
+pub fn node_owner(dir: u64, n: u64) needs { Hw } {
+    Hw.w64(n + N_UID, my_uid())
+    let inherits = Hw.r64(dir + N_MODE) & 0x400 != 0
+    Hw.w64(n + N_GID, if inherits { Hw.r64(dir + N_GID) } else { my_gid() })
+    if inherits && node_kind(n) == S_IFDIR { Hw.w64(n + N_MODE, Hw.r64(n + N_MODE) | 0x400) }
+}
+
+/// In a directory with the sticky bit, only who owns a file or the directory may take a name away.
+pub fn may_take(dir: u64, n: u64) -> bool needs { Hw } { Hw.r64(dir + N_MODE) & 0x200 == 0 || owns(n) || owns(dir) }

@@ -1,0 +1,482 @@
+/// The page cache: the pages of each file, found by their number, and what happens to them.
+///
+/// Finding a page takes no lock. A page in the tree has no reference of its own; one with none may be dropped at any
+/// time, which marks it dead first, so [[page_keep]] fails and the finder looks again.
+namespace bernel
+
+// ---- a page: 64 bytes
+
+pub const PG_FLAGS: u64 = 0
+pub const PG_FRAME: u64 = 8
+// 16 and 24 are the owner and number, and used by [[retire]] afterwards.
+pub const PG_NODE: u64 = 16
+pub const PG_INDEX: u64 = 24
+const PG_NEXT: u64 = 32
+const PG_BEFORE: u64 = 40
+const PG_COUNT: u64 = 48
+/// The processor whose list it is in, plus 1.
+const PG_LIST: u64 = 56
+
+/// The bytes are the file's.
+pub const PAGE_READY: u64 = 1
+/// Being filled. Whoever set this clears it.
+pub const PAGE_LOCKED: u64 = 2
+/// Newer than the disk.
+pub const PAGE_DIRTY: u64 = 4
+/// On its way to the disk.
+pub const PAGE_WRITING: u64 = 8
+pub const PAGE_FAILED: u64 = 16
+/// The file system has a block for it, or has promised one.
+pub const PAGE_PLACED: u64 = 32
+/// Of those, the ones that only have the promise.
+pub const PAGE_PROMISED: u64 = 256
+/// Used since the last look, so it stays another round.
+const PAGE_USED: u64 = 64
+/// Reading this one is the sign to read further ahead.
+pub const PAGE_AHEAD: u64 = 128
+const PAGE_DEAD: u64 = 0x8000_0000_0000_0000
+
+/// Page numbers end here, so byte offsets fit a signed number.
+pub const PAGES_MAX: u64 = 1 << 51
+
+const V_PAGE_QUEUES: u64 = V_IO + 104
+/// Below this many free frames the cache gives some back.
+const V_PAGES_LOW: u64 = V_IO + 112
+const PAGE_QUEUES: u64 = 256
+
+fn pages_start() needs { Hw } {
+    let pa = frames_run(PAGE_QUEUES * QUEUE_SIZE / PAGE)
+    if pa == 0 { panic("no memory for the page cache") }
+    Hw.zero(DIRECT + pa, PAGE_QUEUES * QUEUE_SIZE)
+    set_global(V_PAGE_QUEUES, DIRECT + pa)
+    set_global(V_PAGES_LOW, global(V_FRAMES_FREE) / 32 + 256)
+}
+
+@inline
+pub fn page_flags_now(p: u64) -> u64 needs { Hw } { Hw.vr64(p + PG_FLAGS) }
+
+@inline
+pub fn page_data(p: u64) -> u64 needs { Hw } { DIRECT + Hw.r64(p + PG_FRAME) }
+
+/// Take a reference, unless the page is dead.
+fn page_keep(p: u64) -> bool needs { Hw } {
+    let n = Hw.vr64(p + PG_COUNT)
+    while n < PAGE_DEAD {
+        let was = Hw.cas64(p + PG_COUNT, n, n + 1)
+        if was == n { return true }
+        n = was
+    }
+    false
+}
+
+@inline
+pub fn page_drop(p: u64) needs { Hw } { let _ = Hw.add64(p + PG_COUNT, 0xffff_ffff_ffff_ffff) }
+
+/// Many pages share a queue, so who waits looks again after every wake-up.
+fn page_queue(p: u64) -> u64 needs { Hw } { global(V_PAGE_QUEUES) + mix(p) % PAGE_QUEUES * QUEUE_SIZE }
+
+/// Clear flags someone may wait for.
+pub fn page_clear(p: u64, bits: u64) needs { Hw } {
+    // The queue first: without a flag that holds the page, it may be gone.
+    let queue = page_queue(p)
+    let _ = Hw.and64(p + PG_FLAGS, bits ^ 0xffff_ffff_ffff_ffff)
+    wake(queue, IN, EVERYONE)
+}
+
+@inline
+pub fn page_set(p: u64, bits: u64) -> u64 needs { Hw } { Hw.or64(p + PG_FLAGS, bits) }
+
+/// Sleep while any of `bits` is set. The caller holds a reference, or knows the page stays.
+pub fn page_wait(p: u64, bits: u64) needs { Hw } {
+    while page_flags_now(p) & bits != 0 {
+        wait_add(page_queue(p), thread_waiter(), IN, this_thread())
+        sleep_prepare()
+        if page_flags_now(p) & bits != 0 { wait_sleep(thread_waiter(), NEVER) } else { sleep_cancel() }
+        let _ = wait_remove(thread_waiter())
+    }
+}
+
+// ---- the tree of a file: 64 places per level. The word at `N_TREE` is the top's address and the number of levels;
+// with none, it is page 0 itself.
+
+const T_DIRTY: u64 = 0
+const T_COUNT: u64 = 8
+const T_SLOTS: u64 = 32
+const NONE: u64 = 0xffff_ffff_ffff_ffff
+
+/// The page at `index` or 0, without a reference: it may die at any moment.
+fn tree_get(n: u64, index: u64) -> u64 needs { Hw } {
+    let root = Hw.load_acq64(n + N_TREE)
+    let levels = root & 15
+    let at = root & 0xffff_ffff_ffff_fff0
+    if index >> (levels * 6) != 0 { return 0 }
+    while levels > 0 && at != 0 {
+        levels -= 1
+        at = Hw.load_acq64(at + T_SLOTS + ((index >> (levels * 6)) & 63) * 8)
+    }
+    at
+}
+
+/// The page at `index` with a reference, or 0.
+pub fn page_find(n: u64, index: u64) -> u64 needs { Hw } {
+    while true {
+        let p = tree_get(n, index)
+        if p == 0 { return 0 }
+        if page_keep(p) {
+            if tree_get(n, index) == p {
+                if page_flags_now(p) & PAGE_USED == 0 { let _ = page_set(p, PAGE_USED) }
+                return p
+            }
+            page_drop(p)
+        }
+        Hw.pause()
+    }
+    0
+}
+
+/// One try at putting `p` at `index`, with the tree locked: 0 when done, 1 when a level is missing, 2 when the place is
+/// taken. Uses `spare` for a missing level.
+fn tree_try(n: u64, index: u64, p: u64, mut spare: u64) -> u64 needs { Hw } {
+    let root = Hw.r64(n + N_TREE)
+    while index >> ((root & 15) * 6) != 0 {
+        if root < 16 {
+            // Nothing in it yet: any height will do.
+            root += 1
+            continue
+        }
+        if spare == 0 { return 1 }
+        let top = spare
+        spare = 0
+        let below = root & 0xffff_ffff_ffff_fff0
+        let dirty = if root & 15 == 0 { page_flags_now(below) & PAGE_DIRTY != 0 } else { Hw.r64(below + T_DIRTY) != 0 }
+        Hw.w64(top + T_SLOTS, below)
+        Hw.w64(top + T_COUNT, 1)
+        Hw.w64(top + T_DIRTY, if dirty { 1 } else { 0 })
+        root = top + (root & 15) + 1
+        Hw.store_rel64(n + N_TREE, root)
+    }
+    let levels = root & 15
+    let slot = n + N_TREE
+    let at = root & 0xffff_ffff_ffff_fff0
+    let owner: u64 = 0
+    while true {
+        let tag: u64 = if owner == 0 { levels } else { 0 }
+        if levels == 0 {
+            if at != 0 { return 2 }
+            Hw.store_rel64(slot, p + tag)
+            if owner != 0 { Hw.w64(owner + T_COUNT, Hw.r64(owner + T_COUNT) + 1) }
+            return 0
+        }
+        if at == 0 {
+            if spare == 0 { return 1 }
+            at = spare
+            spare = 0
+            Hw.store_rel64(slot, at + tag)
+            if owner != 0 { Hw.w64(owner + T_COUNT, Hw.r64(owner + T_COUNT) + 1) }
+        }
+        levels -= 1
+        owner = at
+        slot = at + T_SLOTS + ((index >> (levels * 6)) & 63) * 8
+        at = Hw.r64(slot)
+    }
+    0
+}
+
+/// Put a page in its file's tree. False when another is there already.
+fn tree_put(n: u64, index: u64, p: u64) -> bool needs { Hw } fails { Errno } {
+    let spare: u64 = 0
+    while true {
+        let flags = lock(n + N_TREE_LOCK)
+        let r = tree_try(n, index, p, mut spare)
+        if r == 0 { Hw.w64(n + N_PAGES, Hw.r64(n + N_PAGES) + 1) }
+        unlock(n + N_TREE_LOCK, flags)
+        if r == 1 {
+            spare = object_new(K_TREE)?
+            continue
+        }
+        if spare != 0 { object_free(K_TREE, spare) }
+        return r == 0
+    }
+    false
+}
+
+/// Take `index` out of the subtree at `at`, and levels that become empty with it. Returns what goes in its place.
+fn tree_cut(at: u64, levels: u64, index: u64) -> u64 needs { Hw } {
+    if levels == 0 || at == 0 { return 0 }
+    let i = (index >> ((levels - 1) * 6)) & 63
+    let slot = at + T_SLOTS + i * 8
+    let was = Hw.r64(slot)
+    let now = tree_cut(was, levels - 1, index)
+    if now != was {
+        Hw.store_rel64(slot, now)
+        if now == 0 {
+            let count = Hw.r64(at + T_COUNT) - 1
+            Hw.w64(at + T_COUNT, count)
+            if count == 0 {
+                retire(K_TREE, at)
+                return 0
+            }
+        }
+    }
+    if now == 0 || levels == 1 || Hw.r64(now + T_DIRTY) == 0 { Hw.w64(at + T_DIRTY, Hw.r64(at + T_DIRTY) & ((1 << i) ^ NONE)) }
+    at
+}
+
+fn tree_remove(n: u64, index: u64) needs { Hw } {
+    let flags = lock(n + N_TREE_LOCK)
+    let root = Hw.r64(n + N_TREE)
+    let top = root & 0xffff_ffff_ffff_fff0
+    let now = tree_cut(top, root & 15, index)
+    Hw.store_rel64(n + N_TREE, if now == 0 { 0 } else { now + (root & 15) })
+    Hw.w64(n + N_PAGES, Hw.r64(n + N_PAGES) - 1)
+    unlock(n + N_TREE_LOCK, flags)
+}
+
+/// Mark the way down to `index`, so [[tree_next]] finds the page as dirty.
+fn tree_mark(n: u64, index: u64) needs { Hw } {
+    let flags = lock(n + N_TREE_LOCK)
+    let root = Hw.r64(n + N_TREE)
+    let levels = root & 15
+    let at = root & 0xffff_ffff_ffff_fff0
+    while levels > 0 {
+        levels -= 1
+        let i = (index >> (levels * 6)) & 63
+        Hw.w64(at + T_DIRTY, Hw.r64(at + T_DIRTY) | (1 << i))
+        at = Hw.r64(at + T_SLOTS + i * 8)
+    }
+    unlock(n + N_TREE_LOCK, flags)
+}
+
+fn tree_unmark(at: u64, levels: u64, index: u64) needs { Hw } {
+    if levels == 0 { return }
+    let i = (index >> ((levels - 1) * 6)) & 63
+    let below = Hw.r64(at + T_SLOTS + i * 8)
+    tree_unmark(below, levels - 1, index)
+    if levels == 1 || Hw.r64(below + T_DIRTY) == 0 { Hw.w64(at + T_DIRTY, Hw.r64(at + T_DIRTY) & ((1 << i) ^ NONE)) }
+}
+
+fn tree_search(at: u64, levels: u64, from: u64, dirty: bool) -> u64 needs { Hw } {
+    if at == 0 { return NONE }
+    if levels == 0 { return if from == 0 && (!dirty || page_flags_now(at) & PAGE_DIRTY != 0) { 0 } else { NONE } }
+    let shift = (levels - 1) * 6
+    let i = from >> shift
+    let rest = from & ((1 << shift) - 1)
+    while i < 64 {
+        let below = Hw.r64(at + T_SLOTS + i * 8)
+        if below != 0 && (!dirty || (Hw.r64(at + T_DIRTY) >> i) & 1 == 1) {
+            if levels == 1 { return i }
+            let found = tree_search(below, levels - 1, rest, dirty)
+            if found != NONE { return (i << shift) + found }
+        }
+        i += 1
+        rest = 0
+    }
+    NONE
+}
+
+/// The first page from number `from` on, or the first dirty one: its number, or [[NONE]]. The tree is locked.
+fn tree_next(n: u64, from: u64, dirty: bool) -> u64 needs { Hw } {
+    let root = Hw.r64(n + N_TREE)
+    if from >> ((root & 15) * 6) != 0 { return NONE }
+    tree_search(root & 0xffff_ffff_ffff_fff0, root & 15, from, dirty)
+}
+
+// ---- pages come and go
+
+/// A page of zeros with one reference, in no tree.
+fn page_new() -> u64 needs { Hw } fails { Errno } {
+    if global(V_FRAMES_FREE) < global(V_PAGES_LOW) { let _ = pages_trim(64) }
+    let p = object_new(K_PAGE)?
+    let f = io_frame_new()
+    if f == 0 {
+        object_free(K_PAGE, p)
+        fail ENOMEM
+    }
+    Hw.w64(p + PG_FRAME, f)
+    Hw.w64(p + PG_COUNT, 1)
+    p
+}
+
+/// Free a page that never got into a tree.
+fn page_discard(p: u64) needs { Hw } {
+    io_frame_free(Hw.r64(p + PG_FRAME))
+    object_free(K_PAGE, p)
+}
+
+/// Put a new page in the tree. False when another was faster: then it still belongs to the caller.
+fn page_insert(n: u64, index: u64, p: u64) -> bool needs { Hw } fails { Errno } {
+    Hw.w64(p + PG_NODE, n)
+    Hw.w64(p + PG_INDEX, index)
+    if !tree_put(n, index, p)? { return false }
+    if Hw.r64(n + N_FLAGS) & NODE_IN_MEMORY == 0 { page_list(p) }
+    true
+}
+
+fn page_list(p: u64) needs { Hw } {
+    let flags = Hw.irq_save()
+    let cpu = this_cpu(C_INDEX)
+    let list = mine() + L_PAGES
+    let inner = lock(list)
+    page_link(list, p)
+    Hw.w64(p + PG_LIST, cpu + 1)
+    unlock(list, inner)
+    Hw.irq_restore(flags)
+}
+
+fn page_link(list: u64, p: u64) needs { Hw } {
+    let last = Hw.r64(list + 24)
+    Hw.w64(p + PG_NEXT, 0)
+    Hw.w64(p + PG_BEFORE, last)
+    Hw.w64(if last == 0 { list + 16 } else { last + PG_NEXT }, p)
+    Hw.w64(list + 24, p)
+    Hw.w64(list + 32, Hw.r64(list + 32) + 1)
+}
+
+fn page_unlink(list: u64, p: u64) needs { Hw } {
+    let next = Hw.r64(p + PG_NEXT)
+    let before = Hw.r64(p + PG_BEFORE)
+    Hw.w64(if before == 0 { list + 16 } else { before + PG_NEXT }, next)
+    Hw.w64(if next == 0 { list + 24 } else { next + PG_BEFORE }, before)
+    Hw.w64(list + 32, Hw.r64(list + 32) - 1)
+    Hw.w64(p + PG_LIST, 0)
+}
+
+/// Finish a page this caller made dead: out of the tree, and its memory free.
+fn page_bury(p: u64) needs { Hw } {
+    let from = Hw.vr64(p + PG_LIST)
+    if from != 0 {
+        let list = mine_of(from - 1) + L_PAGES
+        let flags = lock(list)
+        if Hw.r64(p + PG_LIST) != 0 { page_unlink(list, p) }
+        unlock(list, flags)
+    }
+    let was = Hw.and64(p + PG_FLAGS, PAGE_DIRTY ^ NONE)
+    if was & PAGE_DIRTY != 0 { tally(TALLY_DIRTY, NONE) }
+    if was & PAGE_PROMISED != 0 { fs_unpromise(Hw.r64(Hw.r64(p + PG_NODE) + N_FS), 1) }
+    tree_remove(Hw.r64(p + PG_NODE), Hw.r64(p + PG_INDEX))
+    io_frame_free(Hw.r64(p + PG_FRAME))
+    retire(K_PAGE, p)
+}
+
+/// Drop up to `want` clean pages nobody used lately. Returns how many.
+pub fn pages_trim(want: u64) -> u64 needs { Hw } {
+    let n = global(V_CPUS)
+    let me = this_cpu(C_INDEX)
+    let done: u64 = 0
+    for i in 0..n {
+        let list = mine_of((me + i) % n) + L_PAGES
+        // Twice around at most: the first look only takes away the sign of use.
+        let looks = Hw.vr64(list + 32) * 2
+        while looks > 0 && done < want {
+            looks -= 1
+            let flags = lock(list)
+            let p = Hw.r64(list + 16)
+            let gone = false
+            if p != 0 {
+                let state = page_flags_now(p)
+                if state & (PAGE_USED | PAGE_LOCKED | PAGE_DIRTY | PAGE_WRITING) == 0 && Hw.cas64(p + PG_COUNT, 0, PAGE_DEAD) == 0 {
+                    page_unlink(list, p)
+                    gone = true
+                } else {
+                    page_unlink(list, p)
+                    page_link(list, p)
+                    Hw.w64(p + PG_LIST, (me + i) % n + 1)
+                    if state & PAGE_USED != 0 { let _ = Hw.and64(p + PG_FLAGS, PAGE_USED ^ NONE) }
+                }
+            }
+            unlock(list, flags)
+            if p == 0 { break }
+            if gone {
+                // Between the look and its death someone may have written to it and left.
+                if page_flags_now(p) & (PAGE_DIRTY | PAGE_WRITING) != 0 {
+                    page_list(p)
+                    Hw.store_rel64(p + PG_COUNT, 0)
+                } else {
+                    page_bury(p)
+                    done += 1
+                }
+            }
+        }
+        if done >= want { break }
+    }
+    done
+}
+
+/// Drop every page from number `from` on, also dirty ones. Waits for those in use.
+pub fn pages_cut(n: u64, from: u64) needs { Hw } {
+    while true {
+        let flags = lock(n + N_TREE_LOCK)
+        let index = tree_next(n, from, false)
+        unlock(n + N_TREE_LOCK, flags)
+        if index == NONE { return }
+        let p = page_find(n, index)
+        if p == 0 { continue }
+        page_wait(p, PAGE_LOCKED | PAGE_WRITING)
+        // One reference is ours.
+        while true {
+            let was = Hw.cas64(p + PG_COUNT, 1, PAGE_DEAD)
+            if was == 1 { break }
+            sleep_prepare()
+            sleep_until(nanos() + 1_000_000)
+        }
+        page_bury(p)
+        give_way()
+    }
+}
+
+/// The program or the file system changed the page's bytes, which are all in place. The caller holds a reference.
+pub fn page_dirty(p: u64) needs { Hw } {
+    if Hw.r64(Hw.r64(p + PG_NODE) + N_FLAGS) & NODE_IN_MEMORY != 0 { return }
+    // Always the atomic step: its barrier keeps the new bytes before this look, so writing back either takes them or
+    // sees the flag again.
+    if page_set(p, PAGE_DIRTY) & PAGE_DIRTY != 0 { return }
+    tree_mark(Hw.r64(p + PG_NODE), Hw.r64(p + PG_INDEX))
+    tally(TALLY_DIRTY, 1)
+}
+
+/// The next dirty page from number `from` on, now marked as being written, with a reference; or 0. Only one thread
+/// writes back a file at a time.
+pub fn page_take_dirty(n: u64, from: u64, last: u64) -> u64 needs { Hw } {
+    while true {
+        let flags = lock(n + N_TREE_LOCK)
+        let index = tree_next(n, from, true)
+        let p = if index == NONE || index > last { 0 } else { tree_get(n, index) }
+        let ours = p != 0 && page_keep(p)
+        if ours {
+            let _ = page_set(p, PAGE_WRITING)
+            let _ = Hw.and64(p + PG_FLAGS, PAGE_DIRTY ^ NONE)
+            let root = Hw.r64(n + N_TREE)
+            tree_unmark(root & 0xffff_ffff_ffff_fff0, root & 15, index)
+        }
+        unlock(n + N_TREE_LOCK, flags)
+        if p == 0 { return 0 }
+        if ours {
+            tally(TALLY_DIRTY, NONE)
+            return p
+        }
+        Hw.pause()
+    }
+    0
+}
+
+/// Zero what a page holds past the end of its file: a power cut can leave anything there. The file can't grow past a
+/// page that is being read, see [[node_zero_tail]].
+pub fn page_end_zero(p: u64) needs { Hw } {
+    let size = Hw.vr64(Hw.r64(p + PG_NODE) + N_SIZE)
+    let start = Hw.r64(p + PG_INDEX) * PAGE
+    if size >= start + PAGE { return }
+    let keep: u64 = if size > start { size - start } else { 0 }
+    Hw.zero(page_data(p) + keep, PAGE - keep)
+}
+
+/// A request that read pages is done. Runs in the disk's interrupt.
+pub fn pages_filled(r: u64, ok: bool) needs { Hw } {
+    for i in 0..Hw.r64(r + R_COUNT) {
+        let p = Hw.r64(r + R_PAGES + i * 8)
+        if p != 0 {
+            page_end_zero(p)
+            let _ = page_set(p, if ok { PAGE_READY } else { PAGE_FAILED })
+            page_clear(p, PAGE_LOCKED)
+        }
+    }
+}

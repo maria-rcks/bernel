@@ -1,0 +1,704 @@
+/// Names: the cached part of every directory tree, mounts, and the way from a path to a file.
+///
+/// A path whose names are all cached is walked without a lock and without writing to shared memory, so processors don't
+/// slow each other down. It works because a name stays readable until no processor can be looking at it ([[retire]]),
+/// and because every rename changes a count that the walk compares at its end. Where a walk has to sleep, it first
+/// takes references and keeps them from there on.
+namespace bernel
+
+// ---- a name: 144 bytes. It never sleeps, holds its parent, and holds its node or stands for "no such file"
+
+const NM_COUNT: u64 = 0
+const NM_FLAGS: u64 = 8
+// 16 and 24 belong to [[retire]].
+pub const NM_NODE: u64 = 32
+pub const NM_PARENT: u64 = 40
+const NM_HASH: u64 = 48
+const NM_CHAIN: u64 = 56
+/// Neighbours in a directory that lives in memory, and the place in it that `getdents` counts by.
+pub const NM_NEXT: u64 = 64
+const NM_BEFORE: u64 = 72
+pub const NM_ORDER: u64 = 80
+const NM_LEN: u64 = 88
+/// Where the text is: in the name itself up to 40 bytes, else in an object of its own.
+const NM_AT: u64 = 96
+const NM_TEXT: u64 = 104
+const TEXT_OWN: u64 = 40
+pub const NAME_MOST: u64 = 255
+const NAME_DEAD: u64 = 0x8000_0000_0000_0000
+
+/// No longer in the directory. Goes with its last user.
+const NAME_GONE: u64 = 1
+/// Something is mounted here.
+const NAME_MOUNTED: u64 = 2
+const NAME_USED: u64 = 4
+
+const V_NAME_TABLE: u64 = V_IO + 184
+const NAME_CHAINS: u64 = 16384
+/// Odd while a rename changes names. Different after every one.
+const V_RENAMES: u64 = V_IO + 192
+const V_NAMES_MOST: u64 = V_IO + 200
+const V_NAMES_HAND: u64 = V_IO + 208
+const V_SECRET: u64 = V_IO + 216
+pub const V_RENAME_MUTEX: u64 = V_IO + 256
+const V_MOUNT_MUTEX: u64 = V_IO + 320
+const V_MOUNTS: u64 = V_IO + 368
+
+pub fn names_start() needs { Hw } {
+    let pa = frames_run(NAME_CHAINS * 32 / PAGE)
+    if pa == 0 { panic("no memory for the table of names") }
+    Hw.zero(DIRECT + pa, NAME_CHAINS * 32)
+    set_global(V_NAME_TABLE, DIRECT + pa)
+    set_global(V_NAMES_MOST, larger(global(V_FRAMES_FREE) / 8, 1024))
+    set_global(V_SECRET, random64())
+}
+
+@overflow(wrap)
+fn text_hash(parent: u64, t: Bytes) -> u64 needs { Hw } {
+    let h = global(V_SECRET) ^ parent ^ t.len
+    let i: u64 = 0
+    while i + 8 <= t.len {
+        h = mix(h ^ Hw.r64(t.at + i))
+        i += 8
+    }
+    let rest: u64 = 0
+    while i < t.len {
+        rest = (rest << 8) | Hw.r8(t.at + i).to_u64()
+        i += 1
+    }
+    mix(h ^ rest)
+}
+
+@inline
+fn chain_of(hash: u64) -> u64 needs { Hw } { global(V_NAME_TABLE) + hash % NAME_CHAINS * 32 }
+
+pub fn name_text(nm: u64) -> Bytes needs { Hw } { Bytes { at: Hw.r64(nm + NM_AT), len: Hw.r64(nm + NM_LEN) } }
+
+fn text_same(a: u64, b: u64, len: u64) -> bool needs { Hw } {
+    let i: u64 = 0
+    while i + 8 <= len {
+        if Hw.r64(a + i) != Hw.r64(b + i) { return false }
+        i += 8
+    }
+    while i < len {
+        if Hw.r8(a + i) != Hw.r8(b + i) { return false }
+        i += 1
+    }
+    true
+}
+
+/// The cached name `t` in directory `parent`, or 0. No lock and no reference: it may be leaving the cache.
+fn name_find(parent: u64, t: Bytes, hash: u64) -> u64 needs { Hw } {
+    let nm = Hw.load_acq64(chain_of(hash) + 16)
+    while nm != 0 {
+        if Hw.vr64(nm + NM_HASH) == hash && Hw.vr64(nm + NM_PARENT) == parent && Hw.vr64(nm + NM_LEN) == t.len {
+            let at = Hw.vr64(nm + NM_AT)
+            // A rename may be half done. Length and text could then belong to different names, and reading must still
+            // end inside the object the text is in.
+            if (t.len <= TEXT_OWN || at != nm + NM_TEXT) && text_same(at, t.at, t.len) { return nm }
+        }
+        nm = Hw.load_acq64(nm + NM_CHAIN)
+    }
+    0
+}
+
+pub fn name_keep(nm: u64) needs { Hw } { let _ = Hw.add64(nm + NM_COUNT, 1) }
+
+fn name_try_keep(nm: u64) -> bool needs { Hw } {
+    let c = Hw.vr64(nm + NM_COUNT)
+    while c < NAME_DEAD {
+        let was = Hw.cas64(nm + NM_COUNT, c, c + 1)
+        if was == c { return true }
+        c = was
+    }
+    false
+}
+
+/// Give up a reference. The name stays in the cache, unless it is gone from its directory.
+pub fn name_drop(nm: u64) needs { Hw } {
+    if Hw.add64(nm + NM_COUNT, NONE) != 1 || Hw.vr64(nm + NM_FLAGS) & NAME_GONE == 0 { return }
+    if Hw.cas64(nm + NM_COUNT, 0, NAME_DEAD) == 0 { name_free(nm) }
+}
+
+/// Free a dead name that is in no chain, with what it holds.
+fn name_free(nm: u64) needs { Hw } {
+    let n = Hw.r64(nm + NM_NODE)
+    let parent = Hw.r64(nm + NM_PARENT)
+    if Hw.r64(nm + NM_AT) != nm + NM_TEXT { retire(K_LONG_NAME, Hw.r64(nm + NM_AT)) }
+    retire(K_NAME, nm)
+    tally(TALLY_NAMES, NONE)
+    if n != 0 { node_drop(n) }
+    if parent != 0 { name_drop(parent) }
+}
+
+/// Give a name its text.
+fn text_put(nm: u64, t: Bytes) needs { Hw } fails { Errno } {
+    let to = nm + NM_TEXT
+    if t.len > TEXT_OWN { to = object_new(K_LONG_NAME)? }
+    Hw.copy(to, t.at, t.len)
+    Hw.vw64(nm + NM_AT, to)
+    Hw.vw64(nm + NM_LEN, t.len)
+}
+
+/// A name with one reference, in no chain yet. Takes over the caller's reference to `node`, also when it fails.
+fn name_new(parent: u64, t: Bytes, node: u64) -> u64 needs { Hw } fails { Errno } {
+    if tally_about(TALLY_NAMES) > global(V_NAMES_MOST) { names_trim(64) }
+    let nm = try { object_new(K_NAME)? } catch { e => {
+        if node != 0 { node_drop(node) }
+        fail e
+    } }
+    let ok = try { text_put(nm, t)?; true } catch { e => {
+        object_free(K_NAME, nm)
+        if node != 0 { node_drop(node) }
+        fail e
+    } }
+    Hw.w64(nm + NM_COUNT, 1)
+    Hw.w64(nm + NM_NODE, node)
+    Hw.w64(nm + NM_PARENT, parent)
+    if ok && parent != 0 { name_keep(parent) }
+    tally(TALLY_NAMES, 1)
+    nm
+}
+
+fn chain_add(nm: u64, hash: u64) needs { Hw } {
+    let chain = chain_of(hash)
+    Hw.w64(nm + NM_HASH, hash)
+    let flags = lock(chain)
+    Hw.w64(nm + NM_CHAIN, Hw.r64(chain + 16))
+    Hw.store_rel64(chain + 16, nm)
+    unlock(chain, flags)
+}
+
+/// Out of its chain. Its own link stays, for who is looking at it now. The chain is locked.
+fn chain_cut(chain: u64, nm: u64) needs { Hw } {
+    let at = chain + 16
+    while Hw.r64(at) != nm { at = Hw.r64(at) + NM_CHAIN }
+    Hw.store_rel64(at, Hw.r64(nm + NM_CHAIN))
+}
+
+fn chain_remove(nm: u64) needs { Hw } {
+    let chain = chain_of(Hw.r64(nm + NM_HASH))
+    let flags = lock(chain)
+    chain_cut(chain, nm)
+    unlock(chain, flags)
+}
+
+/// Take about `want` names nobody used lately out of the cache.
+pub fn names_trim(want: u64) needs { Hw } {
+    let done: u64 = 0
+    for _ in 0..NAME_CHAINS * 2 {
+        if done >= want { return }
+        let chain = global(V_NAME_TABLE) + Hw.add64(Hw.at_k_vars() + V_NAMES_HAND, 1) % NAME_CHAINS * 32
+        if Hw.vr64(chain + 16) == 0 { continue }
+        while true {
+            let flags = lock(chain)
+            let nm = Hw.r64(chain + 16)
+            let dead: u64 = 0
+            while nm != 0 && dead == 0 {
+                if Hw.vr64(nm + NM_COUNT) == 0 {
+                    if Hw.and64(nm + NM_FLAGS, NAME_USED ^ NONE) & NAME_USED == 0 && Hw.cas64(nm + NM_COUNT, 0, NAME_DEAD) == 0 {
+                        chain_cut(chain, nm)
+                        dead = nm
+                    }
+                }
+                nm = Hw.r64(nm + NM_CHAIN)
+            }
+            unlock(chain, flags)
+            if dead == 0 { break }
+            name_free(dead)
+            done += 1
+        }
+        give_way()
+    }
+}
+
+/// Take every name of a file system out of the cache, and its root with them. Nobody uses it any more.
+pub fn names_forget(fs: u64) needs { Hw } {
+    for i in 0..NAME_CHAINS {
+        let chain = global(V_NAME_TABLE) + i * 32
+        while Hw.vr64(chain + 16) != 0 {
+            let flags = lock(chain)
+            let nm = Hw.r64(chain + 16)
+            while nm != 0 && !(name_fs(nm) == fs && Hw.vr64(nm + NM_COUNT) == 0) { nm = Hw.r64(nm + NM_CHAIN) }
+            if nm != 0 {
+                Hw.w64(nm + NM_COUNT, NAME_DEAD)
+                chain_cut(chain, nm)
+            }
+            unlock(chain, flags)
+            if nm == 0 { break }
+            // With its last name, a directory can go too, and so on upwards.
+            while true {
+                let up = Hw.r64(nm + NM_PARENT)
+                name_free(nm)
+                if up == Hw.r64(fs + FS_ROOT) || Hw.cas64(up + NM_COUNT, 0, NAME_DEAD) != 0 { break }
+                chain_remove(up)
+                nm = up
+            }
+            give_way()
+        }
+        if i % 64 == 0 { give_way() }
+    }
+    let root = Hw.r64(fs + FS_ROOT)
+    name_drop(root)
+    if Hw.cas64(root + NM_COUNT, 0, NAME_DEAD) != 0 { panic("a file system was let go while in use") }
+    name_free(root)
+}
+
+/// The file system a name belongs to. The caller has it, or its chain.
+fn name_fs(nm: u64) -> u64 needs { Hw } { Hw.r64(Hw.r64(Hw.r64(nm + NM_PARENT) + NM_NODE) + N_FS) }
+
+/// The name `t` in directory `parent`, looked up on the disk if it isn't cached. With a reference; its node is 0 when
+/// there is no such file. The caller holds the directory's `N_LOCK`.
+pub fn name_look(parent: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
+    if t.len > NAME_MOST { fail ENAMETOOLONG }
+    let hash = text_hash(parent, t)
+    while true {
+        let nm = name_find(parent, t, hash)
+        if nm == 0 { break }
+        if name_try_keep(nm) { return nm }
+        thread_yield()
+    }
+    let dir = Hw.r64(parent + NM_NODE)
+    if node_flags(dir) & NODE_GONE != 0 { fail ENOENT }
+    let node = fs_lookup(dir, t)?
+    let nm = name_new(parent, t, node)?
+    chain_add(nm, hash)
+    nm
+}
+
+/// A file was made under a name that stood for nothing. Takes over the caller's reference to the node.
+pub fn name_fill(nm: u64, node: u64) needs { Hw } {
+    Hw.store_rel64(nm + NM_NODE, node)
+    let dir = Hw.r64(Hw.r64(nm + NM_PARENT) + NM_NODE)
+    if node_flags(dir) & NODE_IN_MEMORY != 0 { memory_enter(dir, nm) }
+}
+
+/// A name left its directory. The caller holds a reference and drops it afterwards.
+pub fn name_leave(nm: u64) needs { Hw } {
+    chain_remove(nm)
+    let _ = Hw.or64(nm + NM_FLAGS, NAME_GONE)
+    let dir = Hw.r64(Hw.r64(nm + NM_PARENT) + NM_NODE)
+    if Hw.r64(nm + NM_NODE) != 0 && node_flags(dir) & NODE_IN_MEMORY != 0 { memory_leave(dir, nm) }
+}
+
+/// Make `nm` the name `t` in directory `parent`, where `over` stood. The caller holds the rename mutex, both
+/// directories, and references to both names; `over` is still the caller's to drop.
+pub fn name_move(nm: u64, parent: u64, t: Bytes, over: u64) needs { Hw } fails { Errno } {
+    // What can fail comes first.
+    let long: u64 = if t.len > TEXT_OWN { object_new(K_LONG_NAME)? } else { 0 }
+    let old_parent = Hw.r64(nm + NM_PARENT)
+    let from = Hw.r64(old_parent + NM_NODE)
+    let to = Hw.r64(parent + NM_NODE)
+    name_leave(over)
+    if node_flags(from) & NODE_IN_MEMORY != 0 { memory_leave(from, nm) }
+    let old_text = Hw.r64(nm + NM_AT)
+    let hash = text_hash(parent, t)
+    name_keep(parent)
+    let flags = Hw.irq_save()
+    let _ = Hw.add64(Hw.at_k_vars() + V_RENAMES, 1)
+    chain_remove(nm)
+    if long != 0 { Hw.copy(long, t.at, t.len) } else { Hw.copy(nm + NM_TEXT, t.at, t.len) }
+    Hw.vw64(nm + NM_AT, if long != 0 { long } else { nm + NM_TEXT })
+    Hw.vw64(nm + NM_LEN, t.len)
+    Hw.vw64(nm + NM_PARENT, parent)
+    chain_add(nm, hash)
+    let _ = Hw.add64(Hw.at_k_vars() + V_RENAMES, 1)
+    Hw.irq_restore(flags)
+    if old_text != nm + NM_TEXT { retire(K_LONG_NAME, old_text) }
+    if node_flags(to) & NODE_IN_MEMORY != 0 { memory_enter(to, nm) }
+    name_drop(old_parent)
+}
+
+// ---- mounts: 128 bytes, never freed while in use
+
+pub const MT_FS: u64 = 0
+pub const MT_ROOT: u64 = 8
+// 16 and 24 belong to [[retire]].
+/// The mount and the name this one sits on, both 0 for the first.
+pub const MT_PARENT: u64 = 32
+pub const MT_POINT: u64 = 40
+pub const MT_FLAGS: u64 = 48
+const MT_NEXT: u64 = 56
+/// A frame with a count for each processor, so using a mount doesn't make them share memory.
+const MT_USERS: u64 = 64
+/// Being taken away: nobody new may use it.
+const MOUNT_LEAVING: u64 = 1
+pub const MOUNT_READ_ONLY: u64 = 2
+
+fn mount_count(m: u64, change: u64) needs { Hw } { let _ = Hw.add64(Hw.r64(m + MT_USERS) + this_cpu(C_INDEX) * 8, change) }
+
+pub fn mount_keep(m: u64) needs { Hw } { mount_count(m, 1) }
+
+pub fn mount_drop(m: u64) needs { Hw } { mount_count(m, NONE) }
+
+fn mount_try_keep(m: u64) -> bool needs { Hw } {
+    mount_count(m, 1)
+    if Hw.vr64(m + MT_FLAGS) & MOUNT_LEAVING == 0 { return true }
+    mount_count(m, NONE)
+    false
+}
+
+@overflow(wrap)
+fn mount_users(m: u64) -> u64 needs { Hw } {
+    let n: u64 = 0
+    for i in 0..global(V_CPUS) { n += Hw.vr64(Hw.r64(m + MT_USERS) + i * 8) }
+    n
+}
+
+/// What is mounted on `name` as seen through mount `on`, or 0.
+fn mount_on(on: u64, name: u64) -> u64 needs { Hw } {
+    let m = Hw.load_acq64(Hw.at_k_vars() + V_MOUNTS)
+    while m != 0 {
+        if Hw.vr64(m + MT_POINT) == name && Hw.vr64(m + MT_PARENT) == on { return m }
+        m = Hw.load_acq64(m + MT_NEXT)
+    }
+    0
+}
+
+pub fn mounts_first() -> u64 needs { Hw } { Hw.load_acq64(Hw.at_k_vars() + V_MOUNTS) }
+
+pub fn mount_next(m: u64) -> u64 needs { Hw } { Hw.load_acq64(m + MT_NEXT) }
+
+/// Mount file system `fs` on `at`, which may be nothing for the first. Takes over the references of `at`.
+pub fn mount_add(fs: u64, at: Place, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    let m = object_new(K_MOUNT)?
+    let users = io_frame_new()
+    if users == 0 {
+        object_free(K_MOUNT, m)
+        fail ENOMEM
+    }
+    let root = Hw.r64(fs + FS_ROOT)
+    name_keep(root)
+    Hw.w64(m + MT_FS, fs)
+    Hw.w64(m + MT_ROOT, root)
+    Hw.w64(m + MT_PARENT, at.mount)
+    Hw.w64(m + MT_POINT, at.name)
+    Hw.w64(m + MT_FLAGS, flags)
+    Hw.w64(m + MT_USERS, DIRECT + users)
+    mutex_lock(Hw.at_k_vars() + V_MOUNT_MUTEX)
+    // First in the list, so the newest of two on one place is the one to see.
+    Hw.w64(m + MT_NEXT, global(V_MOUNTS))
+    Hw.store_rel64(Hw.at_k_vars() + V_MOUNTS, m)
+    if at.name != 0 { let _ = Hw.or64(at.name + NM_FLAGS, NAME_MOUNTED) }
+    let _ = Hw.add64(fs + FS_MOUNTS, 1)
+    mutex_unlock(Hw.at_k_vars() + V_MOUNT_MUTEX)
+    m
+}
+
+/// Take mount `m` out of the tree if nobody uses it. Its file system is the caller's to stop.
+pub fn mount_remove(m: u64) needs { Hw } fails { Errno } {
+    if Hw.r64(m + MT_PARENT) == 0 { fail EBUSY }
+    mutex_lock(Hw.at_k_vars() + V_MOUNT_MUTEX)
+    let busy = Hw.or64(m + MT_FLAGS, MOUNT_LEAVING) & MOUNT_LEAVING != 0
+    if !busy {
+        // Who took a reference without seeing the flag has counted it by the time every processor gave way.
+        everyone_gave_way()
+        busy = mount_users(m) != 0
+        let other = mounts_first()
+        while other != 0 {
+            if Hw.r64(other + MT_PARENT) == m { busy = true }
+            other = mount_next(other)
+        }
+        if busy { let _ = Hw.and64(m + MT_FLAGS, MOUNT_LEAVING ^ NONE) }
+    }
+    if busy {
+        mutex_unlock(Hw.at_k_vars() + V_MOUNT_MUTEX)
+        fail EBUSY
+    }
+    let at = Hw.at_k_vars() + V_MOUNTS
+    while Hw.r64(at) != m { at = Hw.r64(at) + MT_NEXT }
+    Hw.store_rel64(at, Hw.r64(m + MT_NEXT))
+    let on = Hw.r64(m + MT_PARENT)
+    let point = Hw.r64(m + MT_POINT)
+    let still = false
+    let other = mounts_first()
+    while other != 0 {
+        if Hw.r64(other + MT_POINT) == point { still = true }
+        other = mount_next(other)
+    }
+    if !still { let _ = Hw.and64(point + NM_FLAGS, NAME_MOUNTED ^ NONE) }
+    mutex_unlock(Hw.at_k_vars() + V_MOUNT_MUTEX)
+    name_drop(Hw.r64(m + MT_ROOT))
+    everyone_gave_way()
+    name_drop(point)
+    mount_drop(on)
+    io_frame_free(Hw.r64(m + MT_USERS) - DIRECT)
+    object_free(K_MOUNT, m)
+}
+
+/// Sleep until every processor has let go of what it saw without a lock before this.
+pub fn everyone_gave_way() needs { Hw } {
+    let from = nanos() + 1_000_000
+    for i in 0..global(V_CPUS) {
+        while Hw.vr64(cpu_at(i) + C_GAVE_WAY) <= from {
+            sleep_prepare()
+            sleep_until(nanos() + 2_000_000)
+        }
+    }
+}
+
+// ---- walking
+
+/// A name as seen through a mount: what a working directory or an open file holds.
+@derive(Copy)
+pub struct Place { mount: u64, name: u64 }
+
+pub fn place_let_go(p: Place) needs { Hw } {
+    name_drop(p.name)
+    mount_drop(p.mount)
+}
+
+pub fn place_hold(p: Place) needs { Hw } {
+    name_keep(p.name)
+    mount_keep(p.mount)
+}
+
+/// Follow a symbolic link that is the last part, too.
+pub const WALK_FOLLOW: u64 = 1
+/// Stop in the directory of the last part, and say what that part is.
+pub const WALK_PARENT: u64 = 2
+/// The end must be a directory.
+pub const WALK_DIRECTORY: u64 = 4
+/// The end needn't exist: then its node is 0.
+pub const WALK_ABSENT: u64 = 8
+
+const LINKS_MOST: u64 = 40
+
+@derive(Copy)
+struct Walk { at: Place, held: bool, renames: u64 }
+
+/// Turn a walk without references into one with them. False when something changed under it: start over.
+fn walk_hold(mut w: Walk) -> bool needs { Hw } {
+    if w.held { return true }
+    if !name_try_keep(w.at.name) { return false }
+    if !mount_try_keep(w.at.mount) {
+        name_drop(w.at.name)
+        return false
+    }
+    Hw.fence()
+    if Hw.vr64(Hw.at_k_vars() + V_RENAMES) != w.renames {
+        place_let_go(w.at)
+        return false
+    }
+    w.held = true
+    true
+}
+
+/// Go to another place, moving the references if the walk has them. False when the place is on its way out.
+fn walk_to(mut w: Walk, to: Place) -> bool needs { Hw } {
+    if w.held {
+        if to.name != w.at.name && !name_try_keep(to.name) { return false }
+        if to.mount != w.at.mount && !mount_try_keep(to.mount) {
+            if to.name != w.at.name { name_drop(to.name) }
+            return false
+        }
+        if to.name != w.at.name { name_drop(w.at.name) }
+        if to.mount != w.at.mount { mount_drop(w.at.mount) }
+    }
+    w.at = to
+    true
+}
+
+/// Where a walk begins: the process's root or working directory, or the directory `from` is open on.
+fn walk_first(path: Bytes, from: u64) -> Place needs { Hw } fails { Errno } {
+    if Hw.r8(path.at) == '/' { return place_root() }
+    if from == 0 { return place_here() }
+    file_place(from)?
+}
+
+/// Go from `path`'s beginning to its end. The text is in a frame of the caller's, which this may change; `from` is an
+/// open directory or 0. Returns the end with references. With [[WALK_PARENT]], `last` is the last part, empty for the
+/// root itself, and `slash` says whether a slash follows it.
+pub fn walk(from: u64, path: Bytes, flags: u64, mut last: Bytes, mut slash: bool) -> Place needs { Hw } fails { Errno } {
+    if path.len == 0 { fail ENOENT }
+    let left = path
+    let links: u64 = 0
+    let tries: u64 = 0
+    let w = Walk { at: walk_first(path, from)?, held: false, renames: walk_count() }
+    last = Bytes { at: path.at, len: 0 }
+    slash = false
+    while true {
+        while left.len != 0 && Hw.r8(left.at) == '/' { left = Bytes { at: left.at + 1, len: left.len - 1 } }
+        let part = Bytes { at: left.at, len: part_len(left) }
+        let end = left.len == 0
+        left = Bytes { at: left.at + part.len, len: left.len - part.len }
+        let is_last = end || only_slashes(left)
+        let again = false
+        if end || (is_last && flags & WALK_PARENT != 0) {
+            let ok = try {
+                // Coming here with nothing left means the path was only slashes, or a link ended in some.
+                let n = Hw.vr64(w.at.name + NM_NODE)
+                if (flags & WALK_PARENT != 0 || flags & WALK_DIRECTORY != 0) && Hw.vr64(n + N_MODE) & S_IFMT != S_IFDIR { fail ENOTDIR }
+                true
+            } catch { e => {
+                if w.held { place_let_go(w.at) }
+                fail e
+            } }
+            if ok && walk_hold(mut w) {
+                last = part
+                slash = left.len != 0
+                return w.at
+            }
+            again = true
+        } else {
+            let must_be_directory = left.len != 0 || flags & WALK_DIRECTORY != 0
+            let r = try { walk_part(mut w, part, is_last, must_be_directory, flags, mut left, mut links)? } catch { e => {
+                if w.held { place_let_go(w.at) }
+                fail e
+            } }
+            match r {
+                PART_DONE => {}
+                PART_END => return w.at
+                _ => again = true
+            }
+        }
+        if again {
+            // Only a walk without references starts over, and it hasn't changed the text.
+            tries += 1
+            if tries % 8 == 0 { thread_yield() }
+            left = path
+            w = Walk { at: walk_first(path, from)?, held: false, renames: walk_count() }
+        }
+    }
+    w.at
+}
+
+const PART_DONE: u64 = 0
+const PART_END: u64 = 1
+const PART_AGAIN: u64 = 2
+
+/// The count of renames, when none is going on.
+fn walk_count() -> u64 needs { Hw } {
+    while true {
+        let n = Hw.load_acq64(Hw.at_k_vars() + V_RENAMES)
+        if n & 1 == 0 { return n }
+        Hw.pause()
+    }
+    0
+}
+
+fn part_len(t: Bytes) -> u64 needs { Hw } {
+    let n: u64 = 0
+    while n < t.len && Hw.r8(t.at + n) != '/' { n += 1 }
+    n
+}
+
+fn only_slashes(t: Bytes) -> bool needs { Hw } {
+    for i in 0..t.len { if Hw.r8(t.at + i) != '/' { return false } }
+    true
+}
+
+/// One part of the path. When this fails, the walk still has its references.
+fn walk_part(mut w: Walk, part: Bytes, is_last: bool, must_be_directory: bool, flags: u64, mut left: Bytes, mut links: u64) -> u64 needs { Hw } fails { Errno } {
+    let dir = Hw.vr64(w.at.name + NM_NODE)
+    if Hw.vr64(dir + N_MODE) & S_IFMT != S_IFDIR { fail ENOTDIR }
+    if !may(dir, MAY_SEARCH) { fail EACCES }
+    if part.len > NAME_MOST { fail ENAMETOOLONG }
+    let dots = part.len <= 2 && Hw.r8(part.at) == '.' && Hw.r8(part.at + part.len - 1) == '.'
+    if dots {
+        if part.len == 2 && !walk_up(mut w) { return walk_retry(w)? }
+    } else {
+        let child = walk_child(mut w, part)?
+        // Without a reference when the walk has none.
+        if child == 0 { return PART_AGAIN }
+        let n = Hw.load_acq64(child + NM_NODE)
+        if n == 0 {
+            let fine = is_last && flags & WALK_ABSENT != 0 && !must_be_directory
+            if !fine {
+                // Somebody may have moved it here, or put it there, a moment ago.
+                let sure = w.held || Hw.vr64(Hw.at_k_vars() + V_RENAMES) == w.renames
+                if w.held { name_drop(child) }
+                if !sure { return PART_AGAIN }
+                fail ENOENT
+            }
+        } else {
+            if Hw.vr64(n + N_MODE) & S_IFMT == S_IFLNK && (!is_last || flags & WALK_FOLLOW != 0 || left.len != 0) {
+                if !w.held {
+                    if !name_try_keep(child) { return PART_AGAIN }
+                    if !walk_hold(mut w) {
+                        name_drop(child)
+                        return PART_AGAIN
+                    }
+                }
+                links += 1
+                let r: Result<u64, Errno> = try {
+                    if links > LINKS_MOST { fail ELOOP }
+                    walk_link(n, mut left)?
+                    0
+                }
+                name_drop(child)
+                let _ = unpack(r)?
+                if left.len != 0 && Hw.r8(left.at) == '/' {
+                    while !walk_to(mut w, place_root()) { thread_yield() }
+                }
+                return PART_DONE
+            }
+        }
+        // The child takes the place of its directory.
+        if w.held { name_drop(w.at.name) }
+        w.at = Place { mount: w.at.mount, name: child }
+        while Hw.vr64(w.at.name + NM_FLAGS) & NAME_MOUNTED != 0 {
+            let m = mount_on(w.at.mount, w.at.name)
+            if m == 0 { break }
+            if !walk_to(mut w, Place { mount: m, name: Hw.r64(m + MT_ROOT) }) { return walk_retry(w)? }
+        }
+    }
+    if !is_last { return PART_DONE }
+    let n = Hw.vr64(w.at.name + NM_NODE)
+    if must_be_directory && n != 0 && Hw.vr64(n + N_MODE) & S_IFMT != S_IFDIR { fail ENOTDIR }
+    if walk_hold(mut w) { PART_END } else { PART_AGAIN }
+}
+
+/// A walk with references met a place that is being unmounted. It can't start over, and the place is no more.
+fn walk_retry(w: Walk) -> u64 fails { Errno } {
+    if w.held { fail ENOENT }
+    PART_AGAIN
+}
+
+/// The name of `part`, with a reference if the walk has them. 0 to start over.
+fn walk_child(mut w: Walk, part: Bytes) -> u64 needs { Hw } fails { Errno } {
+    let parent = w.at.name
+    let hash = text_hash(parent, part)
+    let child = name_find(parent, part, hash)
+    if child != 0 {
+        if Hw.vr64(child + NM_FLAGS) & NAME_USED == 0 { let _ = Hw.or64(child + NM_FLAGS, NAME_USED) }
+        if !w.held || name_try_keep(child) { return child }
+    }
+    // Not cached. A rename may also have hidden it from this look; asking the directory settles it.
+    if !walk_hold(mut w) { return 0 }
+    let dir = Hw.r64(parent + NM_NODE)
+    mutex_lock(dir + N_LOCK)
+    let r: Result<u64, Errno> = try { name_look(parent, part)? }
+    mutex_unlock(dir + N_LOCK)
+    unpack(r)?
+}
+
+/// `..`: to the directory above, but not above the process's root. False when that place is on its way out.
+fn walk_up(mut w: Walk) -> bool needs { Hw } {
+    let root = place_root()
+    while true {
+        if w.at.name == root.name && w.at.mount == root.mount { return true }
+        if w.at.name != Hw.vr64(w.at.mount + MT_ROOT) { break }
+        let on = Hw.vr64(w.at.mount + MT_PARENT)
+        if on == 0 { return true }
+        if !walk_to(mut w, Place { mount: on, name: Hw.vr64(w.at.mount + MT_POINT) }) { return false }
+    }
+    let up = Hw.vr64(w.at.name + NM_PARENT)
+    if up == 0 { return true }
+    walk_to(mut w, Place { mount: w.at.mount, name: up })
+}
+
+/// Put the target of link `n` in front of what is left of the path.
+fn walk_link(n: u64, mut left: Bytes) needs { Hw } fails { Errno } {
+    let len = Hw.vr64(n + N_SIZE)
+    if len == 0 { fail ENOENT }
+    if len + left.len >= PAGE { fail ENAMETOOLONG }
+    let page = round_down(left.at, PAGE)
+    // What is left starts with a slash or is empty.
+    Hw.copy(page + len, left.at, left.len)
+    let rest = left.len
+    let got = node_read(n, mut Buf { at: page, left: len, user: false }, 0, 0)?
+    if got != len { fail EIO }
+    for i in 0..len { if Hw.r8(page + i) == 0 { fail EIO } }
+    left = Bytes { at: page, len: len + rest }
+}

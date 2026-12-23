@@ -86,6 +86,7 @@ pub fn main_thread() needs { Hw } {
 
 /// The end of a run: stop the machine and say whether all went well, or stay up with `stay`.
 pub fn finish(ok: bool) needs { Hw } {
+    io_stop()
     log(if ok { "all ok" } else { "FAILED" })
     if has_word("stay") { while true { Hw.sti_hlt() } }
     power_off(if ok { 0x10 } else { 0x11 })

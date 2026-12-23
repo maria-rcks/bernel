@@ -1,15 +1,102 @@
-/// Where a process is in the file system: its root, its working directory and its `umask`, as one object.
-///
-/// Stubs until there are file systems. Every process has a word with what these return.
+/// Where a process is in the file system: its root, its working directory and its `umask`, as one object. Every process
+/// has a word with its address.
 namespace bernel
 
-/// For a process the kernel starts.
-pub fn place_first() -> u64 needs { Hw } fails { Errno } { 0 }
+// ---- root, working directory and umask: 96 bytes, and 48 for each of the two places
 
-/// For a forked process: its own, equal to its parent's.
-pub fn place_copy(p: u64) -> u64 needs { Hw } fails { Errno } { p }
+const PL_COUNT: u64 = 0
+const PL_ROOT: u64 = 8
+const PL_HERE: u64 = 32
+const PL_UMASK: u64 = 40
+const PL_LOCK: u64 = 48
+/// The one of the first process, and of programs that have none.
+const V_FIRST_PLACE: u64 = V_IO + 448
 
-/// One more process uses the same.
-pub fn place_keep(p: u64) needs { Hw } {}
+fn pair_new(p: Place) -> u64 needs { Hw } fails { Errno } {
+    let pair = object_new(K_PAIR)?
+    Hw.w64(pair, p.mount)
+    Hw.w64(pair + 32, p.name)
+    place_hold(p)
+    pair
+}
 
-pub fn place_drop(p: u64) needs { Hw } {}
+fn pair_free(pair: u64) needs { Hw } {
+    let p = Place { mount: Hw.r64(pair), name: Hw.r64(pair + 32) }
+    retire(K_PAIR, pair)
+    place_let_go(p)
+}
+
+fn pair_read(at: u64) -> Place needs { Hw } {
+    let pair = Hw.load_acq64(at)
+    Place { mount: Hw.r64(pair), name: Hw.r64(pair + 32) }
+}
+
+fn places_make(root: Place, here: Place, umask: u64) -> u64 needs { Hw } fails { Errno } {
+    let p = object_new(K_PLACE)?
+    let a = try { pair_new(root)? } catch { e => {
+        object_free(K_PLACE, p)
+        fail e
+    } }
+    let b = try { pair_new(here)? } catch { e => {
+        pair_free(a)
+        object_free(K_PLACE, p)
+        fail e
+    } }
+    Hw.w64(p + PL_COUNT, 1)
+    Hw.w64(p + PL_ROOT, a)
+    Hw.w64(p + PL_HERE, b)
+    Hw.w64(p + PL_UMASK, umask)
+    p
+}
+
+/// The root of the first mount becomes everyone's.
+pub fn places_start(m: u64) needs { Hw } fails { Errno } {
+    let root = Place { mount: m, name: Hw.r64(m + MT_ROOT) }
+    set_global(V_FIRST_PLACE, places_make(root, root, 0x12)?)
+}
+
+/// For a process that nobody forked.
+pub fn place_first() -> u64 needs { Hw } fails { Errno } { place_copy(0)? }
+
+/// For `fork`: the same places, changed separately from now on.
+pub fn place_copy(from: u64) -> u64 needs { Hw } fails { Errno } {
+    let p = if from == 0 { global(V_FIRST_PLACE) } else { from }
+    mutex_lock(p + PL_LOCK)
+    let r: Result<u64, Errno> = try { places_make(pair_read(p + PL_ROOT), pair_read(p + PL_HERE), Hw.r64(p + PL_UMASK))? }
+    mutex_unlock(p + PL_LOCK)
+    unpack(r)?
+}
+
+/// For processes that share it.
+pub fn place_keep(p: u64) needs { Hw } { let _ = Hw.add64(p + PL_COUNT, 1) }
+
+pub fn place_drop(p: u64) needs { Hw } {
+    if p == 0 || Hw.add64(p + PL_COUNT, NONE) != 1 { return }
+    pair_free(Hw.r64(p + PL_ROOT))
+    pair_free(Hw.r64(p + PL_HERE))
+    object_free(K_PLACE, p)
+}
+
+fn my_place() -> u64 needs { Hw } {
+    let p: u64 = if this_process() == 0 { 0 } else { this_place() }
+    if p == 0 { global(V_FIRST_PLACE) } else { p }
+}
+
+/// The running process's root and working directory, without references: use them before anything sleeps.
+pub fn place_root() -> Place needs { Hw } { pair_read(my_place() + PL_ROOT) }
+
+pub fn place_here() -> Place needs { Hw } { pair_read(my_place() + PL_HERE) }
+
+pub fn my_umask() -> u64 needs { Hw } { Hw.vr64(my_place() + PL_UMASK) }
+
+pub fn my_umask_set(mask: u64) -> u64 needs { Hw } { Hw.swap64(my_place() + PL_UMASK, mask & 0x1ff) }
+
+/// Change the working directory or, with `root`, the root.
+pub fn place_set(to: Place, root: bool) needs { Hw } fails { Errno } {
+    let p = my_place()
+    let new = pair_new(to)?
+    mutex_lock(p + PL_LOCK)
+    let old = Hw.swap64(p + (if root { PL_ROOT } else { PL_HERE }), new)
+    mutex_unlock(p + PL_LOCK)
+    pair_free(old)
+}

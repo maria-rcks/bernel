@@ -1,0 +1,111 @@
+/// The first files: a root in memory with what the loader's archive has, and `/dev`.
+namespace bernel
+
+pub fn files_start() needs { Hw } fails { Errno } {
+    let root = memory_new(0x1ed)?
+    let m = mount_add(root, Place { mount: 0, name: 0 }, 0)?
+    places_start(m)?
+    set_global(V_DISK_FILES, fs_new(FS_DISKS)?)
+    let dev = memory_new(0x1ed)?
+    set_global(V_DEVICE_FILES, dev)
+    let top = Hw.r64(dev + FS_ROOT)
+    device_enter(top, "null", S_IFCHR | 0x1b6, 0x103)?
+    device_enter(top, "zero", S_IFCHR | 0x1b6, 0x105)?
+    device_enter(top, "full", S_IFCHR | 0x1b6, 0x107)?
+    device_enter(top, "random", S_IFCHR | 0x1b6, 0x108)?
+    device_enter(top, "urandom", S_IFCHR | 0x1b6, 0x109)?
+    device_enter(top, "tty", S_IFCHR | 0x1b6, 0x500)?
+    device_enter(top, "console", S_IFCHR | 0x180, 0x501)?
+    device_enter(top, "ttyS0", S_IFCHR | 0x180, 0x440)?
+    archive_unpack()?
+}
+
+/// `/dev/vda` and on, once the disks are found.
+pub fn devices_enter() needs { Hw } {
+    let name = DIRECT + frame()
+    for i in 0..global(V_DISKS) {
+        Hw.w32(name, 0x0061_6476 + (i << 16).to_u32())
+        let _ = try { name_enter(Hw.r64(global(V_DEVICE_FILES) + FS_ROOT), Bytes { at: name, len: 3 }, S_IFBLK | 0x180, (DISK_MAJOR << 8) | (i * 16), Bytes { at: 0, len: 0 })?; true } catch { Errno { .. } => false }
+    }
+    frame_free(name - DIRECT)
+}
+
+fn device_enter(parent: u64, name: str, mode: u64, device: u64) needs { Hw } fails { Errno } {
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    for i in 0..name.len() { Hw.w8(DIRECT + page + i, name.byte(i)) }
+    let r: Result<u64, Errno> = try { name_enter(parent, Bytes { at: DIRECT + page, len: name.len() }, mode, device, Bytes { at: 0, len: 0 })?; 0 }
+    frame_free(page)
+    let _ = unpack(r)?
+}
+
+/// Make `t` in the in-memory directory `parent`, unless it is there.
+fn name_enter(parent: u64, t: Bytes, mode: u64, device: u64, target: Bytes) needs { Hw } fails { Errno } {
+    let dir = Hw.r64(parent + NM_NODE)
+    mutex_lock(dir + N_LOCK)
+    let r: Result<u64, Errno> = try {
+        let nm = name_look(parent, t)?
+        let r: Result<u64, Errno> = try {
+            if Hw.r64(nm + NM_NODE) == 0 { name_fill(nm, fs_make(dir, t, mode, device, target)?) }
+            0
+        }
+        name_drop(nm)
+        unpack(r)?
+    }
+    mutex_unlock(dir + N_LOCK)
+    let _ = unpack(r)?
+}
+
+/// Put what the archive holds into the root. Its files have their directories before them, as `cpio` writes them.
+fn archive_unpack() needs { Hw } fails { Errno } {
+    let at: u64 = 0
+    while true {
+        let h = archive_next(mut at)
+        if h == 0 { return }
+        let name = Bytes { at: h + HEADER, len: hex8(h + 94) - 1 }
+        if bytes_are(name, ".") || bytes_are(name, "TRAILER!!!") || name.len == 0 { continue }
+        let mode = hex8(h + 14)
+        let data = archive_data(h)
+        let page = frame_try()
+        if page == 0 { fail ENOMEM }
+        let r: Result<u64, Errno> = try {
+            if name.len >= PAGE { fail ENAMETOOLONG }
+            Hw.copy(DIRECT + page, name.at, name.len)
+            let last = name
+            let slash = false
+            let dir = walk(0, Bytes { at: DIRECT + page, len: name.len }, WALK_PARENT, mut last, mut slash)?
+            let r: Result<u64, Errno> = try {
+                if last.len != 0 {
+                    let link: Bytes = if mode & S_IFMT == S_IFLNK { data } else { Bytes { at: 0, len: 0 } }
+                    name_enter(dir.name, last, mode & 0xffff, (hex8(h + 78) << 8) | hex8(h + 86), link)?
+                    if mode & S_IFMT == S_IFREG && data.len != 0 {
+                        let f = path_open(name, O_WRONLY, 0)?
+                        let r: Result<u64, Errno> = try { file_write(f, Buf { at: data.at, left: data.len, user: false }, HERE)? }
+                        file_drop(f)
+                        let _ = unpack(r)?
+                    }
+                }
+                0
+            }
+            place_let_go(dir)
+            unpack(r)?
+        }
+        frame_free(page)
+        let _ = unpack(r)?
+    }
+}
+
+/// The header at `at` in the archive if there is a whole file there, and `at` moved behind it. 0 at the end.
+fn archive_next(mut at: u64) -> u64 needs { Hw } {
+    let size = global(V_ARCHIVE_LEN)
+    if at + HEADER > size { return 0 }
+    let h = global(V_ARCHIVE) + at
+    if Hw.r32(h) != 0x3730_3730 || Hw.r8(h + 4) != 48 || Hw.r8(h + 5) != 49 { return 0 }
+    let len = hex8(h + 54)
+    let name_len = hex8(h + 94)
+    if len > size || name_len > size || name_len == 0 { return 0 }
+    let data = round_up(at + HEADER + name_len, 4)
+    if data + len > size { return 0 }
+    at = round_up(data + len, 4)
+    h
+}

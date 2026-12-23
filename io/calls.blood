@@ -1,10 +1,1097 @@
 /// The system calls that belong to files, devices and the network.
 namespace bernel
 
+const AT_HERE: u64 = 0xffff_ff9c
+const AT_NOFOLLOW: u64 = 0x100
+const AT_REMOVEDIR: u64 = 0x200
+const AT_FOLLOW: u64 = 0x400
+const AT_EMPTY_PATH: u64 = 0x1000
+
 /// Called for every number `kernel/syscall.blood` doesn't know. The arguments are at `F_RDI`, `F_RSI`, `F_RDX`, `F_R10`,
 /// `F_R8` and `F_R9` of the frame.
 pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
+    let a = Hw.r64(frame + F_RDI)
+    let b = Hw.r64(frame + F_RSI)
+    let c = Hw.r64(frame + F_RDX)
+    let d = Hw.r64(frame + F_R10)
+    let e = Hw.r64(frame + F_R8)
     match nr {
+        2 => call_open(AT_HERE, a, b, c)?,
+        4 => call_stat(AT_HERE, a, b, 0)?,
+        5 => call_fstat(a, b)?,
+        6 => call_stat(AT_HERE, a, b, AT_NOFOLLOW)?,
+        8 => call_seek(a, b, c)?,
+        16 => call_ioctl(a, b, c)?,
+        21 => call_access(AT_HERE, a, b, 0)?,
+        74 => call_fsync(a, false)?,
+        75 => call_fsync(a, true)?,
+        76 => call_truncate(a, b)?,
+        77 => call_ftruncate(a, b)?,
+        79 => call_getcwd(a, b)?,
+        80 => call_chdir(a)?,
+        81 => call_fchdir(a)?,
+        82 => call_rename(AT_HERE, a, AT_HERE, b, 0)?,
+        83 => call_mknod(AT_HERE, a, S_IFDIR | (b & 0x3ff), 0)?,
+        84 => call_unlink(AT_HERE, a, AT_REMOVEDIR)?,
+        85 => call_open(AT_HERE, a, O_CREAT | O_WRONLY | 0x200, b)?,
+        86 => call_link(AT_HERE, a, AT_HERE, b, 0)?,
+        87 => call_unlink(AT_HERE, a, 0)?,
+        88 => call_symlink(a, AT_HERE, b)?,
+        89 => call_readlink(AT_HERE, a, b, c)?,
+        90 => call_chmod(AT_HERE, a, b)?,
+        91 => call_fchmod(a, b)?,
+        92 => call_chown(AT_HERE, a, b, c, 0)?,
+        93 => call_fchown(a, b, c)?,
+        94 => call_chown(AT_HERE, a, b, c, AT_NOFOLLOW)?,
+        95 => my_umask_set(a),
+        133 => call_mknod(AT_HERE, a, b, c)?,
+        137 => call_statfs(a, b)?,
+        138 => call_fstatfs(a, b)?,
+        162 => call_sync(),
+        165 => call_mount(a, b, c, d)?,
+        166 => call_umount(a, b)?,
+        x if x >= 188 && x <= 199 => fail ENOTSUP,
+        217 => call_getdents(a, b, c)?,
+        221 => 0,
+        257 => call_open(a, b, c, d)?,
+        258 => call_mknod(a, b, S_IFDIR | (c & 0x3ff), 0)?,
+        259 => call_mknod(a, b, c, d)?,
+        260 => call_chown(a, b, c, d, e)?,
+        262 => call_stat(a, b, c, d)?,
+        263 => call_unlink(a, b, c)?,
+        264 => call_rename(a, b, c, d, 0)?,
+        265 => call_link(a, b, c, d, e)?,
+        266 => call_symlink(a, b, c)?,
+        267 => call_readlink(a, b, c, d)?,
+        268 => call_chmod(a, b, c)?,
+        269 => call_access(a, b, c, 0)?,
+        280 => call_utimens(a, b, c, d)?,
+        306 => call_syncfs(a)?,
+        316 => call_rename(a, b, c, d, e)?,
+        332 => call_statx(a, b, c, e)?,
+        439 => call_access(a, b, c, d)?,
         _ => fail ENOSYS,
     }
+}
+
+// ---- paths
+
+/// The open directory a call's descriptor names, held, or 0 for the working directory. It only counts for a path that
+/// doesn't start at the root.
+fn from_file(fd: u64, path: Bytes) -> u64 needs { Hw } fails { Errno } {
+    if fd & 0xffff_ffff == AT_HERE || (path.len != 0 && Hw.r8(path.at) == '/') { return 0 }
+    fd_file(fd & 0xffff_ffff)?
+}
+
+/// Where the path at user address `at` leads, with references.
+fn place_of(fd: u64, at: u64, flags: u64) -> Place needs { Hw } fails { Errno } {
+    let path = path_in(at)?
+    let frame = path.at - DIRECT
+    let last = path
+    let slash = false
+    let from: u64 = 0
+    let r = try {
+        from = from_file(fd, path)?
+        walk(from, path, flags, mut last, mut slash)?
+    } catch { e => {
+        if from != 0 { file_drop(from) }
+        frame_free(frame)
+        fail e
+    } }
+    if from != 0 { file_drop(from) }
+    frame_free(frame)
+    r
+}
+
+/// The directory a new name goes into, or one is taken from: held, and the name in a frame of the caller's.
+@derive(Copy)
+struct Spot { dir: Place, name: Bytes, slash: bool, frame: u64 }
+
+fn spot_of(fd: u64, at: u64) -> Spot needs { Hw } fails { Errno } {
+    let path = path_in(at)?
+    let frame = path.at - DIRECT
+    let last = path
+    let slash = false
+    let from: u64 = 0
+    let dir = try {
+        from = from_file(fd, path)?
+        walk(from, path, WALK_PARENT, mut last, mut slash)?
+    } catch { e => {
+        if from != 0 { file_drop(from) }
+        frame_free(frame)
+        fail e
+    } }
+    if from != 0 { file_drop(from) }
+    Spot { dir, name: last, slash, frame }
+}
+
+fn spot_free(s: Spot) needs { Hw } {
+    place_let_go(s.dir)
+    frame_free(s.frame)
+}
+
+/// Whether the last part of a path is one that can't be made or taken away: the root, `.` or `..`.
+fn is_dots(t: Bytes) -> bool needs { Hw } {
+    if t.len == 0 { return true }
+    t.len <= 2 && Hw.r8(t.at) == '.' && Hw.r8(t.at + t.len - 1) == '.'
+}
+
+/// The place of a call that may also mean its descriptor itself, with `AT_EMPTY_PATH`.
+fn place_or_file(fd: u64, at: u64, flags: u64, mut file: u64) -> Place needs { Hw } fails { Errno } {
+    file = 0
+    if flags & AT_EMPTY_PATH != 0 {
+        let page = path_in(at)?
+        frame_free(page.at - DIRECT)
+        if page.len == 0 {
+            if fd & 0xffff_ffff == AT_HERE { return place_dot()? }
+            file = fd_file(fd & 0xffff_ffff)?
+            return Place { mount: 0, name: 0 }
+        }
+    }
+    place_of(fd, at, if flags & AT_NOFOLLOW != 0 { 0 } else { WALK_FOLLOW })?
+}
+
+/// The working directory, held.
+fn place_dot() -> Place needs { Hw } fails { Errno } {
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    Hw.w8(DIRECT + page, '.')
+    let last = Bytes { at: DIRECT + page, len: 1 }
+    let slash = false
+    let r = try { walk(0, Bytes { at: DIRECT + page, len: 1 }, 0, mut last, mut slash)? } catch { e => {
+        frame_free(page)
+        fail e
+    } }
+    frame_free(page)
+    r
+}
+
+@inline
+fn node_of(p: Place) -> u64 needs { Hw } { Hw.r64(p.name + NM_NODE) }
+
+// ---- opening
+
+fn call_open(fd: u64, at: u64, flags: u64, mode: u64) -> u64 needs { Hw } fails { Errno } {
+    let path = path_in(at)?
+    let from: u64 = 0
+    let r: Result<u64, Errno> = try {
+        from = from_file(fd, path)?
+        open_path(from, path, flags & 0xffff_ffff, mode)?
+    }
+    if from != 0 { file_drop(from) }
+    frame_free(path.at - DIRECT)
+    fd_new(unpack(r)?, 0, flags & O_CLOEXEC != 0)?
+}
+
+/// `open` for the kernel itself, from the running process's places. The name is copied.
+pub fn path_open(name: Bytes, flags: u64, mode: u64) -> u64 needs { Hw } fails { Errno } {
+    if name.len >= PAGE { fail ENAMETOOLONG }
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    Hw.copy(DIRECT + page, name.at, name.len)
+    let r: Result<u64, Errno> = try { open_path(0, Bytes { at: DIRECT + page, len: name.len }, flags, mode)? }
+    frame_free(page)
+    unpack(r)?
+}
+
+fn open_path(from: u64, path: Bytes, flags: u64, mode: u64) -> u64 needs { Hw } fails { Errno } {
+    let last = path
+    let slash = false
+    let follow: u64 = if flags & 0x2_0000 != 0 || flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL { 0 } else { WALK_FOLLOW }
+    if flags & O_CREAT == 0 {
+        let at = walk(from, path, follow | (if flags & 0x1_0000 != 0 { WALK_DIRECTORY } else { 0 }), mut last, mut slash)?
+        return open_new(at, flags, false)?
+    }
+    if flags & 0x1_0000 != 0 { fail EINVAL }
+    // Most files that are opened this way exist. The walk that finds out costs nothing extra when they do.
+    let copy = frame_try()
+    if copy == 0 { fail ENOMEM }
+    Hw.copy(DIRECT + copy, path.at, path.len)
+    let again = Bytes { at: DIRECT + copy, len: path.len }
+    let r: Result<u64, Errno> = try { open_or_make(from, path, again, follow, flags, mode)? }
+    frame_free(copy)
+    unpack(r)?
+}
+
+fn open_or_make(from: u64, path: Bytes, again: Bytes, follow: u64, flags: u64, mode: u64) -> u64 needs { Hw } fails { Errno } {
+    let last = path
+    let slash = false
+    let there: Result<Place, Errno> = try { walk(from, path, follow | WALK_ABSENT, mut last, mut slash)? }
+    if there is .Ok(p) {
+        if node_of(p) != 0 {
+            if flags & O_EXCL != 0 {
+                place_let_go(p)
+                fail EEXIST
+            }
+            return open_new(p, flags, false)?
+        }
+        // The name is known not to exist, and so is its directory: a link on the way led here.
+        let dir = Place { mount: p.mount, name: Hw.r64(p.name + NM_PARENT) }
+        let made = false
+        let r: Result<u64, Errno> = try { open_make(dir, name_text(p.name), flags, mode, mut made)? }
+        place_let_go(p)
+        return unpack(r)?
+    }
+    if there is .Err(e) && e.code != ENOENT.code { fail e }
+    // Either a directory is missing, or the path ends in a slash. Find out which.
+    let dir = walk(from, again, WALK_PARENT, mut last, mut slash)?
+    place_let_go(dir)
+    if slash { fail EISDIR }
+    fail ENOENT
+}
+
+/// Make a file called `t` in `dir`, or open the one that appeared meanwhile.
+fn open_make(dir: Place, t: Bytes, flags: u64, mode: u64, mut made: bool) -> u64 needs { Hw } fails { Errno } {
+    let d = node_of(dir)
+    mutex_lock(d + N_LOCK)
+    let r: Result<u64, Errno> = try {
+        let nm = name_look(dir.name, t)?
+        if Hw.r64(nm + NM_NODE) == 0 {
+            let ok = try {
+                may_make(dir)?
+                let n = fs_make(d, t, S_IFREG | (mode & 0xfff & (my_umask() ^ 0xfff)), 0, Bytes { at: 0, len: 0 })?
+                name_fill(nm, n)
+                true
+            } catch { e => {
+                name_drop(nm)
+                fail e
+            } }
+            made = ok
+        }
+        nm
+    }
+    mutex_unlock(d + N_LOCK)
+    let nm = unpack(r)?
+    if !made && flags & O_EXCL != 0 {
+        name_drop(nm)
+        fail EEXIST
+    }
+    mount_keep(dir.mount)
+    open_new(Place { mount: dir.mount, name: nm }, flags & (if made { 0x200 ^ NONE } else { NONE }), made)?
+}
+
+fn may_make(dir: Place) needs { Hw } fails { Errno } {
+    if mount_reads_only(dir.mount) { fail EROFS }
+    if !may(node_of(dir), MAY_WRITE | MAY_SEARCH) { fail EACCES }
+}
+
+// ---- names
+
+fn call_mknod(fd: u64, at: u64, mode: u64, device: u64) -> u64 needs { Hw } fails { Errno } {
+    let what: u64 = if mode & S_IFMT == 0 { S_IFREG } else { mode & S_IFMT }
+    if what != S_IFREG && what != S_IFDIR && what != S_IFIFO && what != S_IFSOCK {
+        if what != S_IFCHR && what != S_IFBLK { fail EINVAL }
+        if my_uid() != 0 { fail EPERM }
+    }
+    let s = spot_of(fd, at)?
+    let r: Result<u64, Errno> = try { name_make(s, what | (mode & 0xfff & (my_umask() ^ 0xfff)), device, Bytes { at: 0, len: 0 })?; 0 }
+    spot_free(s)
+    unpack(r)?
+}
+
+/// Make something under a name that must be free.
+fn name_make(s: Spot, mode: u64, device: u64, target: Bytes) needs { Hw } fails { Errno } {
+    if is_dots(s.name) { fail EEXIST }
+    let d = node_of(s.dir)
+    mutex_lock(d + N_LOCK)
+    let r: Result<u64, Errno> = try {
+        let nm = name_look(s.dir.name, s.name)?
+        let r: Result<u64, Errno> = try {
+            if Hw.r64(nm + NM_NODE) != 0 { fail EEXIST }
+            if s.slash && mode & S_IFMT != S_IFDIR { fail ENOENT }
+            may_make(s.dir)?
+            name_fill(nm, fs_make(d, s.name, mode, device, target)?)
+            0
+        }
+        name_drop(nm)
+        unpack(r)?
+    }
+    mutex_unlock(d + N_LOCK)
+    let _ = unpack(r)?
+}
+
+fn call_symlink(target: u64, fd: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
+    let text = path_in(target)?
+    let r: Result<u64, Errno> = try {
+        if text.len == 0 { fail ENOENT }
+        let s = spot_of(fd, at)?
+        let r: Result<u64, Errno> = try { name_make(s, S_IFLNK | 0x1ff, 0, text)?; 0 }
+        spot_free(s)
+        unpack(r)?
+    }
+    frame_free(text.at - DIRECT)
+    unpack(r)?
+}
+
+fn call_link(from: u64, at: u64, fd: u64, to: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if flags & ((AT_FOLLOW | AT_EMPTY_PATH) ^ NONE) != 0 { fail EINVAL }
+    let p = place_of(from, at, if flags & AT_FOLLOW != 0 { WALK_FOLLOW } else { 0 })?
+    let r: Result<u64, Errno> = try {
+        let s = spot_of(fd, to)?
+        let r: Result<u64, Errno> = try { link_make(p, s)?; 0 }
+        spot_free(s)
+        unpack(r)?
+    }
+    place_let_go(p)
+    unpack(r)?
+}
+
+fn link_make(p: Place, s: Spot) needs { Hw } fails { Errno } {
+    if is_dots(s.name) { fail EEXIST }
+    let n = node_of(p)
+    let d = node_of(s.dir)
+    mutex_lock(d + N_LOCK)
+    let r: Result<u64, Errno> = try {
+        let nm = name_look(s.dir.name, s.name)?
+        let r: Result<u64, Errno> = try {
+            if Hw.r64(nm + NM_NODE) != 0 { fail EEXIST }
+            if s.slash { fail ENOENT }
+            if p.mount != s.dir.mount { fail EXDEV }
+            if node_kind(n) == S_IFDIR { fail EPERM }
+            may_make(s.dir)?
+            mutex_lock(n + N_LOCK)
+            let r: Result<u64, Errno> = try {
+                // Its last name may have gone since the walk.
+                if Hw.r64(n + N_LINKS) == 0 { fail ENOENT }
+                fs_link(d, s.name, n)?
+                0
+            }
+            mutex_unlock(n + N_LOCK)
+            let _ = unpack(r)?
+            node_keep(n)
+            name_fill(nm, n)
+            0
+        }
+        name_drop(nm)
+        unpack(r)?
+    }
+    mutex_unlock(d + N_LOCK)
+    let _ = unpack(r)?
+}
+
+fn call_unlink(fd: u64, at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if flags & (AT_REMOVEDIR ^ NONE) != 0 { fail EINVAL }
+    let directory = flags != 0
+    let s = spot_of(fd, at)?
+    let r: Result<u64, Errno> = try {
+        if is_dots(s.name) {
+            if !directory { fail EISDIR }
+            if s.name.len == 0 { fail EBUSY }
+            if s.name.len == 1 { fail EINVAL }
+            fail ENOTEMPTY
+        }
+        let d = node_of(s.dir)
+        mutex_lock(d + N_LOCK)
+        let gone: u64 = 0
+        let r: Result<u64, Errno> = try {
+            gone = name_look(s.dir.name, s.name)?
+            unlink_locked(s, d, gone, directory)?
+            0
+        }
+        mutex_unlock(d + N_LOCK)
+        // Dropped without the lock: the last use of a big file takes a while.
+        if gone != 0 { name_drop(gone) }
+        unpack(r)?
+    }
+    spot_free(s)
+    unpack(r)?
+}
+
+fn unlink_locked(s: Spot, d: u64, nm: u64, directory: bool) needs { Hw } fails { Errno } {
+    let n = Hw.r64(nm + NM_NODE)
+    if n == 0 { fail ENOENT }
+    let what = node_kind(n)
+    if mount_reads_only(s.dir.mount) { fail EROFS }
+    if !may(d, MAY_WRITE | MAY_SEARCH) { fail EACCES }
+    if !may_take(d, n) { fail EPERM }
+    if directory && what != S_IFDIR { fail ENOTDIR }
+    if !directory && what == S_IFDIR { fail EISDIR }
+    if s.slash && what != S_IFDIR { fail ENOTDIR }
+    if Hw.vr64(nm + NM_FLAGS) & NAME_MOUNTED != 0 { fail EBUSY }
+    mutex_lock(n + N_LOCK)
+    let r: Result<u64, Errno> = try { fs_unlink(d, s.name, n)?; 0 }
+    mutex_unlock(n + N_LOCK)
+    let _ = unpack(r)?
+    name_leave(nm)
+}
+
+const RENAME_KEEP: u64 = 1
+
+fn call_rename(from: u64, was: u64, to: u64, at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if flags & (RENAME_KEEP ^ NONE) != 0 { fail EINVAL }
+    let a = spot_of(from, was)?
+    let r: Result<u64, Errno> = try {
+        let b = spot_of(to, at)?
+        let r: Result<u64, Errno> = try { rename_spots(a, b, flags)?; 0 }
+        spot_free(b)
+        unpack(r)?
+    }
+    spot_free(a)
+    unpack(r)?
+}
+
+fn rename_spots(a: Spot, b: Spot, flags: u64) needs { Hw } fails { Errno } {
+    if a.dir.mount != b.dir.mount { fail EXDEV }
+    if is_dots(a.name) || is_dots(b.name) { fail EBUSY }
+    let da = node_of(a.dir)
+    let db = node_of(b.dir)
+    // One rename at a time, so directories can't move while their order is looked at.
+    mutex_lock(Hw.at_k_vars() + V_RENAME_MUTEX)
+    // A directory is locked before what is in it, also here.
+    let first: u64 = if is_under(a.dir.name, b.dir.name) { db } else { if is_under(b.dir.name, a.dir.name) || da < db { da } else { db } }
+    mutex_lock(first + N_LOCK)
+    if da != db { mutex_lock((if first == da { db } else { da }) + N_LOCK) }
+    let x: u64 = 0
+    let y: u64 = 0
+    let r: Result<u64, Errno> = try {
+        x = name_look(a.dir.name, a.name)?
+        y = name_look(b.dir.name, b.name)?
+        rename_locked(a, b, x, y, flags)?
+        0
+    }
+    if da != db { mutex_unlock(db + N_LOCK) }
+    mutex_unlock(da + N_LOCK)
+    mutex_unlock(Hw.at_k_vars() + V_RENAME_MUTEX)
+    if x != 0 { name_drop(x) }
+    if y != 0 { name_drop(y) }
+    let _ = unpack(r)?
+}
+
+/// Whether name `nm` is `top` or somewhere below it. Nothing may be renamed meanwhile.
+fn is_under(nm: u64, top: u64) -> bool needs { Hw } {
+    let at = nm
+    while at != 0 {
+        if at == top { return true }
+        at = Hw.r64(at + NM_PARENT)
+    }
+    false
+}
+
+fn rename_locked(a: Spot, b: Spot, x: u64, y: u64, flags: u64) needs { Hw } fails { Errno } {
+    let da = node_of(a.dir)
+    let db = node_of(b.dir)
+    let n = Hw.r64(x + NM_NODE)
+    let old = Hw.r64(y + NM_NODE)
+    if n == 0 { fail ENOENT }
+    let directory = node_kind(n) == S_IFDIR
+    if (a.slash || b.slash) && !directory { fail ENOTDIR }
+    if flags & RENAME_KEEP != 0 && old != 0 { fail EEXIST }
+    if mount_reads_only(a.dir.mount) { fail EROFS }
+    if !may(da, MAY_WRITE | MAY_SEARCH) || !may(db, MAY_WRITE | MAY_SEARCH) { fail EACCES }
+    if !may_take(da, n) || (old != 0 && !may_take(db, old)) { fail EPERM }
+    if directory && is_under(b.dir.name, x) { fail EINVAL }
+    if old != 0 {
+        // The target holds the source's directory: it isn't empty.
+        if is_under(a.dir.name, y) { fail ENOTEMPTY }
+        let over_directory = node_kind(old) == S_IFDIR
+        if directory && !over_directory { fail ENOTDIR }
+        if !directory && over_directory { fail EISDIR }
+    }
+    if node_flags(db) & NODE_GONE != 0 { fail ENOENT }
+    if Hw.vr64(x + NM_FLAGS) & NAME_MOUNTED != 0 || Hw.vr64(y + NM_FLAGS) & NAME_MOUNTED != 0 { fail EBUSY }
+    // Two names of one file: nothing happens.
+    if n == old { return }
+    // New contents must be on the disk before the name says so, or a power cut leaves an empty file.
+    if old != 0 && !directory { fs_write_back(n, 0, NONE, true) }
+    if old != 0 { mutex_lock(old + N_LOCK) }
+    let r: Result<u64, Errno> = try {
+        fs_rename(da, a.name, db, b.name, n, old)?
+        0
+    }
+    if old != 0 { mutex_unlock(old + N_LOCK) }
+    let _ = unpack(r)?
+    name_move(x, b.dir.name, b.name, y)?
+}
+
+fn call_readlink(fd: u64, at: u64, to: u64, room: u64) -> u64 needs { Hw } fails { Errno } {
+    if room == 0 || room >= 1 << 31 { fail EINVAL }
+    let p = place_of(fd, at, 0)?
+    let r: Result<u64, Errno> = try {
+        let n = node_of(p)
+        if node_kind(n) != S_IFLNK { fail EINVAL }
+        node_read(n, mut buf_user(to, smaller(room, PAGE))?, 0, 0)?
+    }
+    place_let_go(p)
+    unpack(r)?
+}
+
+fn call_getcwd(to: u64, room: u64) -> u64 needs { Hw } fails { Errno } {
+    let p = place_dot()?
+    let page = frame_try()
+    let r: Result<u64, Errno> = try {
+        if page == 0 { fail ENOMEM }
+        let text = place_text(p, DIRECT + page)?
+        if text.len + 1 > room { fail ERANGE }
+        copy_out(to, text.at, text.len + 1)?
+        text.len + 1
+    }
+    if page != 0 { frame_free(page) }
+    place_let_go(p)
+    unpack(r)?
+}
+
+/// The path of a place, written to the end of the frame at `page`, with a zero after it.
+pub fn place_text(p: Place, page: u64) -> Bytes needs { Hw } fails { Errno } {
+    let start = page + PAGE - 1
+    Hw.w8(start, 0)
+    // The rename mutex keeps names and their parents as they are.
+    mutex_lock(Hw.at_k_vars() + V_RENAME_MUTEX)
+    let root = place_root()
+    let at = p
+    let ok = true
+    while ok && !(at.name == root.name && at.mount == root.mount) {
+        if at.name == Hw.r64(at.mount + MT_ROOT) {
+            let on = Hw.r64(at.mount + MT_PARENT)
+            if on == 0 { break }
+            at = Place { mount: on, name: Hw.r64(at.mount + MT_POINT) }
+            continue
+        }
+        let t = name_text(at.name)
+        if start - page < t.len + 1 || Hw.vr64(at.name + NM_FLAGS) & NAME_GONE != 0 { ok = false } else {
+            start -= t.len + 1
+            Hw.w8(start, '/')
+            Hw.copy(start + 1, t.at, t.len)
+            at = Place { mount: at.mount, name: Hw.r64(at.name + NM_PARENT) }
+        }
+    }
+    mutex_unlock(Hw.at_k_vars() + V_RENAME_MUTEX)
+    if !ok { fail ENOENT }
+    if start == page + PAGE - 1 {
+        start -= 1
+        Hw.w8(start, '/')
+    }
+    Bytes { at: start, len: page + PAGE - 1 - start }
+}
+
+fn call_chdir(at: u64) -> u64 needs { Hw } fails { Errno } {
+    let p = place_of(AT_HERE, at, WALK_FOLLOW | WALK_DIRECTORY)?
+    let r: Result<u64, Errno> = try {
+        if !may(node_of(p), MAY_SEARCH) { fail EACCES }
+        place_set(p, false)?
+        0
+    }
+    place_let_go(p)
+    unpack(r)?
+}
+
+fn call_fchdir(fd: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let r: Result<u64, Errno> = try {
+        let p = file_place(f)?
+        if !may(node_of(p), MAY_SEARCH) { fail EACCES }
+        place_set(p, false)?
+        0
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+// ---- what a file is
+
+/// `struct stat` in a frame, then to the program.
+fn stat_out(n: u64, f: u64, to: u64) needs { Hw } fails { Errno } {
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let s = DIRECT + page
+    if n != 0 {
+        Hw.w64(s, Hw.r64(Hw.r64(n + N_FS) + FS_DEVICE))
+        Hw.w64(s + 8, Hw.r64(n + N_NUMBER))
+        Hw.w64(s + 16, Hw.vr64(n + N_LINKS))
+        Hw.w32(s + 24, Hw.vr64(n + N_MODE).to_u32())
+        Hw.w32(s + 28, Hw.vr64(n + N_UID).to_u32())
+        Hw.w32(s + 32, Hw.vr64(n + N_GID).to_u32())
+        Hw.w64(s + 40, Hw.vr64(n + N_DEVICE))
+        Hw.w64(s + 48, if node_kind(n) == S_IFBLK { 0 } else { Hw.vr64(n + N_SIZE) })
+        Hw.w64(s + 56, PAGE)
+        Hw.w64(s + 64, node_sectors(n))
+        stat_time(s + 72, Hw.vr64(n + N_ACCESSED))
+        stat_time(s + 88, Hw.vr64(n + N_MODIFIED))
+        stat_time(s + 104, Hw.vr64(n + N_CHANGED))
+    } else {
+        // A pipe, or the console the kernel opened itself.
+        let pipe = file_kind(f) == KIND_PIPE
+        Hw.w64(s, 14)
+        Hw.w64(s + 8, if pipe { file_data(f) & 0xffff_ffff } else { 1 })
+        Hw.w64(s + 16, 1)
+        Hw.w32(s + 24, if pipe { 0x1180 } else { 0x2190 })
+        Hw.w64(s + 40, if pipe { 0 } else { 0x501 })
+        Hw.w64(s + 56, PAGE)
+    }
+    let r: Result<u64, Errno> = try { copy_out(to, s, 144)?; 0 }
+    frame_free(page)
+    let _ = unpack(r)?
+}
+
+pub fn node_sectors(n: u64) -> u64 needs { Hw } {
+    if node_flags(n) & NODE_IN_MEMORY != 0 { Hw.vr64(n + N_PAGES) * 8 } else { Hw.vr64(n + N_SECTORS) }
+}
+
+fn stat_time(at: u64, t: u64) needs { Hw } {
+    Hw.w64(at, t / 1_000_000_000)
+    Hw.w64(at + 8, t % 1_000_000_000)
+}
+
+fn call_stat(fd: u64, at: u64, to: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if flags & ((AT_NOFOLLOW | AT_EMPTY_PATH | 0x800) ^ NONE) != 0 { fail EINVAL }
+    let f: u64 = 0
+    let p = place_or_file(fd, at, flags, mut f)?
+    if f != 0 {
+        let r: Result<u64, Errno> = try { stat_out(file_node(f), f, to)?; 0 }
+        file_drop(f)
+        return unpack(r)?
+    }
+    let r: Result<u64, Errno> = try { stat_out(node_of(p), 0, to)?; 0 }
+    place_let_go(p)
+    unpack(r)?
+}
+
+fn call_fstat(fd: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let r: Result<u64, Errno> = try { stat_out(file_named(f), f, to)?; 0 }
+    file_drop(f)
+    unpack(r)?
+}
+
+/// The node of an open file's name: for a disk, the one in `/dev`.
+fn file_named(f: u64) -> u64 needs { Hw } {
+    let o = open_of(f)
+    if o == 0 { 0 } else { Hw.r64(Hw.r64(o + OP_NAME) + NM_NODE) }
+}
+
+fn call_statx(fd: u64, at: u64, flags: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
+    let f: u64 = 0
+    let p = place_or_file(fd, at, flags, mut f)?
+    let page = frame_try()
+    let r: Result<u64, Errno> = try {
+        if page == 0 { fail ENOMEM }
+        let n = if f != 0 { file_named(f) } else { node_of(p) }
+        if n == 0 { fail ENOSYS }
+        statx_fill(DIRECT + page, n)
+        copy_out(to, DIRECT + page, 256)?
+        0
+    }
+    if page != 0 { frame_free(page) }
+    if f != 0 { file_drop(f) } else { place_let_go(p) }
+    unpack(r)?
+}
+
+fn statx_fill(s: u64, n: u64) needs { Hw } {
+    // Everything `stat` has, and the time of birth.
+    Hw.w32(s, 0xfff)
+    Hw.w32(s + 4, 4096)
+    Hw.w32(s + 16, Hw.vr64(n + N_LINKS).to_u32())
+    Hw.w32(s + 20, Hw.vr64(n + N_UID).to_u32())
+    Hw.w32(s + 24, Hw.vr64(n + N_GID).to_u32())
+    Hw.w16(s + 28, Hw.vr64(n + N_MODE).to_u16())
+    Hw.w64(s + 32, Hw.r64(n + N_NUMBER))
+    Hw.w64(s + 40, if node_kind(n) == S_IFBLK { 0 } else { Hw.vr64(n + N_SIZE) })
+    Hw.w64(s + 48, node_sectors(n))
+    stat_time(s + 64, Hw.vr64(n + N_ACCESSED))
+    stat_time(s + 80, Hw.vr64(n + N_BORN))
+    stat_time(s + 96, Hw.vr64(n + N_CHANGED))
+    stat_time(s + 112, Hw.vr64(n + N_MODIFIED))
+    let device = Hw.vr64(n + N_DEVICE)
+    Hw.w32(s + 128, ((device >> 8) & 0xfff).to_u32())
+    Hw.w32(s + 132, ((device & 0xff) | ((device >> 12) & 0xf_ff00)).to_u32())
+    let fs = Hw.r64(Hw.r64(n + N_FS) + FS_DEVICE)
+    Hw.w32(s + 136, ((fs >> 8) & 0xfff).to_u32())
+    Hw.w32(s + 140, (fs & 0xff).to_u32())
+}
+
+fn call_access(fd: u64, at: u64, want: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if want > 7 { fail EINVAL }
+    let p = place_of(fd, at, if flags & AT_NOFOLLOW != 0 { 0 } else { WALK_FOLLOW })?
+    let n = node_of(p)
+    let ok = may(n, want)
+    let still = want & MAY_WRITE != 0 && mount_reads_only(p.mount) && node_kind(n) != S_IFCHR && node_kind(n) != S_IFBLK
+    place_let_go(p)
+    if still { fail EROFS }
+    if !ok { fail EACCES }
+    0
+}
+
+// ---- changing what a file is
+
+const CHANGE_MODE: u64 = 1
+const CHANGE_OWNER: u64 = 2
+const CHANGE_TIMES: u64 = 3
+
+/// Mode, owner and group, or times, as a program asked. All ones leave one as it is.
+fn attributes(m: u64, n: u64, what: u64, x: u64, y: u64) needs { Hw } fails { Errno } {
+    if m != 0 && mount_reads_only(m) { fail EROFS }
+    mutex_lock(n + N_LOCK)
+    let r: Result<u64, Errno> = try {
+        match what {
+            CHANGE_MODE => {
+                if !owns(n) { fail EPERM }
+                Hw.w64(n + N_MODE, node_kind(n) | (x & 0xfff))
+            }
+            CHANGE_OWNER => {
+                if my_uid() != 0 && (x != NONE || !owns(n) || (y != NONE && y != my_gid())) { fail EPERM }
+                if x != NONE { Hw.w64(n + N_UID, x) }
+                if y != NONE { Hw.w64(n + N_GID, y) }
+                // A program that runs as its owner must not do so for the new one.
+                let mode = Hw.r64(n + N_MODE)
+                if node_kind(n) == S_IFREG {
+                    let both: u64 = if mode & 8 != 0 { 0xc00 } else { 0x800 }
+                    Hw.w64(n + N_MODE, mode & (both ^ NONE))
+                }
+            }
+            _ => {
+                if x != NONE { Hw.w64(n + N_ACCESSED, x) }
+                if y != NONE { Hw.w64(n + N_MODIFIED, y) }
+            }
+        }
+        Hw.w64(n + N_CHANGED, wall_nanos())
+        fs_attributes(n)?
+        0
+    }
+    mutex_unlock(n + N_LOCK)
+    let _ = unpack(r)?
+}
+
+fn attributes_at(fd: u64, at: u64, flags: u64, what: u64, x: u64, y: u64) -> u64 needs { Hw } fails { Errno } {
+    let f: u64 = 0
+    let p = place_or_file(fd, at, flags, mut f)?
+    if f != 0 {
+        let r: Result<u64, Errno> = try { attributes_file(f, what, x, y)?; 0 }
+        file_drop(f)
+        return unpack(r)?
+    }
+    let r: Result<u64, Errno> = try { attributes(p.mount, node_of(p), what, x, y)?; 0 }
+    place_let_go(p)
+    unpack(r)?
+}
+
+fn attributes_file(f: u64, what: u64, x: u64, y: u64) needs { Hw } fails { Errno } {
+    let o = open_of(f)
+    if o == 0 { fail EINVAL }
+    attributes(Hw.r64(o + OP_MOUNT), file_named(f), what, x, y)?
+}
+
+fn attributes_fd(fd: u64, what: u64, x: u64, y: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let r: Result<u64, Errno> = try { attributes_file(f, what, x, y)?; 0 }
+    file_drop(f)
+    unpack(r)?
+}
+
+fn call_chmod(fd: u64, at: u64, mode: u64) -> u64 needs { Hw } fails { Errno } { attributes_at(fd, at, 0, CHANGE_MODE, mode, 0)? }
+
+fn call_fchmod(fd: u64, mode: u64) -> u64 needs { Hw } fails { Errno } { attributes_fd(fd, CHANGE_MODE, mode, 0)? }
+
+/// A 32-bit id, of which all ones mean "leave it".
+fn id_of(v: u64) -> u64 { if v & 0xffff_ffff == 0xffff_ffff { NONE } else { v & 0xffff_ffff } }
+
+fn call_chown(fd: u64, at: u64, uid: u64, gid: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if flags & ((AT_NOFOLLOW | AT_EMPTY_PATH) ^ NONE) != 0 { fail EINVAL }
+    attributes_at(fd, at, flags, CHANGE_OWNER, id_of(uid), id_of(gid))?
+}
+
+fn call_fchown(fd: u64, uid: u64, gid: u64) -> u64 needs { Hw } fails { Errno } { attributes_fd(fd, CHANGE_OWNER, id_of(uid), id_of(gid))? }
+
+const TIME_NOW: u64 = 0x3fff_ffff
+const TIME_KEEP: u64 = 0x3fff_fffe
+
+fn stamp_in(at: u64) -> u64 needs { Hw } fails { Errno } {
+    let seconds = get_user64(at)?
+    let part = get_user64(at + 8)?
+    if part == TIME_NOW { return wall_nanos() }
+    if part == TIME_KEEP { return NONE }
+    if part >= 1_000_000_000 { fail EINVAL }
+    // Before 1970 and after 2446 there is no place on the disk.
+    if seconds >= 1 << 63 { return 0 }
+    smaller(seconds, 15_032_385_535) * 1_000_000_000 + part
+}
+
+fn call_utimens(fd: u64, at: u64, times: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    let x = wall_nanos()
+    let y = x
+    if times != 0 {
+        if !user_range(times, 32) { fail EFAULT }
+        x = stamp_in(times)?
+        y = stamp_in(times + 16)?
+    }
+    if at == 0 { return attributes_fd(fd, CHANGE_TIMES, x, y)? }
+    attributes_at(fd, at, flags, CHANGE_TIMES, x, y)?
+}
+
+fn resize(n: u64, size: u64) -> u64 needs { Hw } fails { Errno } {
+    if node_kind(n) == S_IFDIR { fail EISDIR }
+    if node_kind(n) != S_IFREG { fail EINVAL }
+    mutex_lock(n + N_LOCK)
+    let r: Result<u64, Errno> = try { node_resize(n, size)?; 0 }
+    mutex_unlock(n + N_LOCK)
+    unpack(r)?
+}
+
+fn call_truncate(at: u64, size: u64) -> u64 needs { Hw } fails { Errno } {
+    if size >= 1 << 63 { fail EINVAL }
+    let p = place_of(AT_HERE, at, WALK_FOLLOW)?
+    let r: Result<u64, Errno> = try {
+        if !may(node_of(p), MAY_WRITE) { fail EACCES }
+        if mount_reads_only(p.mount) { fail EROFS }
+        resize(node_of(p), size)?
+    }
+    place_let_go(p)
+    unpack(r)?
+}
+
+fn call_ftruncate(fd: u64, size: u64) -> u64 needs { Hw } fails { Errno } {
+    if size >= 1 << 63 { fail EINVAL }
+    let f = fd_file(fd)?
+    let r: Result<u64, Errno> = try {
+        if file_kind(f) != KIND_FILE || file_flags(f) & 3 == 0 { fail EINVAL }
+        resize(file_node(f), size)?
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+// ---- an open file's place
+
+fn call_seek(fd: u64, by: u64, from: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let r: Result<u64, Errno> = try {
+        if file_kind(f) != KIND_DIRECTORY && !kind_has_position(f) { fail ESPIPE }
+        mutex_lock(f + O_LOCK)
+        let r: Result<u64, Errno> = try { seek_to(f, by, from)? }
+        if r is .Ok(n) { Hw.w64(f + O_POSITION, n) }
+        mutex_unlock(f + O_LOCK)
+        unpack(r)?
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+@overflow(wrap)
+fn seek_to(f: u64, by: u64, from: u64) -> u64 needs { Hw } fails { Errno } {
+    let base: u64 = match from {
+        0 => 0,
+        1 => Hw.r64(f + O_POSITION),
+        2 => kind_size(f),
+        // The next data is here, the next hole at the end: allowed for a file system that doesn't say more.
+        3 | 4 => {
+            if by >= kind_size(f) { fail ENXIO }
+            return if from == 3 { by } else { kind_size(f) }
+        }
+        _ => fail EINVAL,
+    }
+    let to = base + by
+    if to >= 1 << 63 { fail EINVAL }
+    to
+}
+
+fn call_getdents(fd: u64, to: u64, room: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let r: Result<u64, Errno> = try {
+        if file_kind(f) != KIND_DIRECTORY { fail ENOTDIR }
+        mutex_lock(f + O_LOCK)
+        let r: Result<u64, Errno> = try { list_names(f, to, room & 0xffff_ffff)? }
+        mutex_unlock(f + O_LOCK)
+        unpack(r)?
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+fn list_names(f: u64, to: u64, room: u64) -> u64 needs { Hw } fails { Errno } {
+    let o = file_data(f)
+    let dir = Hw.r64(o + OP_NODE)
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let done: u64 = 0
+    let r = try {
+        while done < room {
+            let at = Hw.r64(f + O_POSITION)
+            let l = Listing { at: DIRECT + page, used: 0, room: smaller(PAGE, room - done) }
+            mutex_lock(dir + N_LOCK)
+            let r: Result<u64, Errno> = try {
+                if node_flags(dir) & NODE_GONE != 0 { fail ENOENT }
+                if at == 0 && listing_add(mut l, Hw.r64(dir + N_NUMBER), S_IFDIR, 1, dots(o, 1)) { at = 1 }
+                if at == 1 && listing_add(mut l, above(o), S_IFDIR, 2, dots(o, 2)) { at = 2 }
+                if at >= 2 { fs_names(dir, mut at, mut l)? }
+                0
+            }
+            mutex_unlock(dir + N_LOCK)
+            let _ = unpack(r)?
+            if l.used == 0 { break }
+            copy_out(to + done, l.at, l.used)?
+            done += l.used
+            Hw.w64(f + O_POSITION, at)
+        }
+        // Not even one name fits.
+        if done == 0 && room < 24 { fail EINVAL }
+        done
+    } catch { e => {
+        frame_free(page)
+        if done == 0 { fail e }
+        return done
+    } }
+    frame_free(page)
+    r
+}
+
+/// `.` or `..`, kept in the open file.
+fn dots(o: u64, len: u64) -> Bytes needs { Hw } {
+    Hw.w16(o + 120, 0x2e2e)
+    Bytes { at: o + 120, len }
+}
+
+/// The number of the directory above an open one.
+fn above(o: u64) -> u64 needs { Hw } {
+    let nm = Hw.r64(o + OP_NAME)
+    let up = Hw.r64(nm + NM_PARENT)
+    Hw.r64(Hw.r64((if up == 0 { nm } else { up }) + NM_NODE) + N_NUMBER)
+}
+
+/// Until there are terminals: only the answer that this isn't one, or how big it would be.
+fn call_ioctl(fd: u64, what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let n = file_node(f)
+    file_drop(f)
+    if n != 0 && node_kind(n) == S_IFBLK && what & 0xffff_ffff == 0x8008_1272 {
+        put_user64(at, Hw.r64(n + N_SIZE))?
+        return 0
+    }
+    fail ENOTTY
+}
+
+// ---- safe on the disk
+
+fn call_fsync(fd: u64, only_data: bool) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let r: Result<u64, Errno> = try {
+        let n = file_node(f)
+        if n == 0 { fail EINVAL }
+        fs_sync_node(n, only_data)?
+        0
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+fn call_sync() -> u64 needs { Hw } {
+    everything_sync()
+    0
+}
+
+/// Write everything back. Errors stay with the files they belong to.
+pub fn everything_sync() needs { Hw } {
+    mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
+    let fs = fs_first()
+    while fs != 0 {
+        let _ = try { fs_sync(fs)?; true } catch { Errno { .. } => false }
+        fs = fs_after(fs)
+    }
+    mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)
+}
+
+fn call_syncfs(fd: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let r: Result<u64, Errno> = try {
+        let n = file_named(f)
+        if n != 0 { fs_sync(Hw.r64(n + N_FS))? }
+        0
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+// ---- file systems
+
+fn statfs_out(fs: u64, to: u64) needs { Hw } fails { Errno } {
+    let r = fs_room(fs)
+    zero_out(to, 120)?
+    put_user64(to, r.magic)?
+    put_user64(to + 8, PAGE)?
+    put_user64(to + 16, r.blocks)?
+    put_user64(to + 24, r.free)?
+    put_user64(to + 32, r.usable)?
+    put_user64(to + 40, r.files)?
+    put_user64(to + 48, r.free_files)?
+    put_user64(to + 64, NAME_MOST)?
+    put_user64(to + 72, PAGE)?
+}
+
+fn call_statfs(at: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
+    let p = place_of(AT_HERE, at, WALK_FOLLOW)?
+    let r: Result<u64, Errno> = try { statfs_out(Hw.r64(p.mount + MT_FS), to)?; 0 }
+    place_let_go(p)
+    unpack(r)?
+}
+
+fn call_fstatfs(fd: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let r: Result<u64, Errno> = try {
+        let n = file_named(f)
+        if n == 0 { fail ENOSYS }
+        statfs_out(Hw.r64(n + N_FS), to)?
+        0
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+const MS_READ_ONLY: u64 = 1
+
+fn call_mount(source: u64, at: u64, kind: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if my_uid() != 0 { fail EPERM }
+    // Remounting, binding and moving come later.
+    if flags & 0x7_3020 != 0 { fail EINVAL }
+    let name = path_in(kind)?
+    let which: u64 = if bytes_are(name, "ext4") { FS_EXT4 } else { if bytes_are(name, "tmpfs") { FS_MEMORY } else { if bytes_are(name, "devtmpfs") { FS_DEVICES } else { 0 } } }
+    frame_free(name.at - DIRECT)
+    if which == 0 { fail ENODEV }
+    let p = place_of(AT_HERE, at, WALK_FOLLOW | WALK_DIRECTORY)?
+    let r: Result<u64, Errno> = try {
+        let own: u64 = if flags & MS_READ_ONLY != 0 { MOUNT_READ_ONLY } else { 0 }
+        let fs = match which {
+            FS_EXT4 => mount_disk(source, own != 0)?,
+            FS_MEMORY => memory_new(0x3ff)?,
+            _ => {
+                // There is one `/dev`, wherever it is mounted.
+                let fs = global(V_DEVICE_FILES)
+                fs
+            }
+        }
+        let _ = mount_add(fs, p, own)?
+        0
+    }
+    if r is .Err(_) { place_let_go(p) }
+    unpack(r)?
+}
+
+/// The file system on the disk that the path at user address `at` names.
+fn mount_disk(at: u64, read_only: bool) -> u64 needs { Hw } fails { Errno } {
+    let p = place_of(AT_HERE, at, WALK_FOLLOW)?
+    let n = node_of(p)
+    let device = Hw.r64(n + N_DEVICE)
+    let block = node_kind(n) == S_IFBLK
+    place_let_go(p)
+    if !block { fail ENOTBLK }
+    let disk: u64 = if device >> 8 == DISK_MAJOR { disk_at((device & 0xff) / 16) } else { 0 }
+    if disk == 0 { fail ENXIO }
+    ext4_mount(disk, read_only)?
+}
+
+fn call_umount(at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if my_uid() != 0 { fail EPERM }
+    if flags & (8 ^ NONE) != 0 { fail EINVAL }
+    let p = place_of(AT_HERE, at, if flags & 8 != 0 { 0 } else { WALK_FOLLOW })?
+    let m = p.mount
+    let is_root = p.name == Hw.r64(m + MT_ROOT)
+    let fs = Hw.r64(m + MT_FS)
+    place_let_go(p)
+    if !is_root { fail EINVAL }
+    fs_sync(fs)?
+    mount_remove(m)?
+    fs_end(fs)
+    0
+}
+
+pub fn bytes_are(b: Bytes, s: str) -> bool needs { Hw } {
+    if b.len != s.len() { return false }
+    for i in 0..b.len { if Hw.r8(b.at + i) != s.byte(i) { return false } }
+    true
 }

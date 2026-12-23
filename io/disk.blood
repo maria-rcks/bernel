@@ -93,9 +93,7 @@ pub fn batch_wait(b: u64) -> bool needs { Hw } {
 fn batch_done(b: u64, ok: bool) needs { Hw } {
     let flags = lock_irq(b + B_LOCK)
     if !ok { Hw.w64(b + B_FAILED, 1) }
-    let left = Hw.r64(b + B_LEFT) - 1
-    Hw.store_rel64(b + B_LEFT, left)
-    if left == 0 { wake(b + B_QUEUE, IN, EVERYONE) }
+    if Hw.add64(b + B_LEFT, NONE) == 1 { wake(b + B_QUEUE, IN, EVERYONE) }
     unlock(b + B_LOCK, flags)
 }
 

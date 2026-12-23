@@ -1,0 +1,4 @@
+/// The ext4 file system. Not here yet.
+namespace bernel
+
+fn ext4_mount(disk: u64, read_only: bool) -> u64 needs { Hw } fails { Errno } { fail ENODEV }

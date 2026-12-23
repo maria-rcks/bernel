@@ -7,12 +7,27 @@ pub const KIND_CONSOLE: u64 = 1
 pub const KIND_PIPE: u64 = 2
 pub const KIND_ARCHIVE: u64 = 3
 
+/// These keep an object of [[io/open.blood]].
+pub const KIND_FILE: u64 = 16
+pub const KIND_DIRECTORY: u64 = 17
+/// Opened with `O_PATH`: only a place.
+pub const KIND_PATH: u64 = 18
+pub const KIND_NULL: u64 = 19
+pub const KIND_ZERO: u64 = 20
+pub const KIND_FULL: u64 = 21
+pub const KIND_RANDOM: u64 = 22
+
 /// Move bytes into `b` from `at` on. Returns how many, 0 at the end, or `EAGAIN` when there are none yet.
 pub fn kind_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {
     match file_kind(f) {
-        KIND_CONSOLE => 0,
+        KIND_CONSOLE | KIND_NULL => 0,
         KIND_PIPE => pipe_read(file_data(f), mut b)?,
         KIND_ARCHIVE => archive_read(f, mut b, at)?,
+        KIND_FILE => open_read(f, mut b, at)?,
+        KIND_ZERO | KIND_FULL => made_read(mut b, false)?,
+        KIND_RANDOM => made_read(mut b, true)?,
+        KIND_DIRECTORY => fail EISDIR,
+        KIND_PATH => fail EBADF,
         _ => fail EINVAL,
     }
 }
@@ -22,6 +37,14 @@ pub fn kind_write(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno
     match file_kind(f) {
         KIND_CONSOLE => console_write(mut b)?,
         KIND_PIPE => pipe_write(file_data(f), mut b)?,
+        KIND_FILE => open_write(f, mut b, at)?,
+        KIND_NULL | KIND_ZERO | KIND_RANDOM => {
+            let n = b.left
+            b.left = 0
+            n
+        }
+        KIND_FULL => fail ENOSPC,
+        KIND_PATH => fail EBADF,
         _ => fail EINVAL,
     }
 }
@@ -51,13 +74,37 @@ pub fn kind_poll(f: u64) -> u64 needs { Hw } {
 
 /// The last reference is gone. Free what is behind the file, not the file.
 pub fn kind_close(f: u64) needs { Hw } {
-    if file_kind(f) == KIND_PIPE { pipe_close(file_data(f), file_flags(f) & O_WRONLY != 0) }
+    if file_kind(f) == KIND_PIPE { pipe_close(file_data(f), file_flags(f) & O_WRONLY != 0) } else { open_close(open_of(f)) }
 }
 
 /// Whether reading and writing move a position, and `lseek` works.
-pub fn kind_has_position(f: u64) -> bool needs { Hw } { file_kind(f) == KIND_ARCHIVE }
+pub fn kind_has_position(f: u64) -> bool needs { Hw } { file_kind(f) == KIND_ARCHIVE || file_kind(f) == KIND_FILE }
 
-pub fn kind_size(f: u64) -> u64 needs { Hw } { if file_kind(f) == KIND_ARCHIVE { archive_size(file_data(f)) } else { 0 } }
+pub fn kind_size(f: u64) -> u64 needs { Hw } {
+    match file_kind(f) {
+        KIND_ARCHIVE => archive_size(file_data(f)),
+        KIND_FILE => Hw.vr64(file_node(f) + N_SIZE),
+        _ => 0,
+    }
+}
+
+/// Zeros or random bytes, without end.
+fn made_read(mut b: Buf, random: bool) -> u64 needs { Hw } fails { Errno } {
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let done: u64 = 0
+    while b.left != 0 {
+        let n = smaller(b.left, PAGE)
+        if random { for i in 0..(n + 7) / 8 { Hw.w64(DIRECT + page + i * 8, random64()) } }
+        let ok = try { buf_put(mut b, DIRECT + page, n)?; true } catch { Errno { .. } => false }
+        if !ok { break }
+        done += n
+        give_way()
+    }
+    frame_free(page)
+    if done == 0 && b.left != 0 { fail EFAULT }
+    done
+}
 
 // ---- the console, until there are terminals
 
@@ -107,6 +154,14 @@ pub fn io_object_size(kind: u64) -> u64 {
         K_RING => 192,
         K_DISK => 2048,
         K_REQUEST => 2048,
+        K_TREE => 544,
+        K_NODE => 640,
+        K_NAME => 144,
+        K_LONG_NAME => 256,
+        K_MOUNT => 128,
+        K_OPEN => 128,
+        K_PLACE => 96,
+        K_FS => 1024,
         _ => 64,
     }
 }
@@ -114,9 +169,18 @@ pub fn io_object_size(kind: u64) -> u64 {
 /// Called once by the first thread, before any program.
 pub fn io_start() needs { Hw } {
     state_start()
+    wall_start()
+    nodes_start()
+    names_start()
+    let ok = try { files_start()?; true } catch { Errno { .. } => false }
+    if !ok { panic("no memory for the first files") }
     pci_scan(0)
+    devices_enter()
     if has_word("test=disk") { disk_test() }
 }
+
+/// Before the machine stops: everything on the disks.
+pub fn io_stop() needs { Hw } { everything_sync() }
 
 /// A thread started with `what` from [[RUN_IO]] on.
 pub fn io_thread(what: u64, arg: u64) needs { Hw } {

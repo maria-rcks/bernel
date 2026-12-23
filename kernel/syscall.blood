@@ -55,15 +55,12 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
     match nr {
         0 => read(a, b, c, HERE)?,
         1 => write(a, b, c, HERE)?,
-        2 => open(a, b)?,
         3 => {
             let f = fd_swap(a, 0, false)?
             if f == 0 { fail EBADF }
             file_drop(f)
             0
         }
-        4 | 6 => path_stat(a, b)?,
-        5 => file_stat(a, b)?,
         7 => {
             let ms = c & 0xffff_ffff
             poll(a, b, if ms >> 31 == 1 { NEVER } else { nanos() + ms * 1_000_000 })?
@@ -87,11 +84,9 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             0
         }
         15 => sigreturn(frame),
-        16 => ioctl(a)?,
         17 => read(a, b, c, arg(frame, F_R10))?,
         18 => write(a, b, c, arg(frame, F_R10))?,
         20 => writev(a, b, c)?,
-        21 => path_access(a)?,
         22 => pipe(a, 0)?,
         24 => {
             thread_yield()
@@ -124,14 +119,6 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         }
         63 => uname(a)?,
         72 => fcntl(a, b, c)?,
-        79 => getcwd(a, b)?,
-        80 => {
-            let h = header_in(a)?
-            if h != 0 && archive_mode(h) & 0xf000 != 0x4000 { fail ENOTDIR }
-            0
-        }
-        89 | 267 => fail ENOENT,
-        95 => 18,
         96 => {
             if a != 0 { let _ = clock_gettime(0, a)?; put_user64(a + 8, get_user64(a + 8)? / 1000)? }
             0
@@ -198,9 +185,6 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             signal_thread(a, b, c)?
             0
         }
-        257 => open(b, c)?,
-        262 => if get_user32(b)? & 0xff == 0 && arg(frame, F_R10) & 0x1000 != 0 { file_stat(a, c)? } else { path_stat(b, c)? },
-        269 | 439 => path_access(b)?,
         271 => {
             // The mask comes with the call and goes with it.
             let t = this_thread()
@@ -319,68 +303,6 @@ fn fcntl(fd: u64, what: u64, value: u64) -> u64 needs { Hw } fails { Errno } {
     }
 }
 
-// ---- paths, until `io/` has file systems: whoever writes those takes over 2, 4, 5, 6, 21, 79, 80, 257, 262, 269, 439
-
-fn header_in(path: u64) -> u64 needs { Hw } fails { Errno } {
-    let name = path_in(path)?
-    if name.len == 0 {
-        frame_free(name.at - DIRECT)
-        fail ENOENT
-    }
-    let only_root = true
-    for i in 0..name.len { if Hw.r8(name.at + i) != 47 && Hw.r8(name.at + i) != 46 { only_root = false } }
-    let r: Result<u64, Errno> = if only_root { .Ok(0) } else { try archive_header(name) }
-    frame_free(name.at - DIRECT)
-    unpack(r)?
-}
-
-fn path_access(path: u64) -> u64 needs { Hw } fails { Errno } {
-    let _ = header_in(path)?
-    0
-}
-
-fn path_stat(path: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
-    let h = header_in(path)?
-    if h == 0 { stat_out(to, 1, 0x41ed, 0)? } else { stat_out(to, archive_inode(h), archive_mode(h), archive_size(h))? }
-    0
-}
-
-fn file_stat(fd: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd)?
-    let kind = file_kind(f)
-    let data = file_data(f)
-    file_drop(f)
-    match kind {
-        KIND_ARCHIVE => stat_out(to, archive_inode(data), archive_mode(data), archive_size(data))?,
-        KIND_PIPE => stat_out(to, 2, 0x1180, 0)?,
-        _ => stat_out(to, 3, 0x2190, 0)?,
-    }
-    0
-}
-
-fn stat_out(to: u64, inode: u64, mode: u64, size: u64) needs { Hw } fails { Errno } {
-    zero_out(to, 144)?
-    put_user64(to + 8, inode)?
-    put_user64(to + 16, 1)?
-    put_user64(to + 24, mode)?
-    put_user64(to + 48, size)?
-    put_user64(to + 56, PAGE)?
-    put_user64(to + 64, (size + 511) / 512)?
-}
-
-fn getcwd(to: u64, size: u64) -> u64 needs { Hw } fails { Errno } {
-    if size < 2 { fail ERANGE }
-    copy_out(to, slash(), 2)?
-    2
-}
-
-/// The text "/" with its zero, in the thread's word.
-fn slash() -> u64 needs { Hw } {
-    let at = this_thread() + T_WORD
-    Hw.w64(at, 47)
-    at
-}
-
 const LONGEST: u64 = 0x7fff_f000
 
 fn read(fd: u64, to: u64, len: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
@@ -454,13 +376,6 @@ pub fn path_in(at: u64) -> Bytes needs { Hw } fails { Errno } {
     fail r
 }
 
-fn open(path: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
-    let name = path_in(path)?
-    let r = try archive_open(name, flags)
-    frame_free(name.at - DIRECT)
-    fd_new(unpack(r)?, 0, flags & O_CLOEXEC != 0)?
-}
-
 fn dup(fd: u64, from: u64, cloexec: bool) -> u64 needs { Hw } fails { Errno } { fd_new(fd_file(fd)?, from, cloexec)? }
 
 fn dup_to(fd: u64, to: u64, cloexec: bool) -> u64 needs { Hw } fails { Errno } {
@@ -515,11 +430,6 @@ fn sleep(at: u64, left: u64, until: bool) -> u64 needs { Hw } fails { Errno } {
         sleep_until(end)
     }
     0
-}
-
-fn ioctl(fd: u64) -> u64 needs { Hw } fails { Errno } {
-    file_drop(fd_file(fd)?)
-    fail ENOTTY
 }
 
 const MAP_SHARED: u64 = 1

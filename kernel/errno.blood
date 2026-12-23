@@ -18,6 +18,7 @@ pub const EAGAIN: Errno = Errno { code: 11 }
 pub const ENOMEM: Errno = Errno { code: 12 }
 pub const EACCES: Errno = Errno { code: 13 }
 pub const EFAULT: Errno = Errno { code: 14 }
+pub const ENOTBLK: Errno = Errno { code: 15 }
 pub const EBUSY: Errno = Errno { code: 16 }
 pub const EEXIST: Errno = Errno { code: 17 }
 pub const EXDEV: Errno = Errno { code: 18 }

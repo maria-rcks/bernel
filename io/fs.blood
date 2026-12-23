@@ -1,0 +1,232 @@
+/// What a file system does, and which one does it. A kind of file system is a number with an arm in the functions here.
+namespace bernel
+
+// ---- a file system in use: 1024 bytes
+
+pub const FS_KIND: u64 = 0
+/// Its topmost name, held.
+pub const FS_ROOT: u64 = 8
+/// As `stat` shows it.
+pub const FS_DEVICE: u64 = 32
+pub const FS_LOCK: u64 = 48
+pub const FS_DIRTY: u64 = 64
+pub const FS_DIRTY_LAST: u64 = 72
+pub const FS_NEXT_NUMBER: u64 = 80
+const FS_NEXT: u64 = 88
+pub const FS_READ_ONLY: u64 = 96
+pub const FS_MOUNTS: u64 = 104
+/// The file system's own, from here to 1024.
+pub const FS_OWN: u64 = 128
+
+pub const FS_MEMORY: u64 = 1
+/// Not a tree but whole disks, one file each.
+pub const FS_DISKS: u64 = 2
+pub const FS_EXT4: u64 = 3
+
+/// Every file system in use, for `sync`. They leave the list only when nothing uses them.
+const V_FILE_SYSTEMS: u64 = V_IO + 376
+pub const V_FS_MUTEX: u64 = V_IO + 384
+
+pub fn fs_new(kind: u64) -> u64 needs { Hw } fails { Errno } {
+    let fs = object_new(K_FS)?
+    Hw.w64(fs + FS_KIND, kind)
+    Hw.w64(fs + FS_DEVICE, Hw.add64(Hw.at_k_vars() + V_FS_DEVICES, 1) + 21)
+    fs
+}
+
+const V_FS_DEVICES: u64 = V_IO + 432
+/// The one file system of devices.
+pub const V_DEVICE_FILES: u64 = V_IO + 456
+/// Not a kind of its own, only a name for `mount`.
+pub const FS_DEVICES: u64 = 100
+
+/// A mount of this file system is gone, and all of it is written back. After the last one, let go of it.
+pub fn fs_end(fs: u64) needs { Hw } {
+    if Hw.add64(fs + FS_MOUNTS, NONE) != 1 || fs == global(V_DEVICE_FILES) { return }
+    if Hw.r64(fs + FS_KIND) == FS_MEMORY { memory_end(fs) }
+    names_forget(fs)
+    mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
+    fs_list_remove(fs)
+    mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)
+    retire(K_FS, fs)
+}
+
+/// The longest a file can get.
+pub fn fs_size_most(n: u64) -> u64 needs { Hw } { if kind_of(n) == FS_EXT4 { 0xfff_ffff_f000 } else { SIZE_MOST } }
+
+pub fn fs_list_add(fs: u64) needs { Hw } {
+    mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
+    Hw.w64(fs + FS_NEXT, global(V_FILE_SYSTEMS))
+    Hw.store_rel64(Hw.at_k_vars() + V_FILE_SYSTEMS, fs)
+    mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)
+}
+
+/// The caller holds the mutex.
+pub fn fs_list_remove(fs: u64) needs { Hw } {
+    let at = Hw.at_k_vars() + V_FILE_SYSTEMS
+    while Hw.r64(at) != fs { at = Hw.r64(at) + FS_NEXT }
+    Hw.w64(at, Hw.r64(fs + FS_NEXT))
+}
+
+pub fn fs_first() -> u64 needs { Hw } { global(V_FILE_SYSTEMS) }
+
+pub fn fs_after(fs: u64) -> u64 needs { Hw } { Hw.r64(fs + FS_NEXT) }
+
+@inline
+fn kind_of(n: u64) -> u64 needs { Hw } { Hw.r64(Hw.r64(n + N_FS) + FS_KIND) }
+
+// ---- names. The caller holds the `N_LOCK` of every directory involved
+
+/// The node called `t` in `dir`, with a reference, or 0.
+pub fn fs_lookup(dir: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
+    match kind_of(dir) {
+        // All its names are in the cache, so one that isn't doesn't exist.
+        _ => 0,
+    }
+}
+
+/// Make a file, directory, device or link of `mode`, owned by the caller, under a name that is free. Returns its node.
+pub fn fs_make(dir: u64, t: Bytes, mode: u64, device: u64, target: Bytes) -> u64 needs { Hw } fails { Errno } {
+    match kind_of(dir) {
+        FS_MEMORY => memory_make(dir, mode, device, target)?,
+        _ => fail EPERM,
+    }
+}
+
+/// Another name for `n`.
+pub fn fs_link(dir: u64, t: Bytes, n: u64) needs { Hw } fails { Errno } {
+    match kind_of(dir) {
+        FS_MEMORY => node_links(n, 1),
+        _ => fail EPERM,
+    }
+}
+
+/// Take away a name of `n`, which may be an empty directory.
+pub fn fs_unlink(dir: u64, t: Bytes, n: u64) needs { Hw } fails { Errno } {
+    match kind_of(dir) {
+        FS_MEMORY => memory_unlink(dir, n)?,
+        _ => fail EPERM,
+    }
+}
+
+/// Move `n` from one name to another, in one step, over `old` when that isn't 0.
+pub fn fs_rename(from: u64, was: Bytes, to: u64, t: Bytes, n: u64, old: u64) needs { Hw } fails { Errno } {
+    match kind_of(from) {
+        FS_MEMORY => memory_rename(from, to, n, old)?,
+        _ => fail EPERM,
+    }
+}
+
+/// Add names of `dir` from place `at` on to the listing until it is full. Leaves `at` where to go on.
+pub fn fs_names(dir: u64, mut at: u64, mut l: Listing) needs { Hw } fails { Errno } {
+    match kind_of(dir) {
+        FS_MEMORY => memory_names(dir, mut at, mut l),
+        _ => fail ENOTDIR,
+    }
+}
+
+// ---- bytes
+
+/// Fill `count` locked pages from number `first` on, and unlock each when it is done, also when it failed.
+pub fn fs_read(n: u64, first: u64, count: u64) needs { Hw } {
+    match kind_of(n) {
+        FS_DISKS => disk_read(n, first, count),
+        _ => pages_empty(n, first, count),
+    }
+}
+
+/// The same for one page the caller has.
+pub fn fs_read_page(n: u64, p: u64) needs { Hw } { fs_read(n, Hw.r64(p + PG_INDEX), 1) }
+
+/// A hole reads as zeros, which is what a new page has.
+pub fn pages_empty(n: u64, first: u64, count: u64) needs { Hw } {
+    for i in first..first + count {
+        let p = tree_get(n, i)
+        let _ = page_set(p, PAGE_READY)
+        page_clear(p, PAGE_LOCKED)
+    }
+}
+
+/// See that there is room on the disk for page `index`. True when that is a promise [[fs_unpromise]] can take back,
+/// false when it has a block already.
+pub fn fs_place(n: u64, index: u64) -> bool needs { Hw } fails { Errno } {
+    match kind_of(n) {
+        FS_DISKS => false,
+        _ => false,
+    }
+}
+
+pub fn fs_unpromise(fs: u64, count: u64) needs { Hw } {}
+
+/// Write dirty pages `from..=last` to the disk. With `all`, also those that become dirty meanwhile, and come back only
+/// when none is under way. An error is kept in [[NODE_LOST]].
+pub fn fs_write_back(n: u64, from: u64, last: u64, all: bool) needs { Hw } {
+    match kind_of(n) {
+        FS_DISKS => disk_write_back(n, from, last),
+        _ => {}
+    }
+}
+
+/// `N_SIZE` was changed from `was`, and the pages past a smaller size are gone: free what is behind them.
+pub fn fs_resized(n: u64, was: u64) needs { Hw } fails { Errno } {}
+
+/// `fsync`: come back when the file is safe from a power cut. With `only_data`, its times may still be lost.
+pub fn fs_sync_node(n: u64, only_data: bool) needs { Hw } fails { Errno } {
+    match kind_of(n) {
+        FS_DISKS => disk_sync(n)?,
+        _ => {}
+    }
+    if node_unset(n, NODE_LOST) & NODE_LOST != 0 { fail EIO }
+}
+
+/// `sync`: the same for everything on it.
+pub fn fs_sync(fs: u64) needs { Hw } fails { Errno } {}
+
+// ---- nodes
+
+/// Mode, owner or times were set by a program.
+pub fn fs_attributes(n: u64) needs { Hw } fails { Errno } { node_changed(n) }
+
+/// The last user of a node leaves. If it has no name left, free what it has on the disk.
+pub fn fs_node_end(n: u64) needs { Hw } {}
+
+/// Free what the file system hung on a node.
+pub fn fs_node_free(n: u64) needs { Hw } {}
+
+pub fn node_links(n: u64, change: u64) needs { Hw } {
+    let _ = Hw.add64(n + N_LINKS, change)
+    Hw.w64(n + N_CHANGED, wall_nanos())
+}
+
+/// What `statfs` says: kind, blocks, free, free for programs, files, free files.
+@derive(Copy)
+pub struct Room { magic: u64, blocks: u64, free: u64, usable: u64, files: u64, free_files: u64 }
+
+pub fn fs_room(fs: u64) -> Room needs { Hw } {
+    match Hw.r64(fs + FS_KIND) {
+        _ => Room { magic: 0x0102_1994, blocks: 0, free: 0, usable: 0, files: 0, free_files: 0 },
+    }
+}
+
+// ---- a directory's names on their way to a program
+
+/// `struct linux_dirent64` entries in a frame.
+@derive(Copy)
+pub struct Listing { at: u64, used: u64, room: u64 }
+
+/// Add one name. `next` is the place after it. False when it doesn't fit any more.
+pub fn listing_add(mut l: Listing, number: u64, kind: u64, next: u64, t: Bytes) -> bool needs { Hw } {
+    let size = round_up(19 + t.len + 1, 8)
+    if size > l.room - l.used { return false }
+    let e = l.at + l.used
+    Hw.w64(e + size - 8, 0)
+    Hw.w64(e, number)
+    Hw.w64(e + 8, next)
+    Hw.w16(e + 16, size.to_u16())
+    // The type is the file type part of the mode.
+    Hw.w8(e + 18, (kind >> 12).to_u8())
+    Hw.copy(e + 19, t.at, t.len)
+    Hw.w8(e + 19 + t.len, 0)
+    l.used += size
+    true
+}

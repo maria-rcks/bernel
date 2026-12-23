@@ -1,0 +1,538 @@
+/// Files in memory, whatever file system they are on: a node for each, its pages, reading and writing.
+///
+/// Locks, in the order they are taken: `N_LOCK` for who changes a file's bytes, size or names in it; `N_WRITING` for who
+/// writes it back or cuts it; then the file system's own.
+namespace bernel
+
+// ---- a node: 640 bytes
+
+const N_COUNT: u64 = 0
+pub const N_FS: u64 = 8
+// 16 and 24 belong to [[retire]].
+pub const N_NUMBER: u64 = 32
+pub const N_MODE: u64 = 40
+pub const N_LINKS: u64 = 48
+pub const N_UID: u64 = 56
+pub const N_GID: u64 = 64
+pub const N_SIZE: u64 = 72
+/// Nanoseconds since 1970.
+pub const N_ACCESSED: u64 = 80
+pub const N_MODIFIED: u64 = 88
+pub const N_CHANGED: u64 = 96
+pub const N_BORN: u64 = 104
+pub const N_FLAGS: u64 = 112
+/// For a device: major and minor as `stat` shows them.
+pub const N_DEVICE: u64 = 120
+pub const N_TREE: u64 = 128
+pub const N_PAGES: u64 = 136
+const N_CHAIN: u64 = 144
+pub const N_TREE_LOCK: u64 = 160
+pub const N_LOCK: u64 = 176
+pub const N_WRITING: u64 = 224
+/// The file system's list of nodes to write back, and since when this one is there.
+const N_DIRTY_NEXT: u64 = 272
+const N_DIRTY_BEFORE: u64 = 280
+const N_DIRTY_SINCE: u64 = 288
+/// The names in a directory that lives in memory: first and last, and the number for the next one.
+pub const N_NAMES: u64 = 296
+pub const N_NAMES_LAST: u64 = 304
+pub const N_NAMES_NEXT: u64 = 312
+/// Blocks of 512 bytes, as `stat` shows them.
+pub const N_SECTORS: u64 = 320
+/// The file system's own, from here to 640.
+pub const N_OWN: u64 = 384
+const NODE_DEAD: u64 = 0x8000_0000_0000_0000
+
+/// Its pages are the only copy.
+pub const NODE_IN_MEMORY: u64 = 1
+/// Being read from the disk. Cleared when it can be used, or [[NODE_BAD]] is set.
+pub const NODE_LOADING: u64 = 2
+pub const NODE_BAD: u64 = 4
+/// In the list of nodes to write back, with a reference.
+const NODE_LISTED: u64 = 8
+/// Size or times are newer than the disk.
+pub const NODE_CHANGED: u64 = 16
+/// Writing it back failed since the last `fsync`.
+pub const NODE_LOST: u64 = 32
+/// A directory whose last name is gone: nothing may be made in it.
+pub const NODE_GONE: u64 = 64
+
+pub const S_IFMT: u64 = 0xf000
+pub const S_IFIFO: u64 = 0x1000
+pub const S_IFCHR: u64 = 0x2000
+pub const S_IFDIR: u64 = 0x4000
+pub const S_IFBLK: u64 = 0x6000
+pub const S_IFREG: u64 = 0x8000
+pub const S_IFLNK: u64 = 0xa000
+pub const S_IFSOCK: u64 = 0xc000
+
+const V_NODE_TABLE: u64 = V_IO + 160
+const NODE_CHAINS: u64 = 4096
+/// Dirty pages from which writers must help, and from which writing back starts.
+const V_DIRTY_MOST: u64 = V_IO + 168
+
+pub fn nodes_start() needs { Hw } {
+    let pa = frames_run(NODE_CHAINS * 32 / PAGE)
+    if pa == 0 { panic("no memory for the table of nodes") }
+    Hw.zero(DIRECT + pa, NODE_CHAINS * 32)
+    set_global(V_NODE_TABLE, DIRECT + pa)
+    set_global(V_DIRTY_MOST, global(V_FRAMES_FREE) / 8 + 64)
+}
+
+@inline
+pub fn node_kind(n: u64) -> u64 needs { Hw } { Hw.vr64(n + N_MODE) & S_IFMT }
+
+@inline
+pub fn node_flags(n: u64) -> u64 needs { Hw } { Hw.vr64(n + N_FLAGS) }
+
+@inline
+pub fn node_set(n: u64, bits: u64) -> u64 needs { Hw } { Hw.or64(n + N_FLAGS, bits) }
+
+@inline
+pub fn node_unset(n: u64, bits: u64) -> u64 needs { Hw } { Hw.and64(n + N_FLAGS, bits ^ NONE) }
+
+@overflow(wrap)
+fn node_chain(fs: u64, number: u64) -> u64 needs { Hw } { global(V_NODE_TABLE) + mix(number + fs) % NODE_CHAINS * 32 }
+
+pub fn node_keep(n: u64) needs { Hw } { let _ = Hw.add64(n + N_COUNT, 1) }
+
+/// Take a reference unless the node is on its way out. For a finder without a lock.
+pub fn node_try_keep(n: u64) -> bool needs { Hw } {
+    let c = Hw.vr64(n + N_COUNT)
+    while c < NODE_DEAD {
+        let was = Hw.cas64(n + N_COUNT, c, c + 1)
+        if was == c { return true }
+        c = was
+    }
+    false
+}
+
+/// The node numbered `number`, with a reference. `fresh` is true when it isn't filled in yet: then the caller does
+/// that and says [[node_loaded]]. Everyone else waits until it is.
+pub fn node_get(fs: u64, number: u64, mut fresh: bool) -> u64 needs { Hw } fails { Errno } {
+    let chain = node_chain(fs, number)
+    let made: u64 = 0
+    fresh = false
+    while true {
+        let flags = lock(chain)
+        let n = Hw.r64(chain + 16)
+        while n != 0 && !(Hw.r64(n + N_NUMBER) == number && Hw.r64(n + N_FS) == fs) { n = Hw.r64(n + N_CHAIN) }
+        let kept = n != 0 && node_try_keep(n)
+        if n == 0 && made != 0 {
+            Hw.w64(made + N_CHAIN, Hw.r64(chain + 16))
+            Hw.w64(chain + 16, made)
+        }
+        unlock(chain, flags)
+        if n == 0 {
+            if made != 0 {
+                fresh = true
+                return made
+            }
+            made = object_new(K_NODE)?
+            Hw.w64(made + N_COUNT, 1)
+            Hw.w64(made + N_FS, fs)
+            Hw.w64(made + N_NUMBER, number)
+            Hw.w64(made + N_FLAGS, NODE_LOADING)
+            continue
+        }
+        if !kept {
+            // On its way out. Its owner finishes without needing anything from us.
+            thread_yield()
+            continue
+        }
+        if made != 0 { object_free(K_NODE, made) }
+        while node_flags(n) & NODE_LOADING != 0 {
+            wait_add(page_queue(n), thread_waiter(), IN, this_thread())
+            sleep_prepare()
+            if node_flags(n) & NODE_LOADING != 0 { wait_sleep(thread_waiter(), NEVER) } else { sleep_cancel() }
+            let _ = wait_remove(thread_waiter())
+        }
+        if node_flags(n) & NODE_BAD != 0 {
+            node_drop(n)
+            fail EIO
+        }
+        return n
+    }
+    0
+}
+
+/// A new node is filled in, or couldn't be.
+pub fn node_loaded(n: u64, ok: bool) needs { Hw } {
+    if !ok { let _ = node_set(n, NODE_BAD) }
+    let _ = node_unset(n, NODE_LOADING)
+    wake(page_queue(n), IN, EVERYONE)
+}
+
+/// Give up a reference. The last one lets go of the node, and of the file too when it has no name left.
+pub fn node_drop(n: u64) needs { Hw } {
+    let c = Hw.vr64(n + N_COUNT)
+    while c > 1 {
+        let was = Hw.cas64(n + N_COUNT, c, c - 1)
+        if was == c { return }
+        c = was
+    }
+    let chain = node_chain(Hw.r64(n + N_FS), Hw.r64(n + N_NUMBER))
+    let flags = lock(chain)
+    let last = Hw.cas64(n + N_COUNT, 1, NODE_DEAD) == 1
+    unlock(chain, flags)
+    if !last {
+        node_drop(n)
+        return
+    }
+    if node_flags(n) & NODE_BAD == 0 { fs_node_end(n) }
+    pages_cut(n, 0)
+    // Last, so a new file with this number finds nothing left of the old one.
+    flags = lock(chain)
+    let at = chain + 16
+    while Hw.r64(at) != n { at = Hw.r64(at) + N_CHAIN }
+    Hw.w64(at, Hw.r64(n + N_CHAIN))
+    unlock(chain, flags)
+    fs_node_free(n)
+    retire(K_NODE, n)
+}
+
+// ---- nodes to write back
+
+/// Put a node with newer pages, size or times in its file system's list.
+pub fn node_list(n: u64) needs { Hw } {
+    if node_flags(n) & (NODE_LISTED | NODE_IN_MEMORY) != 0 { return }
+    let fs = Hw.r64(n + N_FS)
+    let flags = lock(fs + FS_LOCK)
+    if node_set(n, NODE_LISTED) & NODE_LISTED == 0 {
+        node_keep(n)
+        let last = Hw.r64(fs + FS_DIRTY_LAST)
+        Hw.w64(n + N_DIRTY_NEXT, 0)
+        Hw.w64(n + N_DIRTY_BEFORE, last)
+        Hw.w64(n + N_DIRTY_SINCE, nanos())
+        Hw.w64(if last == 0 { fs + FS_DIRTY } else { last + N_DIRTY_NEXT }, n)
+        Hw.w64(fs + FS_DIRTY_LAST, n)
+    }
+    unlock(fs + FS_LOCK, flags)
+}
+
+/// The node that is in the list for longest, if that is since `before`, taken out of it. The reference is the
+/// caller's now. 0 when there is none.
+pub fn node_take_listed(fs: u64, before: u64) -> u64 needs { Hw } {
+    let flags = lock(fs + FS_LOCK)
+    let n = Hw.r64(fs + FS_DIRTY)
+    if n != 0 && Hw.r64(n + N_DIRTY_SINCE) <= before {
+        let next = Hw.r64(n + N_DIRTY_NEXT)
+        Hw.w64(fs + FS_DIRTY, next)
+        if next == 0 { Hw.w64(fs + FS_DIRTY_LAST, 0) } else { Hw.w64(next + N_DIRTY_BEFORE, 0) }
+        let _ = node_unset(n, NODE_LISTED)
+    } else { n = 0 }
+    unlock(fs + FS_LOCK, flags)
+    n
+}
+
+/// Size, times or pages changed: have it written some time.
+pub fn node_changed(n: u64) needs { Hw } {
+    let _ = node_set(n, NODE_CHANGED)
+    node_list(n)
+}
+
+// ---- reading
+
+/// How far reading ahead goes at most, in pages.
+const AHEAD_MOST: u64 = 128
+
+/// The page at `index` with the file's bytes and a reference; 0 past the end. `ahead` is the reader's own state, or 0:
+/// the number after the last page it asked for, how far it reads ahead, and up to where it already has.
+pub fn page_ready(n: u64, index: u64, want: u64, ahead: u64) -> u64 needs { Hw } fails { Errno } {
+    let again = false
+    while true {
+        let p = page_find(n, index)
+        if p != 0 {
+            let flags = page_flags_now(p)
+            if flags & PAGE_AHEAD != 0 && ahead != 0 {
+                let _ = Hw.and64(p + PG_FLAGS, PAGE_AHEAD ^ NONE)
+                let from = Hw.r64(ahead + 16)
+                if from > index && from - index <= AHEAD_MOST * 2 { page_read(n, from, ahead_grow(ahead), true, ahead) }
+            }
+            if flags & PAGE_READY != 0 { return p }
+            page_wait(p, PAGE_LOCKED)
+            if page_flags_now(p) & PAGE_READY != 0 { return p }
+            // It failed. Try once more ourselves, in case it was someone else's bad luck.
+            if again {
+                page_drop(p)
+                fail EIO
+            }
+            again = true
+            let ours = page_set(p, PAGE_LOCKED) & PAGE_LOCKED == 0
+            if ours {
+                if page_flags_now(p) & PAGE_READY != 0 { page_clear(p, PAGE_LOCKED) } else {
+                    let _ = Hw.and64(p + PG_FLAGS, PAGE_FAILED ^ NONE)
+                    fs_read_page(n, p)
+                }
+            }
+            page_drop(p)
+            continue
+        }
+        if index >= (Hw.vr64(n + N_SIZE) + PAGE - 1) / PAGE { return 0 }
+        let count = larger(want, 1)
+        let mark = false
+        if ahead != 0 {
+            if index == Hw.r64(ahead) && index != 0 || index == 0 {
+                count = larger(count, ahead_grow(ahead))
+                mark = true
+            } else { Hw.w64(ahead + 8, 0) }
+        }
+        page_read(n, index, smaller(count, AHEAD_MOST), mark, ahead)
+    }
+    0
+}
+
+fn ahead_grow(ahead: u64) -> u64 needs { Hw } {
+    let next = smaller(larger(Hw.r64(ahead + 8) * 2, 16), AHEAD_MOST)
+    Hw.w64(ahead + 8, next)
+    next
+}
+
+/// Start reading those of `count` pages from `index` on that aren't there. Whoever needs one waits for it. Failing is
+/// fine: then they aren't there either.
+fn page_read(n: u64, index: u64, count: u64, mark: bool, ahead: u64) needs { Hw } {
+    let end = smaller(index + count, (Hw.vr64(n + N_SIZE) + PAGE - 1) / PAGE)
+    let i = index
+    let more = true
+    while more && i < end {
+        if tree_get(n, i) != 0 {
+            i += 1
+            continue
+        }
+        // Everything new in a row goes to the file system together.
+        let first = i
+        while more && i < end && page_add_locked(n, i, mark && i == index + count / 2, mut more) { i += 1 }
+        if i != first { fs_read(n, first, i - first) }
+    }
+    if ahead != 0 { Hw.w64(ahead + 16, i) }
+}
+
+/// Put a new, locked page at `index`. False when there is nothing to read there; `more` becomes false when going on
+/// makes no sense.
+fn page_add_locked(n: u64, index: u64, mark: bool, mut more: bool) -> bool needs { Hw } {
+    let p = try { page_new()? } catch { Errno { .. } => {
+        more = false
+        return false
+    } }
+    let _ = page_set(p, PAGE_LOCKED | (if mark { PAGE_AHEAD } else { 0 }))
+    let put = try { page_insert(n, index, p)? } catch { Errno { .. } => {
+        more = false
+        false
+    } }
+    if !put {
+        page_discard(p)
+        return false
+    }
+    Hw.fence()
+    // The file may have been cut meanwhile. Who cuts it sets the size first and then looks for pages, so one of the two
+    // sees the other. A page past the end holds zeros, which is right also when the file grows again.
+    let inside = index < (Hw.vr64(n + N_SIZE) + PAGE - 1) / PAGE
+    if !inside {
+        let _ = page_set(p, PAGE_READY)
+        page_clear(p, PAGE_LOCKED)
+        more = false
+    }
+    page_drop(p)
+    inside
+}
+
+/// Read from a file's pages. 0 is the end.
+pub fn node_read(n: u64, mut b: Buf, at: u64, ahead: u64) -> u64 needs { Hw } fails { Errno } {
+    let size = Hw.vr64(n + N_SIZE)
+    if at >= size { return 0 }
+    let left = smaller(b.left, size - at)
+    let last = (at + left - 1) / PAGE
+    let done: u64 = 0
+    while done < left {
+        let place = at + done
+        let index = place / PAGE
+        let k = smaller(PAGE - place % PAGE, left - done)
+        let ok = try {
+            let p = page_ready(n, index, last - index + 1, ahead)?
+            if p == 0 { return done }
+            if ahead != 0 { Hw.w64(ahead, index + 1) }
+            let copied = try { buf_put(mut b, page_data(p) + place % PAGE, k)?; true } catch { Errno { .. } => false }
+            page_drop(p)
+            if !copied { fail EFAULT }
+            true
+        } catch { e => {
+            if done == 0 { fail e }
+            false
+        } }
+        if !ok { return done }
+        done += k
+        give_way()
+    }
+    done
+}
+
+// ---- writing
+
+/// The longest a file can get in memory: byte offsets are signed numbers.
+pub const SIZE_MOST: u64 = 0x7fff_ffff_ffff_ffff
+
+/// Take bytes from `b` into the file at `at`, or at its end with [[HERE]]. `place` becomes where they went.
+pub fn node_write(n: u64, mut b: Buf, at: u64, mut place: u64) -> u64 needs { Hw } fails { Errno } {
+    if b.left == 0 { return 0 }
+    mutex_lock(n + N_LOCK)
+    place = if at == HERE { Hw.r64(n + N_SIZE) } else { at }
+    let r: Result<u64, Errno> = try { write_locked(n, mut b, place)? }
+    if r is .Ok(done) && done != 0 {
+        let now = wall_nanos()
+        Hw.w64(n + N_MODIFIED, now)
+        Hw.w64(n + N_CHANGED, now)
+        node_changed(n)
+    }
+    mutex_unlock(n + N_LOCK)
+    if node_flags(n) & NODE_IN_MEMORY == 0 && tally_about(TALLY_DIRTY) > global(V_DIRTY_MOST) { fs_write_back(n, 0, NONE, false) }
+    unpack(r)?
+}
+
+fn write_locked(n: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {
+    let most = fs_size_most(n)
+    if at >= most { fail EFBIG }
+    let left = smaller(b.left, most - at)
+    let size = Hw.r64(n + N_SIZE)
+    if at > size { node_zero_tail(n, size)? }
+    let done: u64 = 0
+    while done < left {
+        let place = at + done
+        let k = smaller(PAGE - place % PAGE, left - done)
+        let ok = try {
+            write_page(n, mut b, place, k)?
+            true
+        } catch { e => {
+            if done == 0 { fail e }
+            false
+        } }
+        if !ok { return done }
+        done += k
+        // The bytes are there before the size says so.
+        if place + k > Hw.r64(n + N_SIZE) { Hw.store_rel64(n + N_SIZE, place + k) }
+        give_way()
+    }
+    done
+}
+
+/// Write `k` bytes that lie in one page.
+fn write_page(n: u64, mut b: Buf, place: u64, k: u64) needs { Hw } fails { Errno } {
+    let index = place / PAGE
+    let off = place % PAGE
+    let size = Hw.r64(n + N_SIZE)
+    while true {
+        let p = page_find(n, index)
+        if p == 0 {
+            // Nothing of the old page stays, or there was none: no need to read it.
+            let whole = k == PAGE || round_down(place, PAGE) >= size || (off == 0 && place + k >= size)
+            if !whole {
+                p = page_ready(n, index, 1, 0)?
+                if p == 0 { fail EIO }
+            } else {
+                // Copy before anyone can find the page. Copying may need a page of this very file, so it can't be
+                // locked meanwhile.
+                let new = page_new()?
+                let from = b
+                let put = try {
+                    buf_get(mut b, page_data(new) + off, k)?
+                    let _ = page_set(new, PAGE_READY)
+                    page_place(n, index, new)?
+                    page_insert(n, index, new)?
+                } catch { e => {
+                    page_give_back(n, new)
+                    page_discard(new)
+                    fail e
+                } }
+                if put {
+                    page_dirty(new)
+                    page_drop(new)
+                    return
+                }
+                // Someone read the old one in at the same time. Use that.
+                page_give_back(n, new)
+                page_discard(new)
+                b = from
+                continue
+            }
+        }
+        let ok = try {
+            if page_flags_now(p) & PAGE_READY == 0 {
+                page_drop(p)
+                p = 0
+                p = page_ready(n, index, 1, 0)?
+                if p == 0 { fail EIO }
+            }
+            page_place(n, index, p)?
+            // Even a copy that stops half way changed something.
+            let copied = try { buf_get(mut b, page_data(p) + off, k)?; true } catch { Errno { .. } => false }
+            page_dirty(p)
+            if !copied { fail EFAULT }
+            true
+        } catch { e => {
+            if p != 0 { page_drop(p) }
+            fail e
+        } }
+        if ok { page_drop(p) }
+        return
+    }
+}
+
+/// Have the file system promise a block for a page about to become dirty.
+fn page_place(n: u64, index: u64, p: u64) needs { Hw } fails { Errno } {
+    if page_flags_now(p) & PAGE_PLACED != 0 || node_flags(n) & NODE_IN_MEMORY != 0 { return }
+    let promised = fs_place(n, index)?
+    let _ = page_set(p, PAGE_PLACED | (if promised { PAGE_PROMISED } else { 0 }))
+}
+
+fn page_give_back(n: u64, p: u64) needs { Hw } { if page_flags_now(p) & PAGE_PROMISED != 0 { fs_unpromise(Hw.r64(n + N_FS), 1) } }
+
+/// Zero the rest of the last page after `size`, before the file grows past it. The disk may hold anything there.
+pub fn node_zero_tail(n: u64, size: u64) needs { Hw } fails { Errno } {
+    if size % PAGE == 0 { return }
+    let p = page_ready(n, size / PAGE, 1, 0)?
+    if p == 0 { return }
+    let r: Result<u64, Errno> = try { page_place(n, size / PAGE, p)?; 0 }
+    if r is .Ok(_) {
+        Hw.zero(page_data(p) + size % PAGE, PAGE - size % PAGE)
+        page_dirty(p)
+        node_list(n)
+    }
+    page_drop(p)
+    let _ = unpack(r)?
+}
+
+/// Change the size. What is cut off is gone; what is added is zero. The caller holds `N_LOCK`.
+pub fn node_resize(n: u64, size: u64) needs { Hw } fails { Errno } {
+    if size > fs_size_most(n) { fail EFBIG }
+    let was = Hw.r64(n + N_SIZE)
+    if size >= was {
+        node_zero_tail(n, was)?
+        Hw.store_rel64(n + N_SIZE, size)
+        fs_resized(n, was)?
+    } else {
+        // The page the new end falls in is read before anything changes, so failing leaves the file whole.
+        let p: u64 = if size % PAGE != 0 { page_ready(n, size / PAGE, 1, 0)? } else { 0 }
+        let placed = try {
+            if p != 0 { page_place(n, size / PAGE, p)? }
+            true
+        } catch { e => {
+            page_drop(p)
+            fail e
+        } }
+        if placed { mutex_lock(n + N_WRITING) }
+        Hw.store_rel64(n + N_SIZE, size)
+        Hw.fence()
+        pages_cut(n, round_up(size, PAGE) / PAGE)
+        if p != 0 {
+            Hw.zero(page_data(p) + size % PAGE, PAGE - size % PAGE)
+            page_dirty(p)
+            page_drop(p)
+        }
+        let r: Result<u64, Errno> = try { fs_resized(n, was)?; 0 }
+        mutex_unlock(n + N_WRITING)
+        let _ = unpack(r)?
+    }
+    let now = wall_nanos()
+    Hw.w64(n + N_MODIFIED, now)
+    Hw.w64(n + N_CHANGED, now)
+    node_changed(n)
+}

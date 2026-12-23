@@ -18,12 +18,24 @@ pub const K_RING: u64 = 33
 pub const K_DISK: u64 = 34
 pub const K_REQUEST: u64 = 35
 pub const K_BATCH: u64 = 36
+pub const K_PAGE: u64 = 37
+pub const K_TREE: u64 = 38
+pub const K_NODE: u64 = 39
+pub const K_NAME: u64 = 40
+pub const K_LONG_NAME: u64 = 41
+pub const K_MOUNT: u64 = 42
+pub const K_OPEN: u64 = 43
+pub const K_PLACE: u64 = 44
+pub const K_FS: u64 = 45
+pub const K_PAIR: u64 = 46
 
 /// Set up before any device.
 pub fn state_start() needs { Hw } {
     // The interrupt controller has the first page there.
     set_global(V_DEVICE_NEXT, DEVICES + 0x10_0000)
     set_global(V_VECTORS, DIRECT + frame())
+    processors_start()
+    pages_start()
 }
 
 @inline
@@ -31,3 +43,113 @@ pub fn smaller(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
 
 @inline
 pub fn larger(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+// ---- what each processor keeps: a frame whose address is in its block
+
+/// Byte 1984 of a processor's block. The 56 bytes after it are free for `io/`.
+const C_IO: u64 = 1984
+/// Pages that can be dropped, oldest first: a lock, first, last, count.
+pub const L_PAGES: u64 = 0
+/// Objects taken out of use that a lock-free reader may still look at: first, last, count.
+const L_RETIRED: u64 = 64
+/// Frames `io/` took and gave back here, and counts that are added to a shared one now and then.
+const L_FRAMES: u64 = 128
+const L_TALLIES: u64 = 192
+
+@inline
+pub fn mine() -> u64 needs { Hw } { this_cpu(C_IO) }
+
+@inline
+pub fn mine_of(cpu: u64) -> u64 needs { Hw } { Hw.r64(cpu_at(cpu) + C_IO) }
+
+fn processors_start() needs { Hw } {
+    for i in 0..global(V_CPUS) {
+        let own = DIRECT + frame()
+        Hw.store_rel64(cpu_at(i) + C_IO, own)
+    }
+}
+
+// ---- frames that belong to files
+
+/// A zeroed frame for file data or a file system, counted. 0 when there is none.
+pub fn io_frame_new() -> u64 needs { Hw } {
+    let f = frame_try()
+    if f != 0 { let _ = Hw.add64(mine() + L_FRAMES, 1) }
+    f
+}
+
+pub fn io_frame_free(f: u64) needs { Hw } {
+    let _ = Hw.add64(mine() + L_FRAMES, 0xffff_ffff_ffff_ffff)
+    frame_free(f)
+}
+
+/// How many frames `io/` holds, for the kernel's count of what was given back.
+@overflow(wrap)
+pub fn io_frames() -> u64 needs { Hw } {
+    let n: u64 = 0
+    for i in 0..global(V_CPUS) {
+        let own = mine_of(i)
+        if own != 0 { n += Hw.vr64(own + L_FRAMES) }
+    }
+    n
+}
+
+// ---- counts many processors change: each keeps a part and adds it to the shared one in steps of 32
+
+pub const TALLY_DIRTY: u64 = 0
+pub const TALLY_NAMES: u64 = 1
+const V_TALLIES: u64 = V_IO + 128
+
+@overflow(wrap)
+pub fn tally(which: u64, change: u64) needs { Hw } {
+    let own = mine() + L_TALLIES + which * 8
+    let now = Hw.add64(own, change) + change
+    if now + 32 > 64 {
+        let _ = Hw.add64(own, 0 - now)
+        let _ = Hw.add64(Hw.at_k_vars() + V_TALLIES + which * 8, now)
+    }
+}
+
+/// About how many: up to 32 off for each processor.
+pub fn tally_about(which: u64) -> u64 needs { Hw } {
+    let n = global(V_TALLIES + which * 8)
+    if n >= 1 << 63 { 0 } else { n }
+}
+
+// ---- retiring: freeing what a lock-free reader may still hold
+
+/// Free an object once no processor can still be looking at it. It must be unlinked, so nobody finds it anew. Its
+/// words at 16 and 24 are used for this, so a reader must not trust those.
+///
+/// A reader without a lock never sleeps. So whatever a processor saw before it last gave way, it has let go of since.
+/// The kernel notes that time in `C_GAVE_WAY`.
+pub fn retire(kind: u64, at: u64) needs { Hw } {
+    let flags = Hw.irq_save()
+    let list = mine() + L_RETIRED
+    Hw.w64(at + 16, 0)
+    Hw.w64(at + 24, (nanos() << 8) | kind)
+    let last = Hw.r64(list + 8)
+    Hw.w64(if last == 0 { list } else { last + 16 }, at)
+    Hw.w64(list + 8, at)
+    let n = Hw.r64(list + 16) + 1
+    Hw.w64(list + 16, n)
+    if n >= 128 && n % 32 == 0 { retired_free(list) }
+    Hw.irq_restore(flags)
+}
+
+fn retired_free(list: u64) needs { Hw } {
+    let quiet: u64 = NEVER
+    for i in 0..global(V_CPUS) { quiet = smaller(quiet, Hw.vr64(cpu_at(i) + C_GAVE_WAY)) }
+    while true {
+        let at = Hw.r64(list)
+        if at == 0 { return }
+        let word = Hw.r64(at + 24)
+        // A millisecond more, for clocks that differ a little and for loads the processor moved past reading its own.
+        if (word >> 8) + 1_000_000 >= quiet { return }
+        let next = Hw.r64(at + 16)
+        Hw.w64(list, next)
+        if next == 0 { Hw.w64(list + 8, 0) }
+        Hw.w64(list + 16, Hw.r64(list + 16) - 1)
+        object_free(word & 0xff, at)
+    }
+}

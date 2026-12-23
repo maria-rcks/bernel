@@ -1,0 +1,49 @@
+/// The time of day: read once from the PC's clock chip, and then counted by the kernel's own clock.
+namespace bernel
+
+const V_WALL: u64 = V_IO + 176
+
+fn clock_register(at: u8) -> u64 needs { Hw } {
+    Hw.out8(0x70, at | 0x80)
+    let v = Hw.in8(0x71).to_u64()
+    v
+}
+
+/// Days from 1970 to the first of March of `year`, counting years from March, so a leap day comes last.
+fn days_before(year: u64) -> u64 { year * 365 + year / 4 - year / 100 + year / 400 - 719468 }
+
+pub fn wall_start() needs { Hw } {
+    let end = micros() + 2_000_000
+    let last: u64 = 0
+    let time: u64 = 0
+    // Not while it is counting up, and only when two looks agree.
+    while micros() < end {
+        if clock_register(10) & 0x80 != 0 { continue }
+        time = clock_look()
+        if time == last && time != 0 { break }
+        last = time
+    }
+    set_global(V_WALL, time * 1_000_000_000 - (if time == 0 { 0 } else { nanos() }))
+}
+
+fn clock_look() -> u64 needs { Hw } {
+    let format = clock_register(11)
+    let s = clock_number(clock_register(0), format)
+    let m = clock_number(clock_register(2), format)
+    let raw = clock_register(4)
+    let h = clock_number(raw & 0x7f, format)
+    // Twelve-hour clocks say noon and midnight as 12.
+    if format & 2 == 0 { h = h % 12 + (if raw & 0x80 != 0 { 12 } else { 0 }) }
+    let day = clock_number(clock_register(7), format)
+    let month = clock_number(clock_register(8), format)
+    let year = clock_number(clock_register(9), format) + 2000
+    if s > 59 || m > 59 || h > 23 || day < 1 || day > 31 || month < 1 || month > 12 || year > 2099 { return 0 }
+    let from_march: u64 = if month > 2 { month - 3 } else { month + 9 }
+    let days = days_before(if month > 2 { year } else { year - 1 }) + (from_march * 153 + 2) / 5 + day - 1
+    days * 86400 + h * 3600 + m * 60 + s
+}
+
+fn clock_number(v: u64, format: u64) -> u64 { if format & 4 != 0 { v } else { (v >> 4) * 10 + (v & 15) } }
+
+/// Nanoseconds since 1970.
+pub fn wall_nanos() -> u64 needs { Hw } { global(V_WALL) + nanos() }

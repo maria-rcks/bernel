@@ -1,0 +1,291 @@
+/// Files that live only in memory: `tmpfs`, the first root, and `/dev`. Their names are the cached names themselves,
+/// held by their directory; their bytes are pages that are never dropped.
+namespace bernel
+
+/// An empty file system. `mode` is that of its root.
+pub fn memory_new(mode: u64) -> u64 needs { Hw } fails { Errno } {
+    let fs = fs_new(FS_MEMORY)?
+    let root = memory_node(fs, S_IFDIR | mode, 0)?
+    Hw.w64(root + N_LINKS, 2)
+    let nm = name_new(0, Bytes { at: fs, len: 0 }, root)?
+    Hw.w64(fs + FS_ROOT, nm)
+    fs_list_add(fs)
+    fs
+}
+
+fn memory_node(fs: u64, mode: u64, device: u64) -> u64 needs { Hw } fails { Errno } {
+    let number = Hw.add64(fs + FS_NEXT_NUMBER, 1) + 1
+    let fresh = false
+    let n = node_get(fs, number, mut fresh)?
+    if !fresh { panic("a new file has a number in use") }
+    let _ = node_set(n, NODE_IN_MEMORY)
+    let now = wall_nanos()
+    Hw.w64(n + N_MODE, mode)
+    Hw.w64(n + N_LINKS, if mode & S_IFMT == S_IFDIR { 2 } else { 1 })
+    Hw.w64(n + N_DEVICE, device)
+    Hw.w64(n + N_ACCESSED, now)
+    Hw.w64(n + N_MODIFIED, now)
+    Hw.w64(n + N_CHANGED, now)
+    Hw.w64(n + N_BORN, now)
+    // Places 0 and 1 are "." and "..".
+    Hw.w64(n + N_NAMES_NEXT, 2)
+    node_loaded(n, true)
+    n
+}
+
+fn memory_make(dir: u64, mode: u64, device: u64, target: Bytes) -> u64 needs { Hw } fails { Errno } {
+    let n = memory_node(Hw.r64(dir + N_FS), mode, device)?
+    node_owner(dir, n)
+    if mode & S_IFMT == S_IFLNK {
+        let put = try {
+            let where_to: u64 = 0
+            let _ = node_write(n, mut Buf { at: target.at, left: target.len, user: false }, 0, mut where_to)?
+            true
+        } catch { e => {
+            node_drop(n)
+            fail e
+        } }
+    }
+    if mode & S_IFMT == S_IFDIR { node_links(dir, 1) }
+    node_touched(dir)
+    n
+}
+
+/// A name was added to `dir`. The directory holds it.
+pub fn memory_enter(dir: u64, nm: u64) needs { Hw } {
+    name_keep(nm)
+    let order = Hw.r64(dir + N_NAMES_NEXT)
+    Hw.w64(dir + N_NAMES_NEXT, order + 1)
+    let last = Hw.r64(dir + N_NAMES_LAST)
+    Hw.w64(nm + NM_ORDER, order)
+    Hw.w64(nm + NM_NEXT, 0)
+    Hw.w64(nm + NM_BEFORE, last)
+    Hw.w64(if last == 0 { dir + N_NAMES } else { last + NM_NEXT }, nm)
+    Hw.w64(dir + N_NAMES_LAST, nm)
+    Hw.w64(dir + N_SIZE, Hw.r64(dir + N_SIZE) + 20)
+}
+
+pub fn memory_leave(dir: u64, nm: u64) needs { Hw } {
+    let next = Hw.r64(nm + NM_NEXT)
+    let before = Hw.r64(nm + NM_BEFORE)
+    Hw.w64(if before == 0 { dir + N_NAMES } else { before + NM_NEXT }, next)
+    Hw.w64(if next == 0 { dir + N_NAMES_LAST } else { next + NM_BEFORE }, before)
+    Hw.w64(dir + N_SIZE, Hw.r64(dir + N_SIZE) - 20)
+    name_drop(nm)
+}
+
+fn memory_unlink(dir: u64, n: u64) needs { Hw } fails { Errno } {
+    if node_kind(n) == S_IFDIR {
+        if Hw.r64(n + N_NAMES) != 0 { fail ENOTEMPTY }
+        let _ = node_set(n, NODE_GONE)
+        Hw.w64(n + N_LINKS, 0)
+        node_links(dir, NONE)
+    } else { node_links(n, NONE) }
+    node_touched(dir)
+}
+
+fn memory_rename(from: u64, to: u64, n: u64, old: u64) needs { Hw } fails { Errno } {
+    if old != 0 { memory_unlink(to, old)? }
+    if node_kind(n) == S_IFDIR && from != to {
+        node_links(from, NONE)
+        node_links(to, 1)
+    }
+    Hw.w64(n + N_CHANGED, wall_nanos())
+    node_touched(from)
+    node_touched(to)
+}
+
+fn memory_names(dir: u64, mut at: u64, mut l: Listing) needs { Hw } {
+    let nm = Hw.r64(dir + N_NAMES)
+    while nm != 0 {
+        let order = Hw.r64(nm + NM_ORDER)
+        if order >= at {
+            let n = Hw.r64(nm + NM_NODE)
+            if !listing_add(mut l, Hw.r64(n + N_NUMBER), node_kind(n), order + 1, name_text(nm)) { return }
+            at = order + 1
+        }
+        nm = Hw.r64(nm + NM_NEXT)
+    }
+}
+
+/// Let go of every name, the deepest first. Without recursion, because programs decide how deep a tree is.
+fn memory_end(fs: u64) needs { Hw } {
+    let top = Hw.r64(fs + FS_ROOT)
+    let at = top
+    while true {
+        let first = Hw.r64(Hw.r64(at + NM_NODE) + N_NAMES)
+        if first == 0 {
+            if at == top { return }
+            let up = Hw.r64(at + NM_PARENT)
+            memory_leave(Hw.r64(up + NM_NODE), at)
+            at = up
+        } else {
+            // A directory leaves on the way back up. Then its own names are gone.
+            if node_kind(Hw.r64(first + NM_NODE)) == S_IFDIR { at = first } else { memory_leave(Hw.r64(at + NM_NODE), first) }
+        }
+        give_way()
+    }
+}
+
+/// The names in a directory changed.
+pub fn node_touched(dir: u64) needs { Hw } {
+    let now = wall_nanos()
+    Hw.w64(dir + N_MODIFIED, now)
+    Hw.w64(dir + N_CHANGED, now)
+}
+
+// ---- whole disks as files
+
+/// The node of a disk's bytes.
+pub fn disk_node(disk: u64) -> u64 needs { Hw } fails { Errno } {
+    let fresh = false
+    let n = node_get(global(V_DISK_FILES), Hw.r64(disk + DISK_NUMBER) + 1, mut fresh)?
+    if fresh {
+        Hw.w64(n + N_MODE, S_IFBLK | 0x180)
+        Hw.w64(n + N_LINKS, 1)
+        Hw.w64(n + N_SIZE, Hw.r64(disk + DISK_BLOCKS) * PAGE)
+        Hw.w64(n + N_OWN, disk)
+        node_loaded(n, true)
+    }
+    n
+}
+
+pub const V_DISK_FILES: u64 = V_IO + 440
+
+fn disk_read(n: u64, first: u64, count: u64) needs { Hw } { blocks_read(n, Hw.r64(n + N_OWN), first, first, count) }
+
+/// Read `count` locked pages from number `first` on, which are blocks from `block` on.
+pub fn blocks_read(n: u64, disk: u64, first: u64, block: u64, count: u64) needs { Hw } {
+    let i: u64 = 0
+    while i < count {
+        let r = try { request_new(disk, false, block + i, 0)? } catch { Errno { .. } => {
+            pages_fail(n, first + i, count - i)
+            return
+        } }
+        while i < count {
+            let p = tree_get(n, first + i)
+            if !request_add(r, Hw.r64(p + PG_FRAME), p) { break }
+            i += 1
+        }
+        request_send(r)
+    }
+}
+
+pub fn pages_fail(n: u64, first: u64, count: u64) needs { Hw } {
+    for i in first..first + count {
+        let p = tree_get(n, i)
+        let _ = page_set(p, PAGE_FAILED)
+        page_clear(p, PAGE_LOCKED)
+    }
+}
+
+fn disk_write_back(n: u64, from: u64, last: u64) needs { Hw } {
+    mutex_lock(n + N_WRITING)
+    let disk = Hw.r64(n + N_OWN)
+    let _ = node_unset(n, NODE_CHANGED)
+    let at = from
+    while true {
+        let t = taken_new()
+        taken_fill(mut t, n, mut at, last)
+        if t.count == 0 {
+            taken_free(t)
+            break
+        }
+        let b = batch_must()
+        let i: u64 = 0
+        while i < t.count {
+            let k = taken_row(t, i)
+            taken_send(t, i, k, disk, taken_index(t, i), b)
+            i += k
+        }
+        if !batch_wait(b) { let _ = node_set(n, NODE_LOST) }
+        taken_done(t)
+    }
+    mutex_unlock(n + N_WRITING)
+}
+
+fn disk_sync(n: u64) needs { Hw } fails { Errno } {
+    fs_write_back(n, 0, NONE, true)
+    disk_flush(Hw.r64(n + N_OWN))?
+}
+
+// ---- dirty pages on their way to the disk
+
+/// Up to 512 pages marked as being written, in order: a frame of their addresses.
+@derive(Copy)
+pub struct Taken { list: u64, count: u64 }
+
+/// Writing back must get through also when memory is short, because it is what makes room. So it waits for the little
+/// it needs.
+fn wait_for_memory() needs { Hw } {
+    let _ = pages_trim(16)
+    sleep_prepare()
+    sleep_until(nanos() + 1_000_000)
+}
+
+pub fn taken_new() -> Taken needs { Hw } {
+    while true {
+        let f = frame_try()
+        if f != 0 { return Taken { list: DIRECT + f, count: 0 } }
+        wait_for_memory()
+    }
+    Taken { list: 0, count: 0 }
+}
+
+pub fn batch_must() -> u64 needs { Hw } {
+    while true {
+        let b = try { batch_new()? } catch { Errno { .. } => 0 }
+        if b != 0 { return b }
+        wait_for_memory()
+    }
+    0
+}
+
+/// Take dirty pages from number `at` to `last`, and leave `at` behind them.
+pub fn taken_fill(mut t: Taken, n: u64, mut at: u64, last: u64) needs { Hw } {
+    while t.count < 512 && at <= last {
+        let p = page_take_dirty(n, at, last)
+        if p == 0 { return }
+        Hw.w64(t.list + t.count * 8, p)
+        t.count += 1
+        at = Hw.r64(p + PG_INDEX) + 1
+    }
+}
+
+pub fn taken_page(t: Taken, i: u64) -> u64 needs { Hw } { Hw.r64(t.list + i * 8) }
+
+pub fn taken_index(t: Taken, i: u64) -> u64 needs { Hw } { Hw.r64(taken_page(t, i) + PG_INDEX) }
+
+/// How many pages from place `i` on follow each other in the file.
+pub fn taken_row(t: Taken, i: u64) -> u64 needs { Hw } {
+    let first = taken_index(t, i)
+    let k: u64 = 1
+    while i + k < t.count && taken_index(t, i + k) == first + k { k += 1 }
+    k
+}
+
+/// Send `k` pages from place `i` on to blocks from `block` on.
+pub fn taken_send(t: Taken, i: u64, k: u64, disk: u64, block: u64, batch: u64) needs { Hw } {
+    let sent: u64 = 0
+    while sent < k {
+        let r = try { request_new(disk, true, block + sent, batch)? } catch { Errno { .. } => 0 }
+        if r == 0 {
+            wait_for_memory()
+            continue
+        }
+        while sent < k && request_add(r, Hw.r64(taken_page(t, i + sent) + PG_FRAME), 0) { sent += 1 }
+        request_send(r)
+    }
+}
+
+/// They are written, or lost.
+pub fn taken_done(t: Taken) needs { Hw } {
+    for i in 0..t.count {
+        let p = taken_page(t, i)
+        page_clear(p, PAGE_WRITING)
+        page_drop(p)
+    }
+    taken_free(t)
+}
+
+fn taken_free(t: Taken) needs { Hw } { frame_free(t.list - DIRECT) }
