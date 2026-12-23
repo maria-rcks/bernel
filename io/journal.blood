@@ -839,6 +839,14 @@ fn journal_runs(fs: u64, j: u64, number: u64) -> u64 needs { Hw } fails { Errno 
     unpack(r)?
 }
 
+/// The runs of blocks the journal is in.
+pub fn journal_parts(fs: u64) -> u64 needs { Hw } { if journal_of(fs) == 0 { 0 } else { Hw.r64(journal_of(fs) + J_RUNS) } }
+
+pub fn journal_part(fs: u64, i: u64) -> (u64, u64) needs { Hw } {
+    let run = journal_of(fs) + J_RUN_TABLE + i * 24
+    (Hw.r64(run + 8), Hw.r64(run + 16))
+}
+
 /// Revoked blocks: a frame of up to 512 frames of 256 (block and 1, transaction) pairs, found by hash.
 @derive(Copy)
 struct Revokes { top: u64, frames: u64 }

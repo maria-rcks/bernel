@@ -83,7 +83,7 @@ Not checked: real hardware, other loaders (Firecracker, Cloud Hypervisor), more 
 
 **Power cuts.** QEMU logs every write and flush of a run whose steps each end in `fsync`, while another process keeps the journal busy. For every write, `test/crash.py` builds the disk that a cut there would leave, and with `--torn` also ones where only some of the writes since the last flush arrived. `e2fsck` must have nothing to repair beyond replaying the journal and finishing deleted files, and Linux must read every synced byte. 4,892 cuts from five runs, 1,052 of them recovered by bernel itself: nothing lost, nothing damaged. The test is known to notice mistakes: it fails when a flush is left out, when `fsync` returns early, when a file gets its blocks before their data, when freed blocks are used too soon, and when the journal forgets what was freed.
 
-**Damaged disks.** A second machine breaks disk images at random, a few bytes to whole blocks, and lets programs work on them: 669,000 so far. The first ones found two bugs, a crash and an endless loop, both fixed; none since.
+**Damaged disks.** A second machine breaks disk images at random, a few bytes to whole blocks, and lets programs work on them: 2.6 million so far. They found five bugs, all fixed: three crashes and two endless loops. The last three needed 0.6 to 2 million disks to show up, and an earlier version of this page missed them. The 150,000 disks since the last fix found nothing, which is too few to say that nothing is left.
 
 **Many at once.** 27 processes on three machines did 115,600 steps on ext4 with every byte checked. `e2fsck` found nothing, and Linux read the same files.
 

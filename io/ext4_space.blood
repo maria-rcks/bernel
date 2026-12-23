@@ -14,6 +14,9 @@ const U_MAP: u64 = 16
 const U_FREE: u64 = 24
 /// Where the last search ended.
 const U_NEXT: u64 = 32
+/// A frame with a bitmap of the blocks in it that the file system itself lives in, or 0 if there are none. There as
+/// soon as U_MAP is.
+const U_OWN: u64 = 40
 
 /// Fields of a group's descriptor: where the low half is, where the high, and how wide.
 @derive(Copy)
@@ -37,7 +40,7 @@ fn group_place(fs: u64, g: u64, mut at: u64) -> u64 needs { Hw } fails { Errno }
     let size = Hw.r64(fs + X4_DESCRIPTOR_SIZE)
     let per = PAGE / size
     let block = 1 + g / per
-    if Hw.r64(fs + X4_INCOMPATIBLE) & INCOMPAT_META_GROUPS != 0 && g / per >= le32(page_data(Hw.r64(fs + X4_SUPER)) + 1024 + 260) {
+    if Hw.r64(fs + X4_INCOMPATIBLE) & INCOMPAT_META_GROUPS != 0 && g / per >= Hw.r64(fs + X4_FIRST_META) {
         // Descriptors live in the first of the groups they describe, behind a superblock if it has one.
         let first = g / per * per
         block = first * Hw.r64(fs + X4_GROUP_BLOCKS) + (if has_super(fs, first) { 1 } else { 0 })
@@ -147,6 +150,8 @@ pub fn groups_free(fs: u64) needs { Hw } {
     for g in 0..Hw.r64(fs + X4_GROUPS) {
         let map = Hw.r64(unit(fs, g) + U_MAP)
         if map != 0 { io_frame_free(map) }
+        let own = Hw.r64(unit(fs, g) + U_OWN)
+        if own != 0 { io_frame_free(own) }
     }
     for i in 0..Hw.r64(fs + X4_GROUP_FRAMES) { io_frame_free(table - DIRECT + i * PAGE) }
 }
@@ -222,12 +227,11 @@ fn bit_used(map: u64, from: u64, to: u64) -> u64 needs { Hw } {
     to
 }
 
-/// Fill in the block bitmap of a group that has none on the disk yet: used is only what the format itself puts there.
-fn block_map_make(fs: u64, g: u64, map: u64) needs { Hw } fails { Errno } {
+/// Set the bits of the blocks in group `g` that hold the superblock, the descriptors, bitmaps and tables of inodes.
+fn own_blocks(fs: u64, g: u64, map: u64) needs { Hw } fails { Errno } {
     let per = Hw.r64(fs + X4_GROUP_BLOCKS)
     let base = g * per
     let length = group_length(fs, g)
-    Hw.zero(map, PAGE)
     if has_super(fs, g) {
         let descriptors = blocks_for(Hw.r64(fs + X4_GROUPS), PAGE / Hw.r64(fs + X4_DESCRIPTOR_SIZE))
         let kept = le16(page_data(Hw.r64(fs + X4_SUPER)) + 1024 + 206)
@@ -247,6 +251,25 @@ fn block_map_make(fs: u64, g: u64, map: u64) needs { Hw } fails { Errno } {
         let to = smaller(c + table, base + length)
         if from < to { bits_set(map, from - base, to - from) }
     }
+}
+
+/// The same for the journal, whose file no program has.
+fn journal_blocks(fs: u64, g: u64, map: u64) needs { Hw } {
+    let base = g * Hw.r64(fs + X4_GROUP_BLOCKS)
+    let end = base + group_length(fs, g)
+    for i in 0..journal_parts(fs) {
+        let (first, count) = journal_part(fs, i)
+        let from = larger(first, base)
+        let to = smaller(first + count, end)
+        if from < to { bits_set(map, from - base, to - from) }
+    }
+}
+
+/// Fill in the block bitmap of a group that has none on the disk yet: used is only what the format itself puts there.
+fn block_map_make(fs: u64, g: u64, map: u64) needs { Hw } fails { Errno } {
+    let length = group_length(fs, g)
+    Hw.zero(map, PAGE)
+    own_blocks(fs, g, map)?
     bits_set(map, length, PAGE * 8 - length)
 }
 
@@ -279,8 +302,16 @@ fn group_open(fs: u64, g: u64) needs { Hw } fails { Errno } {
     // Two may do this at once. The first to finish wins.
     let page = io_frame_new()
     if page == 0 { fail ENOMEM }
+    let own = io_frame_new()
+    if own == 0 {
+        io_frame_free(page)
+        fail ENOMEM
+    }
     let map = DIRECT + page
     let r: Result<u64, Errno> = try {
+        Hw.zero(DIRECT + own, PAGE)
+        own_blocks(fs, g, DIRECT + own)?
+        journal_blocks(fs, g, DIRECT + own)
         let at: u64 = 0
         let d = group_place(fs, g, mut at)?
         let flags = le16(at + 18)
@@ -296,10 +327,16 @@ fn group_open(fs: u64, g: u64) needs { Hw } fails { Errno } {
     }
     if r is .Err(e) {
         io_frame_free(page)
+        io_frame_free(own)
         fail e
     }
     let free: u64 = 0
+    let any: u64 = 0
     for i in 0..512 {
+        // The file system's own blocks are never free, whatever the disk says.
+        let ours = Hw.r64(DIRECT + own + i * 8)
+        any = any | ours
+        Hw.w64(map + i * 8, Hw.r64(map + i * 8) | ours)
         let word = Hw.r64(map + i * 8) ^ NONE
         while word != 0 {
             word = word & (word - 1)
@@ -310,10 +347,12 @@ fn group_open(fs: u64, g: u64) needs { Hw } fails { Errno } {
     let ours = Hw.r64(u + U_MAP) == 0
     if ours {
         Hw.w64(u + U_FREE, free)
+        Hw.w64(u + U_OWN, if any != 0 { own } else { 0 })
         Hw.store_rel64(u + U_MAP, page)
     }
     unlock(u + U_LOCK, flags)
     if !ours { io_frame_free(page) }
+    if !ours || any == 0 { io_frame_free(own) }
 }
 
 /// Reserve up to `want` blocks in a row, near block `near`. They belong to nobody until [[space_mark]]. Returns the
@@ -396,6 +435,11 @@ pub fn space_mark(fs: u64, first: u64, count: u64, used: bool, records: bool) ne
     let off = first % per
     if count == 0 || first >= Hw.r64(fs + X4_BLOCKS) || count > group_length(fs, g) - smaller(off, group_length(fs, g)) { fail EUCLEAN }
     group_open(fs, g)?
+    let own = Hw.r64(unit(fs, g) + U_OWN)
+    if own != 0 && bit_used(DIRECT + own, off, off + count) != off + count {
+        journal_break(fs, "a file has blocks that belong to the file system")
+        fail EUCLEAN
+    }
     let at: u64 = 0
     let d = group_place(fs, g, mut at)?
     let p: u64 = 0

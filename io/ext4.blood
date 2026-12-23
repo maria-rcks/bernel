@@ -42,6 +42,8 @@ pub const X4_ORPHAN_FIRST: u64 = FS_OWN + 224
 pub const X4_GROUP_FRAMES: u64 = FS_OWN + 232
 pub const X4_NEXT_GROUP: u64 = FS_OWN + 240
 pub const X4_FLEX: u64 = FS_OWN + 248
+/// With INCOMPAT_META_GROUPS: the first block of descriptors that doesn't lie behind the superblock.
+pub const X4_FIRST_META: u64 = FS_OWN + 256
 
 const COMPAT_JOURNAL: u64 = 4
 pub const COMPAT_INDEX: u64 = 0x20
@@ -217,6 +219,7 @@ fn super_take(fs: u64, disk: u64, s: u64, read_only: bool) needs { Hw } fails { 
     Hw.w64(fs + X4_FIRST_INODE, if le32(s + 76) == 0 { 11 } else { larger(le32(s + 84), 11) })
     let flex = Hw.r8(s + 372).to_u64()
     Hw.w64(fs + X4_FLEX, if incompatible & INCOMPAT_FLEX != 0 && flex < 20 { 1 << flex } else { 1 })
+    Hw.w64(fs + X4_FIRST_META, le32(s + 260))
     Hw.w64(fs + FS_READ_ONLY, if only_read { 1 } else { 0 })
     if Hw.r64(fs + X4_META) == 0 {
         // As long as the disk, not as the file system: recovery may come first.

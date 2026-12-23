@@ -820,6 +820,8 @@ pub fn ext4_rename(from: u64, was: Bytes, to: u64, t: Bytes, n: u64, old: u64) n
     let moves = directory && from != to
     if old != 0 {
         if !can_free(old) { fail EROFS }
+        // Its count is wrong if it still has a name: the disk is damaged.
+        if Hw.r64(old + N_LINKS) == 0 { fail EUCLEAN }
         if directory && !names_none(old)? { fail ENOTEMPTY }
     } else { if moves && !links_fit(to) { fail EMLINK } }
     if Hw.r64(to + E4_FLAGS) & EXTENTS_FLAG == 0 { fail EROFS }
