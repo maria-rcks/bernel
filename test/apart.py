@@ -98,8 +98,9 @@ def outside():
 
 def nmi():
     where, good, lock = collections.Counter(), [0], threading.Lock()
+    # Two million bytes, each read and written by itself: several seconds of nothing but system calls.
     def one(i):
-        p, sock = start(f'nmi{i}', 'quiet defend=all', ['init=/bench', 'runs=50'], 2, '256M')
+        p, sock = start(f'nmi{i}', 'quiet defend=all', ['init=/bin/busybox', '--', 'dd', 'if=/bin/busybox', 'of=/copy', 'bs=1'], 2, '256M')
         q = Monitor(sock)
         time.sleep(.5 + random.random() * .5)
         q('inject-nmi')
