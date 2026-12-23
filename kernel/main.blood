@@ -18,6 +18,13 @@ pub fn main(start_info: u64) -> u64 needs { Hw } {
     let entries = Hw.r32(info + 48).to_u64()
     set_global(V_RSDP, Hw.r64(info + 32))
     keep_cmdline(Hw.r64(info + 24))
+    frames_keep(Hw.at_k_text() - KBASE, Hw.at_k_end() - KBASE)
+    if Hw.r32(info + 12) > 0 {
+        let module = DIRECT + Hw.r64(info + 16)
+        set_global(V_ARCHIVE, DIRECT + Hw.r64(module))
+        set_global(V_ARCHIVE_LEN, Hw.r64(module + 8))
+        frames_keep(Hw.r64(module), Hw.r64(module) + Hw.r64(module + 8))
+    }
     for i in 0..entries {
         let e = map_at + i * 24
         if Hw.r32(e + 16) == 1 { frames_add(Hw.r64(e), Hw.r64(e) + Hw.r64(e + 8)) }
@@ -26,11 +33,14 @@ pub fn main(start_info: u64) -> u64 needs { Hw } {
     let cpu = cpu_new(0, 0, frame_first())
     set_global(V_CPUS, 1)
     cpu_adopt(cpu)
+    smap_patch()
     idt_new()
     cpu_start(cpu)
     paging_start(map_at, entries)
     put_map(map_at, entries)
-    stack_new(0)
+    let stack = stack_new(0)
+    set_this_cpu(C_STACK, stack)
+    stack
 }
 
 /// The rest, on a stack with a gap under it.
@@ -49,6 +59,15 @@ pub fn run() needs { Hw } {
     let ok = check()
     try_death()
     log(if ok { "boot ok" } else { "boot FAILED" })
+    if !ok || global(V_ARCHIVE_LEN) == 0 { finish(ok) }
+    set_global(V_FRAMES_BEFORE, frames_count())
+    Hw.store_rel64(Hw.at_k_vars() + V_PROGRAMS_GO, 1)
+    program_start()
+}
+
+/// The end of a run: stop the machine and say whether all went well, or stay up with `stay`.
+pub fn finish(ok: bool) needs { Hw } {
+    log(if ok { "all ok" } else { "FAILED" })
     if has_word("stay") { while true { Hw.sti_hlt() } }
     power_off(if ok { 0x10 } else { 0x11 })
 }
@@ -64,8 +83,39 @@ fn keep_cmdline(pa: u64) needs { Hw } {
     }
 }
 
+/// The text after `name` (which ends in `=`) on the command line, up to a space. Empty when it isn't there.
+pub fn option(name: str) -> Bytes needs { Hw } {
+    let at = Hw.at_k_vars() + V_CMDLINE
+    let len = global(V_CMDLINE_LEN)
+    let start: u64 = 0
+    while start + name.len() <= len {
+        let i: u64 = 0
+        while i < name.len() && Hw.r8(at + start + i) == name.byte(i) { i += 1 }
+        let end = start + i
+        if i == name.len() {
+            while end < len && Hw.r8(at + end) != 32 { end += 1 }
+            return Bytes { at: at + start + i, len: end - start - i }
+        }
+        while start < len && Hw.r8(at + start) != 32 { start += 1 }
+        start += 1
+    }
+    Bytes { at, len: 0 }
+}
+
+pub fn option_number(name: str, otherwise: u64) -> u64 needs { Hw } {
+    let b = option(name)
+    if b.len == 0 || b.len > 9 { return otherwise }
+    let n: u64 = 0
+    for i in 0..b.len {
+        let d = Hw.r8(b.at + i).to_u64()
+        if d < 48 || d > 57 { return otherwise }
+        n = n * 10 + d - 48
+    }
+    n
+}
+
 /// Whether the command line has `word` between spaces.
-fn has_word(word: str) -> bool needs { Hw } {
+pub fn has_word(word: str) -> bool needs { Hw } {
     let at = Hw.at_k_vars() + V_CMDLINE
     let len = global(V_CMDLINE_LEN)
     let start: u64 = 0
@@ -105,11 +155,22 @@ fn check() -> bool needs { Hw } {
     let start = micros()
     while this_cpu(C_TICKS) < before + 25 { Hw.sti_hlt() }
     log_num("25 ticks took ", micros() - start, " us")
+    let free = frames_count()
     Hw.store_rel64(vars + V_TEST_GO, 1)
-    lock_work()
-    while Hw.load_acq64(vars + V_TEST_DONE) < n { Hw.pause() }
+    test_work()
+    while Hw.load_acq64(vars + V_TEST_DONE) < n * 2 { Hw.pause() }
     log_num("locked additions: ", Hw.r64(vars + V_TEST_SUM), "")
-    if Hw.r64(vars + V_TEST_SUM) != n * LOCK_ROUNDS { ok = false }
+    if option_number("soak=", 0) == 0 && Hw.r64(vars + V_TEST_SUM) != n * LOCK_ROUNDS { ok = false }
+    if global(V_TEST_BACK) != 0 {
+        log_num("times the clock went back between processors: ", global(V_TEST_BACK), "")
+        ok = false
+    }
+    if frames_count() != free {
+        log_num("frames before ", free, "")
+        log_num("frames after  ", frames_count(), "")
+        ok = false
+    }
+    if global(V_FAILED) != 0 { ok = false }
     for i in 0..n {
         if Hw.r64(Hw.r64(vars + V_CPU_TABLE + i * 8) + C_TICKS) == 0 {
             log_num("no timer on processor ", i, "")
@@ -129,6 +190,16 @@ fn try_death() needs { Hw } {
     }
     if has_word("die=null") { Hw.w64(8, 1) }
     if has_word("die=text") { Hw.w64(Hw.at_k_text(), 1) }
+    if has_word("die=data") {
+        // A `ret` in a data page. Running it must fault.
+        Hw.w8(Hw.at_k_vars() + V_DEFAULT_NAME, 0xc3)
+        Hw.run_at(Hw.at_k_vars() + V_DEFAULT_NAME)
+    }
+    if has_word("die=direct") {
+        let page = DIRECT + frame()
+        Hw.w8(page, 0xc3)
+        Hw.run_at(page)
+    }
     if has_word("die=stack") { put_dec(deep(1)) }
 }
 
@@ -144,6 +215,8 @@ extern service Entries {
     @c_symbol("bn_run") fn run() -> std.ffi.CFn<u64>;
     @c_symbol("bn_ap_main") fn ap_main() -> std.ffi.CFn<u64>;
     @c_symbol("bn_trap") fn trap() -> std.ffi.CFn<u64>;
+    @c_symbol("bn_syscall") fn syscall() -> std.ffi.CFn<u64>;
+    @c_symbol("bn_next") fn next() -> std.ffi.CFn<u64>;
     @c_symbol("bn_blood_trap") fn blood_trap() -> std.ffi.CFn<u64>;
 }
 
@@ -152,6 +225,6 @@ extern service Entries {
 @export("bn_library")
 pub fn library() -> u64 {
     provide { Entries } {
-        Entries.main().raw() ^ Entries.run().raw() ^ Entries.ap_main().raw() ^ Entries.trap().raw() ^ Entries.blood_trap().raw()
+        Entries.main().raw() ^ Entries.run().raw() ^ Entries.ap_main().raw() ^ Entries.trap().raw() ^ Entries.blood_trap().raw() ^ Entries.syscall().raw() ^ Entries.next().raw()
     }
 }

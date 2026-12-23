@@ -1,0 +1,60 @@
+/// The only way to user memory. Everything here checks the range first; a page that isn't there is brought in by the
+/// page fault handler, and one that can't be ends the copy with `EFAULT`.
+namespace bernel
+
+/// One past the highest address a program may use.
+pub const USER_END: u64 = 0x7fff_ffff_f000
+
+/// A Linux error number.
+@derive(Copy)
+pub struct Errno { code: u64 }
+
+pub const EPERM: Errno = Errno { code: 1 }
+pub const ENOENT: Errno = Errno { code: 2 }
+pub const E2BIG: Errno = Errno { code: 7 }
+pub const ENOEXEC: Errno = Errno { code: 8 }
+pub const EBADF: Errno = Errno { code: 9 }
+pub const ENOMEM: Errno = Errno { code: 12 }
+pub const EFAULT: Errno = Errno { code: 14 }
+pub const EEXIST: Errno = Errno { code: 17 }
+pub const EINVAL: Errno = Errno { code: 22 }
+pub const ENOTTY: Errno = Errno { code: 25 }
+pub const ENAMETOOLONG: Errno = Errno { code: 36 }
+pub const ENOSYS: Errno = Errno { code: 38 }
+
+@inline
+pub fn user_range(at: u64, len: u64) -> bool { len <= USER_END && at <= USER_END - len }
+
+/// User memory at `from` to the kernel's `to`.
+pub fn copy_in(to: u64, from: u64, len: u64) needs { Hw } fails { Errno } {
+    if !user_range(from, len) || Hw.user_copy(to, from, len) != 0 { fail EFAULT }
+}
+
+/// The kernel's `from` to user memory at `to`.
+pub fn copy_out(to: u64, from: u64, len: u64) needs { Hw } fails { Errno } {
+    if !user_range(to, len) || Hw.user_copy(to, from, len) != 0 { fail EFAULT }
+}
+
+pub fn zero_out(to: u64, len: u64) needs { Hw } fails { Errno } {
+    if !user_range(to, len) || Hw.user_zero(to, len) != 0 { fail EFAULT }
+}
+
+/// One word, by way of this processor's block. Interrupts stay off, so nothing else uses that place meanwhile.
+pub fn put_user64(to: u64, v: u64) needs { Hw } fails { Errno } {
+    let flags = Hw.irq_save()
+    let word = Hw.cpu() + C_WORD
+    Hw.w64(word, v)
+    let left = if user_range(to, 8) { Hw.user_copy(to, word, 8) } else { 8 }
+    Hw.irq_restore(flags)
+    if left != 0 { fail EFAULT }
+}
+
+pub fn get_user64(from: u64) -> u64 needs { Hw } fails { Errno } {
+    let flags = Hw.irq_save()
+    let word = Hw.cpu() + C_WORD
+    let left = if user_range(from, 8) { Hw.user_copy(word, from, 8) } else { 8 }
+    let v = Hw.r64(word)
+    Hw.irq_restore(flags)
+    if left != 0 { fail EFAULT }
+    v
+}

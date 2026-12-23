@@ -111,13 +111,14 @@ pub fn clock_measure() needs { Hw } {
     set_global(V_APIC_PER_TICK, apic * 100 / HZ)
 }
 
-fn has_deadline() -> bool needs { Hw } { (Hw.cpuid_cd(1, 0) >> 24) & 1 == 1 }
+fn has_deadline() -> bool needs { Hw } { this_cpu(C_HAS_DEADLINE) == 1 }
 
 /// Start this processor's timer at [[HZ]] interrupts a second.
 pub fn timer_start() needs { Hw } {
     if has_deadline() {
         apic_write(R_TIMER, 0x4_0000 | VECTOR_TIMER)
         Hw.lfence()
+        set_this_cpu(C_NEXT_TICK, Hw.rdtsc())
         timer_next()
     } else {
         apic_write(R_DIVIDE, 3)
@@ -126,20 +127,32 @@ pub fn timer_start() needs { Hw } {
     }
 }
 
-fn timer_next() needs { Hw } { Hw.wrmsr(MSR_DEADLINE, Hw.rdtsc() + global(V_TSC_KHZ) * 1000 / HZ) }
+/// Ask for the next tick one period after the last, so being late once doesn't move all that follow.
+fn timer_next() needs { Hw } {
+    let period = global(V_TSC_KHZ) * 1000 / HZ
+    let now = Hw.rdtsc()
+    let next = this_cpu(C_NEXT_TICK) + period
+    if next <= now { next = now + period }
+    set_this_cpu(C_NEXT_TICK, next)
+    Hw.wrmsr(MSR_DEADLINE, next)
+}
 
 pub fn timer_tick() needs { Hw } {
     set_this_cpu(C_TICKS, this_cpu(C_TICKS) + 1)
-    if global(V_APIC_PER_TICK) == 0 || has_deadline() { timer_next() }
+    if has_deadline() { timer_next() }
     apic_done()
 }
 
-/// Microseconds since the first instruction of Blood code; 0 until the clock is measured.
-pub fn micros() -> u64 needs { Hw } {
+/// Nanoseconds since the first instruction of Blood code; 0 until the clock is measured. Whole milliseconds and the
+/// rest are turned separately, so nothing overflows for centuries.
+pub fn nanos() -> u64 needs { Hw } {
     let khz = global(V_TSC_KHZ)
     if khz == 0 { return 0 }
-    (Hw.rdtsc() - global(V_BOOT_TSC)) * 1000 / khz
+    let t = Hw.rdtsc() - global(V_BOOT_TSC)
+    t / khz * 1_000_000 + t % khz * 1_000_000 / khz
 }
+
+pub fn micros() -> u64 needs { Hw } { nanos() / 1000 }
 
 pub fn wait_micros(n: u64) needs { Hw } {
     let end = micros() + n

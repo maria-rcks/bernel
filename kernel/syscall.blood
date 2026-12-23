@@ -1,0 +1,180 @@
+/// System calls: numbers and meanings are Linux's for x86-64.
+namespace bernel
+
+const ENOSYS_RESULT: u64 = 0xffff_ffff_ffff_ffda
+
+/// `arch/boot.S` calls this with interrupts on. The number is where a trap has its error code.
+@c_fn("bn_syscall", signal_safe: true)
+pub fn syscall(frame: u64) needs { Hw } {
+    let result = try { serve(frame, Hw.r64(frame + F_ERROR))? } catch { Errno { code } => negative(code) }
+    Hw.w64(frame + F_RAX, result)
+}
+
+@inline
+@overflow(wrap)
+fn negative(n: u64) -> u64 { 0 - n }
+
+@inline
+fn arg(frame: u64, at: u64) -> u64 needs { Hw } { Hw.r64(frame + at) }
+
+fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
+    let a = arg(frame, F_RDI)
+    let b = arg(frame, F_RSI)
+    let c = arg(frame, F_RDX)
+    match nr {
+        1 => write(a, b, c)?,
+        5 => fail EBADF,
+        9 => mmap(a, b, c, arg(frame, F_R10), arg(frame, F_R9))?,
+        10 => {
+            space_protect(this_cpu(C_SPACE), a, b, c)?
+            0
+        }
+        11 => {
+            space_unmap(this_cpu(C_SPACE), a, b)?
+            0
+        }
+        12 => space_brk(this_cpu(C_SPACE), a),
+        13 | 14 => 0,
+        16 => ioctl(a)?,
+        20 => writev(a, b, c)?,
+        24 => 0,
+        28 => 0,
+        39 | 186 => 1,
+        110 => 0,
+        60 | 231 => {
+            program_end(a & 0xff)
+            0
+        }
+        63 => uname(a)?,
+        89 | 267 => fail ENOENT,
+        102 | 104 | 107 | 108 => 0,
+        158 => arch_prctl(a, b)?,
+        169 => {
+            log("the program asked to stop the machine")
+            power_off(0x10)
+            0
+        }
+        218 => 1,
+        228 => clock_gettime(a, b)?,
+        262 => fail EBADF,
+        273 => 0,
+        302 => prlimit(b, c, arg(frame, F_R10))?,
+        318 => getrandom(a, b)?,
+        _ => fail ENOSYS,
+    }
+}
+
+/// Text to the console. Files come with the file layer.
+fn write(fd: u64, from: u64, len: u64) -> u64 needs { Hw } fails { Errno } {
+    if fd != 1 && fd != 2 { fail EBADF }
+    let max: u64 = if len > 0x7fff_f000 { 0x7fff_f000 } else { len }
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let done: u64 = 0
+    while done < max {
+        let n: u64 = if max - done < PAGE { max - done } else { PAGE }
+        let ok = try { copy_in(DIRECT + page, from + done, n)?; true } catch { Errno { .. } => false }
+        if !ok { break }
+        let flags = lock(Hw.at_k_vars() + V_LOG_LOCK)
+        for i in 0..n { put_byte(Hw.r8(DIRECT + page + i)) }
+        unlock(Hw.at_k_vars() + V_LOG_LOCK, flags)
+        done += n
+    }
+    frame_free(page)
+    if done == 0 && max != 0 { fail EFAULT }
+    done
+}
+
+fn writev(fd: u64, list: u64, count: u64) -> u64 needs { Hw } fails { Errno } {
+    if count > 1024 { fail EINVAL }
+    if !user_range(list, count * 16) { fail EFAULT }
+    let done: u64 = 0
+    for i in 0..count {
+        let at = get_user64(list + i * 16)?
+        let len = get_user64(list + i * 16 + 8)?
+        if len == 0 { continue }
+        if !user_range(at, len) { if done > 0 { return done } else { fail EFAULT } }
+        done += write(fd, at, len)?
+    }
+    done
+}
+
+fn ioctl(fd: u64) -> u64 fails { Errno } {
+    if fd > 2 { fail EBADF }
+    fail ENOTTY
+}
+
+const MAP_SHARED: u64 = 1
+const MAP_PRIVATE: u64 = 2
+const MAP_FIXED: u64 = 0x10
+const MAP_ANONYMOUS: u64 = 0x20
+const MAP_FIXED_NOREPLACE: u64 = 0x10_0000
+
+fn mmap(at: u64, len: u64, prot: u64, flags: u64, offset: u64) -> u64 needs { Hw } fails { Errno } {
+    let space = this_cpu(C_SPACE)
+    let sharing = flags & 15
+    if len == 0 || offset & (PAGE - 1) != 0 || (sharing != MAP_PRIVATE && sharing != MAP_SHARED) { fail EINVAL }
+    if flags & MAP_ANONYMOUS == 0 { fail EBADF }
+    if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) == 0 { return space_map_anywhere(space, len, prot)? }
+    if at & (PAGE - 1) != 0 { fail EINVAL }
+    if !user_range(at, len) { fail ENOMEM }
+    if flags & MAP_FIXED_NOREPLACE != 0 && !area_free(space, at, at + round_up(len, PAGE)) { fail EEXIST }
+    space_map(space, at, len, prot, 0, 0)?
+    at
+}
+
+fn arch_prctl(what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
+    if what == 0x1002 {
+        if at >= USER_END { fail EPERM }
+        Hw.wrmsr(MSR_FS_BASE, at)
+        return 0
+    }
+    if what == 0x1003 {
+        put_user64(at, Hw.rdmsr(MSR_FS_BASE))?
+        return 0
+    }
+    fail EINVAL
+}
+
+/// Six fields of 65 bytes. The release is the Linux whose calls the C library may expect.
+fn uname(to: u64) -> u64 needs { Hw } fails { Errno } {
+    zero_out(to, 390)?
+    put_text(to, "Linux")?
+    put_text(to + 65, "bernel")?
+    put_text(to + 130, "6.8.0-bernel")?
+    put_text(to + 195, "#1 bernel")?
+    put_text(to + 260, "x86_64")?
+    0
+}
+
+/// Every clock counts from boot for now: nothing reads the time of day yet.
+fn clock_gettime(clock: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
+    if clock > 11 { fail EINVAL }
+    let t = nanos()
+    put_user64(to, t / 1_000_000_000)?
+    if !user_range(to, 16) { fail EFAULT }
+    put_user64(to + 8, t % 1_000_000_000)?
+    0
+}
+
+fn prlimit(what: u64, new: u64, old: u64) -> u64 needs { Hw } fails { Errno } {
+    if what > 15 { fail EINVAL }
+    if new != 0 { fail EPERM }
+    if old != 0 {
+        if !user_range(old, 16) { fail EFAULT }
+        put_user64(old, if what == 3 { 0x80_0000 } else { if what == 7 { 1024 } else { 0xffff_ffff_ffff_ffff } })?
+        put_user64(old + 8, if what == 7 { 4096 } else { 0xffff_ffff_ffff_ffff })?
+    }
+    0
+}
+
+fn getrandom(to: u64, len: u64) -> u64 needs { Hw } fails { Errno } {
+    let max: u64 = if len > 256 { 256 } else { len }
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    for i in 0..32 { Hw.w64(DIRECT + page + i * 8, random64()) }
+    let ok = try { copy_out(to, DIRECT + page, max)?; true } catch { Errno { .. } => false }
+    frame_free(page)
+    if !ok { fail EFAULT }
+    max
+}

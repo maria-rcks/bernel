@@ -106,25 +106,41 @@ pub fn ap_main(cpu: u64) needs { Hw } {
     idle()
 }
 
-/// Wait for work. For now the only work is the lock test.
+/// Wait for the first processor to say what to do.
 fn idle() needs { Hw } {
     let vars = Hw.at_k_vars()
     while Hw.load_acq64(vars + V_TEST_GO) == 0 { Hw.sti_hlt() }
-    lock_work()
+    test_work()
+    if has_word("everywhere") {
+        while Hw.load_acq64(vars + V_PROGRAMS_GO) == 0 { Hw.sti_hlt() }
+        program_start()
+    }
     while true { Hw.sti_hlt() }
 }
 
 pub const LOCK_ROUNDS: u64 = 20000
 
-/// Add to a plain counter under a lock, and take and return frames, against every other processor.
-pub fn lock_work() needs { Hw } {
+/// What every processor does before programs run: contend for a lock, trade frames, and the longer tests if asked for.
+pub fn test_work() needs { Hw } {
     let vars = Hw.at_k_vars()
     for _ in 0..LOCK_ROUNDS {
         let flags = lock(vars + V_TEST_LOCK)
         Hw.w64(vars + V_TEST_SUM, Hw.r64(vars + V_TEST_SUM) + 1)
         unlock(vars + V_TEST_LOCK, flags)
     }
-    for round in 0..64 {
+    frames_work(64)
+    let _ = Hw.add64(vars + V_TEST_DONE, 1)
+    while Hw.load_acq64(vars + V_TEST_DONE) < global(V_CPUS) { Hw.pause() }
+    let fuzz = option_number("fuzz=", 0)
+    if fuzz != 0 { fuzz_work(fuzz) }
+    let soak = option_number("soak=", 0)
+    if soak != 0 { soak_work(soak) }
+    let _ = Hw.add64(vars + V_TEST_DONE, 1)
+}
+
+/// Take frames, mark them, and give them back, against every other processor.
+pub fn frames_work(rounds: u64) needs { Hw } {
+    for round in 0..rounds {
         let list: u64 = 0
         for _ in 0..200 {
             let f = DIRECT + frame()
@@ -139,5 +155,4 @@ pub fn lock_work() needs { Hw } {
             list = next
         }
     }
-    let _ = Hw.add64(vars + V_TEST_DONE, 1)
 }

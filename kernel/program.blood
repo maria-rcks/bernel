@@ -1,0 +1,106 @@
+/// Running a program. There is no scheduler yet: a processor runs one program at a time, from start to end.
+namespace bernel
+
+pub const MSR_FS_BASE: u32 = 0xc000_0100
+const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102
+
+/// Start the program the command line names with `init=`, on this processor. Doesn't return.
+pub fn program_start() needs { Hw } {
+    let name = program_name()
+    let ok = try { program_enter(archive_find(name)?, name)?; true } catch { Errno { code } => {
+        log_num("the program can't start: error ", code, "")
+        false
+    } }
+    if !ok { program_end(127) }
+}
+
+/// `init=NAME` from the command line, or `init`.
+fn program_name() -> Bytes needs { Hw } {
+    let given = option("init=")
+    if given.len != 0 { return given }
+    let at = Hw.at_k_vars() + V_DEFAULT_NAME
+    Hw.w32(at, 0x7469_6e69)
+    Bytes { at, len: 4 }
+}
+
+fn program_enter(file: Bytes, name: Bytes) needs { Hw } fails { Errno } {
+    let space = space_new()?
+    space_enter(space)
+    let p = elf_map(space, file)?
+    let sp = elf_stack(p, name)?
+    Hw.cli()
+    let cpu = Hw.cpu()
+    Hw.w64(cpu + C_TSS + 4, Hw.r64(cpu + C_STACK))
+    Hw.wrmsr(MSR_FS_BASE, 0)
+    Hw.wrmsr(MSR_KERNEL_GS_BASE, 0)
+    Hw.wrmsr(MSR_GS_BASE, cpu)
+    Hw.xrstor(Hw.r64(cpu + C_FPU))
+    let frame = cpu + C_FIRST_FRAME
+    Hw.zero(frame, FRAME_SIZE)
+    Hw.w64(frame + F_RIP, p.entry)
+    Hw.w64(frame + F_CS, 0x2b)
+    Hw.w64(frame + F_FLAGS, 0x202)
+    Hw.w64(frame + F_RSP, sp)
+    Hw.w64(frame + F_SS, 0x23)
+    Hw.user_enter(frame)
+}
+
+/// End the program on this processor and go on with what is next. Doesn't return.
+pub fn program_end(status: u64) needs { Hw } {
+    Hw.cli()
+    Hw.wrmsr(MSR_GS_BASE, Hw.cpu())
+    let space = this_cpu(C_SPACE)
+    space_enter(0)
+    if space != 0 { space_free(space) }
+    if status != 0 {
+        let _ = Hw.add64(Hw.at_k_vars() + V_FAILED, 1)
+        set_global(V_STATUS, status)
+    }
+    Hw.stack_switch(this_cpu(C_STACK), Hw.at_bn_next(), status)
+}
+
+/// The program did something the processor refused. Later this is a signal.
+pub fn program_kill(what: str, signal: u64, frame: u64) needs { Hw } {
+    let flags = log_start()
+    put("program killed: ")
+    put(what)
+    put(" at ")
+    put_hex(Hw.r64(frame + F_RIP))
+    if signal == 11 { put(" address "); put_hex(Hw.cr2()) }
+    log_end(flags)
+    program_end(128 + signal)
+}
+
+/// After a program ended: run it again if `runs=` asks for more, then report.
+@c_fn("bn_next", signal_safe: true)
+pub fn next(status: u64) needs { Hw } {
+    Hw.sti()
+    let vars = Hw.at_k_vars()
+    let runs = option_number("runs=", 1)
+    let mine = this_cpu(C_RUNS) + 1
+    set_this_cpu(C_RUNS, mine)
+    if mine < runs { program_start() }
+    let _ = Hw.add64(vars + V_PROGRAMS_DONE, 1)
+    if this_cpu(C_INDEX) != 0 { while true { Hw.sti_hlt() } }
+    let users: u64 = if has_word("everywhere") { global(V_ONLINE) } else { 1 }
+    while Hw.load_acq64(vars + V_PROGRAMS_DONE) < users { Hw.pause() }
+    log_num("programs finished: ", users * runs, "")
+    let ok = global(V_FAILED) == 0
+    if !ok { log_num("ended with an error: ", global(V_FAILED), "") }
+    if !ok { log_num("the last such status: ", global(V_STATUS), "") }
+    finish(frames_same() && ok)
+}
+
+/// Whether every frame the programs took came back.
+fn frames_same() -> bool needs { Hw } {
+    let before = global(V_FRAMES_BEFORE)
+    let after = frames_count()
+    if before == after { return true }
+    let flags = log_start()
+    put("frames before ")
+    put_dec(before)
+    put(" and after ")
+    put_dec(after)
+    log_end(flags)
+    false
+}

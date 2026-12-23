@@ -1,0 +1,121 @@
+/// Loading a program: its segments become areas, and its stack gets the arguments and what the C library asks for.
+namespace bernel
+
+const PT_LOAD: u32 = 1
+const PT_INTERP: u32 = 3
+/// Where a position-independent program goes.
+const PIE_BASE: u64 = 0x5555_5555_0000
+const STACK_BYTES: u64 = 0x80_0000
+
+/// Where to start, and what to tell the program about itself.
+@derive(Copy)
+pub struct Program { entry: u64, headers: u64, header_count: u64, stack: u64 }
+
+/// Map `file` into `space` without running or touching anything in it. Trusts nothing in the file.
+pub fn elf_map(space: u64, file: Bytes) -> Program needs { Hw } fails { Errno } {
+    if file.len < 64 || Hw.r32(file.at) != 0x464c_457f || Hw.r32(file.at + 4) & 0xffff != 0x0102 { fail ENOEXEC }
+    let kind = Hw.r16(file.at + 16)
+    if (kind != 2 && kind != 3) || Hw.r16(file.at + 18) != 62 { fail ENOEXEC }
+    let table = Hw.r64(file.at + 32)
+    let count = Hw.r16(file.at + 56).to_u64()
+    if Hw.r16(file.at + 54) != 56 || count == 0 || count > 128 { fail ENOEXEC }
+    if table > file.len || file.len - table < count * 56 { fail ENOEXEC }
+    let base: u64 = if kind == 3 { PIE_BASE } else { 0 }
+
+    let headers: u64 = 0
+    let end: u64 = 0
+    let entry_offset = Hw.r64(file.at + 24)
+    if entry_offset >= USER_END { fail ENOEXEC }
+    for i in 0..count {
+        let h = file.at + table + i * 56
+        let what = Hw.r32(h)
+        if what == PT_INTERP { fail ENOEXEC }
+        if what != PT_LOAD { continue }
+        let offset = Hw.r64(h + 8)
+        let at = Hw.r64(h + 16)
+        let in_file = Hw.r64(h + 32)
+        let in_memory = Hw.r64(h + 40)
+        if in_memory == 0 { continue }
+        if in_file > in_memory || offset > file.len || in_file > file.len - offset { fail ENOEXEC }
+        if !user_range(at, in_memory) || !user_range(at + base, in_memory) { fail ENOEXEC }
+        let skew = at & (PAGE - 1)
+        if offset & (PAGE - 1) != skew { fail ENOEXEC }
+        let from = base + at - skew
+        let len = in_memory + skew
+        if from < end { fail ENOEXEC }
+        if !user_range(from, round_up(len, PAGE)) { fail ENOEXEC }
+        let flags = Hw.r32(h + 4)
+        let prot: u64 = (if flags & 4 != 0 { PROT_READ } else { 0 }) | (if flags & 2 != 0 { PROT_WRITE } else { 0 }) | (if flags & 1 != 0 { PROT_EXEC } else { 0 })
+        space_map(space, from, len, prot, file.at + offset - skew, in_file + skew)?
+        end = from + round_up(len, PAGE)
+        if table >= offset && table - offset < in_file { headers = base + at + (table - offset) }
+    }
+    if end == 0 { fail ENOEXEC }
+    space_set_brk(space, end)
+    space_map(space, USER_END - STACK_BYTES, STACK_BYTES, PROT_READ | PROT_WRITE, 0, 0)?
+    Program { entry: base + entry_offset, headers, header_count: count, stack: USER_END }
+}
+
+/// Fill the stack of a program just mapped into the running space, as the ABI describes: the count and pointers of the
+/// arguments, the environment, and the auxiliary values. Returns the stack pointer.
+pub fn elf_stack(p: Program, name: Bytes) -> u64 needs { Hw } fails { Errno } {
+    // Text first, from the top: the name, the environment, sixteen random bytes.
+    let name_at = p.stack - 64
+    if name.len > 60 { fail ENAMETOOLONG }
+    zero_out(name_at, 64)?
+    copy_out(name_at, name.at, name.len)?
+    let env_at = name_at - 64
+    put_text(env_at, "PATH=/bin:/sbin:/usr/bin")?
+    let random_at = env_at - 16
+    put_user64(random_at, random64())?
+    put_user64(random_at + 8, random64())?
+    let sp = random_at - 512
+    let at = sp
+    at = put_word(at, 1)?
+    at = put_word(at, name_at)?
+    at = put_word(at, 0)?
+    at = put_word(at, env_at)?
+    at = put_word(at, 0)?
+    let features = Hw.cpuid_cd(1, 0) >> 32
+    at = put_pair(at, 3, p.headers)?
+    at = put_pair(at, 4, 56)?
+    at = put_pair(at, 5, p.header_count)?
+    at = put_pair(at, 6, PAGE)?
+    at = put_pair(at, 7, 0)?
+    at = put_pair(at, 8, 0)?
+    at = put_pair(at, 9, p.entry)?
+    at = put_pair(at, 11, 0)?
+    at = put_pair(at, 12, 0)?
+    at = put_pair(at, 13, 0)?
+    at = put_pair(at, 14, 0)?
+    at = put_pair(at, 16, features)?
+    at = put_pair(at, 17, 100)?
+    at = put_pair(at, 23, 0)?
+    at = put_pair(at, 25, random_at)?
+    at = put_pair(at, 26, 2)?
+    at = put_pair(at, 31, name_at)?
+    put_pair(at, 0, 0)?
+    sp
+}
+
+fn put_word(at: u64, v: u64) -> u64 needs { Hw } fails { Errno } {
+    put_user64(at, v)?
+    at + 8
+}
+
+fn put_pair(at: u64, key: u64, v: u64) -> u64 needs { Hw } fails { Errno } {
+    put_user64(at, key)?
+    put_user64(at + 8, v)?
+    at + 16
+}
+
+/// `s` with a zero after it, a word at a time.
+fn put_text(to: u64, s: str) needs { Hw } fails { Errno } {
+    let i: u64 = 0
+    while i <= s.len() {
+        let word: u64 = 0
+        for j in 0..8 { if i + j < s.len() { word = word | (s.byte(i + j).to_u64() << (j * 8)) } }
+        put_user64(to + i, word)?
+        i += 8
+    }
+}

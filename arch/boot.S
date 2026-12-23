@@ -163,16 +163,31 @@ k_vectors:                          // 256 entries, 16 bytes each
     pushq $0
     .endif
     pushq $v
+    .if (v == 1) || (v == 2) || (v == 8) || (v == 18)
+    jmp trap_entry_own_stack
+    .else
     jmp trap_entry
+    .endif
     .set v, v + 1
     .endr
 
-    .balign 16
-trap_entry:
-    testb $3, 24(%rsp)
-    jz 1f
-    swapgs
-1:  pushq %rdi
+// Bytes a processor without SMAP must not run. Boot writes the instruction over each no-op.
+    .macro smap_site bytes:vararg
+8:  .byte 0x0f, 0x1f, 0x00
+    .pushsection .rodata.smap, "a"
+    .quad 8b
+    .byte \bytes, 0, 0, 0, 0, 0
+    .popsection
+    .endm
+    .macro user_open
+    smap_site 0x0f, 0x01, 0xcb      // stac
+    .endm
+    .macro user_close
+    smap_site 0x0f, 0x01, 0xca      // clac
+    .endm
+
+    .macro push_registers
+    pushq %rdi
     pushq %rsi
     pushq %rdx
     pushq %rcx
@@ -187,13 +202,8 @@ trap_entry:
     pushq %r13
     pushq %r14
     pushq %r15
-    cld
-    movq %rsp, %rdi
-    movq %rsp, %rbx
-    xorl %ebp, %ebp
-    andq $-16, %rsp
-    call bn_trap
-    movq %rbx, %rsp
+    .endm
+    .macro pop_registers
     popq %r15
     popq %r14
     popq %r13
@@ -209,11 +219,142 @@ trap_entry:
     popq %rdx
     popq %rsi
     popq %rdi
+    .endm
+
+    .balign 16
+trap_entry:
+    testb $3, 24(%rsp)
+    jz 1f
+    swapgs
+1:  push_registers
+    cld
+    user_close
+    movq %rsp, %rdi
+    movq %rsp, %rbx
+    xorl %ebp, %ebp
+    andq $-16, %rsp
+    call bn_trap
+    movq %rbx, %rsp
+trap_leave:
+    pop_registers
     testb $3, 24(%rsp)
     jz 1f
     swapgs
 1:  addq $16, %rsp
     iretq
+
+// Double fault, NMI, debug and machine check can hit anywhere, also where %gs is still the user's. Their
+// stacks are a page each and hold the processor's block in the last word, so they never ask %gs.
+    .balign 16
+trap_entry_own_stack:
+    push_registers
+    cld
+    user_close
+    movl $0xc0000101, %ecx
+    rdmsr
+    shlq $32, %rdx
+    orq %rax, %rdx
+    movq %rdx, %r12                 // the %gs base to put back
+    movq %rsp, %rbx
+    orq $4095, %rbx
+    movq -7(%rbx), %rax
+    movq %rax, %rdx
+    shrq $32, %rdx
+    wrmsr
+    movq %rsp, %rdi
+    movq %rsp, %rbx
+    xorl %ebp, %ebp
+    andq $-16, %rsp
+    call bn_trap
+    movq %rbx, %rsp
+    movl $0xc0000101, %ecx
+    movq %r12, %rax
+    movq %r12, %rdx
+    shrq $32, %rdx
+    wrmsr
+    pop_registers
+    addq $16, %rsp
+    iretq
+
+// ---- system calls. Builds the same frame as a trap, with vector 256 and the call number as the error.
+
+    .balign 64
+    .globl k_syscall
+k_syscall:
+    swapgs
+    movq %rsp, %gs:56               // C_USER_SP
+    movq %gs:48, %rsp               // C_STACK
+    pushq $0x23
+    pushq %gs:56
+    pushq %r11
+    pushq $0x2b
+    pushq %rcx
+    pushq %rax
+    pushq $256
+    push_registers
+    movq %rsp, %rdi
+    movq %rsp, %rbx
+    xorl %ebp, %ebp
+    sti
+    call bn_syscall
+    cli
+    movq %rbx, %rsp
+    // The short way out needs an address below the hole, or SYSRET faults in kernel mode with the user's
+    // stack. A handler that changed the frame for good sets another vector.
+    movq 136(%rsp), %rcx
+    shrq $47, %rcx
+    jnz trap_leave
+    cmpq $256, 120(%rsp)
+    jne trap_leave
+    pop_registers
+    movq 16(%rsp), %rcx
+    movq 32(%rsp), %r11
+    movq 40(%rsp), %rsp
+    swapgs
+    sysretq
+
+// bn_user_enter(frame): start running a user program from a frame.
+    .globl bn_user_enter
+bn_user_enter:
+    cli
+    movq %rdi, %rsp
+    jmp trap_leave
+
+// bn_stack_switch(top, entry, arg): go on in entry(arg) on another stack, for good.
+    .globl bn_stack_switch
+bn_stack_switch:
+    movq %rdi, %rsp
+    movq %rdx, %rdi
+    xorl %ebp, %ebp
+    pushq $0
+    jmpq *%rsi
+
+// ---- the only instructions that touch user memory. A fault inside that can't be served goes on at
+// k_user_copy_fix. Both return how many bytes were left.
+
+    .balign 16
+    .globl bn_user_copy, bn_user_zero, k_user_copy, k_user_copy_end, k_user_copy_fix
+k_user_copy:
+bn_user_copy:
+    movq %rdx, %rcx
+    user_open
+    rep movsb
+    user_close
+    movq %rcx, %rax
+    ret
+bn_user_zero:
+    movq %rsi, %rcx
+    xorl %eax, %eax
+    user_open
+    rep stosb
+    user_close
+    movq %rcx, %rax
+    ret
+k_user_copy_end:
+k_user_copy_fix:
+    user_close
+    movq %rcx, %rax
+    ret
 
 // ---- what Blood's compiler calls when a check fails: (site, index, length), then the kind
 
@@ -297,6 +438,7 @@ k_boot_pdpt: .skip 4096
 k_boot_pd:   .skip 4096
              .skip 16384
 k_boot_stack_top:
-k_vars:      .skip 4096             // the kernel's globals, laid out in kernel/vars.blood
+    .balign 4096
+k_vars:      .skip 8192             // the kernel's globals, laid out in kernel/layout.blood
 
     .section .note.GNU-stack, "", @progbits

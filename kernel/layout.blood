@@ -1,6 +1,6 @@
 /// Where things are in the address space, and the kernel's few globals.
 ///
-/// Blood has no mutable globals, so they live in one page the assembly reserves, at fixed offsets.
+/// Blood has no mutable globals, so they live in two pages the assembly reserves, at fixed offsets.
 namespace bernel
 
 /// All RAM, mapped at this offset.
@@ -19,8 +19,6 @@ pub const PAGE_1G: u64 = 0x4000_0000
 pub const STACK_SLOT: u64 = 0x8000
 pub const STACK_SIZE: u64 = 0x4000
 
-pub const V_LOG_LOCK: u64 = 0
-pub const V_FRAME_LOCK: u64 = 8
 pub const V_FRAME_LIST: u64 = 16
 pub const V_REGION: u64 = 24
 pub const V_REGIONS: u64 = 32
@@ -34,12 +32,18 @@ pub const V_APIC_PER_TICK: u64 = 88
 pub const V_IDT: u64 = 96
 pub const V_PANIC: u64 = 104
 pub const V_FRAMES_FREE: u64 = 112
-pub const V_TEST_LOCK: u64 = 120
 pub const V_TEST_SUM: u64 = 128
 pub const V_TEST_GO: u64 = 136
 pub const V_TEST_DONE: u64 = 144
 pub const V_BOOT_TSC: u64 = 152
 pub const V_CMDLINE_LEN: u64 = 160
+/// Physical ranges inside usable memory that are taken: the image and the archive the loader passed. `(start, end)` each.
+pub const V_HOLES: u64 = 168
+pub const V_HOLE_TABLE: u64 = 176
+pub const HOLES_MAX: u64 = 3
+pub const V_ARCHIVE: u64 = 224
+pub const V_ARCHIVE_LEN: u64 = 232
+pub const V_FAILED: u64 = 240
 pub const V_CMDLINE: u64 = 256
 pub const CMDLINE_MAX: u64 = 256
 /// `(next free, end)` of each piece of usable RAM.
@@ -49,6 +53,18 @@ pub const REGIONS_MAX: u64 = 96
 pub const V_CPU_TABLE: u64 = 2048
 pub const CPUS_MAX: u64 = 256
 
+pub const V_PROGRAMS_GO: u64 = 4608
+pub const V_PROGRAMS_DONE: u64 = 4616
+pub const V_STATUS: u64 = 4624
+pub const V_FRAMES_BEFORE: u64 = 4632
+pub const V_TEST_TSC: u64 = 4640
+pub const V_TEST_BACK: u64 = 4648
+pub const V_DEFAULT_NAME: u64 = 4656
+/// Locks, a cache line each.
+pub const V_LOG_LOCK: u64 = 4096
+pub const V_FRAME_LOCK: u64 = 4160
+pub const V_TEST_LOCK: u64 = 4224
+
 /// One processor's block. `%gs` points at it.
 pub const C_SELF: u64 = 0
 pub const C_INDEX: u64 = 8
@@ -56,10 +72,28 @@ pub const C_APIC: u64 = 16
 pub const C_TICKS: u64 = 24
 pub const C_FRAMES: u64 = 32
 pub const C_FRAMES_LEN: u64 = 40
+/// The top of the kernel stack a system call or a trap from user mode starts on. `arch/boot.S` knows this number.
 pub const C_STACK: u64 = 48
+/// Where a system call puts the user's stack pointer for a moment. `arch/boot.S` knows this number.
+pub const C_USER_SP: u64 = 56
+/// The address space of the running program, or 0.
+pub const C_SPACE: u64 = 64
+/// A clean vector register state, to load before a program starts.
+pub const C_FPU: u64 = 72
+pub const C_HAS_DEADLINE: u64 = 80
+/// Room for one word on its way to or from user memory.
+pub const C_WORD: u64 = 88
+/// When the timer fires next, in TSC ticks.
+pub const C_NEXT_TICK: u64 = 96
+/// How often this processor has run the program.
+pub const C_RUNS: u64 = 104
+/// This processor's place in a lock's queue: the next in line, and whether to wait.
+pub const C_WAIT: u64 = 128
 pub const C_GDT: u64 = 256
 pub const C_TSS: u64 = 512
 pub const C_POINTER: u64 = 1024
+/// The registers a program starts with.
+pub const C_FIRST_FRAME: u64 = 1536
 
 @inline
 pub fn global(at: u64) -> u64 needs { Hw } { Hw.r64(Hw.at_k_vars() + at) }

@@ -1,0 +1,43 @@
+/// Files in the cpio archive the loader passed, the format of a Linux initramfs ("newc"). Read in place.
+namespace bernel
+
+const HEADER: u64 = 110
+
+/// A file's bytes in kernel memory.
+@derive(Copy)
+pub struct Bytes { at: u64, len: u64 }
+
+/// Eight hexadecimal digits, or a value over 32 bits if they aren't.
+fn hex8(at: u64) -> u64 needs { Hw } {
+    let n: u64 = 0
+    for i in 0..8 {
+        let c = Hw.r8(at + i).to_u64()
+        let d: u64 = if c >= 48 && c <= 57 { c - 48 } else { if c >= 97 && c <= 102 { c - 87 } else { if c >= 65 && c <= 70 { c - 55 } else { return 0x1_0000_0000 } } }
+        n = n * 16 + d
+    }
+    n
+}
+
+/// The file called `name`, with or without a slash in front.
+pub fn archive_find(path: Bytes) -> Bytes needs { Hw } fails { Errno } {
+    let slash: u64 = if path.len > 0 && Hw.r8(path.at) == 47 { 1 } else { 0 }
+    let name = Bytes { at: path.at + slash, len: path.len - slash }
+    let base = global(V_ARCHIVE)
+    let size = global(V_ARCHIVE_LEN)
+    let at: u64 = 0
+    while at + HEADER <= size {
+        let h = base + at
+        if Hw.r32(h) != 0x3730_3730 || Hw.r8(h + 4) != 48 || Hw.r8(h + 5) != 49 { fail ENOENT }
+        let len = hex8(h + 54)
+        let name_len = hex8(h + 94)
+        let data = round_up(at + HEADER + name_len, 4)
+        if len > size || name_len > size || data + len > size { fail ENOENT }
+        if name_len == name.len + 1 {
+            let i: u64 = 0
+            while i < name.len && Hw.r8(h + HEADER + i) == Hw.r8(name.at + i) { i += 1 }
+            if i == name.len { return Bytes { at: base + data, len } }
+        }
+        at = round_up(data + len, 4)
+    }
+    fail ENOENT
+}

@@ -1,0 +1,316 @@
+/// A program's address space: its areas, and the page tables filled in as it touches them.
+///
+/// For now a space is one frame with a sorted array of areas, and only one processor runs in it.
+namespace bernel
+
+const S_PML4: u64 = 0
+const S_COUNT: u64 = 8
+const S_BRK: u64 = 16
+const S_BRK_START: u64 = 24
+const S_PAGES: u64 = 32
+const S_AREAS: u64 = 64
+const AREA_SIZE: u64 = 48
+pub const AREAS_MAX: u64 = 84
+
+/// `from..to` with these rights. The first `file_len` bytes come from the kernel address `file`; the rest is zero.
+@derive(Copy)
+pub struct Area { from: u64, to: u64, prot: u64, file: u64, file_len: u64 }
+
+pub const PROT_READ: u64 = 1
+pub const PROT_WRITE: u64 = 2
+pub const PROT_EXEC: u64 = 4
+
+/// The highest place for a mapping the program didn't choose, under room for the stack.
+const MMAP_TOP: u64 = 0x7fff_f000_0000
+/// The lowest address a program may map.
+const MMAP_LOW: u64 = 0x1_0000
+
+fn area_at(space: u64, i: u64) -> Area needs { Hw } {
+    let at = space + S_AREAS + i * AREA_SIZE
+    Area { from: Hw.r64(at), to: Hw.r64(at + 8), prot: Hw.r64(at + 16), file: Hw.r64(at + 24), file_len: Hw.r64(at + 32) }
+}
+
+fn area_put(space: u64, i: u64, a: Area) needs { Hw } {
+    let at = space + S_AREAS + i * AREA_SIZE
+    Hw.w64(at, a.from)
+    Hw.w64(at + 8, a.to)
+    Hw.w64(at + 16, a.prot)
+    Hw.w64(at + 24, a.file)
+    Hw.w64(at + 32, a.file_len)
+}
+
+/// The first area that ends above `at`: its index, or the count.
+fn area_find(space: u64, at: u64) -> u64 needs { Hw } {
+    let low: u64 = 0
+    let high = Hw.r64(space + S_COUNT)
+    while low < high {
+        let mid = (low + high) / 2
+        if area_at(space, mid).to <= at { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+fn area_insert(space: u64, i: u64, a: Area) needs { Hw } fails { Errno } {
+    let n = Hw.r64(space + S_COUNT)
+    if n >= AREAS_MAX { fail ENOMEM }
+    let at = space + S_AREAS + i * AREA_SIZE
+    Hw.copy(at + AREA_SIZE, at, (n - i) * AREA_SIZE)
+    area_put(space, i, a)
+    Hw.w64(space + S_COUNT, n + 1)
+}
+
+fn area_remove(space: u64, i: u64) needs { Hw } {
+    let n = Hw.r64(space + S_COUNT)
+    let at = space + S_AREAS + i * AREA_SIZE
+    Hw.copy(at, at + AREA_SIZE, (n - i - 1) * AREA_SIZE)
+    Hw.w64(space + S_COUNT, n - 1)
+}
+
+/// Make `at` a border between areas.
+fn area_split(space: u64, at: u64) needs { Hw } fails { Errno } {
+    let i = area_find(space, at)
+    if i == Hw.r64(space + S_COUNT) { return }
+    let a = area_at(space, i)
+    if a.from >= at { return }
+    let head = at - a.from
+    let in_head: u64 = if a.file_len < head { a.file_len } else { head }
+    let left = a.file_len - in_head
+    let tail_file: u64 = if left == 0 { 0 } else { a.file + head }
+    area_insert(space, i + 1, Area { from: at, to: a.to, prot: a.prot, file: tail_file, file_len: left })?
+    area_put(space, i, Area { from: a.from, to: at, prot: a.prot, file: a.file, file_len: in_head })
+}
+
+/// Whether nothing is mapped in `from..to`.
+fn area_free(space: u64, from: u64, to: u64) -> bool needs { Hw } {
+    let i = area_find(space, from)
+    i == Hw.r64(space + S_COUNT) || area_at(space, i).from >= to
+}
+
+// ---- spaces
+
+/// An empty space that shares the kernel's half.
+pub fn space_new() -> u64 needs { Hw } fails { Errno } {
+    let f = frame_try()
+    if f == 0 { fail ENOMEM }
+    let pml4 = frame_try()
+    if pml4 == 0 {
+        frame_free(f)
+        fail ENOMEM
+    }
+    Hw.copy(DIRECT + pml4 + 2048, DIRECT + global(V_PML4) + 2048, 2048)
+    Hw.w64(DIRECT + f + S_PML4, pml4)
+    DIRECT + f
+}
+
+/// Make `space` the one this processor runs in; 0 leaves only the kernel.
+pub fn space_enter(space: u64) needs { Hw } {
+    let flags = Hw.irq_save()
+    set_this_cpu(C_SPACE, space)
+    Hw.set_cr3(if space == 0 { global(V_PML4) } else { Hw.r64(space + S_PML4) })
+    Hw.irq_restore(flags)
+}
+
+/// Free a space nobody runs in, with everything mapped there.
+pub fn space_free(space: u64) needs { Hw } {
+    let pml4 = Hw.r64(space + S_PML4)
+    for i in 0..256 { table_free(Hw.r64(DIRECT + pml4 + i * 8), 3) }
+    frame_free(pml4)
+    frame_free(space - DIRECT)
+}
+
+fn table_free(entry: u64, level: u64) needs { Hw } {
+    if entry == 0 { return }
+    let page = entry & PTE_ADDR
+    if level > 0 {
+        for i in 0..512 { table_free(Hw.r64(DIRECT + page + i * 8), level - 1) }
+    }
+    frame_free(page)
+}
+
+/// The page table entry of `va`, as an address. 0 when a table on the way is missing and `make` is false or memory is out.
+fn page_slot(space: u64, va: u64, make: bool) -> u64 needs { Hw } {
+    let table = Hw.r64(space + S_PML4)
+    let shift: u64 = 39
+    while shift > 12 {
+        let slot = DIRECT + table + ((va >> shift) & 511) * 8
+        let e = Hw.r64(slot)
+        if e & PTE_P == 0 {
+            if !make { return 0 }
+            let page = frame_try()
+            if page == 0 { return 0 }
+            e = page | PTE_P | PTE_W | PTE_U
+            Hw.w64(slot, e)
+        }
+        table = e & PTE_ADDR
+        shift -= 9
+    }
+    DIRECT + table + ((va >> 12) & 511) * 8
+}
+
+/// Marks an entry that keeps its frame while the program has no rights to the page. The entry isn't present, so not
+/// even a copy the kernel makes for the program can read it.
+const PTE_HIDDEN: u64 = 0x200
+
+fn page_flags(prot: u64) -> u64 {
+    if prot & 7 == 0 { return PTE_HIDDEN }
+    let w: u64 = if prot & PROT_WRITE != 0 { PTE_W } else { 0 }
+    let x: u64 = if prot & PROT_EXEC != 0 { 0 } else { PTE_NX }
+    PTE_P | PTE_U | w | x
+}
+
+/// Serve a page fault at `va`. False when the program has no right to what it did.
+pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> bool needs { Hw } {
+    if va >= USER_END { return false }
+    let i = area_find(space, va)
+    if i == Hw.r64(space + S_COUNT) { return false }
+    let a = area_at(space, i)
+    if va < a.from || a.prot == 0 { return false }
+    if write && a.prot & PROT_WRITE == 0 { return false }
+    if exec && a.prot & PROT_EXEC == 0 { return false }
+    let slot = page_slot(space, va, true)
+    if slot == 0 { return false }
+    if Hw.r64(slot) & PTE_P != 0 { return true }
+    let page = frame_try()
+    if page == 0 { return false }
+    let off = round_down(va, PAGE) - a.from
+    if off < a.file_len {
+        let left = a.file_len - off
+        Hw.copy(DIRECT + page, a.file + off, if left < PAGE { left } else { PAGE })
+    }
+    Hw.w64(slot, page | page_flags(a.prot))
+    Hw.w64(space + S_PAGES, Hw.r64(space + S_PAGES) + 1)
+    true
+}
+
+/// The next address in `va..to` whose last-level table exists, at a page border. Skips what was never touched.
+fn next_touched(space: u64, va: u64, to: u64) -> u64 needs { Hw } {
+    let at = va
+    while at < to && page_slot(space, at, false) == 0 { at = round_down(at, PAGE_2M) + PAGE_2M }
+    at
+}
+
+fn pages_drop(space: u64, from: u64, to: u64) needs { Hw } {
+    let at = next_touched(space, from, to)
+    while at < to {
+        let slot = page_slot(space, at, false)
+        let e = Hw.r64(slot)
+        if e != 0 {
+            Hw.w64(slot, 0)
+            Hw.invlpg(at)
+            frame_free(e & PTE_ADDR)
+            Hw.w64(space + S_PAGES, Hw.r64(space + S_PAGES) - 1)
+        }
+        at = next_touched(space, at + PAGE, to)
+    }
+}
+
+/// Whether `from` and `len` name whole pages a program may have, after rounding `len` up.
+fn page_range(from: u64, len: u64) -> bool { from & (PAGE - 1) == 0 && len != 0 && user_range(from, len) }
+
+/// Remove what is mapped in `from..from + len`.
+pub fn space_unmap(space: u64, from: u64, len: u64) needs { Hw } fails { Errno } {
+    if !page_range(from, len) { fail EINVAL }
+    let to = from + round_up(len, PAGE)
+    area_split(space, from)?
+    area_split(space, to)?
+    let i = area_find(space, from)
+    while i < Hw.r64(space + S_COUNT) && area_at(space, i).from < to { area_remove(space, i) }
+    pages_drop(space, from, to)
+}
+
+/// Map zeroed or file memory at exactly `from`, over whatever was there.
+pub fn space_map(space: u64, from: u64, len: u64, prot: u64, file: u64, file_len: u64) needs { Hw } fails { Errno } {
+    if !page_range(from, len) || from < MMAP_LOW { fail EINVAL }
+    space_unmap(space, from, len)?
+    let a = Area { from, to: from + round_up(len, PAGE), prot: prot & 7, file, file_len }
+    area_insert(space, area_find(space, from), a)?
+}
+
+/// Map zeroed memory where there is room, highest first. Returns the address.
+pub fn space_map_anywhere(space: u64, len: u64, prot: u64) -> u64 needs { Hw } fails { Errno } {
+    if len == 0 { fail EINVAL }
+    if len > MMAP_TOP { fail ENOMEM }
+    let size = round_up(len, PAGE)
+    let top = MMAP_TOP
+    let i = area_find(space, top)
+    if i < Hw.r64(space + S_COUNT) && area_at(space, i).from < top { top = area_at(space, i).from }
+    while top >= MMAP_LOW + size {
+        let bottom: u64 = if i == 0 { MMAP_LOW } else { area_at(space, i - 1).to }
+        if top >= bottom && top - bottom >= size {
+            space_map(space, top - size, size, prot, 0, 0)?
+            return top - size
+        }
+        if i == 0 { break }
+        i -= 1
+        let a = area_at(space, i)
+        if a.from < top { top = a.from }
+    }
+    fail ENOMEM
+}
+
+/// Change the rights of `from..from + len`, all of which must be mapped.
+pub fn space_protect(space: u64, from: u64, len: u64, prot: u64) needs { Hw } fails { Errno } {
+    if from & (PAGE - 1) != 0 { fail EINVAL }
+    if len == 0 { return }
+    if !user_range(from, len) { fail ENOMEM }
+    let to = from + round_up(len, PAGE)
+    let at = from
+    let i = area_find(space, from)
+    while at < to {
+        if i == Hw.r64(space + S_COUNT) || area_at(space, i).from > at { fail ENOMEM }
+        at = area_at(space, i).to
+        i += 1
+    }
+    area_split(space, from)?
+    area_split(space, to)?
+    i = area_find(space, from)
+    while i < Hw.r64(space + S_COUNT) && area_at(space, i).from < to {
+        let a = area_at(space, i)
+        area_put(space, i, Area { prot: prot & 7, ..a })
+        i += 1
+    }
+    let flags = page_flags(prot)
+    at = next_touched(space, from, to)
+    while at < to {
+        let slot = page_slot(space, at, false)
+        let e = Hw.r64(slot)
+        if e != 0 {
+            Hw.w64(slot, (e & PTE_ADDR) | flags)
+            Hw.invlpg(at)
+        }
+        at = next_touched(space, at + PAGE, to)
+    }
+}
+
+/// Where the program's `brk` memory begins.
+pub fn space_set_brk(space: u64, at: u64) needs { Hw } {
+    Hw.w64(space + S_BRK, at)
+    Hw.w64(space + S_BRK_START, at)
+}
+
+/// Move the end of `brk` memory. Returns where it is afterwards, moved or not, as the system call does.
+pub fn space_brk(space: u64, to: u64) -> u64 needs { Hw } {
+    let start = Hw.r64(space + S_BRK_START)
+    let now = Hw.r64(space + S_BRK)
+    if to < start || to > MMAP_TOP { return now }
+    let old_end = round_up(now, PAGE)
+    let new_end = round_up(to, PAGE)
+    if new_end > old_end {
+        if !area_free(space, old_end, new_end) { return now }
+        // Grow the area that is there, so a program that calls this a lot stays at one area.
+        let i = area_find(space, old_end)
+        if i > 0 && old_end > start && area_at(space, i - 1).to == old_end {
+            let a = area_at(space, i - 1)
+            area_put(space, i - 1, Area { to: new_end, ..a })
+        } else {
+            let done = try { space_map(space, old_end, new_end - old_end, PROT_READ | PROT_WRITE, 0, 0)?; true } catch { Errno { .. } => false }
+            if !done { return now }
+        }
+    }
+    if new_end < old_end {
+        let done = try { space_unmap(space, new_end, old_end - new_end)?; true } catch { Errno { .. } => false }
+        if !done { return now }
+    }
+    Hw.w64(space + S_BRK, to)
+    to
+}

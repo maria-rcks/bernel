@@ -12,12 +12,15 @@ one() {
   if [ $got = "$4" ] && grep -qE "$5" "$dir/$1"; then echo "ok   $1"
   else echo "FAIL $1: exit $got, wanted $4 and /$5/"; grep -v " to 0x" "$dir/$1" | tail -${LINES_SHOWN:-14}; fi
 }
-one one-cpu 1 256M 33 'boot ok' '' &
+one one-cpu 1 256M 33 'all ok' '' &
 one four-cpus 4 1G 33 'processors running: 4' '' &
-CPU_FLAGS=,-x2apic one old-apic 4 256M 33 'boot ok' '' &
-CPU_FLAGS=,-tsc-deadline one periodic-timer 2 256M 33 'boot ok' '' &
-CPU_FLAGS=,-pdpe1gb one no-huge-pages 2 5G 33 'boot ok' '' &
-one big-memory 2 5G 33 'boot ok' '' &
+one sixteen-cpus 16 8G 33 'processors running: 16' '' &
+one data 2 256M 35 'page fault.*error 0x11' die=data &
+one direct 2 256M 35 'page fault.*error 0x11' die=direct &
+CPU_FLAGS=,-x2apic one old-apic 4 256M 33 'all ok' '' &
+CPU_FLAGS=,-tsc-deadline one periodic-timer 2 256M 33 'all ok' '' &
+CPU_FLAGS=,-pdpe1gb one no-huge-pages 2 5G 33 'all ok' '' &
+one big-memory 2 5G 33 'all ok' '' &
 one panic 2 256M 35 'bn_run' die=panic &
 one overflow 2 256M 35 'integer overflow at .*main.blood:' die=overflow &
 one bounds 2 256M 35 'index out of range: 102 of 4' die=bounds &

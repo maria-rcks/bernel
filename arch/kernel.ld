@@ -10,7 +10,7 @@ SECTIONS {
   k_text_end = .;
   . = ALIGN(0x200000);
   k_rodata = .;
-  .rodata : AT(ADDR(.rodata) - KBASE) { *(.rodata .rodata.*) *(.blood_blame) . = ALIGN(8); k_syms = .; KEEP(*(.ksyms)) } :rodata
+  .rodata : AT(ADDR(.rodata) - KBASE) { *(.rodata) . = ALIGN(8); k_smap_sites = .; KEEP(*(.rodata.smap)) k_smap_sites_end = .; *(.rodata.*) *(.blood_blame) . = ALIGN(8); k_syms = .; KEEP(*(.ksyms)) } :rodata
   .note.pvh : AT(ADDR(.note.pvh) - KBASE) { KEEP(*(.note.pvh)) } :rodata :note
   k_rodata_end = .;
   . = ALIGN(0x200000);

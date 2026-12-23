@@ -21,18 +21,38 @@ fn region_add(from: u64, to: u64) needs { Hw } {
     set_global(V_FRAMES_FREE, global(V_FRAMES_FREE) + (end - start) / PAGE)
 }
 
-/// Give the usable range `from..to` to the allocator, except the first MiB and what the kernel occupies.
+/// Keep the physical range `from..to` out of the allocator. Call it before [[frames_add]].
+pub fn frames_keep(from: u64, to: u64) needs { Hw } {
+    let n = global(V_HOLES)
+    if n >= HOLES_MAX { panic("too many ranges to keep") }
+    let at = Hw.at_k_vars() + V_HOLE_TABLE + n * 16
+    Hw.w64(at, round_down(from, PAGE))
+    Hw.w64(at + 8, round_up(to, PAGE))
+    set_global(V_HOLES, n + 1)
+}
+
+/// Give the usable range `from..to` to the allocator, except the first MiB and the kept ranges.
 pub fn frames_add(from: u64, to: u64) needs { Hw } {
-    let image = Hw.at_k_text() - KBASE
-    let image_end = Hw.at_k_end() - KBASE
     let low: u64 = if from < 0x10_0000 { 0x10_0000 } else { from }
     if low >= to { return }
-    if to <= image || low >= image_end {
-        region_add(low, to)
-        return
+    for i in 0..global(V_HOLES) {
+        let at = Hw.at_k_vars() + V_HOLE_TABLE + i * 16
+        let hole = Hw.r64(at)
+        let hole_end = Hw.r64(at + 8)
+        if hole < to && hole_end > low {
+            if low < hole { frames_add(low, hole) }
+            if to > hole_end { frames_add(hole_end, to) }
+            return
+        }
     }
-    if low < image { region_add(low, image) }
-    if to > image_end { region_add(image_end, to) }
+    region_add(low, to)
+}
+
+/// Every free frame, also those on the processors' own lists. Exact only when nobody allocates.
+pub fn frames_count() -> u64 needs { Hw } {
+    let n = global(V_FRAMES_FREE)
+    for i in 0..global(V_CPUS) { n += Hw.r64(Hw.r64(Hw.at_k_vars() + V_CPU_TABLE + i * 8) + C_FRAMES_LEN) }
+    n
 }
 
 /// `len` bytes of never used memory, aligned to `align`. Physical address, not zeroed; 0 when there is none.
@@ -119,6 +139,15 @@ fn give_back(cpu: u64) needs { Hw } {
     Hw.w64(vars + V_FRAMES_FREE, Hw.r64(vars + V_FRAMES_FREE) + BATCH)
     unlock(vars + V_FRAME_LOCK, flags)
     Hw.w64(cpu + C_FRAMES_LEN, Hw.r64(cpu + C_FRAMES_LEN) - BATCH)
+}
+
+/// `count` frames in a row that were never used, not zeroed: the physical address, or 0. Free each with [[frame_free]].
+pub fn frames_run(count: u64) -> u64 needs { Hw } {
+    let flags = lock(Hw.at_k_vars() + V_FRAME_LOCK)
+    let at = frontier_take(count * PAGE, PAGE)
+    if at != 0 { set_global(V_FRAMES_FREE, global(V_FRAMES_FREE) - count) }
+    unlock(Hw.at_k_vars() + V_FRAME_LOCK, flags)
+    at
 }
 
 /// Memory for the first processor's block, before anything else can allocate.

@@ -1,0 +1,19 @@
+/// Random numbers. From the processor's generator when it has one.
+namespace bernel
+
+/// Not good enough for keys without RDRAND, and nothing here makes keys yet.
+@overflow(wrap)
+pub fn random64() -> u64 needs { Hw } {
+    let t = Hw.rdtsc()
+    if (Hw.cpuid_cd(1, 0) >> 30) & 1 == 1 { return Hw.rdrand() ^ mix(t) }
+    mix(t ^ (this_cpu(C_INDEX) << 56))
+}
+
+/// Spread every input bit over the output.
+@inline
+@overflow(wrap)
+pub fn mix(n: u64) -> u64 {
+    let a = (n ^ (n >> 30)) * 0xbf58_476d_1ce4_e5b9
+    let b = (a ^ (a >> 27)) * 0x94d0_49bb_1331_11eb
+    b ^ (b >> 31)
+}

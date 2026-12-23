@@ -1,14 +1,37 @@
-/// A spin lock is one 32-bit word, held with interrupts off.
+/// Spin locks that hand over in order.
+///
+/// A lock is a word that says whether it is held, and the end of a queue. Who finds it held joins the queue and
+/// spins on a word of its own, so a release disturbs one waiter and not all. Only the first in line watches the
+/// lock. A processor waits with interrupts off, so it is in one queue at a time and one place per processor is enough.
 namespace bernel
+
+const L_TAIL: u64 = 8
+const W_NEXT: u64 = 0
+const W_WAIT: u64 = 8
 
 /// Take the lock at `at`. Returns the interrupt state to hand back to [[unlock]].
 @inline
 pub fn lock(at: u64) -> u64 needs { Hw } {
     let flags = Hw.irq_save()
-    while Hw.swap32(at, 1) != 0 {
-        while Hw.vr32(at) != 0 { Hw.pause() }
-    }
+    if Hw.vr64(at + L_TAIL) != 0 || Hw.cas32(at, 0, 1) != 0 { lock_queue(at) }
     flags
+}
+
+@inline(never)
+fn lock_queue(at: u64) needs { Hw } {
+    let me = Hw.cpu() + C_WAIT
+    Hw.w64(me + W_NEXT, 0)
+    Hw.w64(me + W_WAIT, 1)
+    let before = Hw.swap64(at + L_TAIL, me)
+    if before != 0 {
+        Hw.store_rel64(before + W_NEXT, me)
+        while Hw.load_acq64(me + W_WAIT) != 0 { Hw.pause() }
+    }
+    while Hw.vr32(at) != 0 || Hw.cas32(at, 0, 1) != 0 { Hw.pause() }
+    if Hw.vr64(me + W_NEXT) == 0 && Hw.cas64(at + L_TAIL, me, 0) == me { return }
+    // Someone joined: wait until they are linked, then make them the first in line.
+    while Hw.vr64(me + W_NEXT) == 0 { Hw.pause() }
+    Hw.store_rel64(Hw.vr64(me + W_NEXT) + W_WAIT, 0)
 }
 
 @inline

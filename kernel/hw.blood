@@ -31,6 +31,14 @@ pub extern service Hw {
     fn out32(port: u16, v: u32) = "bn_out32";
     fn in8(port: u16) -> u8 = "bn_in8";
     fn in32(port: u16) -> u32 = "bn_in32";
+    fn user_copy(to: u64, from: u64, len: u64) -> u64 = "bn_user_copy";
+    fn user_zero(to: u64, len: u64) -> u64 = "bn_user_zero";
+    fn user_enter(frame: u64) = "bn_user_enter";
+    fn stack_switch(top: u64, entry: u64, arg: u64) = "bn_stack_switch";
+    fn rdrand() -> u64 = "bn_rdrand";
+    fn xsetbv(v: u64) = "bn_xsetbv";
+    fn xrstor(at: u64) = "bn_xrstor";
+    fn run_at(at: u64) = "bn_run_at";
     fn pause() = "bn_pause";
     fn cli() = "bn_cli";
     fn sti() = "bn_sti";
@@ -77,4 +85,11 @@ pub extern service Hw {
     fn at_k_tramp_end() -> u64 = "bn_at_k_tramp_end";
     fn at_k_tramp_args() -> u64 = "bn_at_k_tramp_args";
     fn at_k_ap_entry() -> u64 = "bn_at_k_ap_entry";
+    fn at_k_syscall() -> u64 = "bn_at_k_syscall";
+    fn at_k_user_copy() -> u64 = "bn_at_k_user_copy";
+    fn at_k_user_copy_end() -> u64 = "bn_at_k_user_copy_end";
+    fn at_k_user_copy_fix() -> u64 = "bn_at_k_user_copy_fix";
+    fn at_k_smap_sites() -> u64 = "bn_at_k_smap_sites";
+    fn at_k_smap_sites_end() -> u64 = "bn_at_k_smap_sites_end";
+    fn at_bn_next() -> u64 = "bn_at_bn_next";
 }

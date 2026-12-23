@@ -1,0 +1,189 @@
+/// Tests that run inside the kernel, on every processor at once: `fuzz=SECONDS` and `soak=SECONDS`.
+namespace bernel
+
+const WINDOW: u64 = 0x1000_0000
+const WINDOW_PAGES: u64 = 64
+
+@overflow(wrap)
+fn draw(seed: u64) -> u64 needs { Hw } {
+    let n = Hw.r64(seed) + 0x9e37_79b9_7f4a_7c15
+    Hw.w64(seed, n)
+    mix(n)
+}
+
+/// Numbers that tend to break range checks, mixed with plain ones.
+@overflow(wrap)
+fn nasty(seed: u64) -> u64 needs { Hw } {
+    let r = draw(seed)
+    match r & 7 {
+        0 => 0,
+        1 => (r >> 8) & 0xffff,
+        2 => 0 - ((r >> 8) & 0xffff),
+        3 => USER_END - ((r >> 8) & 0xffff),
+        4 => (1 << ((r >> 8) & 63)) - ((r >> 16) & 1),
+        5 => ((r >> 8) & 0xffff) * PAGE,
+        _ => draw(seed),
+    }
+}
+
+/// Break headers of a real program and load it; hammer the area code and compare it with a simple model.
+pub fn fuzz_work(seconds: u64) needs { Hw } {
+    let work = DIRECT + frame()
+    let seed = work
+    let model = work + 64
+    Hw.w64(seed, option_number("seed=", 1) * 1000 + this_cpu(C_INDEX))
+    let file = try { archive_find(program_name())? } catch { Errno { .. } => {
+        panic("fuzz needs a program: init=NAME")
+        Bytes { at: 0, len: 0 }
+    } }
+    // This processor's own copy, so breaking it bothers nobody.
+    let pages = round_up(file.len, PAGE) / PAGE
+    let run = frames_run(pages)
+    if run == 0 { panic("no room for a copy of the program") }
+    let copy = Bytes { at: DIRECT + run, len: file.len }
+    Hw.copy(copy.at, file.at, file.len)
+    let end = nanos() + seconds * 1_000_000_000
+    let rounds: u64 = 0
+    let loaded: u64 = 0
+    while nanos() < end {
+        if fuzz_elf(seed, file, copy) { loaded += 1 }
+        fuzz_space(seed, model)
+        rounds += 1
+    }
+    for i in 0..pages { frame_free(run + i * PAGE) }
+    frame_free(work - DIRECT)
+    let flags = log_start()
+    put("processor ")
+    put_dec(this_cpu(C_INDEX))
+    put(": fuzz rounds ")
+    put_dec(rounds)
+    put(", broken files that still loaded ")
+    put_dec(loaded)
+    log_end(flags)
+}
+
+/// Break up to three places in the headers of `copy`, load it, use it, and repair it from `file`.
+fn fuzz_elf(seed: u64, file: Bytes, whole: Bytes) -> bool needs { Hw } {
+    let copy = whole
+    let headers: u64 = 64 + 56 * 8
+    for _ in 0..1 + draw(seed) % 3 {
+        let r = draw(seed)
+        // Half the time a whole field, as the headers have them, with a number that tends to hurt.
+        if r >> 63 == 0 { Hw.w8(copy.at + r % headers, ((r >> 32) & 0xff).to_u8()) } else { Hw.w64(copy.at + r % (headers / 8) * 8, nasty(seed)) }
+    }
+    if draw(seed) % 8 == 0 { copy = Bytes { at: copy.at, len: draw(seed) % copy.len } }
+    let space = try { space_new()? } catch { Errno { .. } => {
+        Hw.copy(copy.at, file.at, headers)
+        return false
+    } }
+    space_enter(space)
+    let ok = try {
+        let p = elf_map(space, copy)?
+        let _ = elf_stack(p, program_name())?
+        true
+    } catch { Errno { .. } => false }
+    // Whatever it mapped, touching it must work or fail cleanly.
+    if ok {
+        for i in 0..32 {
+            let near = if i & 1 == 0 { 0x40_0000 + draw(seed) % 0x2_0000 } else { nasty(seed) & 0x7fff_ffff_ffff }
+            let _ = Hw.user_zero(near, 1 + draw(seed) % 64)
+        }
+    }
+    space_enter(0)
+    space_free(space)
+    Hw.copy(copy.at, file.at, headers)
+    ok
+}
+
+/// Random calls on a window of pages, and after them: does each page allow exactly what the model says?
+fn fuzz_space(seed: u64, model: u64) needs { Hw } {
+    let space = try { space_new()? } catch { Errno { .. } => return }
+    space_enter(space)
+    // A page's entry in the model: 0 is unmapped, else its rights plus 8.
+    Hw.zero(model, WINDOW_PAGES)
+    for _ in 0..24 {
+        let r = draw(seed)
+        let first = (r >> 8) % WINDOW_PAGES
+        let count = 1 + (r >> 16) % (WINDOW_PAGES - first)
+        let prot = (r >> 24) & 7
+        let from = WINDOW + first * PAGE
+        match r & 7 {
+            0 | 1 | 2 => {
+                let ok = try { space_map(space, from, count * PAGE, prot, 0, 0)?; true } catch { Errno { .. } => false }
+                if !ok { panic("a map in the window failed") }
+                for i in first..first + count { Hw.w8(model + i, (prot + 8).to_u8()) }
+            }
+            3 => {
+                let ok = try { space_unmap(space, from, count * PAGE)?; true } catch { Errno { .. } => false }
+                if !ok { panic("an unmap in the window failed") }
+                for i in first..first + count { Hw.w8(model + i, 0) }
+            }
+            4 => {
+                let whole = true
+                for i in first..first + count { if Hw.r8(model + i) == 0 { whole = false } }
+                let ok = try { space_protect(space, from, count * PAGE, prot)?; true } catch { Errno { .. } => false }
+                if ok != whole { panic("protect and the model disagree") }
+                if ok { for i in first..first + count { Hw.w8(model + i, (prot + 8).to_u8()) } }
+            }
+            5 => { let _ = Hw.user_zero(from, count * PAGE) }
+            6 => {
+                // Arguments that make no sense, away from the window.
+                let at = nasty(seed) | 0x4000_0000_0000
+                let _ = try { space_unmap(space, at, nasty(seed))?; 0 } catch { Errno { code } => code }
+                let _ = try { space_protect(space, at, nasty(seed), prot)?; 0 } catch { Errno { code } => code }
+                let _ = try { space_map(space, at, nasty(seed), prot, 0, 0)?; 0 } catch { Errno { code } => code }
+            }
+            _ => {
+                // It may land on the window, in a place the model calls unmapped. Take it away again then.
+                let len = nasty(seed)
+                let at = try { space_map_anywhere(space, len, prot)? } catch { Errno { .. } => USER_END }
+                if at < WINDOW + WINDOW_PAGES * PAGE {
+                    let ok = try { space_unmap(space, at, len)?; true } catch { Errno { .. } => false }
+                    if !ok { panic("a map couldn't be undone") }
+                }
+            }
+        }
+    }
+    for i in 0..WINDOW_PAGES {
+        let m = Hw.r8(model + i).to_u64()
+        let can_write = m >= 8 && m & PROT_WRITE != 0
+        if (Hw.user_zero(WINDOW + i * PAGE + (draw(seed) & 2047), 8) == 0) != can_write { panic("a page and the model disagree about writing") }
+        let can_read = m > 8
+        if (Hw.user_copy(model + 128, WINDOW + i * PAGE + (draw(seed) & 2047), 8) == 0) != can_read { panic("a page and the model disagree about reading") }
+        if can_read && Hw.r64(model + 128) != 0 { panic("a new page wasn't zero") }
+    }
+    space_enter(0)
+    space_free(space)
+}
+
+/// Lock, allocate and sleep for a long time. Time seen under the lock must never go back.
+pub fn soak_work(seconds: u64) needs { Hw } {
+    let vars = Hw.at_k_vars()
+    let end = nanos() + seconds * 1_000_000_000
+    let first_tick = this_cpu(C_TICKS)
+    let start = nanos()
+    while nanos() < end {
+        for _ in 0..2000 {
+            let flags = lock(vars + V_TEST_LOCK)
+            let now = Hw.rdtsc()
+            if now < Hw.r64(vars + V_TEST_TSC) { let _ = Hw.add64(vars + V_TEST_BACK, 1) }
+            Hw.w64(vars + V_TEST_TSC, now)
+            Hw.w64(vars + V_TEST_SUM, Hw.r64(vars + V_TEST_SUM) + 1)
+            unlock(vars + V_TEST_LOCK, flags)
+        }
+        frames_work(1)
+        Hw.sti_hlt()
+    }
+    let ticks = this_cpu(C_TICKS) - first_tick
+    let want = (nanos() - start) / (1_000_000_000 / HZ)
+    let flags = log_start()
+    put("processor ")
+    put_dec(this_cpu(C_INDEX))
+    put(": ticks ")
+    put_dec(ticks)
+    put(" of ")
+    put_dec(want)
+    log_end(flags)
+    // A busy host may take a processor away for a while, so allow one tick in fifty to be late.
+    if ticks * 50 < want * 49 { let _ = Hw.add64(vars + V_FAILED, 1) }
+}

@@ -1,0 +1,75 @@
+// Prints what the memory calls answer. The output must be the same on Linux, byte for byte, so it names no address.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+static void say(const char *what, long r) { printf("%s: %ld %s\n", what, r < 0 ? -1 : r, r < 0 ? strerror(errno) : ""); }
+static long same(void *p, void *want) { return p == want ? 1 : p == MAP_FAILED ? -1 : 0; }
+// musl's sbrk only answers 0, so this asks the kernel.
+static char *move(char *to) { return (char *)syscall(SYS_brk, to); }
+int main(void) {
+    setvbuf(stdout, 0, _IONBF, 0);
+    int rw = PROT_READ | PROT_WRITE, pa = MAP_PRIVATE | MAP_ANONYMOUS;
+    char *base = (char *)0x20000000;
+    say("fixed", same(mmap(base, 0x10000, rw, pa | MAP_FIXED, -1, 0), base));
+    for (int i = 0; i < 16; i++) base[i * 4096] = i;
+    say("noreplace over it", same(mmap(base + 0x4000, 0x1000, rw, pa | MAP_FIXED_NOREPLACE, -1, 0), base));
+    say("unmap the middle", munmap(base + 0x4000, 0x2000));
+    say("unmap it again", munmap(base + 0x4000, 0x2000));
+    say("protect over a hole", mprotect(base, 0x10000, PROT_READ));
+    say("protect one page", mprotect(base + 0x1000, 100, PROT_READ));
+    say("contents stay", base[0x1000] + base[0x6000] * 100);
+    say("write a protected page out", write(1, base + 0x1000, 0));
+    say("map over all of it", same(mmap(base, 0x10000, rw, pa | MAP_FIXED, -1, 0), base));
+    long sum = 0;
+    for (int i = 0; i < 0x10000; i++) sum += base[i];
+    say("new memory is zero", sum);
+    say("no rights", mprotect(base, 0x1000, PROT_NONE));
+    say("write from there", write(1, base, 10));
+    say("rights back", mprotect(base, 0x1000, rw));
+    base[5] = 7;
+    say("and it works", base[5]);
+    say("length 0", same(mmap(0, 0, rw, pa, -1, 0), 0));
+    say("unmap length 0", munmap(base, 0));
+    say("unmap misaligned", munmap(base + 1, 4096));
+    say("protect misaligned", mprotect(base + 1, 4096, rw));
+    say("protect length 0", mprotect(base, 0, rw));
+    say("neither shared nor private", same(mmap(0, 4096, rw, MAP_ANONYMOUS, -1, 0), 0));
+    say("too long", same(mmap(0, 1UL << 48, rw, pa, -1, 0), 0));
+    say("unmap wrapping", munmap(base, -4096UL));
+    say("unmap kernel memory", munmap((void *)0xffff800000000000, 4096));
+    say("write from kernel memory", write(1, (void *)0xffff800000000000, 10));
+    say("write from nowhere", write(1, (void *)8, 10));
+    say("bad descriptor", write(77, "x", 1));
+    struct iovec v[3] = {{"one ", 4}, {0, 0}, {"two\n", 4}};
+    say("writev", writev(1, v, 3));
+    say("writev count", writev(1, v, -1));
+    // A write that runs into a hole writes what is there.
+    mmap(base, 0x2000, rw, pa | MAP_FIXED, -1, 0);
+    munmap(base + 0x1000, 0x1000);
+    memset(base, '.', 0x1000);
+    base[0x1000 - 1] = '\n';
+    say("write into a hole", write(1, base + 0x1000 - 16, 32));
+    char *a = mmap(0, 0x5000, rw, pa, -1, 0), *b = mmap(0, 0x3000, rw, pa, -1, 0);
+    say("two maps apart", b + 0x3000 <= a || a + 0x5000 <= b);
+    char *now = (char *)(((long)move(0) + 4095) & -4096);
+    move(now);
+    say("brk up", move(now + 0x3000) == now + 0x3000);
+    now[0x2fff] = 1;
+    say("brk down", move(now) == now);
+    say("brk below its start", move((char *)4096) == now);
+    say("brk up again", move(now + 0x3000) == now + 0x3000);
+    say("and zero", now[0x2fff]);
+    char *big = mmap(0, 64 << 20, rw, pa, -1, 0);
+    sum = 0;
+    for (long i = 0; i < 64 << 20; i += 4096) { big[i] = i >> 12; sum += big[i]; }
+    say("64 MiB", sum);
+    say("unmap it", munmap(big, 64 << 20));
+    say("no such call", syscall(999));
+    say("arch_prctl", syscall(SYS_arch_prctl, 0x7777, 0));
+    return 0;
+}
