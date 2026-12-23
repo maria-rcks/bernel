@@ -29,3 +29,16 @@ A virtual machine shares its host. Of 14 fresh ones, 8 lost between 2% and 60% o
 **Second set.** Shapes never looked at while tuning: 4 processors with 1 GiB 52 ms, 8 with 3 GiB 58 ms, 12 with 2 GiB 59 ms, against 276, 312 and 287 for the small Linux.
 
 **What limits it now.** About 3 to 4 ms are inside bernel, most of that unpacking the archive into files. The other 50 to 60 ms pass before its first instruction, in QEMU and its firmware.
+
+## Threads that share a memory map
+
+`bench/churn.c`, thousands a second, 8 processors, middle of five or six boots each, in turn, on one machine that lost about 1% of its time or less. The ranges are wide here, often a third up and down, so only large differences count. Against the small Linux of `bench/boot.py`: 35 for mapping, touching and unmapping a page with 8 threads, 106 without touching, 1820 page faults.
+
+| Change | What it did with 8 threads | Kept |
+|---|---|---|
+| page faults share the map, and only changes to it are exclusive | page faults 327 to 2272, unmapping 64 pages at a time 5 to 13. **The price:** map, touch, unmap 91 to 60, and without touching 946 to 786 | yes: it wins far more than it costs, and all rows stay ahead of Linux |
+| tell all processors to forget at once and wait then, only the pages in question, and once per unmap instead of per 512 pages | no clear difference in any row | yes, as a fix: the old code looked for other processors before it changed the tables, not after |
+| look again for some microseconds before going to sleep on a mutex | on a busy host map and unmap without touching went from 142 to 430 with 2 threads, on a quiet one nothing changed; touched pages got slower, 77 to 42 | no |
+| a fault that has to wait for the map does its work while it has it alone | page faults 2732 to 491: each such fault makes the next ones wait as well | no |
+
+**What limits it now.** Unmapping a touched page interrupts every other processor that runs the program, on Linux too. The way out would be to unmap without holding the map during that wait, with the address kept back until all have answered.

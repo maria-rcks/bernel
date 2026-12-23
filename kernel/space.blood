@@ -203,11 +203,19 @@ fn table_free(entry: u64, level: u64) needs { Hw } {
     frame_free(page)
 }
 
-/// Make every processor that runs in `space` forget what it remembers of the tables. Interrupts must be on, or a
-/// processor that waits for this one in the same way never gets an answer.
-fn forget(space: u64) needs { Hw } {
-    tlb_all()
+/// Up to so many pages are forgotten one by one, and more by forgetting all.
+const FEW_PAGES: u64 = 32
+
+/// Every processor that runs in the space forgets its translations. Returns when all have.
+fn forget(space: u64) needs { Hw } { forget_pages(space, 0, NONE) }
+
+/// The same for `count` pages from `from` on. The tables must say the new thing already: a processor that comes into the
+/// space later reads them.
+fn forget_pages(space: u64, from: u64, count: u64) needs { Hw } {
+    let few = count <= FEW_PAGES
+    if few { for i in 0..count { tlb_page(from + i * PAGE) } } else { tlb_all() }
     Hw.fence()
+    let what = if few { from | count } else { NONE }
     // Tell all of them first and wait then, so they do it at the same time.
     for round in 0..2 {
         let me = this_cpu(C_INDEX)
@@ -218,6 +226,8 @@ fn forget(space: u64) needs { Hw } {
                 let cpu = cpu_at(word * 64 + lowest(bits))
                 bits = bits & (bits - 1)
                 if round == 0 {
+                    // Two wishes at once become the wish to forget all.
+                    if Hw.cas64(cpu + C_FORGET_WHAT, 0, what) != 0 { let _ = Hw.swap64(cpu + C_FORGET_WHAT, NONE) }
                     let _ = Hw.add64(cpu + C_FORGET, 1)
                     apic_send(Hw.r64(cpu + C_APIC), VECTOR_FORGET)
                 } else {
@@ -231,11 +241,14 @@ fn forget(space: u64) needs { Hw } {
     }
 }
 
-/// The answer to [[forget]], in an interrupt.
+/// The interrupt of [[forget_pages]].
 pub fn forget_now() needs { Hw } {
     let cpu = Hw.cpu()
+    // A wish is written before its ticket. So whatever belongs to this ticket is there now, or an earlier interrupt has
+    // already done it.
     let ticket = Hw.load_acq64(cpu + C_FORGET)
-    tlb_all()
+    let what = Hw.swap64(cpu + C_FORGET_WHAT, 0)
+    if what == NONE { tlb_all() } else { for i in 0..what % PAGE { tlb_page(round_down(what, PAGE) + i * PAGE) } }
     Hw.store_rel64(cpu + C_FORGOTTEN, ticket)
 }
 
@@ -363,8 +376,7 @@ pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> Fault needs 
                         frame_free(frame)
                         continue
                     }
-                    tlb_page(va)
-                    if e & PTE_ADDR != frame && elsewhere(space) { forget(space) }
+                    if e & PTE_ADDR != frame { forget_pages(space, va, 1) } else { tlb_page(va) }
                     frame_free(e & PTE_ADDR)
                     break
                 }
@@ -416,7 +428,7 @@ fn copy_on_write(space: u64, va: u64, slot: u64, e: u64, prot: u64) -> bool need
         return true
     }
     // Threads elsewhere must not go on reading the old page.
-    if elsewhere(space) { forget(space) } else { tlb_page(va) }
+    forget_pages(space, va, 1)
     frame_free(old)
     true
 }
@@ -440,47 +452,75 @@ fn next_touched(space: u64, va: u64, to: u64) -> u64 needs { Hw } {
     to
 }
 
-/// Take the pages of `from..to` out of the tables and free them, but only once no processor can still reach them.
+/// Pages on their way out: taken from the tables, but maybe still known to some processor. A list of frames with their
+/// addresses, 511 each and the next frame, and the only one so far in a word of its own.
+@derive(Copy)
+struct Going { count: u64, lone: u64, list: u64, first: u64, last: u64 }
+
+const GOING_EACH: u64 = 511
+/// So many are kept before they are really given back.
+const GOING_MOST: u64 = 8192
+
+/// Take the pages of `from..to` away. The space is held alone.
 fn pages_drop(space: u64, from: u64, to: u64) needs { Hw } {
-    let several = elsewhere(space)
-    let batch: u64 = if several { frame_try() } else { 0 }
-    let held: u64 = 0
+    let g = Going { count: 0, lone: 0, list: 0, first: 0, last: 0 }
     let at = next_touched(space, from, to)
     while at < to {
         let slot = page_slot(space, at, false)
         let e = Hw.r64(slot)
         if e != 0 {
             Hw.w64(slot, 0)
-            pages_count(space, NONE)
-            if several {
-                if batch == 0 {
-                    forget(space)
-                    frame_free(e & PTE_ADDR)
-                } else {
-                    Hw.w64(DIRECT + batch + held * 8, e & PTE_ADDR)
-                    held += 1
-                    if held == 512 {
-                        batch_free(space, batch, held)
-                        held = 0
-                    }
-                }
-            } else {
-                tlb_page(at)
+            if g.count == 0 { g = Going { first: at, ..g } }
+            if going_add(mut g, e & PTE_ADDR) { g = Going { last: at, ..g } } else {
+                // Without a list it goes by itself.
+                forget_pages(space, at, 1)
+                pages_count(space, NONE)
                 frame_free(e & PTE_ADDR)
             }
+            if g.count >= GOING_MOST { going_end(space, mut g) }
         }
         at = next_touched(space, at + PAGE, to)
     }
-    if batch != 0 {
-        batch_free(space, batch, held)
-        frame_free(batch)
-    }
+    going_end(space, mut g)
 }
 
-fn batch_free(space: u64, batch: u64, held: u64) needs { Hw } {
-    if held == 0 { return }
-    forget(space)
-    for i in 0..held { frame_free(Hw.r64(DIRECT + batch + i * 8)) }
+/// Put a frame on the list. False when there was no memory to do so.
+fn going_add(mut g: Going, frame: u64) -> bool needs { Hw } {
+    if g.count == 0 {
+        g = Going { lone: frame, count: 1, ..g }
+        return true
+    }
+    // The first one keeps its word. The others fill frames, the newest in front.
+    let place = (g.count - 1) % GOING_EACH
+    if place == 0 {
+        let more = frame_unclean()
+        if more == 0 { return false }
+        Hw.w64(DIRECT + more + GOING_EACH * 8, g.list)
+        g = Going { list: DIRECT + more, ..g }
+    }
+    Hw.w64(g.list + place * 8, frame)
+    g = Going { count: g.count + 1, ..g }
+    true
+}
+
+/// See that nobody knows them any more, and only then free them. Who else runs in the space is looked up now, after the
+/// tables were changed: a processor that came in meanwhile may have read the old ones.
+@overflow(wrap)
+fn going_end(space: u64, mut g: Going) needs { Hw } {
+    if g.count == 0 { return }
+    forget_pages(space, g.first, (g.last - g.first) / PAGE + 1)
+    pages_count(space, 0 - g.count)
+    frame_free(g.lone)
+    let here = if g.count == 1 { 0 } else { (g.count - 2) % GOING_EACH + 1 }
+    let list = g.list
+    while list != 0 {
+        for i in 0..here { frame_free(Hw.r64(list + i * 8)) }
+        let next = Hw.r64(list + GOING_EACH * 8)
+        frame_free(list - DIRECT)
+        list = next
+        here = GOING_EACH
+    }
+    g = Going { count: 0, lone: 0, list: 0, first: 0, last: 0 }
 }
 
 // ---- changing the areas, with the mutex held
@@ -547,18 +587,22 @@ fn protect(space: u64, from: u64, len: u64, prot: u64) needs { Hw } fails { Errn
     area_split(space, from)?
     area_split(space, to)?
     space_changed(space)
+    // The first and the last page that lost a right.
+    let first: u64 = 0
+    let last: u64 = 0
     x = area_find(space, from)
     while x != 0 && area_from(x) < to {
         area_set_prot(x, prot & 7)
         let a = area_read(x)
-        pages_protect(space, a)
+        pages_protect(space, a, mut first, mut last)
         x = area_next(x)
     }
     area_join(space, area_find(space, from))
-    if elsewhere(space) { forget(space) }
+    // More rights need no word to the others: where one still knows less, it faults, and finds them.
+    if last != 0 { forget_pages(space, first, (last - first) / PAGE + 1) }
 }
 
-fn pages_protect(space: u64, a: Area) needs { Hw } {
+fn pages_protect(space: u64, a: Area, mut first: u64, mut last: u64) needs { Hw } {
     let flags = page_flags(a.prot)
     let at = next_touched(space, a.from, a.to)
     while at < a.to {
@@ -567,8 +611,13 @@ fn pages_protect(space: u64, a: Area) needs { Hw } {
         if e != 0 {
             // Writing to a page others have, or to a file's, goes through a fault first.
             let direct = if a.shared == 1 { a.file == 0 } else { frame_mine(e & PTE_ADDR) }
-            Hw.w64(slot, (e & PTE_ADDR) | (if direct { flags } else { flags & (PTE_W ^ 0xffff_ffff_ffff_ffff) }))
-            tlb_page(at)
+            let new = (e & PTE_ADDR) | (if direct { flags } else { flags & (PTE_W ^ 0xffff_ffff_ffff_ffff) })
+            Hw.w64(slot, new)
+            let loses = (e & PTE_P != 0 && new & PTE_P == 0) || (e & PTE_W != 0 && new & PTE_W == 0) || (e & PTE_NX == 0 && new & PTE_NX != 0)
+            if loses {
+                if last == 0 { first = at }
+                last = at
+            } else { tlb_page(at) }
         }
         at = next_touched(space, at + PAGE, a.to)
     }

@@ -49,7 +49,7 @@
 |---|---|
 | `test/boot.sh` | boots 15 machines, with 1 to 16 processors and up to 8 GiB; eight die on purpose, two of them by running a data page |
 | `test/programs.sh` | programs that work, programs that must be stopped for breaking a memory rule, both fuzzers, crowds of processes and threads on up to 16 processors, and output compared with Linux for a dozen programs, two of them shell scripts |
-| `test/bench.sh`, `bench/boot.py` | times against Linux in the same machine |
+| `test/bench.sh`, `bench/boot.py`, `bench/churn.c` | times against Linux in the same machine: calls, boots, and threads that share a memory map |
 | `test/crash.py` | cuts the power at every write of a run, see below. Needs root for loop mounts |
 | `init=/disk -- stress 8 16 1`, with `DISK=` an ext4 image | 16 processes write, cut, rename and delete for 8 seconds, every byte compared, also after mounting again |
 | `init=/names -- 25`, also with `ext4` and `DISK=` | 16 processes look names up while others rename, make and delete them |

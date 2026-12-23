@@ -182,6 +182,8 @@ pub const C_NEXT_MOVED: u64 = 1744
 /// Requests to forget page tables, counted, and how many were served.
 pub const C_FORGET: u64 = 1752
 pub const C_FORGOTTEN: u64 = 1760
+/// What to forget: a page's address and how many pages in its low 12 bits, or all ones for everything, or 0.
+pub const C_FORGET_WHAT: u64 = 1768
 /// Threads ready to run: a lock, first, last and count.
 pub const C_READY: u64 = 1792
 /// Ticks that found it with a program, in the kernel, or with nothing to do.
