@@ -78,8 +78,10 @@ fn ahci_start(dev: u64) needs { Hw } fails { Errno } {
     Hw.w64(c + AH_REGISTERS, at)
     let there = Hw.vr32(at + 0xc).to_u64()
     for p in 0..32 { if (there >> p) & 1 == 1 { Hw.vw32(at + 0x100 + p * 0x80 + PORT_COMMAND, Hw.vr32(at + 0x100 + p * 0x80 + PORT_COMMAND) | 6) } }
-    // The cables take a few milliseconds to come up, all at the same time.
-    usb_sleep(100)
+    // The cables take a few milliseconds to come up, all at the same time. An empty port looks like a slow disk until then.
+    // Only QEMU's own controller, known by the maker of its board, has everything there at once.
+    let end = nanos() + (if pci_r32(dev, 0x2c) & 0xffff == 0x1af4 { 0 } else { 100_000_000 })
+    while nanos() < end && !ports_ready(at, there) { usb_sleep(1) }
     let depth = smaller(((can >> 8) & 31) + 1, AHCI_DEPTH)
     for p in 0..32 {
         if (there >> p) & 1 == 0 || Hw.vr32(at + 0x100 + p * 0x80 + PORT_LINK) & 15 != 3 { continue }
@@ -95,6 +97,12 @@ fn ahci_start(dev: u64) needs { Hw } fails { Errno } {
     Hw.vw32(at + 4, 0x8000_0002)
     Hw.w64(c + AH_NEXT, metal(M_AHCI))
     set_metal(M_AHCI, c)
+}
+
+/// Whether every port in `there` has a disk that talks.
+fn ports_ready(at: u64, there: u64) -> bool needs { Hw } {
+    for p in 0..32 { if (there >> p) & 1 == 1 && Hw.vr32(at + 0x100 + p * 0x80 + PORT_LINK) & 15 != 3 { return false } }
+    true
 }
 
 /// Stop a port. Nothing of its memory is touched after that.
