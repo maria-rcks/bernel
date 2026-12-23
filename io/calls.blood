@@ -917,7 +917,7 @@ fn list_names(f: u64, to: u64, room: u64) -> u64 needs { Hw } fails { Errno } {
                 if node_flags(dir) & NODE_GONE != 0 { fail ENOENT }
                 if at == 0 && listing_add(mut l, Hw.r64(dir + N_NUMBER), S_IFDIR, 1, dots(o, 1)) { at = 1 }
                 if at == 1 && listing_add(mut l, above(o), S_IFDIR, 2, dots(o, 2)) { at = 2 }
-                if at >= 2 { fs_names(dir, mut at, mut l)? }
+                if at >= 2 { fs_names(dir, mut at, mut l, o + OP_NEXT)? }
                 0
             }
             mutex_unlock(dir + N_LOCK)
@@ -1091,7 +1091,8 @@ fn call_umount(at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     let fs = Hw.r64(m + MT_FS)
     place_let_go(p)
     if !is_root { fail EINVAL }
-    fs_sync(fs)?
+    // A disk that can't be written any more must still be let go.
+    let _ = try { fs_sync(fs)?; true } catch { Errno { .. } => false }
     mount_remove(m)?
     fs_end(fs)
     0
