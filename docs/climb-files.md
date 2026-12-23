@@ -6,127 +6,248 @@ How to read the table: the first three numbers are medians. The factor is bernel
 
 **What is timed.** 16 processors, 4 GiB, a virtio disk that is a file in the host's memory. So these are the kernels and the virtual machine's exits, not a drive, and a flush costs only the way there and back. A drive makes the `fsync` rows equal for everyone who really waits for it, and bernel does.
 
-**Noise.** Two runs of the same build, two rounds each: the factors differ by 20% in the middle and by up to twice in the worst rows (cold reads, `stat` of 100,000, `mkdir` with 16 processes). A smaller win needs more rounds.
+**Noise.** What a machine's host gives to others decides most. On a busy one, bernel against itself was off by 9% per pair of boots; on a quiet one by 7%, and the middle of four or more pairs by 4%, or 10 to 16% in the worst tenth of the rows. Fixing virtual processors to real ones changed nothing. So results name the time that was stolen from the machine, a change needs at least four pairs, and it counts as a win when the middle is above 1.1 and four of five pairs agree.
 
 **The second set of inputs** (`-s 2`: pieces of 1,000 and 200 bytes, chunks of 96 KiB, another file size; also `-c 4`) is only run after every ten changes.
 
 ## Start
 
-Two rounds on each of two machines, December 23, 2026.
+Commit 66bc0c6, two rounds on each of two quiet machines, December 23, 2026: 65 won, 45 lost.
+
+An earlier table here said 84 to 26. It was wrong: those machines were busy, and that slowed Linux down more than bernel. `stat` took Linux 1,100 ns there and takes it 260 ns on a quiet machine.
 
 ```
                                                        bernel    Linux      XFS
-ext4  open+close                                x1        493     2148     1921 ns      2.80x  1.26 to 5.96
-tmpfs open+close                                x1        502     2102        - ns      3.57x  0.92 to 7.04
-ext4  open+close, 5 deep                        x1        703     2464     2535 ns      2.61x  1.03 to 5.07
-tmpfs open+close, 5 deep                        x1        711     2570        - ns      3.53x  0.96 to 6.05
-ext4  open+close, one file for all              x1        602     2512     2130 ns      3.16x  1.08 to 5.90
-tmpfs open+close, one file for all              x1        524     2238        - ns      4.02x  1.53 to 6.73
-ext4  stat                                      x1        466     1103      986 ns      1.88x  0.92 to 2.97
-tmpfs stat                                      x1        399      937        - ns      2.21x  0.93 to 4.20
-ext4  stat, 5 deep                              x1        500     1410     1370 ns      1.77x  1.00 to 3.62
-tmpfs stat, 5 deep                              x1        560     1281        - ns      2.27x  0.92 to 3.19
-ext4  stat, not there                           x1        322      545      568 ns      1.51x  0.75 to 2.14
-tmpfs stat, not there                           x1        278     1381        - ns      5.02x  2.64 to 9.17
-ext4  fstat                                     x1        223      421      429 ns      1.62x  0.90 to 2.52
-tmpfs fstat                                     x1        203      460        - ns      2.21x  1.26 to 2.97
-ext4  read 4K, cached                           x1        266      568      583 ns      1.95x  1.03 to 2.84
-tmpfs read 4K, cached                           x1        238      531        - ns      2.22x  1.02 to 3.80
-ext4  write 4K over old                         x1        278      877     1303 ns      2.86x  1.33 to 4.02
-tmpfs write 4K over old                         x1        268      740        - ns      2.26x  0.97 to 5.34
-ext4  read 100 bytes, cached                    x1        186      452      515 ns      1.89x  0.95 to 3.81
-tmpfs read 100 bytes, cached                    x1        187      509        - ns      2.35x  1.04 to 4.81
-ext4  append 100 bytes                          x1        264      827     1218 ns      2.85x  1.44 to 3.93
-tmpfs append 100 bytes                          x1        250      726        - ns      2.82x  1.25 to 4.62
-ext4  append 4K                                 x1       2180     3941     3139 ns      1.97x  0.45 to 2.51
-tmpfs append 4K                                 x1       1313     2933        - ns      2.28x  1.16 to 3.09
-ext4  create                                    x1      11171    19850    19264 ns      1.38x  1.16 to 1.94
-tmpfs create                                    x1       1386     6062        - ns      3.46x  1.79 to 8.22
-ext4  rename                                    x1       5867    20720    14549 ns      1.99x  1.41 to 3.50
-tmpfs rename                                    x1       1664     5252        - ns      3.30x  1.79 to 5.44
-ext4  delete                                    x1       3882    10670    16825 ns      2.68x  1.57 to 3.71
-tmpfs delete                                    x1       1112     4122        - ns      3.19x  2.13 to 8.47
-ext4  mkdir+rmdir                               x1       9844    35135    23741 ns      1.97x  0.89 to 3.34
-tmpfs mkdir+rmdir                               x1       1532     6854        - ns      4.06x  1.73 to 7.80
-ext4  write a small file                        x1       2081    65400    74205 ns     29.75x  16.83 to 34.99
-tmpfs write a small file                        x1       1869     7650        - ns      3.94x  1.58 to 6.65
-ext4  append 4K+fsync                           x1     456150   804450   517150 ns      1.24x  0.47 to 1.34
-ext4  write 4K+fdatasync                        x1     129910   132000   124735 ns      0.94x  0.74 to 1.21  LOST
-ext4  create+write+fsync                        x1     423550   744100   532400 ns      1.16x  0.86 to 1.64
-ext4  open+close                                x16        65      163      167 ns      2.44x  1.30 to 3.43
-tmpfs open+close                                x16      63.2      170        - ns      2.55x  1.40 to 4.07
-ext4  open+close, 5 deep                        x16      74.8      191      199 ns      2.38x  1.42 to 3.32
-tmpfs open+close, 5 deep                        x16      72.6      211        - ns      2.74x  1.35 to 5.00
-ext4  open+close, one file for all              x16       255      328      406 ns      1.27x  1.00 to 1.65
-tmpfs open+close, one file for all              x16       261      372        - ns      1.43x  1.17 to 2.04
-ext4  stat                                      x16      63.8     68.7     73.6 ns      1.01x  0.45 to 1.59
-tmpfs stat                                      x16        58     77.4        - ns      1.30x  0.45 to 2.16
-ext4  stat, 5 deep                              x16      70.5     92.7      106 ns      1.19x  0.56 to 1.82
-tmpfs stat, 5 deep                              x16      69.9     95.5        - ns      1.30x  0.55 to 2.27
-ext4  stat, not there                           x16      21.2       38     40.5 ns      1.49x  0.81 to 2.42
-tmpfs stat, not there                           x16      22.3      116        - ns      4.99x  3.25 to 6.52
-ext4  fstat                                     x16      15.4     32.5     32.8 ns      1.75x  1.26 to 2.64
-tmpfs fstat                                     x16      17.1     38.1        - ns      1.96x  1.06 to 3.03
-ext4  read 4K, cached                           x16      21.6     39.2     44.4 ns      1.56x  0.93 to 2.43
-tmpfs read 4K, cached                           x16        23     47.4        - ns      1.82x  0.88 to 3.15
-ext4  write 4K over old                         x16      21.2     58.3       97 ns      2.26x  1.38 to 3.65
-tmpfs write 4K over old                         x16      21.6     59.8        - ns      2.41x  1.12 to 3.99
-ext4  read 100 bytes, cached                    x16      13.3     35.5     42.8 ns      2.29x  1.34 to 3.24
-tmpfs read 100 bytes, cached                    x16      13.6     36.9        - ns      2.37x  1.12 to 4.45
-ext4  append 100 bytes                          x16        26     64.5     89.8 ns      1.97x  1.36 to 3.04
-tmpfs append 100 bytes                          x16      26.2     62.5        - ns      1.69x  1.04 to 3.64
-ext4  append 4K                                 x16       140      324      299 ns      1.90x  1.12 to 4.08
-tmpfs append 4K                                 x16       122      318        - ns      1.52x  0.94 to 3.53
-ext4  create                                    x16      5706    11060    16826 ns      1.88x  1.48 to 1.94
-tmpfs create                                    x16       332      841        - ns      2.19x  1.73 to 4.36
-ext4  delete                                    x16     10400     4081    30475 ns      0.51x  0.46 to 0.58  LOST
-tmpfs delete                                    x16       209      738        - ns      3.37x  2.98 to 5.85
-ext4  mkdir+rmdir                               x16     12530     6202   196715 ns      0.45x  0.22 to 0.77  LOST
-tmpfs mkdir+rmdir                               x16       190     1533        - ns      8.67x  6.31 to 8.79
-ext4  write a small file                        x16      1582    10532    16952 ns      6.95x  3.89 to 9.50
-tmpfs write a small file                        x16       187     1838        - ns      9.91x  7.38 to 12.50
-ext4  append 4K+fsync                           x16    116150   138550   208100 ns      1.12x  0.92 to 1.33
-ext4  write 4K+fdatasync                        x16     23190    33535    73130 ns      1.38x  0.66 to 1.49
-ext4  create+write+fsync                        x16    135540   120125   181250 ns      0.91x  0.67 to 1.23  LOST
-ext4  write a new file, 1 MB at a time, safe    x1        865     1160     1849 MB/s    0.45x  0.25 to 0.69  LOST
-tmpfs write a new file, 1 MB at a time, safe    x1       3391     2136        - MB/s    1.81x  1.06 to 4.41
-ext4  read in order, cold                       x1       1721     5722     6340 MB/s    0.23x  0.13 to 0.36  LOST
-ext4  read in order, cached                     x1      10218    16900    18640 MB/s    0.55x  0.53 to 0.56  LOST
-tmpfs read in order, cached                     x1       9804    11024        - MB/s    0.93x  0.59 to 1.75  LOST
-ext4  write in order over old, not safe yet     x1       2561    11572    20395 MB/s    0.12x  0.11 to 0.16  LOST
-tmpfs write in order over old, not safe yet     x1      13164     9129        - MB/s    1.52x  0.99 to 2.32
-ext4  read 4K anywhere, cached                  x1       1172     1176     1242 ns      1.04x  0.63 to 1.16
-tmpfs read 4K anywhere, cached                  x1       1083     1337        - ns      1.17x  0.85 to 2.69
-ext4  read 4K anywhere, cold                    x1     107585    83590    86085 ns      0.70x  0.45 to 1.02  LOST
-ext4  write 4K anywhere                         x1       1051     2488     2591 ns      2.02x  1.38 to 2.72
-tmpfs write 4K anywhere                         x1        969     1368        - ns      1.29x  1.04 to 3.90
-ext4  read in order, cold                       x16      1598    11800    12015 MB/s    0.12x  0.02 to 0.16  LOST
-ext4  read in order, cached                     x16     62840    69255    73085 MB/s    0.84x  0.42 to 1.03  LOST
-tmpfs read in order, cached                     x16     71800    53285        - MB/s    1.51x  1.05 to 1.93
-ext4  write in order over old, not safe yet     x16      2214     6874    10946 MB/s    0.19x  0.16 to 0.26  LOST
-tmpfs write in order over old, not safe yet     x16      9094     8163        - MB/s    1.21x  1.06 to 1.29
-ext4  read 4K anywhere, cached                  x16      77.8     98.2      131 ns      1.12x  0.92 to 1.32
-tmpfs read 4K anywhere, cached                  x16      76.5     99.6        - ns      1.27x  0.95 to 2.47
-ext4  read 4K anywhere, cold                    x16     18095    16785    15614 ns      0.92x  0.34 to 1.14  LOST
-ext4  write 4K anywhere                         x16      2773     3930     4220 ns      1.37x  1.05 to 1.70
-tmpfs write 4K anywhere                         x16      2684     2491        - ns      0.90x  0.68 to 1.35  LOST
-ext4  create 100000 in one folder               x1      19000    24285    19426 ns      0.77x  0.56 to 1.39  LOST
-tmpfs create 100000 in one folder               x1       4672     5808        - ns      1.26x  0.45 to 3.42
-ext4  list 100000, cold                         x1         71      102     35.3 ms      0.47x  0.34 to 0.55  LOST
-tmpfs list 100000, cold                         x1        579     40.7        - ms      0.11x  0.04 to 0.13  LOST
-ext4  list 100000, again                        x1       2.03     28.7     9.43 ms      3.48x  3.07 to 6.02
-tmpfs list 100000, again                        x1        607     39.3        - ms      0.09x  0.04 to 0.15  LOST
-ext4  stat one of 100000                        x1      98555    21480   122355 ns      0.17x  0.09 to 0.32  LOST
-tmpfs stat one of 100000                        x1       1634     2156        - ns      1.06x  0.93 to 2.23
-ext4  stat one of 100000                        x16     53720      790    50730 ns      0.01x  0.01 to 0.03  LOST
-tmpfs stat one of 100000                        x16       131      163        - ns      1.07x  0.77 to 1.99
-ext4  delete 100000 from one folder             x1      13476    14294    31060 ns      0.95x  0.90 to 1.12  LOST
-tmpfs delete 100000 from one folder             x1       3956     5547        - ns      1.40x  0.81 to 3.10
-ext4  rename                                    x16     10010     1965     1666 ns      0.10x  0.09 to 0.11  LOST
-tmpfs rename                                    x16      5741     1226        - ns      0.22x  0.20 to 0.26  LOST
-tmpfs read in order, first time                 x1       8092    10946        - MB/s    0.88x  0.60 to 2.02  LOST
-tmpfs read in order, first time                 x16     39225    50695        - MB/s    0.91x  0.20 to 1.35  LOST
-won 84, lost 26, rounds 4
+ext4  open+close                                x1        323      511      451 ns      1.37x  1.27 to 1.40
+tmpfs open+close                                x1        320      422        - ns      1.30x  0.91 to 1.44
+ext4  open+close, 5 deep                        x1        379      565      618 ns      1.48x  1.45 to 1.50
+tmpfs open+close, 5 deep                        x1        391      520        - ns      1.30x  1.20 to 1.87
+ext4  open+close, one file for all              x1        344      498      494 ns      1.42x  1.36 to 1.52
+tmpfs open+close, one file for all              x1        353      465        - ns      1.28x  1.24 to 1.56
+ext4  stat                                      x1        252      261      280 ns      1.02x  1.00 to 1.05
+tmpfs stat                                      x1        255      286        - ns      1.11x  1.04 to 1.19
+ext4  stat, 5 deep                              x1        316      369      394 ns      1.17x  1.04 to 1.24
+tmpfs stat, 5 deep                              x1        322      369        - ns      1.15x  1.14 to 1.17
+ext4  stat, not there                           x1        154      168      158 ns      1.01x  0.91 to 1.04
+tmpfs stat, not there                           x1        164      475        - ns      3.11x  2.55 to 3.32
+ext4  fstat                                     x1        139      164      160 ns      1.14x  1.08 to 1.26
+tmpfs fstat                                     x1        136      175        - ns      1.23x  1.19 to 1.63
+ext4  read 4K, cached                           x1        177      208      197 ns      1.02x  0.95 to 1.22
+tmpfs read 4K, cached                           x1        178      164        - ns      0.93x  0.88 to 0.99  LOST
+ext4  write 4K over old                         x1        175      245      367 ns      1.36x  1.26 to 1.86
+tmpfs write 4K over old                         x1        178      190        - ns      1.07x  1.05 to 1.15
+ext4  read 100 bytes, cached                    x1        127      142      163 ns      1.07x  1.05 to 1.23
+tmpfs read 100 bytes, cached                    x1        128      118        - ns      0.94x  0.91 to 1.04  LOST
+ext4  append 100 bytes                          x1        174      222      364 ns      1.26x  1.20 to 1.37
+tmpfs append 100 bytes                          x1        161      182        - ns      1.13x  0.94 to 1.20
+ext4  append 4K                                 x1        690     1190     1054 ns      1.44x  1.21 to 2.09
+tmpfs append 4K                                 x1        596      916        - ns      1.41x  1.08 to 2.13
+ext4  create                                    x1       6004     7030     6480 ns      1.07x  1.04 to 1.12
+tmpfs create                                    x1        976     1740        - ns      1.78x  1.62 to 1.91
+ext4  rename                                    x1       3445     8234     5787 ns      1.78x  1.38 to 2.24
+tmpfs rename                                    x1        925     2268        - ns      2.46x  1.49 to 3.26
+ext4  delete                                    x1       2610     3844     6422 ns      1.63x  1.39 to 1.92
+tmpfs delete                                    x1        655     1819        - ns      2.78x  2.20 to 3.74
+ext4  mkdir+rmdir                               x1       6533    10244     6576 ns      0.97x  0.93 to 1.26  LOST
+tmpfs mkdir+rmdir                               x1       1060     2301        - ns      2.24x  1.74 to 2.44
+ext4  write a small file                        x1       1298    25320    41885 ns     19.61x  18.98 to 21.91
+tmpfs write a small file                        x1       1053     1838        - ns      1.75x  1.48 to 2.05
+ext4  append 4K+fsync                           x1     180650   211600   154800 ns      0.84x  0.80 to 1.15  LOST
+ext4  write 4K+fdatasync                        x1      62650    50425    52750 ns      0.76x  0.65 to 1.25  LOST
+ext4  create+write+fsync                        x1     193850   194150   173900 ns      0.89x  0.69 to 1.14  LOST
+ext4  open+close                                x16      39.8       71     58.7 ns      1.51x  1.36 to 1.55
+tmpfs open+close                                x16      40.3     61.6        - ns      1.54x  1.18 to 1.77
+ext4  open+close, 5 deep                        x16      46.3     75.8     66.8 ns      1.48x  1.40 to 1.53
+tmpfs open+close, 5 deep                        x16      47.1     68.5        - ns      1.44x  1.24 to 1.70
+ext4  open+close, one file for all              x16       179      239      267 ns      1.21x  0.95 to 1.76
+tmpfs open+close, one file for all              x16       173      221        - ns      1.22x  1.01 to 1.35
+ext4  stat                                      x16      41.5     22.5       21 ns      0.51x  0.34 to 0.62  LOST
+tmpfs stat                                      x16      42.2       21        - ns      0.50x  0.46 to 0.65  LOST
+ext4  stat, 5 deep                              x16      46.1     30.8     32.4 ns      0.64x  0.46 to 0.74  LOST
+tmpfs stat, 5 deep                              x16      47.2     28.7        - ns      0.61x  0.54 to 0.79  LOST
+ext4  stat, not there                           x16      13.2     12.7     12.4 ns      0.93x  0.88 to 0.97  LOST
+tmpfs stat, not there                           x16      13.3     50.3        - ns      3.81x  3.61 to 4.11
+ext4  fstat                                     x16      10.4     13.1     12.3 ns      1.13x  1.07 to 1.21
+tmpfs fstat                                     x16      10.8     12.4        - ns      1.16x  1.03 to 1.17
+ext4  read 4K, cached                           x16      15.1       14       15 ns      0.94x  0.86 to 0.96  LOST
+tmpfs read 4K, cached                           x16      14.1     12.1        - ns      0.88x  0.81 to 0.95  LOST
+ext4  write 4K over old                         x16      13.5     18.4     27.1 ns      1.36x  1.31 to 1.41
+tmpfs write 4K over old                         x16      12.8     13.7        - ns      1.05x  0.99 to 1.18
+ext4  read 100 bytes, cached                    x16      8.98     11.7     12.1 ns      1.23x  1.15 to 1.33
+tmpfs read 100 bytes, cached                    x16      8.95     8.72        - ns      0.99x  0.93 to 1.08  LOST
+ext4  append 100 bytes                          x16      16.7     21.6     31.3 ns      1.35x  0.82 to 1.53
+tmpfs append 100 bytes                          x16      15.9     16.5        - ns      1.07x  0.84 to 1.25
+ext4  append 4K                                 x16       107      118      111 ns      0.99x  0.71 to 1.06  LOST
+tmpfs append 4K                                 x16      74.1      102        - ns      1.47x  0.92 to 1.70
+ext4  create                                    x16      2467     4662     4922 ns      1.79x  1.61 to 2.12
+tmpfs create                                    x16       238      488        - ns      1.72x  1.56 to 2.38
+ext4  rename                                    x16      8339     1002      953 ns      0.11x  0.08 to 0.15  LOST
+tmpfs rename                                    x16      3280      814        - ns      0.23x  0.18 to 0.27  LOST
+ext4  delete                                    x16      4698     2898     8517 ns      0.62x  0.56 to 0.67  LOST
+tmpfs delete                                    x16       144      456        - ns      3.03x  2.49 to 3.63
+ext4  mkdir+rmdir                               x16      5617     4000    41760 ns      0.66x  0.59 to 0.82  LOST
+tmpfs mkdir+rmdir                               x16       134     1069        - ns      6.69x  5.23 to 8.85
+ext4  write a small file                        x16       824     8524     8155 ns      9.56x  6.66 to 10.82
+tmpfs write a small file                        x16       119     1201        - ns     10.19x  7.78 to 11.15
+ext4  append 4K+fsync                           x16     53860    66140    49130 ns      0.85x  0.81 to 1.03  LOST
+ext4  write 4K+fdatasync                        x16     11270    15305    14520 ns      1.32x  1.26 to 1.42
+ext4  create+write+fsync                        x16     55990    54310    54665 ns      0.98x  0.88 to 1.03  LOST
+ext4  write a new file, 1 MB at a time, safe    x1       2062     2710     3322 MB/s    0.57x  0.34 to 0.70  LOST
+tmpfs write a new file, 1 MB at a time, safe    x1       8285     6266        - MB/s    1.28x  0.92 to 1.82
+ext4  read in order, cold                       x1       2942     9817     9463 MB/s    0.28x  0.27 to 0.36  LOST
+ext4  read in order, cached                     x1      17735    30745    28710 MB/s    0.60x  0.52 to 0.67  LOST
+tmpfs read in order, cached                     x1      13410    24160        - MB/s    0.56x  0.44 to 0.62  LOST
+ext4  write in order over old, not safe yet     x1       3862    17745    29835 MB/s    0.13x  0.11 to 0.15  LOST
+tmpfs write in order over old, not safe yet     x1      20740    15000        - MB/s    1.35x  1.29 to 1.45
+ext4  read 4K anywhere, cached                  x1        723      521      491 ns      0.66x  0.59 to 0.68  LOST
+tmpfs read 4K anywhere, cached                  x1        665      588        - ns      0.86x  0.68 to 1.07  LOST
+ext4  read 4K anywhere, cold                    x1      40685    32075    36725 ns      0.83x  0.50 to 0.96  LOST
+ext4  write 4K anywhere                         x1        671      939      933 ns      1.36x  1.26 to 1.46
+tmpfs write 4K anywhere                         x1        556      580        - ns      1.07x  0.70 to 1.43
+ext4  read in order, cold                       x16      7754    12420    12365 MB/s    0.59x  0.46 to 0.66  LOST
+ext4  read in order, cached                     x16     69115    60030    59125 MB/s    1.05x  0.91 to 1.32
+tmpfs read in order, cached                     x16     72200    61650        - MB/s    1.24x  0.86 to 1.35
+ext4  write in order over old, not safe yet     x16      3546    12950    16425 MB/s    0.22x  0.21 to 0.22  LOST
+tmpfs write in order over old, not safe yet     x16     17020    13170        - MB/s    1.30x  1.03 to 1.40
+ext4  read 4K anywhere, cached                  x16      69.1     66.7     98.5 ns      0.92x  0.79 to 1.01  LOST
+tmpfs read 4K anywhere, cached                  x16      66.5     69.2        - ns      1.02x  0.83 to 1.21
+ext4  read 4K anywhere, cold                    x16      6055     7898     6832 ns      1.11x  0.93 to 1.24
+ext4  write 4K anywhere                         x16      1622     1788     1934 ns      1.10x  0.99 to 1.24
+tmpfs write 4K anywhere                         x16      1624     1148        - ns      0.66x  0.62 to 0.75  LOST
+ext4  create 100000 in one folder               x1       9478     7990     6705 ns      0.72x  0.66 to 0.76  LOST
+tmpfs create 100000 in one folder               x1       3328     1776        - ns      0.56x  0.48 to 0.64  LOST
+ext4  list 100000, cold                         x1       30.3     42.9     11.6 ms      0.37x  0.34 to 0.42  LOST
+tmpfs list 100000, cold                         x1        194     26.8        - ms      0.14x  0.12 to 0.15  LOST
+ext4  list 100000, again                        x1       1.28     13.3     3.39 ms      2.80x  2.53 to 3.48
+tmpfs list 100000, again                        x1        204       27        - ms      0.13x  0.10 to 0.14  LOST
+ext4  stat one of 100000                        x1      36750     4083    30250 ns      0.13x  0.09 to 0.14  LOST
+tmpfs stat one of 100000                        x1       1291     1152        - ns      0.87x  0.84 to 1.38  LOST
+ext4  stat one of 100000                        x16     16510      204    12690 ns      0.01x  0.01 to 0.02  LOST
+tmpfs stat one of 100000                        x16      95.8     72.2        - ns      0.74x  0.66 to 0.84  LOST
+ext4  delete 100000 from one folder             x1       6258     5489     8860 ns      0.87x  0.73 to 1.03  LOST
+tmpfs delete 100000 from one folder             x1       2906     2552        - ns      0.92x  0.85 to 1.17  LOST
+tmpfs read in order, first time                 x1      14135    24745        - MB/s    0.60x  0.50 to 0.64  LOST
+tmpfs read in order, first time                 x16     58855    49280        - MB/s    1.25x  0.67 to 6.84
+won 65, lost 45, rounds 4
+```
+
+## After six changes
+
+The same machines, a few minutes earlier: 63 won, 47 lost. The rows that were worked on are 1.8 to 30 times as fast as at the start, but only four of them passed Linux; some rows near 1.0 went the other way, which is within the noise.
+
+```
+                                                       bernel    Linux      XFS
+ext4  open+close                                x1        334      434      453 ns      1.33x  1.09 to 1.37
+tmpfs open+close                                x1        331      426        - ns      1.29x  1.27 to 1.56
+ext4  open+close, 5 deep                        x1        383      531      624 ns      1.37x  0.99 to 1.40
+tmpfs open+close, 5 deep                        x1        397      525        - ns      1.35x  1.24 to 1.81
+ext4  open+close, one file for all              x1        346      466      560 ns      1.36x  1.27 to 1.48
+tmpfs open+close, one file for all              x1        346      481        - ns      1.40x  1.22 to 1.55
+ext4  stat                                      x1        265      263      280 ns      0.98x  0.93 to 1.03  LOST
+tmpfs stat                                      x1        256      301        - ns      1.11x  0.99 to 1.19
+ext4  stat, 5 deep                              x1        346      368      364 ns      1.00x  0.98 to 1.15  LOST
+tmpfs stat, 5 deep                              x1        330      361        - ns      1.09x  1.03 to 1.30
+ext4  stat, not there                           x1        145      152      161 ns      0.99x  0.94 to 1.05  LOST
+tmpfs stat, not there                           x1        161      486        - ns      3.01x  2.23 to 3.54
+ext4  fstat                                     x1        132      159      150 ns      1.12x  1.09 to 1.15
+tmpfs fstat                                     x1        149      158        - ns      1.04x  0.99 to 1.17
+ext4  read 4K, cached                           x1        173      168      177 ns      0.97x  0.93 to 1.03  LOST
+tmpfs read 4K, cached                           x1        181      159        - ns      0.86x  0.78 to 0.90  LOST
+ext4  write 4K over old                         x1        177      220      360 ns      1.25x  1.19 to 1.37
+tmpfs write 4K over old                         x1        185      190        - ns      1.04x  0.83 to 1.14
+ext4  read 100 bytes, cached                    x1        136      143      174 ns      1.07x  0.93 to 1.29
+tmpfs read 100 bytes, cached                    x1        128      122        - ns      0.90x  0.86 to 1.04  LOST
+ext4  append 100 bytes                          x1        184      212      317 ns      1.11x  1.05 to 1.85
+tmpfs append 100 bytes                          x1        167      201        - ns      1.18x  1.03 to 1.39
+ext4  append 4K                                 x1        666     1210      983 ns      1.49x  1.33 to 1.77
+tmpfs append 4K                                 x1        640      829        - ns      1.32x  1.02 to 1.74
+ext4  create                                    x1       3386     9104     6311 ns      1.89x  1.41 to 2.13
+tmpfs create                                    x1       1014     1776        - ns      1.78x  1.25 to 2.13
+ext4  rename                                    x1       3451     9054     7174 ns      1.78x  1.43 to 2.49
+tmpfs rename                                    x1       1068     2077        - ns      1.88x  1.66 to 2.44
+ext4  delete                                    x1       2602     4173     6728 ns      1.58x  1.26 to 1.94
+tmpfs delete                                    x1        921     1994        - ns      2.30x  1.13 to 3.77
+ext4  mkdir+rmdir                               x1       7515    10246     7302 ns      0.98x  0.96 to 1.17  LOST
+tmpfs mkdir+rmdir                               x1       1148     2038        - ns      1.78x  1.30 to 2.31
+ext4  write a small file                        x1       1228    25465    41020 ns     20.56x  14.75 to 26.16
+tmpfs write a small file                        x1       1178     1699        - ns      1.48x  1.20 to 1.68
+ext4  append 4K+fsync                           x1     202350   239750   159950 ns      0.77x  0.72 to 0.85  LOST
+ext4  write 4K+fdatasync                        x1      72485    48135    62735 ns      0.64x  0.61 to 0.79  LOST
+ext4  create+write+fsync                        x1     204450   206850   175800 ns      0.87x  0.79 to 0.93  LOST
+ext4  open+close                                x16      48.1     61.6     60.7 ns      1.26x  0.83 to 1.43
+tmpfs open+close                                x16        49     87.8        - ns      1.55x  1.18 to 1.99
+ext4  open+close, 5 deep                        x16      54.8     70.7       72 ns      1.26x  1.00 to 1.41
+tmpfs open+close, 5 deep                        x16      52.7     89.7        - ns      1.50x  1.27 to 1.94
+ext4  open+close, one file for all              x16       193      249      480 ns      1.13x  1.06 to 1.52
+tmpfs open+close, one file for all              x16       221      238        - ns      1.10x  0.97 to 1.33
+ext4  stat                                      x16      49.8     19.2     22.2 ns      0.40x  0.28 to 0.66  LOST
+tmpfs stat                                      x16      59.9     21.1        - ns      0.37x  0.22 to 0.53  LOST
+ext4  stat, 5 deep                              x16      52.5     27.2     32.3 ns      0.54x  0.38 to 0.78  LOST
+tmpfs stat, 5 deep                              x16      63.3     29.6        - ns      0.49x  0.30 to 0.66  LOST
+ext4  stat, not there                           x16      12.5       12     12.8 ns      0.97x  0.90 to 1.02  LOST
+tmpfs stat, not there                           x16      13.1     49.1        - ns      3.88x  3.21 to 4.03
+ext4  fstat                                     x16      10.3     12.3     12.6 ns      1.19x  1.15 to 1.23
+tmpfs fstat                                     x16      11.6     12.3        - ns      1.05x  1.03 to 1.08
+ext4  read 4K, cached                           x16        15     13.6       15 ns      0.93x  0.75 to 0.99  LOST
+tmpfs read 4K, cached                           x16      15.4       13        - ns      0.84x  0.67 to 0.97  LOST
+ext4  write 4K over old                         x16      13.5     18.1     25.9 ns      1.33x  1.28 to 1.42
+tmpfs write 4K over old                         x16      13.6     14.5        - ns      1.08x  0.92 to 1.11
+ext4  read 100 bytes, cached                    x16       9.4     10.5     11.6 ns      1.14x  0.95 to 1.24
+tmpfs read 100 bytes, cached                    x16      8.96     9.09        - ns      1.01x  0.88 to 1.16
+ext4  append 100 bytes                          x16      15.7     21.5     30.1 ns      1.39x  0.74 to 1.53
+tmpfs append 100 bytes                          x16      16.6     17.2        - ns      1.10x  0.80 to 1.20
+ext4  append 4K                                 x16       103      112      108 ns      1.02x  0.78 to 1.94
+tmpfs append 4K                                 x16      78.3     99.7        - ns      1.27x  1.08 to 1.92
+ext4  create                                    x16      1083     4644     5140 ns      4.35x  3.31 to 4.91
+tmpfs create                                    x16       266      519        - ns      2.35x  1.53 to 2.56
+ext4  rename                                    x16      8239     1029      921 ns      0.11x  0.10 to 0.12  LOST
+tmpfs rename                                    x16      3536      898        - ns      0.23x  0.22 to 0.33  LOST
+ext4  delete                                    x16      5093     2929     8953 ns      0.60x  0.54 to 0.63  LOST
+tmpfs delete                                    x16       137      558        - ns      3.67x  2.92 to 5.81
+ext4  mkdir+rmdir                               x16      6122     4143    49940 ns      0.73x  0.62 to 0.77  LOST
+tmpfs mkdir+rmdir                               x16       153     1232        - ns      7.87x  5.51 to 13.21
+ext4  write a small file                        x16       879     7820     8471 ns      9.16x  7.90 to 11.56
+tmpfs write a small file                        x16       120     1353        - ns     11.44x  7.92 to 13.78
+ext4  append 4K+fsync                           x16     53030    62765    51365 ns      0.95x  0.86 to 1.12  LOST
+ext4  write 4K+fdatasync                        x16     11275    15150    14450 ns      1.26x  1.21 to 1.38
+ext4  create+write+fsync                        x16     56130    56055    52645 ns      0.97x  0.79 to 1.03  LOST
+ext4  write a new file, 1 MB at a time, safe    x1       2250     2823     3396 MB/s    0.68x  0.07 to 0.69  LOST
+tmpfs write a new file, 1 MB at a time, safe    x1       9132     6620        - MB/s    1.32x  0.97 to 1.73
+ext4  read in order, cold                       x1       5300     9652     8906 MB/s    0.56x  0.53 to 0.57  LOST
+ext4  read in order, cached                     x1      18465    30190    30930 MB/s    0.56x  0.48 to 0.70  LOST
+tmpfs read in order, cached                     x1      14290    25410        - MB/s    0.57x  0.50 to 0.62  LOST
+ext4  write in order over old, not safe yet     x1      20565    19175    29060 MB/s    0.71x  0.65 to 0.72  LOST
+tmpfs write in order over old, not safe yet     x1      20405    15890        - MB/s    1.29x  1.06 to 1.43
+ext4  read 4K anywhere, cached                  x1        676      477      525 ns      0.71x  0.67 to 0.76  LOST
+tmpfs read 4K anywhere, cached                  x1        706      553        - ns      0.79x  0.73 to 0.92  LOST
+ext4  read 4K anywhere, cold                    x1      37895    32945    35370 ns      0.85x  0.76 to 0.90  LOST
+ext4  write 4K anywhere                         x1        622     1075      936 ns      1.54x  1.41 to 1.65
+tmpfs write 4K anywhere                         x1        593      584        - ns      0.95x  0.83 to 1.05  LOST
+ext4  read in order, cold                       x16      9806    12210    12265 MB/s    0.81x  0.63 to 1.36  LOST
+ext4  read in order, cached                     x16     71975    79975    70505 MB/s    0.90x  0.81 to 1.08  LOST
+tmpfs read in order, cached                     x16     76040    79590        - MB/s    0.86x  0.82 to 1.27  LOST
+ext4  write in order over old, not safe yet     x16     15925    12345    17515 MB/s    0.91x  0.84 to 0.97  LOST
+tmpfs write in order over old, not safe yet     x16     14890    12940        - MB/s    1.12x  1.09 to 1.36
+ext4  read 4K anywhere, cached                  x16      66.6     58.5     88.1 ns      0.84x  0.79 to 0.96  LOST
+tmpfs read 4K anywhere, cached                  x16        65     56.3        - ns      0.85x  0.78 to 1.08  LOST
+ext4  read 4K anywhere, cold                    x16      6351     7316     7506 ns      1.05x  0.98 to 1.30
+ext4  write 4K anywhere                         x16      1668     1927     2018 ns      1.13x  1.05 to 1.20
+tmpfs write 4K anywhere                         x16      1756     1150        - ns      0.65x  0.57 to 0.73  LOST
+ext4  create 100000 in one folder               x1       6534     8373     6729 ns      1.02x  1.00 to 1.26
+tmpfs create 100000 in one folder               x1       3316     1730        - ns      0.51x  0.49 to 0.54  LOST
+ext4  list 100000, cold                         x1       32.5     46.2       14 ms      0.45x  0.33 to 0.57  LOST
+tmpfs list 100000, cold                         x1       10.9     24.9        - ms      2.32x  2.16 to 2.50
+ext4  list 100000, again                        x1       1.32     13.4     3.45 ms      2.66x  2.01 to 3.86
+tmpfs list 100000, again                        x1       10.3     24.4        - ms      2.26x  1.99 to 3.01
+ext4  stat one of 100000                        x1       2598     4452    46675 ns      1.96x  1.13 to 2.37
+tmpfs stat one of 100000                        x1       1208     1020        - ns      0.84x  0.74 to 1.01  LOST
+ext4  stat one of 100000                        x16      1660      554    17470 ns      0.29x  0.14 to 0.53  LOST
+tmpfs stat one of 100000                        x16       106     67.6        - ns      0.73x  0.50 to 0.79  LOST
+ext4  delete 100000 from one folder             x1       4790     5564     9597 ns      1.19x  1.13 to 1.24
+tmpfs delete 100000 from one folder             x1       2850     2504        - ns      0.84x  0.72 to 0.97  LOST
+tmpfs read in order, first time                 x1      14515    26245        - MB/s    0.55x  0.53 to 0.60  LOST
+tmpfs read in order, first time                 x16     68360    75860        - MB/s    0.90x  0.73 to 1.38  LOST
+won 63, lost 47, rounds 4
 ```
 
 ## Kept
