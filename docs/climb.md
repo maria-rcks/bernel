@@ -72,6 +72,15 @@ Nanoseconds, the middle of three boots each in turn on a busy machine, so only t
 
 A handler starts with its registers and a description of the signal on the program's stack. bernel wrote and read those word by word, about 48 small copies to and from the program for each signal. Now it puts them together in the kernel and copies the block once. `rt_sigprocmask` also made the thread look for signals each time, and now does so only when one waits. A signal to itself: 813 (810 to 828) to 605 ns (586 to 608), four boots each in turn, and the other 14 rows overlap.
 
+## Frames given and taken
+
+| Change | Row | Before | After | Kept |
+|---|---|---|---|---|
+| don't clear a pipe's pages before they are written | 64 KiB through a pipe | 2,194 (2,166 to 2,310) | 1,810 (1,765 to 1,861) | yes |
+| unmapping turns interrupts off once for 32 pages, not for each | unmapping a touched page | 12 (12 to 13) | 10 (10 to 11) | yes |
+
+Asterinas unmaps a page in 7 ns. What is left here is a write to each page, to put it on the list of free ones.
+
 ## Threads that share a memory map
 
 `bench/churn.c`, thousands a second, 8 processors, middle of five or six boots each, in turn, on one machine that lost about 1% of its time or less. The ranges are wide here, often a third up and down, so only large differences count. Against the small Linux of `bench/boot.py`: 35 for mapping, touching and unmapping a page with 8 threads, 106 without touching, 1820 page faults.

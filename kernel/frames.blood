@@ -208,15 +208,40 @@ pub fn frame_free(frame: u64) needs { Hw } {
     frame_release(frame)
 }
 
+/// Give up `n` frames, whose addresses are at `list`.
+pub fn frames_free(list: u64, n: u64) needs { Hw } {
+    let i: u64 = 0
+    while i < n {
+        // Interrupts wait for a few at a time only.
+        let to = smaller(i + 32, n)
+        let flags = Hw.irq_save()
+        while i < to {
+            let frame = Hw.r64(list + i * 8)
+            let at = share_at(frame)
+            if Hw.load_acq32(at) == 0 || Hw.add32(at, 0xffff_ffff) == 0 {
+                Hw.w32(at, 0)
+                frame_put(Hw.cpu(), frame)
+            }
+            i += 1
+        }
+        Hw.irq_restore(flags)
+    }
+}
+
 fn frame_release(frame: u64) needs { Hw } {
     let flags = Hw.irq_save()
-    let cpu = Hw.cpu()
+    frame_put(Hw.cpu(), frame)
+    Hw.irq_restore(flags)
+}
+
+/// Put a free frame on this processor's list. Interrupts are off.
+@inline
+fn frame_put(cpu: u64, frame: u64) needs { Hw } {
     Hw.w64(DIRECT + frame, Hw.r64(cpu + C_FRAMES))
     Hw.w64(cpu + C_FRAMES, frame)
     let n = Hw.r64(cpu + C_FRAMES_LEN) + 1
     Hw.w64(cpu + C_FRAMES_LEN, n)
     if n == BATCH { frames_whole(cpu) }
-    Hw.irq_restore(flags)
 }
 
 /// The short list is a whole batch: put it with the others, and give the one before it away if there are enough.

@@ -39,7 +39,8 @@ fn pipe_place(p: u64, n: u64, make: bool) -> u64 needs { Hw } {
     let f = Hw.r64(slot)
     if f == 0 {
         if !make { return 0 }
-        f = frame_try()
+        // Not cleared: nobody reads past what was written.
+        f = frame_unclean()
         if f == 0 { return 0 }
         Hw.w64(slot, f)
     }

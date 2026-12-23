@@ -538,7 +538,7 @@ fn going_end(space: u64, mut g: Going) needs { Hw } {
     let here = if g.count == 1 { 0 } else { (g.count - 2) % GOING_EACH + 1 }
     let list = g.list
     while list != 0 {
-        for i in 0..here { frame_free(Hw.r64(list + i * 8)) }
+        frames_free(list, here)
         let next = Hw.r64(list + GOING_EACH * 8)
         frame_free(list - DIRECT)
         list = next
