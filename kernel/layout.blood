@@ -57,6 +57,8 @@ pub const V_GROUP_SERIAL: u64 = 1672
 /// The file systems `cgroup2` and `sysfs`, one each for all mounts.
 pub const V_GROUP_FILES: u64 = 1680
 pub const V_SYS_FILES: u64 = 1688
+/// How many control groups hand down the `cpu` controller.
+pub const V_SHARING: u64 = 1696
 /// The address of each processor's block.
 pub const V_CPU_TABLE: u64 = 2048
 pub const CPUS_MAX: u64 = 256

@@ -29,6 +29,7 @@ A PVH loader (`qemu -kernel`) enters `arch/boot.S` in 32-bit mode. That sets up 
 
 - Each processor has its own list of ready threads and takes from another's when it is empty. The kernel isn't preempted: a thread gives way when it sleeps, when it leaves the kernel after its time is up, or when a long loop asks.
 - Threads sleep on wait queues inside the object they wait for. A file operation never waits for another program; it says `EAGAIN`, and one place does the waiting for blocking calls, `poll` and rings alike. [docs/interface.md](docs/interface.md) has the rules.
+- **Shares.** Only while some control group hands down the `cpu` controller, the next thread is the one whose group is behind, by a time that goes slower with more weight, and each processor also looks at the list of one other. A group over its quota rests on the way back to the program, where a thread holds nothing others wait for.
 - What to run or call is a number and a `match`, never a function pointer.
 - `SYSCALL` enters on the thread's kernel stack and builds the same frame as a trap, so signals will need one way to change it. The kernel uses no vector registers, so a system call doesn't save the program's.
 - Locks hand over in order, and each waiter spins on a word of its own.

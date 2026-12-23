@@ -1,0 +1,133 @@
+/// How control groups share the processors: by weight when there isn't enough for all, and never more than their quota.
+///
+/// Every group whose parent hands down the `cpu` controller has a time of its own, which goes on while its threads run,
+/// the slower the more weight it has. Of two threads ready on a processor, the one whose group is behind goes first.
+/// Which groups are compared is decided where the paths to them part. Threads that are in the parent itself count as one
+/// more group there, with the usual weight. As long as no group hands down the controller, threads take turns as before.
+///
+/// All of that goes by ticks, so it is right over some tenths of a second and not from one moment to the next.
+namespace bernel
+
+pub const WEIGHT_USUAL: u64 = 100
+/// How far a group that slept may be behind the others, in ns. It gets that much at once when it wakes, and no more.
+const BEHIND_MOST: u64 = 50_000_000
+
+@inline
+fn group_of_thread(t: u64) -> u64 needs { Hw } {
+    let r = Hw.r64(t + T_PROCESS)
+    if r == 0 { group_top() } else { Hw.vr64(r + R_CGROUP) }
+}
+
+fn group_depth(g: u64) -> u64 needs { Hw } {
+    let n: u64 = 0
+    let at = Hw.r64(g + G_PARENT)
+    while at != 0 {
+        n += 1
+        at = Hw.r64(at + G_PARENT)
+    }
+    n
+}
+
+/// Whether thread `x` must run before `y`, because its group is behind by more than `margin`.
+pub fn goes_first(x: u64, y: u64, margin: u64) -> bool needs { Hw } {
+    let a = group_of_thread(x)
+    let b = group_of_thread(y)
+    if a == b { return false }
+    // The groups right below the first one that has both, or 0 for a thread that is in that one itself.
+    let under_a: u64 = 0
+    let under_b: u64 = 0
+    let da = group_depth(a)
+    let db = group_depth(b)
+    while a != b {
+        let up_a = da >= db
+        let up_b = db >= da
+        if up_a {
+            under_a = a
+            a = Hw.r64(a + G_PARENT)
+            da -= 1
+        }
+        if up_b {
+            under_b = b
+            b = Hw.r64(b + G_PARENT)
+            db -= 1
+        }
+    }
+    if Hw.vr64(a + G_CONTROL) & CONTROL_CPU == 0 { return false }
+    Hw.vr64(if under_a == 0 { a + G_OWN_TIME } else { under_a + G_TIME }) + margin < Hw.vr64(if under_b == 0 { a + G_OWN_TIME } else { under_b + G_TIME })
+}
+
+/// Thread `t` had this processor for a tick. Called from the tick itself.
+pub fn share_tick(t: u64) needs { Hw } {
+    if global(V_SHARING) == 0 { return }
+    let at = group_of_thread(t)
+    let under: u64 = 0
+    let over = false
+    while at != 0 {
+        if Hw.vr64(at + G_CONTROL) & CONTROL_CPU != 0 {
+            let time = if under == 0 { at + G_OWN_TIME } else { under + G_TIME }
+            let weight = if under == 0 { WEIGHT_USUAL } else { Hw.vr64(under + G_WEIGHT) }
+            let front = Hw.vr64(at + G_FRONT)
+            let now = larger(Hw.vr64(time), if front > BEHIND_MOST { front - BEHIND_MOST } else { 0 }) + TICK_NANOS * WEIGHT_USUAL / weight
+            Hw.vw64(time, now)
+            if now > front { Hw.vw64(at + G_FRONT, now) }
+        }
+        let quota = Hw.vr64(at + G_QUOTA)
+        if quota != NO_LIMIT && Hw.add64(at + G_SPENT, TICK_NANOS) + TICK_NANOS >= quota { over = true }
+        under = at
+        at = Hw.r64(at + G_PARENT)
+    }
+    // It rests on its way back to the program, where it holds nothing others wait for.
+    if over { let _ = Hw.swap32(t + T_ALERT, 1) }
+}
+
+/// Sleep as long as a group of the running thread has used up its quota. What it used too much counts for the next period.
+pub fn share_rest() needs { Hw } {
+    if global(V_SHARING) == 0 { return }
+    while !signal_waits() {
+        let until: u64 = 0
+        let flags = family_lock()
+        let at = group_of_thread(this_thread())
+        let now = nanos()
+        while at != 0 {
+            let quota = Hw.r64(at + G_QUOTA)
+            if quota != NO_LIMIT {
+                period_look(at, quota, now)
+                if Hw.vr64(at + G_SPENT) >= quota { until = larger(until, Hw.r64(at + G_PERIOD_ENDS)) }
+            }
+            at = Hw.r64(at + G_PARENT)
+        }
+        family_unlock(flags)
+        if until == 0 { return }
+        sleep_prepare()
+        if signal_waits() { sleep_cancel() } else { sleep_until(until) }
+    }
+}
+
+/// Begin a new period if the last one is over. With the family locked.
+@overflow(wrap)
+fn period_look(g: u64, quota: u64, now: u64) needs { Hw } {
+    let ends = Hw.r64(g + G_PERIOD_ENDS)
+    if now < ends { return }
+    let period = Hw.r64(g + G_PERIOD)
+    let spent = Hw.vr64(g + G_SPENT)
+    // Nothing is saved up while nobody runs, so all but the first count only against what was used too much.
+    let passed = (now - ends) / period + 1
+    let given = smaller(spent, if quota > NO_LIMIT / passed { NO_LIMIT } else { quota * passed })
+    let _ = Hw.add64(g + G_SPENT, 0 - given)
+    Hw.w64(g + G_PERIOD_ENDS, ends + passed * period)
+    Hw.w64(g + G_PERIODS, Hw.r64(g + G_PERIODS) + 1)
+    if spent >= quota {
+        Hw.w64(g + G_RESTED, Hw.r64(g + G_RESTED) + 1)
+        Hw.w64(g + G_RESTED_FOR, Hw.r64(g + G_RESTED_FOR) + (if spent - given >= quota || passed > 1 { period } else { spent % period }))
+    }
+}
+
+/// `cpu.max`: so many ns in each period of so many.
+pub fn share_quota(g: u64, quota: u64, period: u64) needs { Hw } {
+    let flags = family_lock()
+    Hw.w64(g + G_PERIOD, period)
+    Hw.w64(g + G_PERIOD_ENDS, nanos() + period)
+    Hw.vw64(g + G_SPENT, 0)
+    Hw.vw64(g + G_QUOTA, quota)
+    family_unlock(flags)
+}

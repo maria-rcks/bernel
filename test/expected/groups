@@ -137,6 +137,31 @@ max > /a/b/memory.max: 0
 time used 1
 got away: 0
 rmdir: 0 
++cpu > /cgroup.subtree_control: 0 
+/cgroup.subtree_control:
+cpu memory pids
++cpu > /a/cgroup.subtree_control: 0 
+/a/b/cpu.weight:
+100
+/a/b/cpu.max:
+max 100000
+0 > /a/b/cpu.weight: -1 Result not representable
+10001 > /a/b/cpu.weight: -1 Result not representable
+x > /a/b/cpu.weight: -1 Invalid argument
+x > /a/b/cpu.max: -1 Invalid argument
+5 100000 > /a/b/cpu.max: -1 Invalid argument
+50000 2000000 > /a/b/cpu.max: -1 Invalid argument
+50000 200000 > /a/b/cpu.max: 0 
+/a/b/cpu.max:
+50000 200000
+max > /a/b/cpu.max: 0 
+/a/b/cpu.max:
+max 200000
+three times the weight, three times the time
+20000 100000 > /a/c/cpu.max: 0 
+a fifth of a processor
+had to rest 1
+rmdir: 0 
 the inner one in use by a controller: 0 
 and now: cgroup.controllers cgroup.events cgroup.kill cgroup.procs cgroup.stat cgroup.subtree_control cgroup.threads cgroup.type
 rmdir: 0 

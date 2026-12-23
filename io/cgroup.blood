@@ -31,7 +31,9 @@ const E_G_T_CURRENT: u64 = 150
 const E_G_T_EVENTS: u64 = 151
 const E_G_T_MAX: u64 = 152
 const E_G_T_PEAK: u64 = 153
-const E_G_LAST: u64 = 153
+const E_G_C_MAX: u64 = 154
+const E_G_C_WEIGHT: u64 = 155
+const E_G_LAST: u64 = 155
 
 /// The group of a node.
 const N_CGROUP: u64 = N_OWN + 16
@@ -69,6 +71,8 @@ fn cg_name(what: u64) -> str {
         E_G_T_CURRENT => "pids.current",
         E_G_T_EVENTS => "pids.events",
         E_G_T_MAX => "pids.max",
+        E_G_C_MAX => "cpu.max",
+        E_G_C_WEIGHT => "cpu.weight",
         _ => "pids.peak",
     }
 }
@@ -77,7 +81,7 @@ fn cg_mode(what: u64) -> u64 {
     match what {
         E_G_FOLDER => CG_FOLDER,
         E_G_KILL => CG_WRITE,
-        E_G_TYPE | E_G_PROCS | E_G_THREADS | E_G_SUBTREE | E_G_DEPTH | E_G_DESCENDANTS | E_G_M_HIGH | E_G_M_LOW | E_G_M_MAX | E_G_M_MIN | E_G_M_SWAP_MAX | E_G_T_MAX => CG_BOTH,
+        E_G_TYPE | E_G_PROCS | E_G_THREADS | E_G_SUBTREE | E_G_DEPTH | E_G_DESCENDANTS | E_G_M_HIGH | E_G_M_LOW | E_G_M_MAX | E_G_M_MIN | E_G_M_SWAP_MAX | E_G_T_MAX | E_G_C_MAX | E_G_C_WEIGHT => CG_BOTH,
         _ => CG_READ,
     }
 }
@@ -90,6 +94,7 @@ fn cg_has(g: u64, what: u64) -> bool needs { Hw } {
         E_G_TYPE | E_G_EVENTS | E_G_KILL => parent != 0,
         E_G_M_STAT => parent == 0 || Hw.vr64(parent + G_CONTROL) & CONTROL_MEMORY != 0,
         E_G_T_CURRENT | E_G_T_EVENTS | E_G_T_MAX | E_G_T_PEAK => parent != 0 && Hw.vr64(parent + G_CONTROL) & CONTROL_TASKS != 0,
+        E_G_C_MAX | E_G_C_WEIGHT => parent != 0 && Hw.vr64(parent + G_CONTROL) & CONTROL_CPU != 0,
         _ => parent != 0 && Hw.vr64(parent + G_CONTROL) & CONTROL_MEMORY != 0,
     }
 }
@@ -298,17 +303,20 @@ fn say_pair(x: u64, name: str, v: u64) needs { Hw } {
 }
 
 fn say_controllers(x: u64, bits: u64) needs { Hw } {
-    if bits == 0 { return }
-    if bits & CONTROL_MEMORY != 0 { say(x, "memory") }
-    if bits == CONTROL_MEMORY | CONTROL_TASKS { out(x, 32) }
-    if bits & CONTROL_TASKS != 0 { say(x, "pids") }
-    out(x, 10)
+    let left = bits
+    while left != 0 {
+        // In the order everybody knows.
+        let one = if left & CONTROL_CPU != 0 { CONTROL_CPU } else { left & (left ^ (left - 1)) }
+        say(x, match one { CONTROL_CPU => "cpu", CONTROL_MEMORY => "memory", _ => "pids" })
+        left = left ^ one
+        out(x, if left == 0 { 10 } else { 32 })
+    }
 }
 
 /// What is there to be handed down by `g`.
 fn cg_controllers(g: u64) -> u64 needs { Hw } {
     let parent = Hw.r64(g + G_PARENT)
-    if parent == 0 { CONTROL_MEMORY | CONTROL_TASKS } else { Hw.vr64(parent + G_CONTROL) }
+    if parent == 0 { CONTROL_CPU | CONTROL_MEMORY | CONTROL_TASKS } else { Hw.vr64(parent + G_CONTROL) }
 }
 
 fn cg_text(x: u64, n: u64) needs { Hw } fails { Errno } {
@@ -334,6 +342,11 @@ fn cg_text(x: u64, n: u64) needs { Hw } fails { Errno } {
             say_pair(x, "usage_usec ", (user + kernel) * (1_000_000 / HZ))
             say_pair(x, "user_usec ", user * (1_000_000 / HZ))
             say_pair(x, "system_usec ", kernel * (1_000_000 / HZ))
+            if cg_has(g, E_G_C_MAX) {
+                say_pair(x, "nr_periods ", Hw.vr64(g + G_PERIODS))
+                say_pair(x, "nr_throttled ", Hw.vr64(g + G_RESTED))
+                say_pair(x, "throttled_usec ", Hw.vr64(g + G_RESTED_FOR) / 1000)
+            }
         }
         E_G_M_CURRENT => say_line(x, Hw.vr64(g + G_PAGES) * PAGE),
         E_G_M_PEAK => say_line(x, Hw.vr64(g + G_PAGES_TOP) * PAGE),
@@ -354,6 +367,13 @@ fn cg_text(x: u64, n: u64) needs { Hw } fails { Errno } {
         E_G_M_STAT => {
             say_pair(x, "anon ", Hw.vr64(g + G_PAGES) * PAGE)
             say(x, "file 0\nkernel 0\n")
+        }
+        E_G_C_WEIGHT => say_line(x, Hw.vr64(g + G_WEIGHT)),
+        E_G_C_MAX => {
+            let quota = Hw.vr64(g + G_QUOTA)
+            if quota == NO_LIMIT { say(x, "max") } else { say_dec(x, quota / 1000) }
+            out(x, 32)
+            say_line(x, Hw.vr64(g + G_PERIOD) / 1000)
         }
         E_G_T_CURRENT => say_line(x, Hw.vr64(g + G_TASKS)),
         E_G_T_PEAK => say_line(x, Hw.vr64(g + G_TASKS_TOP)),
@@ -445,6 +465,12 @@ fn cg_set(n: u64, t: Bytes) needs { Hw } fails { Errno } {
             let v = amount_in(t)?
             Hw.vw64(g + G_TASKS_MAX, v)
         }
+        E_G_C_WEIGHT => {
+            let v = amount_in(t)?
+            if v < 1 || v > 10000 { fail ERANGE }
+            Hw.vw64(g + G_WEIGHT, v)
+        }
+        E_G_C_MAX => cg_quota(g, t)?,
         E_G_M_MAX => {
             let v = pages_in(t)?
             Hw.vw64(g + G_PAGES_MAX, v)
@@ -457,6 +483,18 @@ fn cg_set(n: u64, t: Bytes) needs { Hw } fails { Errno } {
         E_G_M_MIN => Hw.vw64(g + G_MIN, pages_in(t)?),
         _ => fail EINVAL,
     }
+}
+
+/// Microseconds in a period, and how long that is if it changes: `50000 100000` is half a processor.
+fn cg_quota(g: u64, t: Bytes) needs { Hw } fails { Errno } {
+    let k: u64 = 0
+    while k < t.len && Hw.r8(t.at + k) != 32 { k += 1 }
+    let quota = amount_in(Bytes { at: t.at, len: k })?
+    let period = Hw.vr64(g + G_PERIOD) / 1000
+    while k < t.len && Hw.r8(t.at + k) == 32 { k += 1 }
+    if k < t.len { period = amount_in(Bytes { at: t.at + k, len: t.len - k })? }
+    if period < 1000 || period > 1_000_000 || quota < 1000 || (quota != NO_LIMIT && quota > 1 << 40) { fail EINVAL }
+    share_quota(g, if quota == NO_LIMIT { quota } else { quota * 1000 }, period * 1000)
 }
 
 fn pages_in(t: Bytes) -> u64 needs { Hw } fails { Errno } {
@@ -534,12 +572,16 @@ fn cg_hand_down(g: u64, t: Bytes) needs { Hw } fails { Errno } {
         c = Hw.r64(c + G_NEXT)
     }
     if !busy {
-        Hw.vw64(g + G_CONTROL, (Hw.r64(g + G_CONTROL) | more) & (less ^ NONE))
+        let was = Hw.r64(g + G_CONTROL)
+        let now = (was | more) & (less ^ NONE)
+        Hw.vw64(g + G_CONTROL, now)
+        if (was ^ now) & CONTROL_CPU != 0 { set_global(V_SHARING, if now & CONTROL_CPU != 0 { global(V_SHARING) + 1 } else { global(V_SHARING) - 1 }) }
         // Limits go with their controller.
         c = Hw.r64(g + G_CHILD)
         while c != 0 {
             if less & CONTROL_MEMORY != 0 { group_unlimited(c) }
             if less & CONTROL_TASKS != 0 { Hw.vw64(c + G_TASKS_MAX, NO_LIMIT) }
+            if less & CONTROL_CPU != 0 { group_usual_share(c) }
             c = Hw.r64(c + G_NEXT)
         }
     }
@@ -551,7 +593,8 @@ fn cg_hand_down(g: u64, t: Bytes) needs { Hw } fails { Errno } {
 fn controller_named(t: Bytes) -> u64 needs { Hw } fails { Errno } {
     if bytes_are(t, "memory") { return CONTROL_MEMORY }
     if bytes_are(t, "pids") { return CONTROL_TASKS }
-    if bytes_are(t, "cpu") || bytes_are(t, "cpuset") || bytes_are(t, "io") || bytes_are(t, "hugetlb") || bytes_are(t, "rdma") || bytes_are(t, "misc") || bytes_are(t, "perf_event") { fail ENOENT }
+    if bytes_are(t, "cpu") { return CONTROL_CPU }
+    if bytes_are(t, "cpuset") || bytes_are(t, "io") || bytes_are(t, "hugetlb") || bytes_are(t, "rdma") || bytes_are(t, "misc") || bytes_are(t, "perf_event") { fail ENOENT }
     fail EINVAL
 }
 

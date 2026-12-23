@@ -265,6 +265,7 @@ pub fn signals_serve(frame: u64) needs { Hw } {
     let r = this_process()
     let _ = Hw.swap32(t + T_ALERT, 0)
     cpu_limit_serve(r)
+    share_rest()
     while true {
         if Hw.vr64(r + R_ENDING) != 0 || Hw.vr64(t + T_ENDING) != 0 { thread_exit(0) }
         if Hw.vr64(r + R_STOPPED) != 0 {

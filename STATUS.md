@@ -30,7 +30,8 @@
 - `fork` with copy-on-write, `vfork`, `execve` with scripts, threads, `wait4`, process groups and sessions
 - signals with handlers, masks, stops, alternate stacks and restarted calls; futexes; `poll`
 - areas, demand paging, `mmap`, `munmap`, `mprotect` and `brk` for anonymous memory, private or shared with children
-- control groups (`cgroup2`) with `pids.max` and `memory.max`, told of the last process that ends, killed at once, and `clone3` straight into one
+- control groups (`cgroup2`) with `cpu.weight`, `cpu.max`, `pids.max` and `memory.max`, told of the last process that ends, killed at once, and `clone3` straight into one
+- `pidfd_open`, `pidfd_send_signal`, a descriptor from `clone`, and `waitid`
 - about 190 system calls
 - ext4 on virtio disks, read and written, with its journal: what `mke2fs` makes today, 4 KiB blocks only. Either system can recover the other's disk
 - a page cache for all files, `tmpfs`, `/dev` with the simple devices, hard and symbolic links, and paths walked without a lock
@@ -48,7 +49,7 @@
 
 - nothing in `/sys` but the place for control groups, no IPv6 over a card: [docs/network.md](docs/network.md) has the plan
 - of files: `fallocate`, extended attributes and `inotify`; `nosuid`, `nodev` and `noexec` are accepted but do nothing yet
-- `timer_create`, real-time signals that queue, priorities, `waitid` and namespaces
+- `timer_create`, real-time signals that queue, priorities and namespaces
 
 ## Checked
 
@@ -132,7 +133,7 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 - Renames of folders, and from one folder to another, happen one at a time in the whole system.
 - Files in `tmpfs` share half of the memory. `size=` is ignored, and names and empty files don't count.
 
-- A control group pays for the memory its programs have to themselves, not for files in memory, `tmpfs` or what the kernel keeps for them. `memory.high`, `memory.low`, `memory.min` and `memory.swap.max` are only remembered. There are no `cpu` and `io` controllers, and groups can't be frozen.
+- A control group pays for the memory its programs have to themselves, not for files in memory, `tmpfs` or what the kernel keeps for them. `memory.high`, `memory.low`, `memory.min` and `memory.swap.max` are only remembered. `cpu.weight` and `cpu.max` go by ticks of 4 ms, so they are right over some tenths of a second. There is no `io` controller, and groups can't be frozen.
 - Root may do everything and nobody else anything special: there are no single capabilities, and calls that would give one up fail.
 - `/proc` has no counts of page faults, switches or input and output, and network files are missing.
 - Few mitigations for processor bugs. Against Meltdown programs get page tables of their own, tested only by forcing that on processors without the bug. Nothing keeps one program's branches from misleading another's. `DESIGN.md` says what exists.

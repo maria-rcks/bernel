@@ -53,11 +53,27 @@ pub const G_HIGH: u64 = 304
 pub const G_SWAP: u64 = 312
 pub const G_LOW: u64 = 320
 pub const G_MIN: u64 = 328
+// Its share of the processors, see [[kernel/share.blood]]. Its weight, its time, that of its own threads, and the
+// furthest time of any group right below it.
+pub const G_WEIGHT: u64 = 336
+pub const G_TIME: u64 = 344
+pub const G_OWN_TIME: u64 = 352
+pub const G_FRONT: u64 = 360
+/// So many ns in each period, how long a period is, when this one ends, and what was used in it.
+pub const G_QUOTA: u64 = 368
+pub const G_PERIOD: u64 = 376
+pub const G_PERIOD_ENDS: u64 = 384
+pub const G_SPENT: u64 = 392
+/// Periods in which it ran, those in which it had to rest, and for how long in all.
+pub const G_PERIODS: u64 = 400
+pub const G_RESTED: u64 = 408
+pub const G_RESTED_FOR: u64 = 416
 /// Up to 255 bytes.
 pub const G_NAME: u64 = 512
 
 pub const CONTROL_MEMORY: u64 = 1
 pub const CONTROL_TASKS: u64 = 2
+pub const CONTROL_CPU: u64 = 4
 
 /// So many pages a processor pays for in advance, and so many it keeps at most.
 const PAY_AHEAD: u64 = 32
@@ -79,7 +95,14 @@ fn group_begin(g: u64) needs { Hw } {
     Hw.w64(g + G_SERIAL, Hw.add64(Hw.at_k_vars() + V_GROUP_SERIAL, 1) + 1)
     Hw.w64(g + G_TASKS_MAX, NO_LIMIT)
     group_unlimited(g)
+    group_usual_share(g)
     Hw.w64(g + G_HOLDS, 1)
+}
+
+pub fn group_usual_share(g: u64) needs { Hw } {
+    Hw.vw64(g + G_WEIGHT, WEIGHT_USUAL)
+    Hw.vw64(g + G_QUOTA, NO_LIMIT)
+    Hw.w64(g + G_PERIOD, 100_000_000)
 }
 
 /// Its memory has no limits any more, or not yet.
@@ -153,6 +176,7 @@ pub fn group_remove(g: u64) needs { Hw } fails { Errno } {
     while Hw.r64(at) != g { at = Hw.r64(at) + G_NEXT }
     Hw.w64(at, Hw.r64(g + G_NEXT))
     Hw.vw64(g + G_DYING, 1)
+    if Hw.r64(g + G_CONTROL) & CONTROL_CPU != 0 { set_global(V_SHARING, global(V_SHARING) - 1) }
     group_tell(g)
     family_unlock(flags)
     group_drop(g)

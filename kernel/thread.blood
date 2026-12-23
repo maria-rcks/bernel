@@ -404,8 +404,56 @@ pub fn lowest(bits: u64) -> u64 {
     n
 }
 
-fn next_thread(old: u64) -> u64 needs { Hw } {
-    let t = ready_take(Hw.cpu(), old)
+/// How many of a list are compared at most.
+const COMPARED: u64 = 64
+
+/// The same when control groups share the processors: of the threads there, the one whose group is behind most, but only
+/// if it is behind that of thread `rival` by more than `margin`. With `turns`, an equal one will do.
+fn ready_choose(cpu: u64, old: u64, rival: u64, turns: bool, margin: u64) -> u64 needs { Hw } {
+    let list = cpu + C_READY
+    if Hw.vr64(list + 32) == 0 { return 0 }
+    let flags = lock_irq(list)
+    let best: u64 = 0
+    let before_best: u64 = 0
+    let before: u64 = 0
+    let t = Hw.r64(list + 16)
+    let n: u64 = 0
+    while t != 0 && n < COMPARED {
+        if (t == old || Hw.load_acq32(t + T_BUSY) == 0) && (best == 0 || goes_first(t, best, 0)) {
+            best = t
+            before_best = before
+        }
+        before = t
+        t = Hw.r64(t + T_NEXT)
+        n += 1
+    }
+    if best != 0 && rival != 0 && !(if turns { !goes_first(rival, best, 0) } else { goes_first(best, rival, margin) }) { best = 0 }
+    if best != 0 {
+        let next = Hw.r64(best + T_NEXT)
+        Hw.w64(if before_best == 0 { list + 16 } else { before_best + T_NEXT }, next)
+        if next == 0 { Hw.w64(list + 24, before_best) }
+        Hw.w64(list + 32, Hw.r64(list + 32) - 1)
+    }
+    unlock(list, flags)
+    best
+}
+
+/// [[next_thread]] when control groups share the processors. Each time it also looks at the list of one other processor,
+/// or a group with much weight could wait there while this one has only threads of others.
+fn next_shared(old: u64, goes_on: bool) -> u64 needs { Hw } {
+    let here = ready_choose(Hw.cpu(), old, if goes_on { old } else { 0 }, true, 0)
+    let rival = if here != 0 { here } else { if goes_on { old } else { 0 } }
+    let n = global(V_CPUS)
+    if rival == 0 || n == 1 { return here }
+    let other = (this_cpu(C_INDEX) + 1 + this_cpu(C_TICKS) % (n - 1)) % n
+    let there = ready_choose(cpu_at(other), old, rival, false, TICK_NANOS * 2)
+    if there == 0 { return if here != 0 { here } else { old } }
+    if here != 0 { ready_put(Hw.cpu(), here) }
+    there
+}
+
+fn next_thread(old: u64, goes_on: bool) -> u64 needs { Hw } {
+    let t = if global(V_SHARING) == 0 { ready_take(Hw.cpu(), old) } else { next_shared(old, goes_on) }
     if t != 0 { return t }
     let me = this_cpu(C_INDEX)
     let n = global(V_CPUS)
@@ -424,8 +472,8 @@ fn schedule(ready: bool) needs { Hw } {
     set_this_cpu(C_YIELD, 0)
     set_this_cpu(C_GAVE_WAY, nanos())
     if this_cpu(C_WAITS) != 0 { panic("a thread gave way while it waited for a spin lock") }
-    let new = next_thread(old)
     let goes_on = ready && old != idle
+    let new = next_thread(old, goes_on)
     if new == 0 {
         if goes_on || old == idle { return }
         new = idle
