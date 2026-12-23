@@ -435,7 +435,7 @@ bn_stack_switch:
 // k_user_copy_fix. Both return how many bytes were left.
 
     .balign 16
-    .globl bn_user_copy, bn_user_zero, k_user_copy, k_user_copy_end, k_user_copy_fix
+    .globl bn_user_copy, bn_user_zero, bn_user_cas, k_user_copy, k_user_copy_end, k_user_copy_fix
 k_user_copy:
 bn_user_copy:
     movq %rdx, %rcx
@@ -451,6 +451,15 @@ bn_user_zero:
     rep stosb
     user_close
     movq %rcx, %rax
+    ret
+// Compare and swap a 32-bit word: returns what was there, or 1 << 32 after a fault, which k_user_copy_fix takes from rcx.
+bn_user_cas:
+    movl %esi, %eax
+    movabsq $0x100000000, %rcx
+    user_open
+    lock cmpxchgl %edx, (%rdi)
+    user_close
+    movl %eax, %eax
     ret
 k_user_copy_end:
 k_user_copy_fix:

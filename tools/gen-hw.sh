@@ -36,6 +36,7 @@ echo 'in32|port: u16|u32|i16 %p|i32|%v = call i32 asm sideeffect "inl $1, $0", "
 # Written in arch/boot.S: no body here.
 echo 'user_copy|to: u64, from: u64, len: u64|u64|i64, i64, i64|i64|'
 echo 'user_zero|to: u64, len: u64|u64|i64, i64|i64|'
+echo 'user_cas|at: u64, old: u32, new: u32|u64|i64, i32, i32|i64|'
 echo 'user_enter|frame: u64||i64|void|'
 echo 'thread_switch|save: u64, next: u64, off: u64||i64, i64, i64|void|'
 echo 'stack_switch|top: u64, entry: u64, arg: u64||i64, i64, i64|void|'

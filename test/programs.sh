@@ -23,10 +23,11 @@ one process 2 512M 33 'orphan comes to the first: 1' init=/process &
 one threads 4 1G 33 'busy thread: 9' init=/threads &
 one terminal 2 512M 33 '^done' init=/terminal &
 one events 4 512M 33 '^done' init=/events &
+one honest 2 1G 33 '^done' init=/honest &
 one first 2 512M 33 'the year is known' 'init=/first.sh -- a b' &
 one shell 2 512M 33 'the end' 'init=/bin/sh -- /script.sh a b' &
 if [ -r out/vmlinuz ]; then
-  for p in hello memory files paths mounts process threads maps terminal events; do
+  for p in hello memory files paths mounts process threads maps terminal events honest; do
     CPUS=2 timeout 50 tools/linux.sh $p > "$dir/linux-$p" 2>&1 < /dev/null &
   done
   CPUS=2 timeout 50 tools/linux.sh bin/sh -- /script.sh a b > "$dir/linux-shell" 2>&1 < /dev/null &
@@ -70,7 +71,7 @@ one glibc-everywhere 16 8G 33 'programs finished: 1600' 'init=glibc everywhere r
 one shells 16 8G 33 'programs finished: 160' 'init=/bin/sh everywhere runs=10 -- /script.sh a b'
 one threads-everywhere 16 8G 33 'programs finished: 48' 'init=/threads everywhere runs=3'
 if [ -r out/vmlinuz ]; then
-  for p in hello memory files paths mounts process threads maps terminal events shell first; do
+  for p in hello memory files paths mounts process threads maps terminal events honest shell first; do
     clean "$dir/$p" > "$dir/a"; clean "$dir/linux-$p" > "$dir/b"
     if [ -s "$dir/b" ] && diff -a "$dir/a" "$dir/b" > "$dir/diff"; then echo "ok   $p prints the same as on Linux ($(wc -l < "$dir/a") lines)"
     else echo "FAIL $p differs from Linux"; head -20 "$dir/diff"; fi

@@ -747,6 +747,7 @@ pub fn space_cut(space: u64, node: u64, size: u64) needs { Hw } {
 pub fn space_sync(space: u64, from: u64, len: u64) needs { Hw } fails { Errno } {
     let to = from + round_up(len, PAGE)
     let at = from
+    let hole = false
     while at < to {
         space_lock(space)
         let x = area_find(space, at)
@@ -754,7 +755,8 @@ pub fn space_sync(space: u64, from: u64, len: u64) needs { Hw } fails { Errno } 
         let file: u64 = if a.from < to && a.shared == 1 { a.file } else { 0 }
         if file != 0 { file_keep(file) }
         space_unlock(space)
-        if a.from > at { fail ENOMEM }
+        // What is behind a hole is still written.
+        if a.from > at { hole = true }
         if file != 0 {
             let r = try { fs_sync_node(file_node(file), true)?; 0u64 }
             file_drop(file)
@@ -762,4 +764,5 @@ pub fn space_sync(space: u64, from: u64, len: u64) needs { Hw } fails { Errno } 
         }
         at = a.to
     }
+    if hole { fail ENOMEM }
 }

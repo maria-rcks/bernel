@@ -77,8 +77,8 @@ int main(int argc, char **argv) {
     int i;
     for (i = 0; i < 20000; i++) {
         long n = draw() % 340;
-        // Not the ones that end this program, stop the machine or fill the console.
-        if (n == SYS_exit || n == SYS_exit_group || n == SYS_reboot) continue;
+        // Not the ones that end this program, or fill the console.
+        if (n == SYS_exit || n == SYS_exit_group) continue;
         // Nor those that may rightly wait forever.
         if (n == SYS_nanosleep || n == SYS_clock_nanosleep || n == SYS_pipe || n == SYS_pause || n == SYS_rt_sigsuspend) continue;
         // Nor make copies of this program without end: one now and then, which ends at once.

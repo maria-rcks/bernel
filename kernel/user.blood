@@ -51,3 +51,11 @@ pub fn get_user32(from: u64) -> u32 needs { Hw } fails { Errno } {
     copy_in(word, from, 4)?
     Hw.r32(word)
 }
+
+/// Put `new` at `at` if `old` is there, in one step. True when it was. `at` is a multiple of 4.
+pub fn user_swap_if(at: u64, old: u32, new: u32) -> bool needs { Hw } fails { Errno } {
+    if !user_range(at, 4) { fail EFAULT }
+    let seen = Hw.user_cas(at, old, new)
+    if seen >> 32 != 0 { fail EFAULT }
+    seen.to_u32() == old
+}

@@ -211,11 +211,7 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         }
         158 => arch_prctl(a, b)?,
         169 => {
-            mark(MARK_ENDED)
-            if has_word("marks") { marks_show() }
-            log("the program asked to stop the machine")
-            if c == 0x123_4567 && metal(M_MAGIC) != 0 { machine_restart() }
-            power_off(0x10)
+            stop_machine(a, b, c)?
             0
         }
         186 => Hw.r64(this_thread() + T_ID),
@@ -292,14 +288,31 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             timer_ask(a, b)?
             0
         }
-        273 => 0,
+        273 => {
+            if b != 24 { fail EINVAL }
+            Hw.w64(this_thread() + T_ROBUST, a)
+            0
+        }
+        274 => {
+            let flags = family_lock()
+            let t = if a & 0xffff_ffff == 0 { this_thread() } else { thread_find(a & 0xffff_ffff) }
+            let ours = t != 0 && Hw.r64(t + T_PROCESS) == this_process()
+            let list: u64 = if ours { Hw.r64(t + T_ROBUST) } else { 0 }
+            family_unlock(flags)
+            // Only of its own threads: the address means nothing in another program.
+            if t == 0 { fail ESRCH }
+            if !ours { fail EPERM }
+            put_user64(b, list)?
+            put_user64(c, 24)?
+            0
+        }
         292 => {
             if a == b || c & (O_CLOEXEC ^ 0xffff_ffff_ffff_ffff) != 0 { fail EINVAL }
             dup_to(a, b, c != 0)?
         }
         293 => pipe(a, b)?,
         302 => prlimit(b, c, arg(frame, F_R10))?,
-        318 => getrandom(a, b)?,
+        318 => getrandom(a, b, c)?,
         _ => io_call(frame, nr)?,
     }
 }
@@ -743,13 +756,46 @@ fn prlimit(what: u64, new: u64, old: u64) -> u64 needs { Hw } fails { Errno } {
     0
 }
 
-fn getrandom(to: u64, len: u64) -> u64 needs { Hw } fails { Errno } {
-    let max: u64 = if len > 256 { 256 } else { len }
+fn getrandom(to: u64, len: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    // Two of the flags contradict each other.
+    if flags & 0xffff_ffff > 7 || flags & 6 == 6 { fail EINVAL }
+    let max = smaller(len, 0x1ff_ffff)
     let page = frame_try()
     if page == 0 { fail ENOMEM }
-    for i in 0..32 { Hw.w64(DIRECT + page + i * 8, random64()) }
-    let ok = try { copy_out(to, DIRECT + page, max)?; true } catch { Errno { .. } => false }
+    let done: u64 = 0
+    while done < max {
+        let n = smaller(PAGE, max - done)
+        for i in 0..(n + 7) / 8 { Hw.w64(DIRECT + page + i * 8, random64()) }
+        let ok = try { copy_out(to + done, DIRECT + page, n)?; true } catch { Errno { .. } => false }
+        if !ok { break }
+        done += n
+        give_way()
+        // The first 256 bytes always come whole.
+        if signal_waits() { break }
+    }
     frame_free(page)
-    if !ok { fail EFAULT }
-    max
+    if done == 0 && max != 0 { fail EFAULT }
+    done
+}
+
+/// `reboot`. It takes two numbers nobody passes by accident, and then what to do.
+fn stop_machine(first: u64, second: u64, what: u64) needs { Hw } fails { Errno } {
+    if Hw.r64(this_process() + R_EUID) != 0 { fail EPERM }
+    if first & 0xffff_ffff != 0xfee1_dead { fail EINVAL }
+    match second & 0xffff_ffff {
+        0x2812_1969 | 0x0512_1996 | 0x1604_1998 | 0x2011_2000 => {}
+        _ => fail EINVAL,
+    }
+    let again = match what & 0xffff_ffff {
+        // What the keys for a restart do: they do nothing here either way.
+        0 | 0x89ab_cdef => return,
+        0x0123_4567 | 0xa1b2_c3d4 => true,
+        0xcdef_0123 | 0x4321_fedc => false,
+        _ => fail EINVAL,
+    }
+    mark(MARK_ENDED)
+    if has_word("marks") { marks_show() }
+    log("the program asked to stop the machine")
+    if again && metal(M_MAGIC) != 0 { machine_restart() }
+    power_off(0x10)
 }

@@ -156,3 +156,51 @@ pub fn futex_requeue(from: u64, most: u64, moved: u64, to: u64, check: bool, val
     unlock(first, flags)
     if check { woken + gone } else { woken }
 }
+
+// ---- locks of a thread that ended while it held them
+
+const ROBUST_MOST: u64 = 2048
+const OWNER: u32 = 0x3fff_ffff
+const OWNER_DIED: u32 = 0x4000_0000
+const WAITERS: u32 = 0x8000_0000
+
+/// Go through the list the C library keeps in the program's memory: a ring of entries, how far each lock is from its
+/// entry, and one entry it was just working on. Each lock that still has this thread as its owner is marked, and one
+/// who waits for it is woken. Nothing in that memory can be trusted, so the walk is bounded and ends at any fault.
+pub fn robust_end(t: u64) needs { Hw } {
+    let head = Hw.r64(t + T_ROBUST)
+    Hw.w64(t + T_ROBUST, 0)
+    if head == 0 || !user_range(head, 24) { return }
+    let id = Hw.r64(t + T_ID)
+    let _ = try {
+        let far = get_user64(head + 8)?
+        let pending = get_user64(head + 16)?
+        let at = get_user64(head)?
+        let steps: u64 = 0
+        // Bit 0 marks a lock of another sort, whose owner is kept the same way.
+        while at & (1 ^ NONE) != head && steps < ROBUST_MOST {
+            let entry = at & (1 ^ NONE)
+            let next = get_user64(entry)?
+            // The one in hand comes at the end, once.
+            if entry != pending & (1 ^ NONE) { robust_let_go(entry, far, id)? }
+            at = next
+            steps += 1
+            give_way()
+        }
+        if pending != 0 { robust_let_go(pending & (1 ^ NONE), far, id)? }
+        true
+    } catch { Errno { .. } => false }
+}
+
+@overflow(wrap)
+fn robust_let_go(entry: u64, far: u64, id: u64) needs { Hw } fails { Errno } {
+    let at = entry + far
+    if at & 3 != 0 || !user_range(at, 4) { fail EFAULT }
+    while true {
+        let v = get_user32(at)?
+        if (v & OWNER).to_u64() != id { return }
+        if !user_swap_if(at, v, (v & WAITERS) | OWNER_DIED)? { continue }
+        if v & WAITERS != 0 { let _ = futex_wake(at, 1, 0xffff_ffff, true)? }
+        return
+    }
+}

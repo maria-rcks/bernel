@@ -425,6 +425,7 @@ pub fn threads_alert(r: u64) needs { Hw } {
 pub fn thread_exit(status: u64) needs { Hw } {
     let t = this_thread()
     let r = this_process()
+    robust_end(t)
     let at = Hw.r64(t + T_CLEAR_TID)
     if at != 0 {
         let _ = try {
@@ -670,6 +671,7 @@ fn process_become(file: u64, name: Bytes, words: u64) needs { Hw } fails { Errno
         fail e
     }
     others_end(r)
+    robust_end(t)
     // Past this point the old program is gone, so a failure ends the process.
     let old = Hw.r64(t + T_SPACE)
     Hw.w64(r + R_SPACE, space)
