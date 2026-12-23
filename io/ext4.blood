@@ -269,6 +269,54 @@ fn super_end(fs: u64) needs { Hw } fails { Errno } {
     super_write(fs)?
 }
 
+/// Stop writing to the disk, and leave it clean; or start again.
+pub fn ext4_remount(fs: u64, read_only: bool) needs { Hw } fails { Errno } {
+    let writes = journal_of(fs) != 0
+    if read_only {
+        if !writes { return }
+        if fs_is_written(fs) { fail EBUSY }
+        // From here on nobody new starts to write. What was written goes to the disk.
+        ext4_sync(fs, nanos())?
+        Hw.store_rel64(fs + FS_READ_ONLY, 1)
+        everyone_gave_way()
+        if fs_is_written(fs) || journal_broken(fs) {
+            Hw.store_rel64(fs + FS_READ_ONLY, if journal_broken(fs) { 1 } else { 0 })
+            fail EBUSY
+        }
+        Hw.w64(fs + FS_READ_ONLY, 0)
+        ext4_sync(fs, nanos())?
+        Hw.w64(fs + FS_READ_ONLY, 1)
+        journal_empty(fs)?
+        super_end(fs)?
+        journal_free(fs)
+        return
+    }
+    if writes {
+        if journal_broken(fs) { fail EROFS }
+        return
+    }
+    let disk = Hw.r64(fs + X4_DISK)
+    if Hw.r64(disk + DISK_READ_ONLY) != 0 { fail EACCES }
+    let page = io_frame_new()
+    if page == 0 { fail ENOMEM }
+    let r: Result<u64, Errno> = try {
+        super_read(disk, page)?
+        super_take(fs, disk, DIRECT + page + 1024, false)?
+        let allowed = Hw.r64(fs + FS_READ_ONLY) == 0 && Hw.r64(fs + X4_COMPATIBLE) & COMPAT_JOURNAL != 0
+        if !allowed { fail EROFS }
+        journal_open(fs, le32(DIRECT + page + 1024 + 224))?
+        super_begin(fs)?
+        orphans_end(fs)
+        0
+    }
+    io_frame_free(page)
+    if r is .Err(_) {
+        Hw.w64(fs + FS_READ_ONLY, 1)
+        journal_free(fs)
+    }
+    let _ = unpack(r)?
+}
+
 /// Everything back, and the disk clean. Nobody uses the file system any more.
 pub fn ext4_end(fs: u64) needs { Hw } {
     if Hw.r64(fs + FS_READ_ONLY) == 0 {
@@ -284,6 +332,12 @@ pub fn ext4_end(fs: u64) needs { Hw } {
 
 /// Free what the file system has in memory.
 fn ext4_let_go(fs: u64) needs { Hw } {
+    // On a disk that is only read, the times of what was read may have changed all the same.
+    while true {
+        let n = node_take_listed(fs, NEVER)
+        if n == 0 { break }
+        node_drop(n)
+    }
     if Hw.r64(fs + FS_ROOT) != 0 { names_forget(fs) }
     journal_free(fs)
     if Hw.r64(fs + X4_SUPER) != 0 { page_drop(Hw.r64(fs + X4_SUPER)) }

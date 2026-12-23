@@ -6,7 +6,7 @@ mkdir -p out
 # Outside the tree: Blood lists every folder of the package, and fails if one goes away meanwhile.
 to=$(mktemp -d); trap 'rm -rf "$to"' EXIT
 cc() { musl-gcc -static -O2 -w "$@"; }
-for p in hello memory files paths names disk fsbench process threads maps fuzz bench gs; do cc -o "$to"/$p test/programs/$p.c & done
+for p in hello memory files paths names mounts disk fsbench process threads maps fuzz bench gs; do cc -o "$to"/$p test/programs/$p.c & done
 cc -DSTEP -o "$to"/step test/programs/gs.c &
 cc -static-pie -fPIE -o "$to"/pie test/programs/hello.c &
 clang -static -O2 -o "$to"/glibc test/programs/hello.c &

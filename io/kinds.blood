@@ -74,7 +74,7 @@ pub fn kind_poll(f: u64) -> u64 needs { Hw } {
 
 /// The last reference is gone. Free what is behind the file, not the file.
 pub fn kind_close(f: u64) needs { Hw } {
-    if file_kind(f) == KIND_PIPE { pipe_close(file_data(f), file_flags(f) & O_WRONLY != 0) } else { open_close(open_of(f)) }
+    if file_kind(f) == KIND_PIPE { pipe_close(file_data(f), file_flags(f) & O_WRONLY != 0) } else { open_close(f) }
 }
 
 /// Whether reading and writing move a position, and `lseek` works.
@@ -187,7 +187,7 @@ pub fn io_object_size(kind: u64) -> u64 {
         K_LONG_NAME => 256,
         K_MOUNT => 128,
         K_OPEN => 128,
-        K_PLACE => 96,
+        K_PLACE => 112,
         K_FS => 1024,
         _ => 64,
     }
@@ -203,6 +203,11 @@ pub fn io_start() needs { Hw } {
     if !ok { panic("no memory for the first files") }
     pci_scan(0)
     devices_enter()
+    let root = try { root_start()?; true } catch { Errno { code } => {
+        log_num("no root: error ", code, "")
+        false
+    } }
+    if !root { panic("there is no root file system") }
     let writer = try { thread_start(thread_new(RUN_WRITER, 0)?); true } catch { Errno { .. } => false }
     if !writer { panic("no memory for the thread that writes back") }
     if has_word("test=disk") { disk_test() }
@@ -210,7 +215,11 @@ pub fn io_start() needs { Hw } {
 }
 
 /// Before the machine stops: everything on the disks.
-pub fn io_stop() needs { Hw } { everything_sync() }
+pub fn io_stop() needs { Hw } {
+    mounts_end()
+    everything_sync()
+    disks_rest()
+}
 
 /// A thread started with `what` from [[RUN_IO]] on.
 pub fn io_thread(what: u64, arg: u64) needs { Hw } {

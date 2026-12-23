@@ -20,12 +20,13 @@
 - areas, demand paging, `mmap`, `munmap`, `mprotect` and `brk` for anonymous memory, private or shared with children
 - about 125 system calls
 - ext4 on virtio disks, read and written, with its journal: what `mke2fs` makes today, 4 KiB blocks only. Either system can recover the other's disk
-- a page cache for all files, `tmpfs`, `/dev` with the simple devices, mounts, hard and symbolic links, and paths walked without a lock
+- a page cache for all files, `tmpfs`, `/dev` with the simple devices, hard and symbolic links, and paths walked without a lock
+- a root on a disk (`root=/dev/vda`, writable with `rw`), `chroot`, `pivot_root`, bind mounts, moving, remounting and lazy unmounting, as Linux 7 does them
 
 ## Not there yet
 
 - no terminal and no input, no `/proc` or `/sys`, no `epoll`, no sockets and no network
-- of files: `fallocate`, extended attributes, file locks, `inotify`, FIFOs, remounting and bind mounts
+- of files: `fallocate`, extended attributes, file locks, `inotify`, and FIFOs; `nosuid`, `nodev` and `noexec` are accepted but do nothing yet
 - timers that send signals (`alarm`, `setitimer`, `timer_create`), real-time signals that queue, robust futexes, priorities
 - `CLOCK_REALTIME` counts from boot, but files get the real time
 - user and group ids are always 0
@@ -40,6 +41,7 @@
 | `test/crash.py` | cuts the power at every write of a run, see below. Needs root for loop mounts |
 | `init=/disk -- stress 8 16 1`, with `DISK=` an ext4 image | 16 processes write, cut, rename and delete for 8 seconds, every byte compared, also after mounting again |
 | `init=/names -- 25`, also with `ext4` and `DISK=` | 16 processes look names up while others rename, make and delete them |
+| `test/root.sh` | boots a shell from an ext4 disk without an archive, changes its root and remounts, compared with Linux; the disk must be clean afterwards |
 | `test/fsbench.sh` | what programs do with files, against Linux with ext4, XFS and `tmpfs`: [docs/climb-files.md](docs/climb-files.md) |
 | `tools/run.sh threads=60 init=hello` | pipes, mutexes and timed sleep between many kernel threads, every byte checked |
 | `tools/run.sh soak=300` with 16 processors | five minutes of contended locks, frames and timers; compares the clocks of the processors |
@@ -142,4 +144,4 @@ Needs Blood 0.0.19, clang, LLVM and lld 18, QEMU, and for the test programs `mus
 
 To compare with Linux, put a kernel image at `out/vmlinuz`. To test blibc too, copy its `out/lib` to `out/blibc/lib` before `tools/archive.sh`.
 
-On the command line: `quiet` prints less, `marks` shows where the boot's time went, `selftest` tests all processors first, `init=NAME` picks the program, ` -- ` at the end starts its arguments, `runs=N` repeats it, `trace` logs every system call, `everywhere` runs it on every processor, `stay` keeps the machine up, and `die=` with `panic`, `overflow`, `bounds`, `null`, `text`, `data`, `direct` or `stack` ends it that way.
+On the command line: `quiet` prints less, `marks` shows where the boot's time went, `selftest` tests all processors first, `init=NAME` picks the program, ` -- ` at the end starts its arguments, `root=/dev/vda` takes the root from a disk, read-only unless there is also `rw`, `runs=N` repeats it, `trace` logs every system call, `everywhere` runs it on every processor, `stay` keeps the machine up, and `die=` with `panic`, `overflow`, `bounds`, `null`, `text`, `data`, `direct` or `stack` ends it that way.

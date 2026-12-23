@@ -262,9 +262,11 @@ Each line is old against new, booted in turns on two machines. The factor is the
 6. **The tree of dirty pages is marked once per write**, not once per page. It won nothing before change 5 and wins now: writing in order over old data 1.14x and 1.24x with one process (0.86 to 1.96), 1.12x and 1.18x with 16 (1.06 to 1.40).
 7. **Renaming a file within its folder takes only that folder's lock.** Every rename took one lock for the whole system and sent all path walks back to their start, though only a folder that moves can lead a walk astray. With 16 processes in folders of their own: `tmpfs` 20.8x (18.6 to 24.2, one machine), ext4 7.6x (6.0 to 9.7, one machine). `test/programs/names.c` checks that names stay findable meanwhile.
 8. **A path is copied 128 bytes at a time into a frame that isn't zeroed first.** Every call zeroed 4 KiB and copied up to 4 KiB for a name of a few bytes. With one process on `tmpfs`: `stat` 1.17x and 1.29x (1.03 to 1.79), of a name that isn't there 1.26x and 1.24x (1.09 to 1.90), `open` and `close` 1.10x and 1.18x (0.92 to 2.39).
+9. **Each processor's count of a mount's users has a cache line of its own.** Eight of them shared one, and every `open` and `stat` changes it. It came with the new mounts. With 16 processes on `tmpfs`: `stat` 1.80x and 3.01x (1.57 to 3.84), `open` and `close` 1.83x and 2.92x (1.51 to 3.09).
 
 ## Tried and undone
 
 - **`tmpfs` names in a tree by number** instead of a list. Listing 100,000 names won as much as with change 2, but `mkdir` and `rmdir` lost 30 to 48% on both machines, surely: an empty folder built and dropped levels of the tree each time.
 - **Requests offered in batches with one ring of the bell.** The profile put 23% of a cold read into ringing, which leaves the virtual machine. But reading in order lost 16 and 26%, and no row won: the first request waited until the last was ready, and the disk had nothing to do meanwhile. The device already says when it needn't be rung.
 - **Marking the tree of dirty pages once per write** instead of once per page, before change 5: 1.03x and 1.05x, inside the noise, because the writer slept most of the time. It became change 6.
+- **One count of files open for writing for each file system**, which remounting read-only needs. Writing small files with 16 processes lost 15 and 27%. The count is next to the one of change 9 now.

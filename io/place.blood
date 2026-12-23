@@ -2,13 +2,18 @@
 /// has a word with its address.
 namespace bernel
 
-// ---- root, working directory and umask: 96 bytes, and 48 for each of the two places
+// ---- root, working directory and umask: 112 bytes, and 48 for each of the two places
 
 const PL_COUNT: u64 = 0
 const PL_ROOT: u64 = 8
 const PL_HERE: u64 = 32
 const PL_UMASK: u64 = 40
 const PL_LOCK: u64 = 48
+/// Neighbours in the list of all of them, for `pivot_root`.
+const PL_NEXT: u64 = 96
+const PL_BEFORE: u64 = 104
+/// That list: a lock and the first.
+const V_PLACES: u64 = V_IO + 528
 /// The one of the first process, and of programs that have none.
 const V_FIRST_PLACE: u64 = V_IO + 448
 
@@ -46,7 +51,48 @@ fn places_make(root: Place, here: Place, umask: u64) -> u64 needs { Hw } fails {
     Hw.w64(p + PL_ROOT, a)
     Hw.w64(p + PL_HERE, b)
     Hw.w64(p + PL_UMASK, umask)
+    let list = Hw.at_k_vars() + V_PLACES
+    let flags = lock(list)
+    let first = Hw.r64(list + 16)
+    Hw.w64(p + PL_NEXT, first)
+    if first != 0 { Hw.w64(first + PL_BEFORE, p) }
+    Hw.w64(list + 16, p)
+    unlock(list, flags)
     p
+}
+
+/// Everyone whose root or working directory is `from` has `to` instead.
+pub fn places_swap(from: Place, to: Place) needs { Hw } {
+    let list = Hw.at_k_vars() + V_PLACES
+    while true {
+        // One at a time, since changing it can sleep.
+        let flags = lock(list)
+        let p = Hw.r64(list + 16)
+        while p != 0 && !(Hw.vr64(p + PL_COUNT) != 0 && (pair_is(p + PL_ROOT, from) || pair_is(p + PL_HERE, from))) { p = Hw.r64(p + PL_NEXT) }
+        if p != 0 { place_keep(p) }
+        unlock(list, flags)
+        if p == 0 { return }
+        for at in 0..2 {
+            let word = p + (if at == 0 { PL_ROOT } else { PL_HERE })
+            while pair_is(word, from) {
+                let new = try { pair_new(to)? } catch { Errno { .. } => 0 }
+                if new == 0 {
+                    wait_for_memory()
+                    continue
+                }
+                mutex_lock(p + PL_LOCK)
+                let old = if pair_is(word, from) { Hw.swap64(word, new) } else { new }
+                mutex_unlock(p + PL_LOCK)
+                pair_free(old)
+            }
+        }
+        place_drop(p)
+    }
+}
+
+fn pair_is(at: u64, p: Place) -> bool needs { Hw } {
+    let q = pair_read(at)
+    q.mount == p.mount && q.name == p.name
 }
 
 /// The root of the first mount becomes everyone's.
@@ -72,6 +118,13 @@ pub fn place_keep(p: u64) needs { Hw } { let _ = Hw.add64(p + PL_COUNT, 1) }
 
 pub fn place_drop(p: u64) needs { Hw } {
     if p == 0 || Hw.add64(p + PL_COUNT, NONE) != 1 { return }
+    let list = Hw.at_k_vars() + V_PLACES
+    let flags = lock(list)
+    let next = Hw.r64(p + PL_NEXT)
+    let before = Hw.r64(p + PL_BEFORE)
+    Hw.w64(if before == 0 { list + 16 } else { before + PL_NEXT }, next)
+    if next != 0 { Hw.w64(next + PL_BEFORE, before) }
+    unlock(list, flags)
     pair_free(Hw.r64(p + PL_ROOT))
     pair_free(Hw.r64(p + PL_HERE))
     object_free(K_PLACE, p)

@@ -104,7 +104,7 @@ pub fn main_thread() needs { Hw } {
     if seconds != 0 && !threads_check(seconds) { finish(false) }
     let fuzz = option_number("fuzz=", 0)
     if fuzz != 0 && !programs_fuzz(fuzz) { finish(false) }
-    if global(V_ARCHIVE_LEN) == 0 { finish(true) }
+    if global(V_ARCHIVE_LEN) == 0 && option("root=").len == 0 { finish(true) }
     finish(programs_run())
 }
 

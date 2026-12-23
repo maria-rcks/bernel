@@ -48,7 +48,9 @@ pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         137 => call_statfs(a, b)?,
         138 => call_fstatfs(a, b)?,
         162 => call_sync(),
-        165 => call_mount(a, b, c, d)?,
+        155 => call_pivot(a, b)?,
+        161 => call_chroot(a)?,
+        165 => call_mount(a, b, c, d, e)?,
         166 => call_umount(a, b)?,
         x if x >= 188 && x <= 199 => fail ENOTSUP,
         217 => call_getdents(a, b, c)?,
@@ -455,7 +457,7 @@ fn unlink_locked(s: Spot, d: u64, nm: u64, directory: bool) needs { Hw } fails {
     if directory && what != S_IFDIR { fail ENOTDIR }
     if !directory && what == S_IFDIR { fail EISDIR }
     if s.slash && what != S_IFDIR { fail ENOTDIR }
-    if Hw.vr64(nm + NM_FLAGS) & NAME_MOUNTED != 0 { fail EBUSY }
+    if name_is_mounted(nm) { fail EBUSY }
     mutex_lock(n + N_LOCK)
     let r: Result<u64, Errno> = try { fs_unlink(d, s.name, n)?; 0 }
     mutex_unlock(n + N_LOCK)
@@ -570,7 +572,7 @@ fn rename_locked(a: Spot, b: Spot, x: u64, y: u64, flags: u64) needs { Hw } fail
         if !directory && over_directory { fail EISDIR }
     }
     if node_flags(db) & NODE_GONE != 0 { fail ENOENT }
-    if Hw.vr64(x + NM_FLAGS) & NAME_MOUNTED != 0 || Hw.vr64(y + NM_FLAGS) & NAME_MOUNTED != 0 { fail EBUSY }
+    if name_is_mounted(x) || name_is_mounted(y) { fail EBUSY }
     // Two names of one file: nothing happens.
     if n == old { return }
     // New contents must be on the disk before the name says so, or a power cut leaves an empty file.
@@ -621,10 +623,15 @@ pub fn place_text(p: Place, page: u64) -> Bytes needs { Hw } fails { Errno } {
     let root = place_root()
     let at = p
     let ok = true
+    let outside = false
     while ok && !(at.name == root.name && at.mount == root.mount) {
         if at.name == Hw.r64(at.mount + MT_ROOT) {
             let on = Hw.r64(at.mount + MT_PARENT)
-            if on == 0 { break }
+            // Not below the root: the mount was detached, or the root is somewhere else.
+            if on == 0 || mount_is_off(at.mount) {
+                outside = true
+                break
+            }
             at = Place { mount: on, name: Hw.r64(at.mount + MT_POINT) }
             continue
         }
@@ -641,6 +648,12 @@ pub fn place_text(p: Place, page: u64) -> Bytes needs { Hw } fails { Errno } {
     if start == page + PAGE - 1 {
         start -= 1
         Hw.w8(start, '/')
+    }
+    if outside {
+        if start - page < 13 { fail ENOENT }
+        start -= 13
+        let mark = "(unreachable)"
+        for i in 0..13 { Hw.w8(start + i, mark.byte(i)) }
     }
     Bytes { at: start, len: page + PAGE - 1 - start }
 }
@@ -1113,64 +1126,6 @@ fn call_fstatfs(fd: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
     }
     file_drop(f)
     unpack(r)?
-}
-
-const MS_READ_ONLY: u64 = 1
-
-fn call_mount(source: u64, at: u64, kind: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
-    if my_uid() != 0 { fail EPERM }
-    // Remounting, binding and moving come later.
-    if flags & 0x7_3020 != 0 { fail EINVAL }
-    let name = path_take(kind)?
-    let which: u64 = if bytes_are(name, "ext4") { FS_EXT4 } else { if bytes_are(name, "tmpfs") { FS_MEMORY } else { if bytes_are(name, "devtmpfs") { FS_DEVICES } else { 0 } } }
-    frame_free(name.at - DIRECT)
-    if which == 0 { fail ENODEV }
-    let p = place_of(AT_HERE, at, WALK_FOLLOW | WALK_DIRECTORY)?
-    let r: Result<u64, Errno> = try {
-        let own: u64 = if flags & MS_READ_ONLY != 0 { MOUNT_READ_ONLY } else { 0 }
-        let fs = match which {
-            FS_EXT4 => mount_disk(source, own != 0)?,
-            FS_MEMORY => memory_new(0x3ff)?,
-            _ => {
-                // There is one `/dev`, wherever it is mounted.
-                let fs = global(V_DEVICE_FILES)
-                fs
-            }
-        }
-        let _ = mount_add(fs, p, own)?
-        0
-    }
-    if r is .Err(_) { place_let_go(p) }
-    unpack(r)?
-}
-
-/// The file system on the disk that the path at user address `at` names.
-fn mount_disk(at: u64, read_only: bool) -> u64 needs { Hw } fails { Errno } {
-    let p = place_of(AT_HERE, at, WALK_FOLLOW)?
-    let n = node_of(p)
-    let device = Hw.r64(n + N_DEVICE)
-    let block = node_kind(n) == S_IFBLK
-    place_let_go(p)
-    if !block { fail ENOTBLK }
-    let disk: u64 = if device >> 8 == DISK_MAJOR { disk_at((device & 0xff) / 16) } else { 0 }
-    if disk == 0 { fail ENXIO }
-    ext4_mount(disk, read_only)?
-}
-
-fn call_umount(at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
-    if my_uid() != 0 { fail EPERM }
-    if flags & (8 ^ NONE) != 0 { fail EINVAL }
-    let p = place_of(AT_HERE, at, if flags & 8 != 0 { 0 } else { WALK_FOLLOW })?
-    let m = p.mount
-    let is_root = p.name == Hw.r64(m + MT_ROOT)
-    let fs = Hw.r64(m + MT_FS)
-    place_let_go(p)
-    if !is_root { fail EINVAL }
-    // A disk that can't be written any more must still be let go.
-    let _ = try { fs_sync(fs)?; true } catch { Errno { .. } => false }
-    mount_remove(m)?
-    fs_end(fs)
-    0
 }
 
 pub fn bytes_are(b: Bytes, s: str) -> bool needs { Hw } {

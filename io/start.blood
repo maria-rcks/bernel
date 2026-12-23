@@ -1,10 +1,8 @@
 /// The first files: a root in memory with what the loader's archive has, and `/dev`.
 namespace bernel
 
+/// Files that belong to no tree yet: devices, and disks as files.
 pub fn files_start() needs { Hw } fails { Errno } {
-    let root = memory_new(0x1ed)?
-    let m = mount_add(root, Place { mount: 0, name: 0 }, 0)?
-    places_start(m)?
     set_global(V_DISK_FILES, fs_new(FS_DISKS)?)
     let dev = memory_new(0x1ed)?
     set_global(V_DEVICE_FILES, dev)
@@ -17,7 +15,48 @@ pub fn files_start() needs { Hw } fails { Errno } {
     device_enter(top, "tty", S_IFCHR | 0x1b6, 0x500)?
     device_enter(top, "console", S_IFCHR | 0x180, 0x501)?
     device_enter(top, "ttyS0", S_IFCHR | 0x180, 0x440)?
-    archive_unpack()?
+}
+
+/// The root: the disk that `root=/dev/vda` names, read-only unless the command line has `rw`, or a tree in memory with
+/// what the loader's archive holds.
+pub fn root_start() needs { Hw } fails { Errno } {
+    let name = option("root=")
+    let disk: u64 = 0
+    if name.len != 0 {
+        if name.len != 8 || Hw.r32(name.at) != 0x7665_642f || Hw.r8(name.at + 4) != '/' || Hw.r8(name.at + 5) != 'v' || Hw.r8(name.at + 6) != 'd' || Hw.r8(name.at + 7) < 'a' { fail ENXIO }
+        disk = disk_at(Hw.r8(name.at + 7).to_u64() - 97)
+        if disk == 0 { fail ENXIO }
+    }
+    // Below the root is an empty tree that nobody sees, so the root can be moved and left like any other mount.
+    let below = memory_new(0x1ed)?
+    let first = mount_add(below, Hw.r64(below + FS_ROOT), Place { mount: 0, name: 0 }, 0)?
+    set_global(V_FIRST_MOUNT, first)
+    let at = Place { mount: first, name: Hw.r64(first + MT_ROOT) }
+    let read_only = disk != 0 && !has_word("rw")
+    let fs = if disk != 0 { ext4_mount(disk, read_only)? } else { memory_new(0x1ed)? }
+    place_hold(at)
+    places_start(mount_add(fs, Hw.r64(fs + FS_ROOT), at, if read_only { MOUNT_READ_ONLY } else { 0 })?)?
+    if disk == 0 {
+        archive_unpack()?
+        return
+    }
+    // `/dev` too, if there is a place for it, so the first program has devices without mounting anything.
+    let _ = try { dev_mount()?; true } catch { Errno { .. } => false }
+}
+
+fn dev_mount() needs { Hw } fails { Errno } {
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    Hw.w32(DIRECT + page, 0x7665_642f)
+    let last = Bytes { at: 0, len: 0 }
+    let slash = false
+    let p = try { walk(0, Bytes { at: DIRECT + page, len: 4 }, WALK_DIRECTORY, mut last, mut slash)? } catch { e => {
+        frame_free(page)
+        fail e
+    } }
+    frame_free(page)
+    let dev = global(V_DEVICE_FILES)
+    let _ = mount_add(dev, Hw.r64(dev + FS_ROOT), p, 0)?
 }
 
 /// `/dev/vda` and on, once the disks are found.

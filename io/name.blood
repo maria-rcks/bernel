@@ -1,4 +1,4 @@
-/// Names: the cached part of every directory tree, mounts, and the way from a path to a file.
+/// Names: the cached part of every directory tree, and the way from a path to a file.
 ///
 /// A path whose names are all cached is walked without a lock and without writing to shared memory, so processors don't
 /// slow each other down. It works because a name stays readable until no processor can be looking at it ([[retire]]),
@@ -44,8 +44,6 @@ const V_NAMES_MOST: u64 = V_IO + 200
 const V_NAMES_HAND: u64 = V_IO + 208
 const V_SECRET: u64 = V_IO + 216
 pub const V_RENAME_MUTEX: u64 = V_IO + 256
-const V_MOUNT_MUTEX: u64 = V_IO + 320
-const V_MOUNTS: u64 = V_IO + 368
 
 pub fn names_start() needs { Hw } {
     let pa = frames_run(NAME_CHAINS * 32 / PAGE)
@@ -404,147 +402,30 @@ pub fn name_move(nm: u64, parent: u64, t: Bytes, over: u64) needs { Hw } fails {
     }
     let counts = node_kind(Hw.r64(nm + NM_NODE)) == S_IFDIR
     let flags = Hw.irq_save()
-    if counts { let _ = Hw.add64(Hw.at_k_vars() + V_RENAMES, 1) }
+    if counts { tree_changes() }
     chain_remove(nm)
     if long != 0 { Hw.copy(long, t.at, t.len) } else { Hw.copy(nm + NM_TEXT, t.at, t.len) }
     Hw.vw64(nm + NM_AT, if long != 0 { long } else { nm + NM_TEXT })
     Hw.vw64(nm + NM_LEN, t.len)
     Hw.vw64(nm + NM_PARENT, parent)
     chain_add(nm, hash)
-    if counts { let _ = Hw.add64(Hw.at_k_vars() + V_RENAMES, 1) }
+    if counts { tree_changes() }
     Hw.irq_restore(flags)
     if old_text != nm + NM_TEXT { retire(K_LONG_NAME, old_text) }
     if node_flags(to) & NODE_IN_MEMORY != 0 { memory_enter(to, nm) }
     name_drop(old_parent)
 }
 
-// ---- mounts: 128 bytes, never freed while in use
-
-pub const MT_FS: u64 = 0
-pub const MT_ROOT: u64 = 8
-// 16 and 24 belong to [[retire]].
-/// The mount and the name this one sits on, both 0 for the first.
-pub const MT_PARENT: u64 = 32
-pub const MT_POINT: u64 = 40
-pub const MT_FLAGS: u64 = 48
-const MT_NEXT: u64 = 56
-/// A frame with a count for each processor, so using a mount doesn't make them share memory.
-const MT_USERS: u64 = 64
-/// Being taken away: nobody new may use it.
-const MOUNT_LEAVING: u64 = 1
-pub const MOUNT_READ_ONLY: u64 = 2
-
-fn mount_count(m: u64, change: u64) needs { Hw } { let _ = Hw.add64(Hw.r64(m + MT_USERS) + this_cpu(C_INDEX) * 8, change) }
-
-pub fn mount_keep(m: u64) needs { Hw } { mount_count(m, 1) }
-
-pub fn mount_drop(m: u64) needs { Hw } { mount_count(m, NONE) }
-
-fn mount_try_keep(m: u64) -> bool needs { Hw } {
-    mount_count(m, 1)
-    if Hw.vr64(m + MT_FLAGS) & MOUNT_LEAVING == 0 { return true }
-    mount_count(m, NONE)
-    false
+/// Say whether something is mounted on a name.
+pub fn name_mounted(nm: u64, on: bool) needs { Hw } {
+    if on { let _ = Hw.or64(nm + NM_FLAGS, NAME_MOUNTED) } else { let _ = Hw.and64(nm + NM_FLAGS, NAME_MOUNTED ^ NONE) }
 }
 
-@overflow(wrap)
-fn mount_users(m: u64) -> u64 needs { Hw } {
-    let n: u64 = 0
-    for i in 0..global(V_CPUS) { n += Hw.vr64(Hw.r64(m + MT_USERS) + i * 8) }
-    n
-}
+pub fn name_is_mounted(nm: u64) -> bool needs { Hw } { Hw.vr64(nm + NM_FLAGS) & NAME_MOUNTED != 0 }
 
-/// What is mounted on `name` as seen through mount `on`, or 0.
-fn mount_on(on: u64, name: u64) -> u64 needs { Hw } {
-    let m = Hw.load_acq64(Hw.at_k_vars() + V_MOUNTS)
-    while m != 0 {
-        if Hw.vr64(m + MT_POINT) == name && Hw.vr64(m + MT_PARENT) == on { return m }
-        m = Hw.load_acq64(m + MT_NEXT)
-    }
-    0
-}
-
-pub fn mounts_first() -> u64 needs { Hw } { Hw.load_acq64(Hw.at_k_vars() + V_MOUNTS) }
-
-pub fn mount_next(m: u64) -> u64 needs { Hw } { Hw.load_acq64(m + MT_NEXT) }
-
-/// Mount file system `fs` on `at`, which may be nothing for the first. Takes over the references of `at`.
-pub fn mount_add(fs: u64, at: Place, flags: u64) -> u64 needs { Hw } fails { Errno } {
-    let m = object_new(K_MOUNT)?
-    let users = io_frame_new()
-    if users == 0 {
-        object_free(K_MOUNT, m)
-        fail ENOMEM
-    }
-    let root = Hw.r64(fs + FS_ROOT)
-    name_keep(root)
-    Hw.w64(m + MT_FS, fs)
-    Hw.w64(m + MT_ROOT, root)
-    Hw.w64(m + MT_PARENT, at.mount)
-    Hw.w64(m + MT_POINT, at.name)
-    Hw.w64(m + MT_FLAGS, flags)
-    Hw.w64(m + MT_USERS, DIRECT + users)
-    mutex_lock(Hw.at_k_vars() + V_MOUNT_MUTEX)
-    // First in the list, so the newest of two on one place is the one to see.
-    Hw.w64(m + MT_NEXT, global(V_MOUNTS))
-    Hw.store_rel64(Hw.at_k_vars() + V_MOUNTS, m)
-    if at.name != 0 { let _ = Hw.or64(at.name + NM_FLAGS, NAME_MOUNTED) }
-    let _ = Hw.add64(fs + FS_MOUNTS, 1)
-    mutex_unlock(Hw.at_k_vars() + V_MOUNT_MUTEX)
-    m
-}
-
-/// Take mount `m` out of the tree if nobody uses it. Its file system is the caller's to stop.
-pub fn mount_remove(m: u64) needs { Hw } fails { Errno } {
-    if Hw.r64(m + MT_PARENT) == 0 { fail EBUSY }
-    mutex_lock(Hw.at_k_vars() + V_MOUNT_MUTEX)
-    let busy = Hw.or64(m + MT_FLAGS, MOUNT_LEAVING) & MOUNT_LEAVING != 0
-    if !busy {
-        // Who took a reference without seeing the flag has counted it by the time every processor gave way.
-        everyone_gave_way()
-        busy = mount_users(m) != 0
-        let other = mounts_first()
-        while other != 0 {
-            if Hw.r64(other + MT_PARENT) == m { busy = true }
-            other = mount_next(other)
-        }
-        if busy { let _ = Hw.and64(m + MT_FLAGS, MOUNT_LEAVING ^ NONE) }
-    }
-    if busy {
-        mutex_unlock(Hw.at_k_vars() + V_MOUNT_MUTEX)
-        fail EBUSY
-    }
-    let at = Hw.at_k_vars() + V_MOUNTS
-    while Hw.r64(at) != m { at = Hw.r64(at) + MT_NEXT }
-    Hw.store_rel64(at, Hw.r64(m + MT_NEXT))
-    let on = Hw.r64(m + MT_PARENT)
-    let point = Hw.r64(m + MT_POINT)
-    let still = false
-    let other = mounts_first()
-    while other != 0 {
-        if Hw.r64(other + MT_POINT) == point { still = true }
-        other = mount_next(other)
-    }
-    if !still { let _ = Hw.and64(point + NM_FLAGS, NAME_MOUNTED ^ NONE) }
-    mutex_unlock(Hw.at_k_vars() + V_MOUNT_MUTEX)
-    name_drop(Hw.r64(m + MT_ROOT))
-    everyone_gave_way()
-    name_drop(point)
-    mount_drop(on)
-    io_frame_free(Hw.r64(m + MT_USERS) - DIRECT)
-    object_free(K_MOUNT, m)
-}
-
-/// Sleep until every processor has let go of what it saw without a lock before this.
-pub fn everyone_gave_way() needs { Hw } {
-    let from = nanos() + 1_000_000
-    for i in 0..global(V_CPUS) {
-        while Hw.vr64(cpu_at(i) + C_GAVE_WAY) <= from {
-            sleep_prepare()
-            sleep_until(nanos() + 2_000_000)
-        }
-    }
-}
+/// The tree changes in a way a walk must notice: call it before and after, with interrupts off and the rename mutex
+/// held.
+pub fn tree_changes() needs { Hw } { let _ = Hw.add64(Hw.at_k_vars() + V_RENAMES, 1) }
 
 // ---- walking
 

@@ -99,11 +99,18 @@ fn open_file(kind: u64, at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails
         fail e
     } }
     node_keep(n)
+    if writes_to_disk(kind, n, flags) { mount_writer(at.mount, 1) }
     f
 }
 
-pub fn open_close(o: u64) needs { Hw } {
+/// Whether an open file keeps its file system from becoming read-only.
+fn writes_to_disk(kind: u64, n: u64, flags: u64) -> bool needs { Hw } { kind == KIND_FILE && flags & O_ACCESS != 0 && node_kind(n) == S_IFREG }
+
+pub fn open_close(f: u64) needs { Hw } {
+    let o = open_of(f)
     if o == 0 { return }
+    let n = Hw.r64(o + OP_NODE)
+    if writes_to_disk(file_kind(f), n, file_flags(f)) { mount_writer(Hw.r64(o + OP_MOUNT), NONE) }
     if Hw.r64(o + OP_NEXT) != 0 { name_drop(Hw.r64(o + OP_NEXT)) }
     node_drop(Hw.r64(o + OP_NODE))
     place_let_go(Place { mount: Hw.r64(o + OP_MOUNT), name: Hw.r64(o + OP_NAME) })
@@ -159,7 +166,7 @@ fn node_was_read(n: u64, m: u64) needs { Hw } {
     let was = Hw.vr64(n + N_ACCESSED)
     let now = wall_nanos()
     if was > Hw.vr64(n + N_MODIFIED) && was > Hw.vr64(n + N_CHANGED) && now < was + 86_400_000_000_000 { return }
-    if mount_reads_only(m) || node_kind(n) == S_IFBLK { return }
+    if mount_reads_only(m) || node_kind(n) == S_IFBLK || Hw.vr64(m + MT_FLAGS) & MOUNT_NO_TIMES != 0 { return }
     Hw.vw64(n + N_ACCESSED, now)
     node_changed(n)
 }

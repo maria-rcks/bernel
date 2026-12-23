@@ -1,0 +1,591 @@
+/// Mounts: which file system, or which part of one, is seen at which place.
+///
+/// Walks read the tree of mounts without a lock. Whoever changes it holds the rename mutex and then the mount mutex, and
+/// lets walks notice ([[tree_changes]]).
+///
+/// Every open file and working directory uses a mount, so each processor counts its own users. The sum only matters when
+/// a mount goes. One that is detached while in use is counted in one place from then on, and ends with its last user.
+namespace bernel
+
+// ---- a mount: 128 bytes
+
+pub const MT_FS: u64 = 0
+/// The name seen at the top: that of the file system, or some other one for a bind mount.
+pub const MT_ROOT: u64 = 8
+// 16 and 24 belong to [[retire]].
+/// The mount and the name this one sits on, both 0 for the first.
+pub const MT_PARENT: u64 = 32
+pub const MT_POINT: u64 = 40
+pub const MT_FLAGS: u64 = 48
+const MT_NEXT: u64 = 56
+/// Frames with two counts for each processor, 64 to a frame, each pair in a cache line of its own: users, and files open
+/// for writing.
+const MT_USERS: u64 = 64
+/// The count of a detached one.
+const MT_LEFT: u64 = 96
+
+/// Being taken away: nobody new may use it.
+const MOUNT_LEAVING: u64 = 1
+pub const MOUNT_READ_ONLY: u64 = 2
+/// Out of the tree, but still used.
+const MOUNT_DETACHED: u64 = 4
+pub const MOUNT_NO_TIMES: u64 = 8
+/// Added to the count of a detached mount until the processors' counts are in it, so it can't seem to end before.
+const NOT_YET: u64 = 1 << 40
+
+const V_MOUNT_MUTEX: u64 = V_IO + 320
+const V_MOUNTS: u64 = V_IO + 368
+/// Detached mounts whose last user left, for [[mounts_end]].
+const V_MOUNTS_ENDED: u64 = V_IO + 472
+
+@inline
+fn users_at(m: u64, cpu: u64) -> u64 needs { Hw } { Hw.r64(m + MT_USERS + cpu / 64 * 8) + cpu % 64 * 64 }
+
+fn mount_count(m: u64, change: u64) needs { Hw } {
+    if Hw.vr64(m + MT_FLAGS) & MOUNT_DETACHED == 0 {
+        let _ = Hw.add64(users_at(m, this_cpu(C_INDEX)), change)
+        return
+    }
+    if Hw.add64(m + MT_LEFT, change) == 1 && change == NONE { mount_ended(m) }
+}
+
+/// A file was opened for writing through this mount, or closed.
+pub fn mount_writer(m: u64, change: u64) needs { Hw } { let _ = Hw.add64(users_at(m, this_cpu(C_INDEX)) + 8, change) }
+
+/// Whether any file of a file system is open for writing. Also when that can't be known, because a mount of it was
+/// detached and is still used.
+@overflow(wrap)
+pub fn fs_is_written(fs: u64) -> bool needs { Hw } {
+    mutex_lock(Hw.at_k_vars() + V_MOUNT_MUTEX)
+    let writers: u64 = 0
+    let mounts: u64 = 0
+    let m = mounts_first()
+    while m != 0 {
+        if Hw.r64(m + MT_FS) == fs {
+            mounts += 1
+            for i in 0..global(V_CPUS) { writers += Hw.vr64(users_at(m, i) + 8) }
+        }
+        m = mount_next(m)
+    }
+    mutex_unlock(Hw.at_k_vars() + V_MOUNT_MUTEX)
+    writers != 0 || mounts != Hw.vr64(fs + FS_MOUNTS)
+}
+
+/// Nobody uses it any more. Ending it may write to a disk, so the thread that writes back does it.
+fn mount_ended(m: u64) needs { Hw } {
+    let at = Hw.at_k_vars() + V_MOUNTS_ENDED
+    while true {
+        let first = Hw.vr64(at)
+        Hw.w64(m + MT_NEXT, first)
+        if Hw.cas64(at, first, m) == first { break }
+    }
+    writer_wake()
+}
+
+/// Let go of detached mounts that nobody uses any more.
+pub fn mounts_end() needs { Hw } {
+    while Hw.vr64(Hw.at_k_vars() + V_MOUNTS_ENDED) != 0 {
+        let m = Hw.swap64(Hw.at_k_vars() + V_MOUNTS_ENDED, 0)
+        while m != 0 {
+            let next = Hw.r64(m + MT_NEXT)
+            mount_free(m)
+            m = next
+        }
+    }
+}
+
+pub fn mount_keep(m: u64) needs { Hw } { mount_count(m, 1) }
+
+pub fn mount_drop(m: u64) needs { Hw } { mount_count(m, NONE) }
+
+pub fn mount_try_keep(m: u64) -> bool needs { Hw } {
+    mount_count(m, 1)
+    if Hw.vr64(m + MT_FLAGS) & MOUNT_LEAVING == 0 { return true }
+    mount_count(m, NONE)
+    false
+}
+
+@overflow(wrap)
+fn mount_users(m: u64) -> u64 needs { Hw } {
+    let n: u64 = 0
+    for i in 0..global(V_CPUS) { n += Hw.vr64(users_at(m, i)) }
+    n
+}
+
+/// What is mounted on `name` as seen through mount `on`, or 0.
+pub fn mount_on(on: u64, name: u64) -> u64 needs { Hw } {
+    let m = Hw.load_acq64(Hw.at_k_vars() + V_MOUNTS)
+    while m != 0 {
+        if Hw.vr64(m + MT_POINT) == name && Hw.vr64(m + MT_PARENT) == on { return m }
+        m = Hw.load_acq64(m + MT_NEXT)
+    }
+    0
+}
+
+/// Whether a mount was detached, or is the one below everything.
+pub fn mount_is_off(m: u64) -> bool needs { Hw } { Hw.vr64(m + MT_FLAGS) & MOUNT_DETACHED != 0 || m == global(V_FIRST_MOUNT) }
+
+pub fn mounts_first() -> u64 needs { Hw } { Hw.load_acq64(Hw.at_k_vars() + V_MOUNTS) }
+
+pub fn mount_next(m: u64) -> u64 needs { Hw } { Hw.load_acq64(m + MT_NEXT) }
+
+/// Hold both mutexes that keep the tree as it is.
+fn tree_lock() needs { Hw } {
+    mutex_lock(Hw.at_k_vars() + V_RENAME_MUTEX)
+    mutex_lock(Hw.at_k_vars() + V_MOUNT_MUTEX)
+}
+
+fn tree_unlock() needs { Hw } {
+    mutex_unlock(Hw.at_k_vars() + V_MOUNT_MUTEX)
+    mutex_unlock(Hw.at_k_vars() + V_RENAME_MUTEX)
+}
+
+/// Show name `root` of file system `fs` at `at`, which is nothing for the first mount. Takes over the references of
+/// `at`, also when it fails.
+pub fn mount_add(fs: u64, root: u64, at: Place, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    let m = try { mount_new(fs, root, flags)? } catch { e => {
+        if at.name != 0 { place_let_go(at) }
+        fail e
+    } }
+    tree_lock()
+    Hw.w64(m + MT_PARENT, at.mount)
+    Hw.w64(m + MT_POINT, at.name)
+    mount_link(m)
+    tree_unlock()
+    m
+}
+
+fn mount_new(fs: u64, root: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    let m = object_new(K_MOUNT)?
+    for i in 0..(global(V_CPUS) + 63) / 64 {
+        let users = io_frame_new()
+        if users == 0 {
+            mount_unmake(m)
+            fail ENOMEM
+        }
+        Hw.w64(m + MT_USERS + i * 8, DIRECT + users)
+    }
+    name_keep(root)
+    Hw.w64(m + MT_FS, fs)
+    Hw.w64(m + MT_ROOT, root)
+    Hw.w64(m + MT_FLAGS, flags)
+    let _ = Hw.add64(fs + FS_MOUNTS, 1)
+    m
+}
+
+fn mount_unmake(m: u64) needs { Hw } {
+    for i in 0..4 { if Hw.r64(m + MT_USERS + i * 8) != 0 { io_frame_free(Hw.r64(m + MT_USERS + i * 8) - DIRECT) } }
+    retire(K_MOUNT, m)
+}
+
+/// First in the list, so the newest of two on one place is the one to see. The tree is locked.
+fn mount_link(m: u64) needs { Hw } {
+    Hw.w64(m + MT_NEXT, global(V_MOUNTS))
+    Hw.store_rel64(Hw.at_k_vars() + V_MOUNTS, m)
+    if Hw.r64(m + MT_POINT) != 0 { name_mounted(Hw.r64(m + MT_POINT), true) }
+}
+
+fn mount_unlink(m: u64) needs { Hw } {
+    let at = Hw.at_k_vars() + V_MOUNTS
+    while Hw.r64(at) != m { at = Hw.r64(at) + MT_NEXT }
+    Hw.store_rel64(at, Hw.r64(m + MT_NEXT))
+    point_left(Hw.r64(m + MT_POINT))
+}
+
+/// Something was taken off `point`: is anything else mounted there?
+fn point_left(point: u64) needs { Hw } {
+    if point == 0 { return }
+    let m = mounts_first()
+    while m != 0 {
+        if Hw.r64(m + MT_POINT) == point { return }
+        m = mount_next(m)
+    }
+    name_mounted(point, false)
+}
+
+fn has_mounts(m: u64) -> bool needs { Hw } {
+    let c = mounts_first()
+    while c != 0 {
+        if Hw.r64(c + MT_PARENT) == m { return true }
+        c = mount_next(c)
+    }
+    false
+}
+
+/// Whether mount `m` is `top` or somewhere on it.
+fn mount_under(m: u64, top: u64) -> bool needs { Hw } {
+    let at = m
+    while at != 0 {
+        if at == top { return true }
+        at = Hw.r64(at + MT_PARENT)
+    }
+    false
+}
+
+/// Free a mount nobody uses or finds, and what it held.
+fn mount_free(m: u64) needs { Hw } {
+    let fs = Hw.r64(m + MT_FS)
+    let on = Hw.r64(m + MT_PARENT)
+    let point = Hw.r64(m + MT_POINT)
+    name_drop(Hw.r64(m + MT_ROOT))
+    mount_unmake(m)
+    fs_end(fs)
+    if point != 0 { place_let_go(Place { mount: on, name: point }) }
+}
+
+/// Take mount `m` out of the tree. With `lazy` also when it is in use, together with all on it; else that is `EBUSY`.
+pub fn mount_remove(m: u64, lazy: bool) needs { Hw } fails { Errno } {
+    if Hw.r64(m + MT_PARENT) == 0 { fail EBUSY }
+    if lazy {
+        mount_detach_all(m)
+        return
+    }
+    tree_lock()
+    let busy = Hw.or64(m + MT_FLAGS, MOUNT_LEAVING) & (MOUNT_LEAVING | MOUNT_DETACHED) != 0
+    if !busy {
+        // Who took a reference without seeing the flag has counted it by the time every processor gave way.
+        everyone_gave_way()
+        busy = mount_users(m) != 0 || has_mounts(m)
+        if busy { let _ = Hw.and64(m + MT_FLAGS, MOUNT_LEAVING ^ NONE) } else { mount_unlink(m) }
+    }
+    tree_unlock()
+    if busy { fail EBUSY }
+    everyone_gave_way()
+    mount_free(m)
+}
+
+fn mount_detach_all(top: u64) needs { Hw } {
+    while true {
+        tree_lock()
+        // One with nothing on it, until it is the top itself.
+        let m = mounts_first()
+        while m != 0 && !(mount_under(m, top) && !has_mounts(m)) { m = mount_next(m) }
+        if m != 0 {
+            mount_unlink(m)
+            Hw.w64(m + MT_LEFT, NOT_YET)
+            let _ = Hw.or64(m + MT_FLAGS, MOUNT_DETACHED)
+        }
+        tree_unlock()
+        if m == 0 { return }
+        // Now nobody counts on a processor of its own any more, and that sum is final.
+        everyone_gave_way()
+        mount_settle(m)
+        if m == top { return }
+    }
+}
+
+@overflow(wrap)
+fn mount_settle(m: u64) needs { Hw } {
+    let change = mount_users(m) - NOT_YET
+    if Hw.add64(m + MT_LEFT, change) + change == 0 { mount_ended(m) }
+}
+
+/// Show mount `m` at `to` and no longer where it was. Takes over the references of `to`, also when it fails.
+pub fn mount_move(m: u64, to: Place) needs { Hw } fails { Errno } {
+    tree_lock()
+    let on = Hw.r64(m + MT_PARENT)
+    let fine = on != 0 && Hw.vr64(m + MT_FLAGS) & MOUNT_DETACHED == 0
+    let circle = mount_under(to.mount, m)
+    let was = Place { mount: on, name: Hw.r64(m + MT_POINT) }
+    if fine && !circle {
+        mount_unlink(m)
+        mount_put(m, to)
+        mount_link(m)
+    }
+    tree_unlock()
+    if !fine || circle {
+        place_let_go(to)
+        if circle { fail ELOOP }
+        fail EINVAL
+    }
+    place_let_go(was)
+}
+
+/// Write down where a mount sits, so that walks notice.
+fn mount_put(m: u64, at: Place) needs { Hw } {
+    let flags = Hw.irq_save()
+    tree_changes()
+    Hw.vw64(m + MT_PARENT, at.mount)
+    Hw.vw64(m + MT_POINT, at.name)
+    tree_changes()
+    Hw.irq_restore(flags)
+}
+
+/// `pivot_root`: the mount at `new` becomes the top of the tree, and what was there goes to `old`, which lies in it.
+/// Whoever had the old root as root or working directory gets the new one. Both places are the caller's.
+pub fn mounts_pivot(new: Place, old: Place) needs { Hw } fails { Errno } {
+    let root = place_root()
+    let m = new.mount
+    let was = root.mount
+    tree_lock()
+    let on = Hw.r64(m + MT_PARENT)
+    let r: Result<u64, Errno> = try {
+        // Neither may be on the root's own mount, both must be mounts, and the old one must be found from the new.
+        if m == was || old.mount == was { fail EBUSY }
+        if new.name != Hw.r64(m + MT_ROOT) || root.name != Hw.r64(was + MT_ROOT) || on == 0 { fail EINVAL }
+        if !place_under(old, new) { fail EINVAL }
+        if (Hw.vr64(m + MT_FLAGS) | Hw.vr64(was + MT_FLAGS)) & MOUNT_DETACHED != 0 { fail EINVAL }
+        // The first mount of all has no place that the new one could take.
+        if Hw.r64(was + MT_PARENT) == 0 && was == global(V_FIRST_MOUNT) { fail EINVAL }
+        0
+    }
+    let point = Place { mount: on, name: Hw.r64(m + MT_POINT) }
+    if r is .Ok(_) {
+        place_hold(old)
+        mount_unlink(m)
+        mount_unlink(was)
+        mount_put(m, Place { mount: Hw.r64(was + MT_PARENT), name: Hw.r64(was + MT_POINT) })
+        mount_put(was, old)
+        mount_link(m)
+        mount_link(was)
+        place_hold(new)
+    }
+    tree_unlock()
+    let _ = unpack(r)?
+    place_let_go(point)
+    places_swap(root, new)
+    place_let_go(new)
+}
+
+/// The mount that everything started with. It stays below all others.
+pub const V_FIRST_MOUNT: u64 = V_IO + 520
+
+/// Whether `p` is `top` or below it, also through mounts. The tree is locked.
+fn place_under(p: Place, top: Place) -> bool needs { Hw } {
+    let at = p
+    while at.mount != top.mount {
+        if Hw.r64(at.mount + MT_PARENT) == 0 { return false }
+        at = Place { mount: Hw.r64(at.mount + MT_PARENT), name: Hw.r64(at.mount + MT_POINT) }
+    }
+    is_under(at.name, top.name)
+}
+
+/// What is on top of a place, when something is mounted over it. Walks don't look for that where they start, so `/` and
+/// `.` lead under it. The caller holds `p` and gets the other instead.
+pub fn place_top(p: Place) -> Place needs { Hw } {
+    let at = p
+    while name_is_mounted(at.name) {
+        let m = mount_on(at.mount, at.name)
+        if m == 0 || !mount_try_keep(m) { return at }
+        let up = Place { mount: m, name: Hw.r64(m + MT_ROOT) }
+        name_keep(up.name)
+        place_let_go(at)
+        at = up
+    }
+    at
+}
+
+/// Sleep until every processor has let go of what it saw without a lock before this.
+pub fn everyone_gave_way() needs { Hw } {
+    let from = nanos() + 1_000_000
+    for i in 0..global(V_CPUS) {
+        while Hw.vr64(cpu_at(i) + C_GAVE_WAY) <= from {
+            sleep_prepare()
+            sleep_until(nanos() + 2_000_000)
+        }
+    }
+}
+
+// ---- the system calls
+
+const MS_READ_ONLY: u64 = 1
+const MS_REMOUNT: u64 = 0x20
+const MS_NO_TIMES: u64 = 0x400
+const MS_BIND: u64 = 0x1000
+const MS_MOVE: u64 = 0x2000
+const MS_ALL: u64 = 0x4000
+/// Whether mounts appear in copies of the tree. There is one tree, so there is nothing to do.
+const MS_SHARING: u64 = 0x1e_0000
+
+fn call_mount(source: u64, at: u64, kind: u64, given: u64, data: u64) -> u64 needs { Hw } fails { Errno } {
+    if my_uid() != 0 { fail EPERM }
+    // Programs from long ago put a mark in the upper half.
+    let flags = if given & 0xffff_0000 == 0xc0ed_0000 { given & 0xffff } else { given & 0xffff_ffff }
+    let own: u64 = (if flags & MS_READ_ONLY != 0 { MOUNT_READ_ONLY } else { 0 }) | (if flags & MS_NO_TIMES != 0 { MOUNT_NO_TIMES } else { 0 })
+    let to = place_top(place_of(AT_HERE, at, WALK_FOLLOW)?)
+    if flags & (MS_REMOUNT | MS_SHARING) != 0 {
+        let r: Result<u64, Errno> = try {
+            if to.name != Hw.r64(to.mount + MT_ROOT) { fail EINVAL }
+            if flags & MS_REMOUNT != 0 {
+                if flags & MS_BIND == 0 { fs_remount(Hw.r64(to.mount + MT_FS), flags & MS_READ_ONLY != 0)? }
+                let _ = Hw.and64(to.mount + MT_FLAGS, (MOUNT_READ_ONLY | MOUNT_NO_TIMES) ^ NONE)
+                let _ = Hw.or64(to.mount + MT_FLAGS, own)
+            }
+            0
+        }
+        place_let_go(to)
+        return unpack(r)?
+    }
+    if flags & (MS_BIND | MS_MOVE) != 0 {
+        // The place of the source isn't followed into what covers it only for `.` and `/`, as for the target.
+        let from = try { place_top(place_of(AT_HERE, source, WALK_FOLLOW)?) } catch { e => {
+            place_let_go(to)
+            fail e
+        } }
+        let r: Result<u64, Errno> = try {
+            if (node_kind(node_of(from)) == S_IFDIR) != (node_kind(node_of(to)) == S_IFDIR) {
+                place_let_go(to)
+                fail ENOTDIR
+            }
+            if flags & MS_MOVE != 0 {
+                if from.name != Hw.r64(from.mount + MT_ROOT) {
+                    place_let_go(to)
+                    fail EINVAL
+                }
+                mount_move(from.mount, to)?
+            } else { mount_bind(from, to, flags & MS_ALL != 0)? }
+            0
+        }
+        place_let_go(from)
+        return unpack(r)?
+    }
+    let fs = try { mount_source(source, kind, own & MOUNT_READ_ONLY != 0, data, node_kind(node_of(to)) == S_IFDIR)? } catch { e => {
+        place_let_go(to)
+        fail e
+    } }
+    let _ = mount_add(fs, Hw.r64(fs + FS_ROOT), to, own)?
+    0
+}
+
+/// A file system of the kind whose name is at user address `kind`.
+fn mount_source(source: u64, kind: u64, read_only: bool, data: u64, directory: bool) -> u64 needs { Hw } fails { Errno } {
+    let name = path_take(kind)?
+    let which: u64 = if bytes_are(name, "ext4") { FS_EXT4 } else { if bytes_are(name, "tmpfs") || bytes_are(name, "ramfs") { FS_MEMORY } else { if bytes_are(name, "devtmpfs") { FS_DEVICES } else { 0 } } }
+    frame_free(name.at - DIRECT)
+    if which == 0 { fail ENODEV }
+    if !directory { fail ENOTDIR }
+    match which {
+        FS_EXT4 => mount_disk(source, read_only)?,
+        FS_MEMORY => {
+            let mode = mount_option(data, "mode=", 8, 0x3ff)?
+            let uid = mount_option(data, "uid=", 10, 0)?
+            let gid = mount_option(data, "gid=", 10, 0)?
+            let fs = memory_new(mode & 0xfff)?
+            let root = Hw.r64(Hw.r64(fs + FS_ROOT) + NM_NODE)
+            Hw.w64(root + N_UID, uid)
+            Hw.w64(root + N_GID, gid)
+            fs
+        }
+        // There is one `/dev`, wherever it is mounted.
+        _ => global(V_DEVICE_FILES),
+    }
+}
+
+/// The number after `name` in the options at user address `data`, which are parted by commas.
+fn mount_option(data: u64, name: str, base: u64, otherwise: u64) -> u64 needs { Hw } fails { Errno } {
+    if data == 0 { return otherwise }
+    let t = path_take(data)?
+    let found = otherwise
+    let i: u64 = 0
+    while i < t.len {
+        let k: u64 = 0
+        while k < name.len() && i + k < t.len && Hw.r8(t.at + i + k) == name.byte(k) { k += 1 }
+        let good = k == name.len()
+        let v: u64 = 0
+        while i + k < t.len && Hw.r8(t.at + i + k) != ',' {
+            let d = Hw.r8(t.at + i + k).to_u64()
+            if d < 48 || d >= 48 + base || v > 0xffff_ffff { good = false } else { v = v * base + d - 48 }
+            k += 1
+        }
+        if good { found = v }
+        i += k + 1
+    }
+    frame_free(t.at - DIRECT)
+    found
+}
+
+/// The file system on the disk that the path at user address `at` names.
+fn mount_disk(at: u64, read_only: bool) -> u64 needs { Hw } fails { Errno } {
+    let p = place_of(AT_HERE, at, WALK_FOLLOW)?
+    let n = node_of(p)
+    let device = Hw.r64(n + N_DEVICE)
+    let block = node_kind(n) == S_IFBLK
+    place_let_go(p)
+    if !block { fail ENOTBLK }
+    let disk: u64 = if device >> 8 == DISK_MAJOR { disk_at((device & 0xff) / 16) } else { 0 }
+    if disk == 0 { fail ENXIO }
+    ext4_mount(disk, read_only)?
+}
+
+/// Show what is at `from` at `to` as well, with `all` also what is mounted below it. Takes over the references of `to`.
+fn mount_bind(from: Place, to: Place, all: bool) needs { Hw } fails { Errno } {
+    let kept = Hw.r64(from.mount + MT_FLAGS) & (MOUNT_READ_ONLY | MOUNT_NO_TIMES)
+    let top = mount_add(Hw.r64(from.mount + MT_FS), from.name, to, kept)?
+    if !all { return }
+    // Copies of the mounts below, each on the copy of the one it sits on. Those made here aren't copied again.
+    mount_copies(from, top, from.mount, 0)?
+}
+
+const BINDS_DEEP: u64 = 16
+
+/// Copy what is mounted on `on`, inside `within` when that is its own mount, to the same names seen through `to`.
+fn mount_copies(within: Place, to: u64, on: u64, deep: u64) needs { Hw } fails { Errno } {
+    if deep > BINDS_DEEP { fail ELOOP }
+    let last: u64 = 0
+    while true {
+        tree_lock()
+        // The list grows at its front while this goes on, so what comes after the last one is still right.
+        let c = if last == 0 { mounts_first() } else { mount_next(last) }
+        while c != 0 && !(Hw.r64(c + MT_PARENT) == on && !mount_under(c, to) && (on != within.mount || is_under(Hw.r64(c + MT_POINT), within.name))) { c = mount_next(c) }
+        if c != 0 { mount_keep(c) }
+        tree_unlock()
+        if last != 0 { mount_drop(last) }
+        if c == 0 { return }
+        last = c
+        let r: Result<u64, Errno> = try {
+            let at = Place { mount: to, name: Hw.r64(c + MT_POINT) }
+            place_hold(at)
+            let copy = mount_add(Hw.r64(c + MT_FS), Hw.r64(c + MT_ROOT), at, Hw.r64(c + MT_FLAGS) & (MOUNT_READ_ONLY | MOUNT_NO_TIMES))?
+            mount_copies(within, copy, c, deep + 1)?
+            0
+        }
+        if r is .Err(e) {
+            mount_drop(c)
+            fail e
+        }
+    }
+}
+
+const UMOUNT_FORCE: u64 = 1
+const UMOUNT_LAZY: u64 = 2
+const UMOUNT_NOFOLLOW: u64 = 8
+
+fn call_umount(at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if my_uid() != 0 { fail EPERM }
+    if flags & ((UMOUNT_FORCE | UMOUNT_LAZY | UMOUNT_NOFOLLOW) ^ NONE) != 0 { fail EINVAL }
+    let p = place_top(place_of(AT_HERE, at, if flags & UMOUNT_NOFOLLOW != 0 { 0 } else { WALK_FOLLOW })?)
+    let m = p.mount
+    let is_root = p.name == Hw.r64(m + MT_ROOT)
+    let fs = Hw.r64(m + MT_FS)
+    place_let_go(p)
+    if !is_root { fail EINVAL }
+    // A disk that can't be written any more must still be let go.
+    let _ = try { fs_sync(fs)?; true } catch { Errno { .. } => false }
+    mount_remove(m, flags & UMOUNT_LAZY != 0)?
+    0
+}
+
+fn call_pivot(new: u64, old: u64) -> u64 needs { Hw } fails { Errno } {
+    if my_uid() != 0 { fail EPERM }
+    let a = place_top(place_of(AT_HERE, new, WALK_FOLLOW | WALK_DIRECTORY)?)
+    let r: Result<u64, Errno> = try {
+        let b = place_top(place_of(AT_HERE, old, WALK_FOLLOW | WALK_DIRECTORY)?)
+        let r: Result<u64, Errno> = try { mounts_pivot(a, b)?; 0 }
+        place_let_go(b)
+        unpack(r)?
+    }
+    place_let_go(a)
+    unpack(r)?
+}
+
+fn call_chroot(at: u64) -> u64 needs { Hw } fails { Errno } {
+    let p = place_of(AT_HERE, at, WALK_FOLLOW | WALK_DIRECTORY)?
+    let r: Result<u64, Errno> = try {
+        if !may(node_of(p), MAY_SEARCH) { fail EACCES }
+        if my_uid() != 0 { fail EPERM }
+        place_set(p, true)?
+        0
+    }
+    place_let_go(p)
+    unpack(r)?
+}

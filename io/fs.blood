@@ -54,6 +54,22 @@ pub fn fs_end(fs: u64) needs { Hw } {
     retire(K_FS, fs)
 }
 
+/// Make a file system read-only, or let it be written again.
+pub fn fs_remount(fs: u64, read_only: bool) needs { Hw } fails { Errno } {
+    if Hw.r64(fs + FS_KIND) == FS_EXT4 { ext4_remount(fs, read_only)? }
+}
+
+/// The machine stops: leave every disk as if it had been unmounted, where nothing writes any more.
+pub fn disks_rest() needs { Hw } {
+    mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
+    let fs = fs_first()
+    while fs != 0 {
+        let _ = try { fs_remount(fs, true)?; true } catch { Errno { .. } => false }
+        fs = fs_after(fs)
+    }
+    mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)
+}
+
 /// The longest a file can get.
 pub fn fs_size_most(n: u64) -> u64 needs { Hw } { if kind_of(n) == FS_EXT4 { 0xfff_ffff_f000 } else { SIZE_MOST } }
 
@@ -280,6 +296,7 @@ fn writer_run() needs { Hw } {
         if global(V_WRITER_ASKED) == 0 { wait_sleep(thread_waiter(), nanos() + 1_000_000_000) } else { sleep_cancel() }
         let _ = wait_remove(thread_waiter())
         set_global(V_WRITER_ASKED, 0)
+        mounts_end()
         let now = nanos()
         let many = tally_about(TALLY_DIRTY) > global(V_DIRTY_MOST) / 2
         if now < next && !many { continue }
