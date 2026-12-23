@@ -48,6 +48,7 @@
 | `init=/disk -- stress 8 16 1`, with `DISK=` an ext4 image | 16 processes write, cut, rename and delete for 8 seconds, every byte compared, also after mounting again |
 | `init=/names -- 25`, also with `ext4` and `DISK=` | 16 processes look names up while others rename, make and delete them |
 | `test/root.sh` | boots a shell from an ext4 disk without an archive, changes its root and remounts, compared with Linux; the disk must be clean afterwards |
+| `test/exchange.sh` | passes one disk back and forth between Linux and bernel, five kinds of ext4; each changes a good part of some 30,000 names and prints what it leaves, and the other must find the same |
 | `test/fsbench.sh` | what programs do with files, against Linux with ext4, XFS and `tmpfs`: [docs/climb-files.md](docs/climb-files.md) |
 | `tools/run.sh threads=60 init=hello` | pipes, mutexes and timed sleep between many kernel threads, every byte checked |
 | `tools/run.sh soak=300` with 16 processors | five minutes of contended locks, frames and timers; compares the clocks of the processors |

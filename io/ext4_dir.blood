@@ -66,8 +66,10 @@ fn names_page(dir: u64, i: u64) -> u64 needs { Hw } fails { Errno } {
     let b = page_data(p)
     let fine = true
     if has_sums(fs) {
-        if has_tail(b) { fine = le32(b + PAGE - 4) == crc(node_seed(dir), b, PAGE - TAIL) } else {
-            let from = pairs_at(b)
+        // An index block is told by its head: Linux leaves the old tail's bytes at its end when it makes one out of a
+        // block of names.
+        let from = pairs_at(b)
+        if from == 0 && has_tail(b) { fine = le32(b + PAGE - 4) == crc(node_seed(dir), b, PAGE - TAIL) } else {
             fine = pairs_right(fs, b, from) && le32(b + from + le16(b + from) * 8 + 4) == pairs_sum(dir, b, from)
         }
     }
