@@ -1,7 +1,7 @@
 #!/bin/bash
 # Real disks, as QEMU plays them: NVMe and SATA under the stress test with ext4, disks that fail, answer late or never, and
 # that a disk nobody named is never written. Run tools/build.sh and tools/archive.sh first. Needs e2fsprogs and a static
-# busybox. About a minute.
+# busybox. About two minutes.
 cd "$(dirname "$0")/.."
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
 # SeaBIOS takes the last page of what QEMU loaded when there is an NVMe disk, so the archive gets some room at its end.
@@ -61,6 +61,18 @@ fails() { # event, image, sector
   echo "-drive file.driver=blkdebug,file.config=$2.conf,file.image.driver=file,file.image.filename=$2,format=raw,if=none,id=d,werror=report,rerror=report"
 }
 takes() { echo "-drive driver=null-co,size=100M,read-zeroes=on,latency-ns=$1,if=none,id=d"; }
+# A root that can't be read: the start ends and says why, instead of waiting for ever.
+rootless() { # name, drive, device
+  ARCHIVE= QEMU_MORE="$2 $3" CPUS=2 MEM=512M timeout 90 tools/run.sh root=/dev/vda init=/x > "$d/$1.txt" 2>&1 < /dev/null
+  [ $? = 35 ] && grep -qa 'there is no root file system' "$d/$1.txt"; say $? "$1" "$d/$1.txt"
+}
+rootless nvme-root-fails "$(fails read_aio "$d/f" 0)" "$nvme" &
+rootless sata-root-fails "$(fails read_aio "$d/g" 0)" "$sata" &
+# The BIOS waits for this one first, and then the kernel for 30 seconds.
+rootless sata-root-silent "$(takes 32000000000)" "$sata" &
+# Partitions are looked for before anything else runs.
+bad nvme-no-table "$(fails read_aio "$d/h" 0)" "$nvme" read '^1' &
+bad sata-no-table "$(fails read_aio "$d/i" 0)" "$sata" read '^1' &
 bad nvme-bad-sector "$(fails read_aio "$d/a" 4096)" "$nvme" read '^1' &
 bad sata-bad-sector "$(fails read_aio "$d/b" 4096)" "$sata" read '^1' &
 bad nvme-no-writes "$(fails write_aio "$d/c")" "$nvme" write 'Input/output error' &

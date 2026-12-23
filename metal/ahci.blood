@@ -21,7 +21,7 @@ const AP_LISTS: u64 = 24
 /// Numbers in use, and those the controller was told of.
 const AP_USED: u64 = 32
 const AP_BROKEN: u64 = 40
-/// Set in the interrupt when something failed, and errors in a row.
+/// 1 when something failed, set in the interrupt; 2 when the disk stopped answering. And errors in a row.
 const AP_ERROR: u64 = 48
 const AP_FAILED: u64 = 56
 const AP_WRITES: u64 = 64
@@ -326,7 +326,7 @@ pub fn ahci_look(slow: bool) needs { Hw } {
                         if ahci_has(q, i) && Hw.vr64(q + AP_SENT + i * 8) == sent && nanos() > sent + 30_000_000_000 { late = true }
                     }
                 }
-                if late { Hw.vw64(q + AP_ERROR, 1) }
+                if late { Hw.vw64(q + AP_ERROR, 2) }
             }
             if Hw.vr64(q + AP_ERROR) != 0 { port_repair(q) }
         }
@@ -339,10 +339,16 @@ fn port_repair(q: u64) needs { Hw } {
     let r = Hw.r64(q + AP_REGISTERS)
     // The one it was at.
     let at = (Hw.vr32(r + PORT_COMMAND) >> 8).to_u64() & 31
+    let silent = Hw.vr64(q + AP_ERROR) == 2
     let stopped = port_stop(r)
     let tries = Hw.r64(q + AP_FAILED) + 1
     Hw.w64(q + AP_FAILED, tries)
     let good = stopped && tries < 16 && port_go(r)
+    if good && silent {
+        // The reset in between ended what it was still at. That was its last chance: each more would cost 30 seconds.
+        stopped = port_stop(r)
+        good = false
+    }
     let bad: [u64; 8] = [0; 8]
     let bads: u64 = 0
     let flags = lock_irq(q + AP_LOCK)

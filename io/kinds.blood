@@ -295,6 +295,8 @@ pub fn io_start() needs { Hw } {
     if !timers { panic("no memory for the thread of the timers") }
     if metal(M_MAGIC) != 0 { remapping_off() }
     pci_scan(0)
+    // Before the first read: its thread is what ends a request that a real disk fails or never answers.
+    metal_start()
     devices_enter()
     let root = try { root_start()?; true } catch { Errno { code } => {
         log_num("no root: error ", code, "")
@@ -303,7 +305,6 @@ pub fn io_start() needs { Hw } {
     if !root { panic("there is no root file system") }
     let writer = try { thread_start(thread_new(RUN_WRITER, 0)?); thread_start(thread_new(RUN_LOOKS, 0)?); netcards_start()?; true } catch { Errno { .. } => false }
     if !writer { panic("no memory for the thread that writes back") }
-    metal_start()
     if has_word("test=card") { cards_test() }
     if has_word("test=isolate") { isolate_test() }
     if has_word("test=disk") { disk_test() }
