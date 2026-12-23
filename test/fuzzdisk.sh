@@ -1,9 +1,10 @@
 #!/bin/sh
 # Runs test/programs/fuzzdisk.c on several disks at once: with and without checksums, cleanly unmounted and with a
 # journal to recover. Fails when the kernel stops, hangs, or doesn't give back all memory. Needs root to fill the disks.
-# Usage: test/fuzzdisk.sh [seconds] [seed]
+# To repeat a failure: IMAGE=(the disk it saved) test/fuzzdisk.sh 10 SEED ROUND
+# Usage: test/fuzzdisk.sh [seconds] [seed] [first round]
 cd "$(dirname "$0")/.."
-seconds=${1:-40} seed=${2:-$(date +%s)}
+seconds=${1:-40} seed=${2:-$(date +%s)} first=${3:-0}
 work=$(mktemp -d /dev/shm/fuzzdisk.XXXXXX); trap 'rm -rf "$work"' EXIT
 mkdir "$work/root" "$work/at"; musl-gcc -static -O2 -w -o "$work/root/fuzzdisk" test/programs/fuzzdisk.c
 (cd "$work/root" && ls | cpio --quiet -o -H newc) > "$work/root.cpio"
@@ -23,9 +24,11 @@ for kind in 'plain ^metadata_csum' 'plain metadata_csum' 'cut ^metadata_csum' 'c
   else sudo umount "$work/at"; cp "$d.new" "$d"; fi
 done
 for i in 1 2 3 4; do (
-  DISK=$work/$i ARCHIVE=$work/root.cpio CPUS=2 MEM=512M timeout $((seconds + 25)) tools/run.sh init=/fuzzdisk -- "$seconds" "$seed" $3 $4 < /dev/null > "$work/log$i" 2>&1; got=$?
+  [ -n "${IMAGE:-}" ] && { [ $i = 1 ] || exit 0; cp "$IMAGE" "$work/1"; }
+  cp "$work/$i" "$work/$i.first"
+  DISK=$work/$i ARCHIVE=$work/root.cpio CPUS=2 MEM=512M timeout $((seconds + 25)) tools/run.sh init=/fuzzdisk -- "$seconds" "$seed" "$first" < /dev/null > "$work/log$i" 2>&1; got=$?
   last=$(grep -a '^round' "$work/log$i" | tail -1 | tr -d '\r')
   if [ $got = 33 ] && ! grep -aq 'not given back\|FAILED' "$work/log$i"; then echo "ok   disk $i: $(grep -a '^rounds' "$work/log$i" | tr -d '\r')"
-  else echo "FAIL disk $i: exit $got, seed $seed, at $last"; grep -avE '^round| to 0x|ext4:|^$' "$work/log$i" | tail -"${LINES_SHOWN:-22}"; cp "$work/$i" "/tmp/fuzzdisk-$i.img" 2>/dev/null; fi ) > "$work/out$i" & done; wait
+  else echo "FAIL disk $i: exit $got, seed $seed, at $last"; grep -avE '^round| to 0x|ext4:|^$' "$work/log$i" | tail -"${LINES_SHOWN:-22}"; cp "$work/$i.first" "/tmp/fuzzdisk-$seed-$i.img"; echo "the disk before any damage: /tmp/fuzzdisk-$seed-$i.img"; fi ) > "$work/out$i" & done; wait
 cat "$work"/out?
 ! grep -q FAIL "$work"/out?

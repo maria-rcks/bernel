@@ -186,8 +186,25 @@ fn name_free(nm: u64) needs { Hw } {
     if Hw.r64(nm + NM_AT) != nm + NM_TEXT { retire(K_LONG_NAME, Hw.r64(nm + NM_AT)) }
     retire(K_NAME, nm)
     tally(TALLY_NAMES, NONE)
-    if n != 0 { node_drop(n) }
+    if n != 0 {
+        let _ = Hw.cas64(n + N_NAME, nm, 0)
+        node_drop(n)
+    }
     if parent != 0 { name_drop(parent) }
+}
+
+/// Make `nm` the name of its node, if that is a directory. A directory has one name, or locking it after the one above
+/// could go around in circles. Only a damaged disk has two. False then.
+fn name_claim(nm: u64, n: u64) -> bool needs { Hw } {
+    if node_kind(n) != S_IFDIR { return true }
+    while true {
+        let was = Hw.cas64(n + N_NAME, 0, nm)
+        if was == 0 || was == nm { return true }
+        // One on its way out of the cache lets go in a moment. It can be looked at until this gives way.
+        if Hw.vr64(was + NM_COUNT) < NAME_DEAD { return false }
+        thread_yield()
+    }
+    false
 }
 
 /// Give a name its text.
@@ -212,6 +229,12 @@ fn name_new(parent: u64, t: Bytes, node: u64) -> u64 needs { Hw } fails { Errno 
         fail e
     } }
     Hw.w64(nm + NM_COUNT, 1)
+    if node != 0 && !name_claim(nm, node) {
+        if Hw.r64(nm + NM_AT) != nm + NM_TEXT { object_free(K_LONG_NAME, Hw.r64(nm + NM_AT)) }
+        object_free(K_NAME, nm)
+        node_drop(node)
+        fail EUCLEAN
+    }
     Hw.w64(nm + NM_NODE, node)
     Hw.w64(nm + NM_PARENT, parent)
     if ok && parent != 0 {
@@ -336,6 +359,8 @@ pub fn name_is_here(nm: u64, dir: u64) -> bool needs { Hw } {
 
 /// A file was made under a name that stood for nothing. Takes over the caller's reference to the node.
 pub fn name_fill(nm: u64, node: u64) needs { Hw } {
+    // It is new, so nobody else can have it.
+    let _ = name_claim(nm, node)
     Hw.store_rel64(nm + NM_NODE, node)
     let dir = Hw.r64(Hw.r64(nm + NM_PARENT) + NM_NODE)
     if node_flags(dir) & NODE_IN_MEMORY != 0 { memory_enter(dir, nm) }

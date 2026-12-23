@@ -106,7 +106,7 @@ int main(int argc, char **argv) {
     for (u64 at = 0; at < size; at += 1 << 20) if (pread(disk, good + at, 1 << 20, at) != 1 << 20) { puts("can't read the disk"); return 2; }
     for (u64 b = 0; b < blocks; b++) for (int i = 0; i < B; i++) if (good[b * B + i]) { full[fulls++] = b; break; }
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); u64 end = t.tv_sec + seconds, mounted = 0, i;
-    for (i = first; i < first + count; i++) {
+    for (i = first; i - first < count; i++) {
         clock_gettime(CLOCK_MONOTONIC, &t); if ((u64)t.tv_sec >= end) break;
         state = mix(seed) + i * 1000003;
         printf("round %lu\n", i);

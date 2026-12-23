@@ -144,7 +144,9 @@ fn ext4_open(fs: u64, disk: u64, read_only: bool) needs { Hw } fails { Errno } {
             journal_open(fs, le32(DIRECT + page + 1024 + 224))?
             super_read(disk, page)?
             super_take(fs, disk, DIRECT + page + 1024, read_only)?
-        } else { Hw.w64(fs + FS_READ_ONLY, 1) }
+        }
+        // Also when recovery brought back a superblock that would allow writing: the journal was closed by then.
+        if journal_of(fs) == 0 { Hw.w64(fs + FS_READ_ONLY, 1) }
         0
     }
     io_frame_free(page)
