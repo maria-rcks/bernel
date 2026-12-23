@@ -4,6 +4,12 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#ifndef AF_PACKET
+#define AF_PACKET 17
+#endif
+#ifndef AF_NETLINK
+#define AF_NETLINK 16
+#endif
 #include <signal.h>
 #include <sys/wait.h>
 #include <sys/ioctl.h>
@@ -103,6 +109,9 @@ int main(int argc, char **argv) {
     socks[4] = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0), bind(socks[4], (void *)&here, len), getsockname(socks[4], (void *)&here, &len), connect(socks[4], (void *)&here, len);
     here.sin_port = htons(1024 + getpid() % 60000), socks[5] = socket(AF_INET, SOCK_STREAM, 0), bind(socks[5], (void *)&here, len), listen(socks[5], 4), getsockname(socks[5], (void *)&here, &len), socks[6] = socket(AF_INET, SOCK_STREAM, 0), connect(socks[6], (void *)&here, len), socks[7] = accept4(socks[5], 0, 0, SOCK_NONBLOCK), fcntl(socks[5], F_SETFL, O_NONBLOCK), fcntl(socks[6], F_SETFL, O_NONBLOCK), socks[8] = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
     static struct sockaddr_in server; server = here;
+    // And those that talk about the network itself: netlink, packets as they come, raw ones.
+    int net = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, 0), tap = socket(AF_PACKET, SOCK_RAW | SOCK_NONBLOCK, 0x300), ping = socket(AF_INET, SOCK_RAW | SOCK_NONBLOCK, 1);
+    static struct { unsigned len; unsigned short type, flags; unsigned seq, pid; unsigned char body[240]; } ask;
     int i;
     for (i = 0; i < 20000; i++) {
         long n = draw() % 340;
@@ -122,6 +131,14 @@ int main(int argc, char **argv) {
         if (n == SYS_write || n == SYS_writev) a = master < 0 || draw() & 1 ? 77 : master + (draw() & 1);
         if (n == SYS_ioctl) { a = master >= 0 && draw() & 3 ? master + (draw() & 1) : a; if (draw() & 7) b = asks[draw() % (sizeof asks / sizeof *asks)]; }
         if (n == SYS_pipe2) b |= 04000;
+        if (n == SYS_sendto && !(draw() & 3)) {
+            // A request that looks right at first, with small numbers and attributes of all lengths.
+            ask.type = 16 + draw() % 16, ask.flags = 1 | (draw() & 1 ? 0x300 : draw() & 0x705), ask.seq++; int at = (int[]){16, 8, 12, 12}[(ask.type >> 2) & 3];
+            for (int k = 0; k < at; k++) ask.body[k] = draw() & 3 ? draw() % 34 : 0; ask.body[0] = (int[]){0, 2, 10, 2}[draw() % 4], ask.body[4] = draw() % 3;
+            while (at < 200 && draw() & 7) { int len = draw() & 7 ? 4 + (int[]){4, 16, 3, 0}[draw() % 4] : draw() % 60; ask.body[at] = len, ask.body[at + 1] = 0, ask.body[at + 2] = 1 + draw() % 9, ask.body[at + 3] = 0; for (int k = 4; k < 36; k++) ask.body[at + k] = draw() & 1 ? draw() : 127; at += (len + 3) & ~3; }
+            ask.len = 16 + at + (draw() & 7 ? 0 : (int)(draw() % 40) - 20); syscall(n, net, &ask, 16 + (at & 255), 0, 0, 0); while (syscall(SYS_recvfrom, net, room, 1 + draw() % 4000, 0, 0, 0) > 0 && draw() & 3) {} continue;
+        }
+        if (n == SYS_sendmsg && !(draw() & 1)) { syscall(SYS_sendto, draw() & 1 ? ping : tap, pick(), draw() % 3000, 0, &server, 16); syscall(SYS_recvfrom, ping, room, 99, 0, 0, 0); continue; }
         if ((n >= SYS_socket && n <= SYS_getsockopt) || n == SYS_accept4 || n == SYS_recvmmsg || n == SYS_sendmmsg || (n == SYS_ioctl && !(draw() & 3))) {
             // One that waits after all would keep this program forever, and so would lingering.
             if (n == SYS_accept) n = SYS_accept4;

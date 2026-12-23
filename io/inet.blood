@@ -42,6 +42,8 @@ pub const F_TELL_HERE: u64 = 32
 pub const F_TELL_TTL: u64 = 64
 pub const F_TELL_TOS: u64 = 128
 pub const F_TELL_ERRORS: u64 = 256
+/// A raw one whose program writes the header of IP itself.
+pub const F_HEADERS: u64 = 512
 
 pub fn flag(s: u64, f: u64) -> bool needs { Hw } { Hw.vr64(s + I_FLAGS) & f != 0 }
 pub fn flag_set(s: u64, f: u64) needs { Hw } { let _ = Hw.or64(s + I_FLAGS, f) }
@@ -313,6 +315,8 @@ pub fn flow_hash(a: Peer, b: Peer) -> u64 needs { Hw } {
 // ---- making and naming one
 
 pub fn inet_new(family: u64, kind: u64, protocol: u64) -> u64 needs { Hw } fails { Errno } {
+    // A socket for `ping` without rights: nobody may, unless the machine's owner says so.
+    if kind == SOCK_DGRAM && protocol == IPPROTO_ICMP { fail EACCES }
     let s: u64 = match kind {
         SOCK_DGRAM => {
             if protocol != 0 && protocol != IPPROTO_UDP { fail EPROTONOSUPPORT }
@@ -328,7 +332,10 @@ pub fn inet_new(family: u64, kind: u64, protocol: u64) -> u64 needs { Hw } fails
             Hw.w64(s + S_READ_ROOM, TCP_ROOM)
             s
         }
-        3 => fail if my_uid() != 0 { EPERM } else { EPROTONOSUPPORT },
+        SOCK_RAW => {
+            if family != AF_INET { fail if my_uid() != 0 { EPERM } else { EPROTONOSUPPORT } }
+            raw_new(protocol)?
+        }
         _ => fail ESOCKTNOSUPPORT,
     }
     Hw.w64(s + I_COUNT, 1)
@@ -360,7 +367,7 @@ pub fn is_tcp(s: u64) -> bool needs { Hw } { Hw.r64(s + S_TYPE) == SOCK_STREAM }
 pub fn inet_ask(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
     let tcp = is_tcp(a.s)
     match a.what {
-        ASK_SEND => if tcp { tcp_send(mut a)? } else { udp_send(mut a)? },
+        ASK_SEND => if tcp { tcp_send(mut a)? } else { if is_raw(a.s) { raw_send(mut a)? } else { udp_send(mut a)? } },
         ASK_RECEIVE => if tcp { tcp_receive(mut a)? } else { udp_receive(mut a)? },
         ASK_ACCEPT => if tcp { tcp_accept(mut a)? } else { fail ENOTSUP },
         _ => {
@@ -372,7 +379,12 @@ pub fn inet_ask(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
 }
 
 pub fn inet_poll(s: u64) -> u64 needs { Hw } { if is_tcp(s) { tcp_poll(s) } else { udp_poll(s) } }
-pub fn inet_close(s: u64) needs { Hw } { if is_tcp(s) { tcp_close(s) } else { udp_close(s) } }
+pub fn is_raw(s: u64) -> bool needs { Hw } { Hw.r64(s + S_TYPE) == SOCK_RAW }
+
+pub fn inet_close(s: u64) needs { Hw } {
+    if is_raw(s) { raw_leave(s) }
+    if is_tcp(s) { tcp_close(s) } else { udp_close(s) }
+}
 pub fn inet_shutdown(s: u64, how: u64) needs { Hw } fails { Errno } { if is_tcp(s) { tcp_shutdown(s, how)? } else { udp_shutdown(s, how)? } }
 pub fn inet_waiting(s: u64) -> u64 needs { Hw } fails { Errno } { if is_tcp(s) { tcp_waiting(s)? } else { udp_waiting(s) } }
 pub fn inet_unread(s: u64) -> u64 needs { Hw } { if is_tcp(s) { tcp_unread(s) } else { 0 } }
@@ -390,6 +402,11 @@ pub fn inet_bind(s: u64, name: Bytes) needs { Hw } fails { Errno } {
     let r: Result<u64, Errno> = try {
         if flag(s, F_LISTED) || is_tcp(s) && !tcp_is_new(s) { fail EINVAL }
         addr_put(s + I_HERE, p.addr)
+        // It has a protocol there and no port.
+        if is_raw(s) {
+            mutex_unlock(s + I_MUTEX)
+            return
+        }
         port_take(s, p.port)?
         flag_set(s, (if is_any(p.addr) { 0 } else { F_CHOSE_HERE }) | (if p.port != 0 { F_CHOSE_PORT } else { 0 }))
         0
@@ -417,6 +434,14 @@ fn option_flag(level: u64, what: u64) -> u64 {
 }
 
 pub fn inet_option_set(s: u64, level: u64, what: u64, v: u64) needs { Hw } fails { Errno } {
+    if is_raw(s) {
+        // Its own header, and which kinds of ICMP to leave out: whoever says so still gets them, and must look anyway.
+        if level == 0 && what == 3 {
+            if v != 0 { flag_set(s, F_HEADERS) } else { flag_clear(s, F_HEADERS) }
+            return
+        }
+        if level == 255 && what == 1 { return }
+    }
     if level == IPPROTO_TCP && is_tcp(s) {
         tcp_option_set(s, what, v)?
         return

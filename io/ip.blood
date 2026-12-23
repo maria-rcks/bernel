@@ -94,21 +94,10 @@ pub fn headers_put(h: u64, l: u64, mac: u64, p: u64, sums: bool) -> u64 needs { 
     put_turned(h + 12, if four { TYPE_IP4 } else { TYPE_IP6 })
     let ip = h + ETHERNET
     let up = ip + (if four { 20 } else { 40 })
-    let head = match protocol { IPPROTO_TCP => tcp_head_put(up, p), IPPROTO_UDP => 8, _ => 0 }
+    let head = if Hw.r64(p + P_BARE) != 0 { 0 } else { match protocol { IPPROTO_TCP => tcp_head_put(up, p), IPPROTO_UDP => 8, _ => 0 } }
     let ttl = Hw.r64(p + P_TTL)
     if four {
-        Hw.w8(ip, 0x45)
-        Hw.w8(ip + 1, (ttl >> 8 & 0xff).to_u8())
-        put_turned(ip + 2, 20 + head + len)
-        put16(ip + 4, 0)
-        // Nobody on the way may cut it.
-        put16(ip + 6, 0x40)
-        Hw.w8(ip + 8, (ttl & 0xff).to_u8())
-        Hw.w8(ip + 9, protocol.to_u8())
-        put16(ip + 10, 0)
-        put32(ip + 12, from.lo >> 32)
-        put32(ip + 16, to.lo >> 32)
-        put16(ip + 10, sum_fold(sum_add(0, ip, 20, false)) ^ 0xffff)
+        ip4_head_put(ip, from, to, protocol, ttl, 20 + head + len)
     } else {
         put32(ip, 0x60 | (ttl >> 12 & 0xf) | ((ttl >> 8 & 0xf) << 12))
         put_turned(ip + 4, head + len)
@@ -119,7 +108,7 @@ pub fn headers_put(h: u64, l: u64, mac: u64, p: u64, sums: bool) -> u64 needs { 
         Hw.w64(ip + 24, to.hi)
         Hw.w64(ip + 32, to.lo)
     }
-    if protocol == IPPROTO_UDP {
+    if protocol == IPPROTO_UDP && head != 0 {
         put_turned(up, Hw.r64(p + P_FROM_PORT))
         put_turned(up + 2, Hw.r64(p + P_TO_PORT))
         put_turned(up + 4, 8 + len)
@@ -136,6 +125,22 @@ pub fn headers_put(h: u64, l: u64, mac: u64, p: u64, sums: bool) -> u64 needs { 
         } else { put16(at, sum_fold(sum)) }
     }
     up + head - h
+}
+
+/// A header of IPv4 for a packet of `whole` bytes.
+pub fn ip4_head_put(ip: u64, from: Addr, to: Addr, protocol: u64, ttl: u64, whole: u64) needs { Hw } {
+    Hw.w8(ip, 0x45)
+    Hw.w8(ip + 1, (ttl >> 8 & 0xff).to_u8())
+    put_turned(ip + 2, whole)
+    put16(ip + 4, 0)
+    // Nobody on the way may cut it.
+    put16(ip + 6, 0x40)
+    Hw.w8(ip + 8, (ttl & 0xff).to_u8())
+    Hw.w8(ip + 9, protocol.to_u8())
+    put16(ip + 10, 0)
+    put32(ip + 12, from.lo >> 32)
+    put32(ip + 16, to.lo >> 32)
+    put16(ip + 10, sum_fold(sum_add(0, ip, 20, false)) ^ 0xffff)
 }
 
 /// The header of TCP, without its checksum. Returns how long it is.
@@ -229,7 +234,7 @@ fn link_send(l: u64, mac: u64, p: u64) needs { Hw } {
 }
 
 /// Send `n` bytes that are a whole frame but for their Ethernet header's addresses: `kind` is its type. For ARP.
-fn raw_send(l: u64, mac: u64, kind: u64, body: u64, n: u64) needs { Hw } {
+fn ether_send(l: u64, mac: u64, kind: u64, body: u64, n: u64) needs { Hw } {
     let f = frame_try()
     if f == 0 { return }
     let h = DIRECT + f
@@ -411,7 +416,7 @@ fn arp_send(l: u64, mac: u64, op: u64, own: Addr, its_card: u64, about: Addr) ne
     put32(b + 14, own.lo >> 32)
     put_card(b + 18, its_card)
     put32(b + 24, about.lo >> 32)
-    raw_send(l, mac, TYPE_ARP, b, 28)
+    ether_send(l, mac, TYPE_ARP, b, 28)
     frame_free(f)
 }
 
@@ -528,6 +533,7 @@ fn ip6_in(l: u64, c: u64, off: u64, h: u64, row: u64, len: u64, checked: bool) -
 
 /// Behind the header of IP, which begins at `h` and is `head` long.
 fn rest_in(l: u64, c: u64, r: Rest, h: u64, head: u64) -> bool needs { Hw } {
+    if is_four(r.to) { raws_see(r.protocol, r.from, r.to, r.ttl, c, r.off - head, head + r.len) }
     match r.protocol {
         IPPROTO_TCP => if r.everyone { false } else { tcp_in(c, r) },
         IPPROTO_UDP => udp_in(l, c, r, h, head),
@@ -610,21 +616,8 @@ fn icmp_in(c: u64, r: Rest) -> bool needs { Hw } {
     if kind == 8 {
         // An echo: the same bytes back, with another kind, so the checksum changes by as much.
         if r.len > 0x1_0000 - 20 { return false }
-        let a = try { chunk_new(r.len)? } catch { Errno { .. } => 0 }
+        let a = icmp_echo(c, r.off, r.len, 0)
         if a == 0 { return false }
-        let off: u64 = 0
-        while off < r.len {
-            let n: u64 = 0
-            let to = chunk_at(a, off, mut n)
-            n = smaller(n, r.len - off)
-            chunk_copy(c, r.off + off, n, to)
-            off += n
-        }
-        Hw.w64(a + CH_LEN, r.len)
-        let n: u64 = 0
-        let first = chunk_at(a, 0, mut n)
-        Hw.w8(first, 0)
-        put16(first + 2, sum_fold(le16(first + 2) + 8))
         icmp_send(r.to, r.from, a, r.len)
         return true
     }
@@ -639,6 +632,26 @@ fn icmp_in(c: u64, r: Rest) -> bool needs { Hw } {
         }
     }
     false
+}
+
+/// The answer to an echo of `len` bytes at `from`, behind `head` free bytes, in a chunk of its own, or 0.
+pub fn icmp_echo(c: u64, from: u64, len: u64, head: u64) -> u64 needs { Hw } {
+    let a = try { chunk_new(head + len)? } catch { Errno { .. } => 0 }
+    if a == 0 { return 0 }
+    let off: u64 = 0
+    while off < len {
+        let n: u64 = 0
+        let to = chunk_at(a, head + off, mut n)
+        n = smaller(n, len - off)
+        chunk_copy(c, from + off, n, to)
+        off += n
+    }
+    Hw.w64(a + CH_LEN, head + len)
+    let n: u64 = 0
+    let first = chunk_at(a, head, mut n)
+    Hw.w8(first, 0)
+    put16(first + 2, sum_fold(le16(first + 2) + 8))
+    a
 }
 
 /// It takes the caller's share of the chunk.

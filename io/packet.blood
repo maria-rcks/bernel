@@ -170,6 +170,8 @@ pub const P_PROTOCOL: u64 = 176
 pub const P_TTL: u64 = 184
 pub const P_SACKS_KNOWN: u64 = 192
 pub const P_CUT: u64 = 200
+/// 1 when the bytes are all there is behind the header of IP, whatever the protocol.
+pub const P_BARE: u64 = 208
 
 /// As in the header.
 pub const FIN: u64 = 1

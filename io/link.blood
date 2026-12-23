@@ -53,6 +53,8 @@ const LINKS_NEIGHBORS: u64 = 4096 - 88
 const LINKS_NEIGHBOR_LOCK: u64 = 4096 - 112
 /// The first packet socket and a lock, see `io/tap.blood`.
 pub const LINKS_TAPS: u64 = 4096 - 144
+/// The same for raw sockets, see `io/raw.blood`.
+pub const LINKS_RAWS: u64 = 4096 - 176
 const LINKS_ONLY: u64 = 15
 
 /// The table of neighbors, see `io/ip.blood`, and its lock.

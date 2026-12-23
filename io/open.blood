@@ -56,9 +56,15 @@ fn open_place(at: Place, flags: u64, made: bool) -> u64 needs { Hw } fails { Err
         S_IFREG => {
             let f = open_file(KIND_FILE, at, n, flags)?
             if flags & O_TRUNC != 0 && Hw.vr64(n + N_SIZE) != 0 {
-                mutex_lock(n + N_LOCK)
-                let r: Result<u64, Errno> = try { node_resize(n, 0)?; 0 }
-                mutex_unlock(n + N_LOCK)
+                // Also one that is only opened for reading is cut, and that counts as writing.
+                let r: Result<u64, Errno> = try {
+                    write_begin(n)?
+                    mutex_lock(n + N_LOCK)
+                    let r: Result<u64, Errno> = try { node_resize(n, 0)?; 0 }
+                    mutex_unlock(n + N_LOCK)
+                    write_end(n)
+                    unpack(r)?
+                }
                 if r is .Err(e) {
                     // The caller still has its references to the place.
                     place_hold(at)

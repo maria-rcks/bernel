@@ -1,0 +1,111 @@
+/// Raw sockets of IPv4: a program gets every packet of one protocol, with its header, and sends such ones. `ping` works that
+/// way. They sit in the same object as those of UDP, and their packets in the same kind of queue.
+namespace bernel
+
+pub const IPPROTO_RAW: u64 = 255
+/// The protocol, where others keep their port. Those of [[IPPROTO_RAW]] only send, and bring the header along.
+const RW_PROTOCOL: u64 = I_PORT
+
+fn raws() -> u64 needs { Hw } { global(V_LINKS) + LINKS_RAWS }
+
+pub fn raw_new(protocol: u64) -> u64 needs { Hw } fails { Errno } {
+    if my_uid() != 0 { fail EPERM }
+    if protocol == 0 || protocol > 255 { fail EPROTONOSUPPORT }
+    let s = object_new(K_UDP)?
+    socket_begin(s, AF_INET, SOCK_RAW, protocol)
+    Hw.w64(s + RW_PROTOCOL, protocol)
+    if protocol == IPPROTO_RAW { flag_set(s, F_HEADERS) }
+    let flags = lock(raws() + 8)
+    Hw.w64(s + I_NEXT, Hw.r64(raws()))
+    Hw.store_rel64(raws(), s)
+    unlock(raws() + 8, flags)
+    s
+}
+
+/// Out of the list. Who still looks at it goes on along the list, because the link stays.
+pub fn raw_leave(s: u64) needs { Hw } {
+    let flags = lock(raws() + 8)
+    let at = raws()
+    while Hw.r64(at) != 0 && Hw.r64(at) != s { at = Hw.r64(at) + I_NEXT }
+    if Hw.r64(at) == s { Hw.store_rel64(at, Hw.r64(s + I_NEXT)) }
+    unlock(raws() + 8, flags)
+}
+
+/// A packet for this machine: a copy for each socket that wants its protocol. `len` bytes of a chunk from its header on.
+pub fn raws_see(protocol: u64, from: Addr, to: Addr, ttl: u64, c: u64, off: u64, len: u64) needs { Hw } {
+    let s = Hw.load_acq64(raws())
+    while s != 0 {
+        let here = addr_at(s + I_HERE)
+        let wanted = Hw.r64(s + RW_PROTOCOL) == protocol && protocol != IPPROTO_RAW && (is_any(here) || addr_same(here, to)) && (!flag(s, F_JOINED) || addr_same(addr_at(s + I_THERE), from))
+        if wanted && Hw.vr64(s + U_BYTES) + Hw.vr64(s + U_MESSAGES) * 768 <= Hw.r64(s + S_READ_ROOM) {
+            let m = udp_message(c, off, len, Peer { addr: from, port: 0, given: true }, Peer { addr: to, port: 0, given: true }, ttl)
+            if m != 0 { if message_hang(s, m) { wake(s + S_READERS, IN, 1) } else { message_free(m) } }
+        }
+        s = Hw.load_acq64(s + I_NEXT)
+    }
+}
+
+pub fn raw_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let s = a.s
+    let n = a.v.left
+    socket_error(s)?
+    if n > 65515 { fail EMSGSIZE }
+    let to = if a.peer.given { a.peer.addr } else {
+        if !flag(s, F_JOINED) { fail EDESTADDRREQ }
+        addr_at(s + I_THERE)
+    }
+    let own = flag(s, F_HEADERS)
+    if own && n < 20 { fail EINVAL }
+    to = addr_aim(to)
+    if to.lo == 0xffff_ffff_ffff_0000 && Hw.vr64(s + S_OPTIONS) & OPTION_BROADCAST == 0 { fail EACCES }
+    let from = addr_at(s + I_HERE)
+    if is_any(from) { from = addr_from(to)? }
+    let protocol = Hw.r64(s + RW_PROTOCOL)
+    let ttl = Hw.r64(s + I_TTL) | (Hw.r64(s + I_TOS) << 8)
+    // Always with room for a header in front, as raw sockets here will want to see it.
+    let head: u64 = if own { 0 } else { 20 }
+    let c = chunk_new(head + n)?
+    let r: Result<u64, Errno> = try {
+        chunk_fill(c, head, n, mut a.v)?
+        Hw.w64(c + CH_LEN, head + n)
+        let row: u64 = 0
+        let h = chunk_at(c, 0, mut row)
+        let skip: u64 = 20
+        if own {
+            // What the header says counts, except for where it is long or wrong: then it isn't one.
+            skip = (Hw.r8(h) & 0xf).to_u64() * 4
+            if Hw.r8(h) >> 4 != 4 || skip < 20 || skip > n { fail EINVAL }
+            protocol = Hw.r8(h + 9).to_u64()
+            ttl = Hw.r8(h + 8).to_u64() | (Hw.r8(h + 1).to_u64() << 8)
+            if le32(h + 12) != 0 { from = addr4(le32(h + 12)) }
+        } else { ip4_head_put(h, from, to, protocol, ttl, 20 + n) }
+        if addr_ours(to) { raw_here(c, head + n, skip, from, to, protocol, ttl) } else {
+            if head + n > addr_mtu(to) { fail EMSGSIZE }
+            let p = packet_new(Peer { addr: from, port: 0, given: true }, Peer { addr: to, port: 0, given: true }, 0)
+            if p == 0 { fail ENOBUFS }
+            Hw.w64(p + P_PROTOCOL, protocol)
+            Hw.w64(p + P_BARE, 1)
+            Hw.w64(p + P_TTL, ttl)
+            packet_load(p, c, skip, head + n - skip)
+            ip_out(p)
+            net_run()
+        }
+        0
+    }
+    chunk_drop(c)
+    let _ = unpack(r)?
+    n
+}
+
+/// One that stays within the machine. Raw sockets see it, and an echo is answered.
+fn raw_here(c: u64, len: u64, head: u64, from: Addr, to: Addr, protocol: u64, ttl: u64) needs { Hw } {
+    raws_see(protocol, from, to, ttl, c, 0, len)
+    if protocol != IPPROTO_ICMP || len < head + 8 { return }
+    let row: u64 = 0
+    if Hw.r8(chunk_at(c, head, mut row)) != 8 { return }
+    let a = icmp_echo(c, head, len - head, 20)
+    if a == 0 { return }
+    ip4_head_put(chunk_at(a, 0, mut row), to, from, IPPROTO_ICMP, 64, 20 + len - head)
+    raws_see(IPPROTO_ICMP, to, from, 64, a, 0, 20 + len - head)
+    chunk_drop(a)
+}

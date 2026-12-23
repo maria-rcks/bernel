@@ -58,7 +58,7 @@ Everything after the wire. So: every length is checked before it is used, in the
 1. *Done.* Unix sockets, with the calls all sockets share. Compared with Linux line by line, like `paths`.
 2. *Done.* Loopback with UDP, then TCP. The same programs on both kernels.
 3. *Works, not fast yet.* virtio-net, ARP, IPv4, ICMP. bernel talks to Linux through a real card, with losses, reordering and duplicates made on purpose. Still one pair of queues and a thread, and no pieces of longer packets.
-4. IPv6, and `rtnetlink` for `ip` and the C libraries. DHCP stays a program, for which there are packet sockets.
+4. IPv6 over a card. *Done:* `rtnetlink` for `ip` and the C libraries. DHCP stays a program, for which there are packet sockets.
 5. `sendfile`, `splice`, `sendmmsg`, `io_uring` for sockets.
 
 ## Measured from the start

@@ -207,7 +207,7 @@ pub fn netcard_send(l: u64, mac: u64, p: u64) needs { Hw } {
         let len = Hw.r64(p + P_LEN)
         let four = is_four(addr_at(p + P_TO))
         let protocol = Hw.r64(p + P_PROTOCOL)
-        if can & CAN_SUM != 0 && (protocol == IPPROTO_TCP || protocol == IPPROTO_UDP) {
+        if can & CAN_SUM != 0 && Hw.r64(p + P_BARE) == 0 && (protocol == IPPROTO_TCP || protocol == IPPROTO_UDP) {
             // The checksum is the card's to finish: from where it begins, and where in that it goes.
             Hw.w8(h, 1)
             put16(h + 6, ETHERNET + (if four { 20 } else { 40 }))

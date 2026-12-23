@@ -168,8 +168,9 @@ fn out_begin(mut o: Out, what: u64, flags: u64, n: u64) needs { Hw } fails { Err
 }
 
 fn out_end(mut o: Out) needs { Hw } {
-    put32(o.at + o.start, o.len - o.start)
+    // The last attribute is padded as well, and that counts.
     o.len = round_up(o.len, 4)
+    put32(o.at + o.start, o.len - o.start)
 }
 
 /// An attribute of `n` bytes, zeroed. Returns where they go.
@@ -361,12 +362,13 @@ fn addresses_tell(mut o: Out, m: u64, len: u64) needs { Hw } fails { Errno } {
             Hw.w8(b + 1, bits_out(a, bits).to_u8())
             // It stays, and it was given by hand.
             Hw.w8(b + 2, 0x80)
-            Hw.w8(b + 3, if is_loop(a) { 254 } else { 0 })
+            // This machine, this wire, or everywhere.
+            let near = is_four(a) && (a.lo >> 32) & 0xffff == 0xfea9 || !is_four(a) && a.hi & 0xc0ff == 0x80fe
+            Hw.w8(b + 3, if is_loop(a) { 254 } else { if near { 253 } else { 0 } })
             put32(b + 4, n)
             out_address(mut o, 1, a)
             if is_four(a) {
                 out_address(mut o, 2, a)
-                if Hw.r64(l + LK_KIND) != LINK_LOOP && bits < 127 { out_address(mut o, 4, addr_filled(a, bits)) }
                 out_text(mut o, 3, Hw.r64(l + LK_NAME))
             }
             out_number(mut o, 8, 0x80)
@@ -416,12 +418,17 @@ fn routes_tell(mut o: Out, m: u64, len: u64, all: bool) needs { Hw } fails { Err
         route_tell(mut o, to.addr, 128, if addr_same(way.next, to.addr) { ANY6 } else { way.next }, way.link, way.from, local, 0)?
         return
     }
-    for i in 0..ROUTES_MAX {
-        let r = route_at(i)
-        let n = Hw.load_acq64(r + RT_LINK)
-        let to = addr_at(r)
-        if n == 0 || family != 0 && family != (if is_four(to) { AF_INET } else { AF_INET6 }) { continue }
-        route_tell(mut o, to, Hw.r64(r + RT_BITS), addr_at(r + RT_NEXT), link_at(n - 1), addr_at(r + RT_FROM), false, NL_MULTI)?
+    // Those that name fewer bits come first.
+    for bits in 0..129 {
+        for i in 0..ROUTES_MAX {
+            let r = route_at(i)
+            let n = Hw.load_acq64(r + RT_LINK)
+            let to = addr_at(r)
+            if n == 0 || Hw.r64(r + RT_BITS) != bits || family != 0 && family != (if is_four(to) { AF_INET } else { AF_INET6 }) { continue }
+            let next = addr_at(r + RT_NEXT)
+            // Behind another machine, the address to use is only our own choice.
+            route_tell(mut o, to, bits, next, link_at(n - 1), if is_any(next) { addr_at(r + RT_FROM) } else { ANY4 }, false, NL_MULTI)?
+        }
     }
 }
 

@@ -38,13 +38,15 @@
 - Unix sockets: streams, datagrams and sequenced packets, names in the file system and abstract ones, passing descriptors and credentials, time limits. Sockets that only hold each other in messages are found and freed
 - UDP and TCP over IPv4 and IPv6 within the machine: ports, `SO_REUSEPORT`, lost packets sent again with selective acknowledgment, half-closed connections, keepalive, time limits
 - virtio network cards, with ARP, IPv4, answers to `ping`, UDP and TCP to other machines, and addresses and routes by the old calls (`ifconfig`, `route`)
+- netlink for links, addresses, routes and neighbors, so `ip` and `getifaddrs` work; packet sockets and raw IPv4 sockets, so a DHCP client and `ping` do
+- a program that runs can't be written to, nor one run that is open for writing
 - locks on files: records of a process and of an open file, `flock`, waiting with a look for circles
 - pipes with names in the file system
 - `readv`, `writev` and their four relatives; up to 4 KiB is written in one go, so lines of two programs don't mix
 
 ## Not there yet
 
-- nothing in `/sys` but the place for control groups, no IPv6 over a card, no `ip` and no DHCP: [docs/network.md](docs/network.md) has the plan
+- nothing in `/sys` but the place for control groups, no IPv6 over a card: [docs/network.md](docs/network.md) has the plan
 - of files: `fallocate`, extended attributes and `inotify`; `nosuid`, `nodev` and `noexec` are accepted but do nothing yet
 - `timer_create`, real-time signals that queue, priorities, `waitid` and namespaces
 
@@ -63,6 +65,7 @@
 | `init=/inet net=rough -- rough` | TCP over a line that loses 4% of the packets, doubles 4% and delays 10%, every byte checked |
 | `init=/inet net=hostile -- hostile` | the same with an altered copy next to every packet: connections may break, the kernel may not |
 | `test/wire.sh` | bernel and Linux on one cable, in every combination: datagrams, streams both ways, short connections, every byte checked. With `hostile`, bernel damages every frame it gets and must survive that |
+| `test/dhcp.sh` | busybox on bernel gets an address by DHCP from Linux over a cable, then looks at it and changes it with `ip`, compared with Linux as the client |
 | `test/netbench.sh` | sockets against Linux: [docs/climb-net.md](docs/climb-net.md) |
 | `test/fsbench.sh` | what programs do with files, against Linux with ext4, XFS and `tmpfs`: [docs/climb-files.md](docs/climb-files.md) |
 | `tools/run.sh threads=60 init=hello` | pipes, mutexes and timed sleep between many kernel threads, every byte checked |
@@ -123,6 +126,8 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 - TCP has no timestamps, congestion control only as in RFC 5681, and no urgent data. A flood of half-open connections is only limited, without cookies.
 - Over a card: slower than Linux so far, one pair of queues and one thread, IPv4 only, and no datagrams longer than a packet, in or out. With Intel's cards it is untested. What was sent last keeps its memory until something else is sent or comes in.
 - The options for multicast, for the largest packet on a path, and for errors of a UDP socket are missing or do nothing.
+- Netlink doesn't tell of changes by itself: groups are accepted, but nothing is sent to them. `SO_BINDTODEVICE` only says yes, and filters on packet sockets do nothing, so a program gets more than it asked for.
+- `setpriority` is kept and passed on, but the scheduler doesn't look at it.
 - A socket has no `SO_PEERPIDFD`, `SO_ATTACH_FILTER` or out-of-band bytes.
 - Renames of folders, and from one folder to another, happen one at a time in the whole system.
 - Files in `tmpfs` share half of the memory. `size=` is ignored, and names and empty files don't count.

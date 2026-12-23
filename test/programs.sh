@@ -89,9 +89,10 @@ one threads-everywhere 16 8G 33 'programs finished: 48' 'init=/threads everywher
 (test/root.sh > "$dir/root" 2>&1 || echo "FAIL root" >> "$dir/root"; cat "$dir/root") &
 # Two machines on a cable, bernel and Linux in every combination, and one that gets damaged frames.
 (test/wire.sh > "$dir/wire" 2>&1 || echo "FAIL wire" >> "$dir/wire"; cat "$dir/wire") &
+(test/dhcp.sh > "$dir/dhcp" 2>&1 || echo "FAIL dhcp" >> "$dir/dhcp"; cat "$dir/dhcp") &
 (test/wire.sh hostile > "$dir/damage" 2>&1 || echo "FAIL damage" >> "$dir/damage"; cat "$dir/damage") &
 wait
-cat "$dir/root" "$dir/exchange" "$dir/wire" "$dir/damage" | grep '^FAIL' >> "$dir/failed"
+cat "$dir/root" "$dir/exchange" "$dir/wire" "$dir/damage" "$dir/dhcp" | grep '^FAIL' >> "$dir/failed"
 # The kernel with faults planted in it, to see that all this would notice.
 if test/planted.sh > "$dir/planted"; then cat "$dir/planted"; else cat "$dir/planted"; echo planted >> "$dir/failed"; fi
 end

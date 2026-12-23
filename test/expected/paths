@@ -184,6 +184,17 @@ what is there: 6004
 less: 3 
 nobody: -1 Broken pipe
 closed: -1 Bad file descriptor
+open for writing: 7 
+write to it: -1 Text file busy
+cut it open: -1 Text file busy
+cut it: -1 Text file busy
+read it: 1 
+new rights: 0 
+another name: 0 
+still runs: -1 Text file busy
+and still: -1 Text file busy
+ended: 1 
+cut it: 0 
 null: 1000 
 empty: 0 
 zero: 99 

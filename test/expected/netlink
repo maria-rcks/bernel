@@ -1,0 +1,82 @@
+socket: 1 
+bind: 0 
+name: 0 
+16 12 numbered 1
+no streams: -1 Socket type not supported
+no such protocol: -1 Protocol not supported
+nothing yet: -1 Resource temporarily unavailable
+links:
+  link 1 kind 772 flags 10049 name lo mtu 65536 card 6 bytes counts
+  the end
+addresses:
+  address on 1, bits 8 scope 254 is 127.0.0.1 own 127.0.0.1 on lo
+  address on 1, bits 128 scope 254 is ::1
+  the end
+of 4:
+  address on 1, bits 8 scope 254 is 127.0.0.1 own 127.0.0.1 on lo
+  the end
+of 6:
+  address on 1, bits 128 scope 254 is ::1
+  the end
+one link:
+  link 1 kind 772 flags 10049 name lo mtu 65536 card 6 bytes counts
+by name:
+  link 1 kind 772 flags 10049 name lo mtu 65536 card 6 bytes counts
+none of that name:
+  answer: No such device
+none of that number:
+  answer: No such device
+as the library sees it:
+  lo 10049 family 17
+  lo 10049 family 2 127.0.0.1 mask 255.0.0.0
+  lo 10049 family 10 ::1
+another address:
+  answer: done
+again:
+  answer: File exists
+no such link:
+  answer: No such device
+too many bits:
+  answer: Invalid argument
+now:
+  address on 1, bits 8 scope 254 is 127.0.0.1 own 127.0.0.1 on lo
+  address on 1, bits 32 scope 254 is 127.5.5.5 own 127.5.5.5 on lo
+  the end
+away:
+  answer: done
+twice:
+  answer: Address not available
+as before:
+  address on 1, bits 8 scope 254 is 127.0.0.1 own 127.0.0.1 on lo
+  the end
+another mtu:
+  answer: done
+9000
+back:
+  answer: done
+peeked: 1 
+the same: 1 
+too short: 40 
+no answer: -1 Resource temporarily unavailable
+packets: 1 
+bind: 0 
+name: 0 
+17 800 1 kind 772, 6 bytes of card
+no such link: -1 No such device
+no other side: -1 Not supported
+not for everyone: -1 Operation not permitted
+nor this:
+  answer: Operation not permitted
+but looking is:
+  lo 10049 family 17
+  lo 10049 family 2 127.0.0.1 mask 255.0.0.0
+  lo 10049 family 10 ::1
+priority: 0 
+of nobody: -1 No such process
+nonsense: -1 Invalid argument
+lower: 0 
+now: 5 
+far too low: 0 
+so: 19 
+inherited: 19 
+not up again: -1 Permission denied
