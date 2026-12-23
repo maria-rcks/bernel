@@ -1,0 +1,181 @@
+/// What programs ask and say about how their threads are scheduled: policy, nice value and the slack of timers.
+///
+/// Threads of one control group take turns. Once some thread has a nice value or the policy for idle work, each has a
+/// time of its own as well, which goes the slower the more it may have, and of two threads of one group the one that is
+/// behind goes first. A step of 1 is worth a quarter, as the manual says.
+///
+/// There are no real-time policies, and asking for one is refused.
+namespace bernel
+
+/// By thread. The nice value as a signed number, one of the policies, and what a timer may be late by, in ns, now and
+/// after a 0: both 0 for the usual [[SLACK]].
+pub const T_NICE: u64 = 512
+pub const T_POLICY: u64 = 520
+const T_SLACK: u64 = 528
+const T_SLACK_USUAL: u64 = 536
+pub const T_TIME: u64 = 544
+
+const SLACK: u64 = 50_000
+const LIMIT_NICE: u64 = 13
+const POLICY_BATCH: u64 = 3
+const POLICY_IDLE: u64 = 5
+
+/// A new thread is like the one that made it.
+pub fn sched_inherit(t: u64, from: u64) needs { Hw } {
+    Hw.w64(t + T_NICE, Hw.vr64(from + T_NICE))
+    Hw.w64(t + T_POLICY, Hw.vr64(from + T_POLICY))
+    Hw.w64(t + T_SLACK, Hw.r64(from + T_SLACK))
+    Hw.w64(t + T_SLACK_USUAL, Hw.r64(from + T_SLACK))
+    Hw.w64(t + T_TIME, Hw.vr64(from + T_TIME))
+}
+
+pub fn slack_get() -> u64 needs { Hw } {
+    let v = Hw.r64(this_thread() + T_SLACK)
+    if v == 0 { SLACK } else { v }
+}
+
+pub fn slack_set(v: u64) needs { Hw } {
+    let t = this_thread()
+    Hw.w64(t + T_SLACK, if v == 0 || v >> 63 == 1 { Hw.r64(t + T_SLACK_USUAL) } else { v })
+}
+
+/// 20 minus the nice value: 1 to 40, and the more the better.
+@overflow(wrap)
+fn rank_of(t: u64) -> u64 needs { Hw } { 20 - Hw.vr64(t + T_NICE) }
+
+/// 20 more than its nice value, as `/proc` shows it.
+@overflow(wrap)
+pub fn nice_shown(t: u64) -> u64 needs { Hw } { Hw.vr64(t + T_NICE) + 20 }
+
+/// How much a thread may have, compared with the usual 1024.
+fn weight_of(t: u64) -> u64 needs { Hw } {
+    if Hw.vr64(t + T_POLICY) == POLICY_IDLE { return 3 }
+    let rank = rank_of(t)
+    let w: u64 = 1024 << 10
+    for _ in 20..larger(rank, 20) { w = w * 5 / 4 }
+    for _ in rank..larger(rank, 20) { w = w * 4 / 5 }
+    larger(w >> 10, 1)
+}
+
+/// A thread had the processor for a tick. Called from the tick.
+pub fn sched_tick(t: u64) needs { Hw } {
+    if global(V_NICED) == 0 { return }
+    let front = Hw.vr64(Hw.at_k_vars() + V_NICE_FRONT)
+    let now = larger(Hw.vr64(t + T_TIME), if front > BEHIND_MOST { front - BEHIND_MOST } else { 0 }) + TICK_NANOS * 1024 / weight_of(t)
+    Hw.vw64(t + T_TIME, now)
+    if now > front { Hw.vw64(Hw.at_k_vars() + V_NICE_FRONT, now) }
+}
+
+/// The thread with number `id`, 0 for the running one, or 0. With the family locked.
+fn sched_thread(id: u64) -> u64 needs { Hw } { if id == 0 { this_thread() } else { if id < IDS_MAX { thread_find(id) } else { 0 } } }
+
+fn sched_mine(t: u64) -> bool needs { Hw } {
+    let r = Hw.r64(t + T_PROCESS)
+    if my_uid() == 0 { return true }
+    r != 0 && (my_uid() == Hw.r64(r + R_UID) || my_uid() == Hw.r64(r + R_EUID))
+}
+
+pub fn policy_get(id: u64) -> u64 needs { Hw } fails { Errno } {
+    if id >= 1 << 31 { fail EINVAL }
+    let flags = family_lock()
+    let t = sched_thread(id)
+    let v: u64 = if t == 0 { 0 } else { Hw.vr64(t + T_POLICY) }
+    family_unlock(flags)
+    if t == 0 { fail ESRCH }
+    v
+}
+
+/// The lowest or highest priority of a policy. Only those for real time have any.
+pub fn priority_limit(policy: u64, highest: bool) -> u64 fails { Errno } {
+    match policy {
+        1 | 2 => if highest { 99 } else { 1 },
+        0 | 3 | 5 | 6 | 7 => 0,
+        _ => fail EINVAL,
+    }
+}
+
+/// `keep` leaves the policy as it is.
+pub fn policy_set(id: u64, policy: u64, keep: bool, priority: u64) needs { Hw } fails { Errno } {
+    if id >= 1 << 31 { fail EINVAL }
+    if !keep {
+        if policy == 1 || policy == 2 { if priority < 1 || priority > 99 { fail EINVAL } else { fail EPERM } }
+        if policy != 0 && policy != POLICY_BATCH && policy != POLICY_IDLE { fail EINVAL }
+    }
+    if priority != 0 { fail EINVAL }
+    let flags = family_lock()
+    let t = sched_thread(id)
+    let ok = t != 0 && sched_mine(t)
+    if ok && !keep {
+        Hw.vw64(t + T_POLICY, policy)
+        if policy == POLICY_IDLE { set_global(V_NICED, 1) }
+    }
+    family_unlock(flags)
+    if t == 0 { fail ESRCH }
+    if !ok { fail EPERM }
+}
+
+/// `sched_getattr`.
+pub fn attributes_get(id: u64, at: u64, size: u64) needs { Hw } fails { Errno } {
+    if at == 0 || id >= 1 << 31 || size < 48 || size > PAGE { fail EINVAL }
+    let policy = policy_get(id)?
+    let flags = family_lock()
+    let t = sched_thread(id)
+    let nice: u64 = if t == 0 { 0 } else { Hw.vr64(t + T_NICE) }
+    family_unlock(flags)
+    zero_out(at, 48)?
+    put_user64(at, 48 | (policy << 32))?
+    put_user32(at + 16, (nice & 0xffff_ffff).to_u32())?
+}
+
+// ---- nice values
+
+/// `getpriority` and `setpriority` for a thread (0), a group (1) or a user (2). Returns the best rank there is among
+/// them. `rank` is the new one, or 0 to only ask.
+@overflow(wrap)
+pub fn priority(kind: u64, who: u64, rank: u64) -> u64 needs { Hw } fails { Errno } {
+    if kind > 2 { fail EINVAL }
+    let me = this_process()
+    let best: u64 = 0
+    let any = false
+    let e: Result<u64, Errno> = .Ok(0)
+    let flags = family_lock()
+    let of = if who != 0 { who } else { match kind { 1 => Hw.r64(me + R_GROUP), 2 => Hw.r64(me + R_UID), _ => 0 } }
+    if kind == 0 {
+        let t = sched_thread(who)
+        if t != 0 {
+            any = true
+            e = try rank_change(t, rank)
+            best = rank_of(t)
+        }
+    } else {
+        let r = process_first()
+        while r != 0 {
+            if Hw.r64(r + (if kind == 1 { R_GROUP } else { R_UID })) == of {
+                let t = Hw.r64(r + R_THREAD)
+                while t != 0 {
+                    any = true
+                    let one = try rank_change(t, rank)
+                    if one is .Err(_) { e = one }
+                    best = larger(best, rank_of(t))
+                    t = Hw.r64(t + T_SIBLING_NEXT)
+                }
+            }
+            r = process_after(r)
+        }
+    }
+    family_unlock(flags)
+    if !any { fail ESRCH }
+    let _ = unpack(e)?
+    best
+}
+
+@overflow(wrap)
+fn rank_change(t: u64, rank: u64) -> u64 needs { Hw } fails { Errno } {
+    if rank == 0 { return 0 }
+    if !sched_mine(t) { fail EPERM }
+    // Only root, or who has the limit for it, may ask for more than there was.
+    if rank > rank_of(t) && my_uid() != 0 && rank > my_limit(LIMIT_NICE) { fail EACCES }
+    Hw.vw64(t + T_NICE, 20 - rank)
+    if rank != 20 { set_global(V_NICED, 1) }
+    0
+}

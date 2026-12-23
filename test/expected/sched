@@ -1,0 +1,60 @@
+policy: 0 
+of itself by number: 0 
+of nobody: -1 No such process
+negative: -1 Invalid argument
+priority: 0 
+0
+of nobody: -1 No such process
+nowhere: -1 Invalid argument
+a bad place: -1 Bad address
+0: 0 to 0
+1: 1 to 99
+2: 1 to 99
+3: 0 to 0
+4: -1 to -1
+5: 0 to 0
+6: 0 to 0
+7: 0 to 0
+set: 0 
+is: 3 
+set: 0 
+is: 5 
+set: 0 
+is: 0 
+a priority without one: -1 Invalid argument
+unknown: -1 Invalid argument
+setparam: 0 
+setparam: -1 Invalid argument
+getattr: 0 
+size 48, policy 0, flags 0, nice 0, priority 0
+too short: -1 Invalid argument
+flags: -1 Invalid argument
+nice: 0 
+set: 0 
+raw 15
+too much: 0 
+raw 1
+less: 0 
+raw 40
+of a group: 0 
+raw 17
+unknown: -1 Invalid argument
+nobody: -1 No such process
+slack 50000
+set: 0 
+slack 1234
+a child's slack 1234, nice 3
+back to 1234
+a thread's slack 1234, policy 0, nice 3
+still 1234, nice 3
+the usual again 50000
+pthread_getschedparam 0, 0 0
+a user goes down: 0 
+and up: -1 Permission denied
+another's: -1 Operation not permitted
+may look: 3 
+may ask: 0 
+nice in /proc 0
+nice in /proc 5
+three times as much
+done

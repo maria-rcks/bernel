@@ -43,6 +43,7 @@ pub fn account(frame: u64) needs { Hw } {
     if t != this_cpu(C_IDLE) {
         cpu_limit_tick(t)
         share_tick(t)
+        sched_tick(t)
     }
     if this_cpu(C_INDEX) == 0 && this_cpu(C_TICKS) % LOAD_EVERY == 0 && global(V_FIGURES) != 0 { loads_update() }
 }

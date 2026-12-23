@@ -59,6 +59,9 @@ pub const V_GROUP_FILES: u64 = 1680
 pub const V_SYS_FILES: u64 = 1688
 /// How many control groups hand down the `cpu` controller.
 pub const V_SHARING: u64 = 1696
+/// 1 once a thread had a nice value, and the furthest time of any thread since, see [[kernel/sched.blood]].
+pub const V_NICED: u64 = 1704
+pub const V_NICE_FRONT: u64 = 1712
 /// The address of each processor's block.
 pub const V_CPU_TABLE: u64 = 2048
 pub const CPUS_MAX: u64 = 256

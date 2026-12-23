@@ -152,11 +152,6 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             limit_change(0, a, 0, b)?
             0
         }
-        140 => priority_get(a & 0xffff_ffff, b & 0xffff_ffff)?,
-        141 => {
-            priority_set(a & 0xffff_ffff, b & 0xffff_ffff, c & 0xffff_ffff)?
-            0
-        }
         160 => {
             // The new one comes from the program's memory, so 0 is no way to leave it out here.
             if b == 0 { fail EFAULT }
@@ -272,6 +267,7 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         }
         202 => futex(a, b, c, arg(frame, F_R10), arg(frame, F_R8), arg(frame, F_R9))?,
         204 => affinity(b, c)?,
+        140 | 141 | 142 | 143 | 144 | 145 | 146 | 147 | 315 => sched_call(nr, a, b, c, arg(frame, F_R10))?,
         218 => {
             Hw.w64(this_thread() + T_CLEAR_TID, a)
             Hw.r64(this_thread() + T_ID)
@@ -479,6 +475,8 @@ fn prctl(what: u64, a: u64) -> u64 needs { Hw } fails { Errno } {
         // There are no single rights to take away yet, and a yes would be a promise nobody keeps.
         24 => if a > 40 { fail EINVAL } else { fail EPERM },
         27 => return 0,
+        29 => slack_set(a),
+        30 => return slack_get(),
         28 => if a != 0 { fail EPERM },
         36 => Hw.vw64(r + R_ADOPTS, if a == 0 { 0 } else { 1 }),
         37 => put_user32(a, Hw.vr64(r + R_ADOPTS).to_u32())?,
@@ -566,6 +564,49 @@ pub fn time_in(at: u64) -> u64 needs { Hw } fails { Errno } {
 }
 
 /// Every processor there is, as a set of bits.
+/// The calls about scheduling. By themselves, so [[serve]] stays small for those that are made often.
+@inline(never)
+fn sched_call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64 needs { Hw } fails { Errno } {
+    match nr {
+        140 => priority(a & 0xffff_ffff, b & 0xffff_ffff, 0)?,
+        141 => {
+            // Out of the range is as far as it goes: 19 or -20.
+            let nice = sign32(c)
+            let _ = priority(a & 0xffff_ffff, b & 0xffff_ffff, if nice >> 63 == 1 { smaller(40, nice_rank(nice)) } else { 20 - smaller(nice, 19) })?
+            0
+        }
+        142 => {
+            if b == 0 { fail EINVAL }
+            policy_set(a & 0xffff_ffff, 0, true, get_user32(b)?.to_u64())?
+            0
+        }
+        143 => {
+            if b == 0 { fail EINVAL }
+            let _ = policy_get(a & 0xffff_ffff)?
+            put_user32(b, 0)?
+            0
+        }
+        144 => {
+            if c == 0 { fail EINVAL }
+            policy_set(a & 0xffff_ffff, b & 0xffff_ffff, false, get_user32(c)?.to_u64())?
+            0
+        }
+        145 => policy_get(a & 0xffff_ffff)?,
+        146 => priority_limit(a & 0xffff_ffff, true)?,
+        147 => priority_limit(a & 0xffff_ffff, false)?,
+        315 => {
+            if d & 0xffff_ffff != 0 { fail EINVAL }
+            attributes_get(a & 0xffff_ffff, b, c & 0xffff_ffff)?
+            0
+        }
+        _ => fail ENOSYS,
+    }
+}
+
+/// 20 minus a negative number.
+@overflow(wrap)
+fn nice_rank(nice: u64) -> u64 { 20 - nice }
+
 fn affinity(size: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
     if size < 32 || size & 7 != 0 { fail EINVAL }
     let n = global(V_CPUS)

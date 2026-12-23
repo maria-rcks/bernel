@@ -455,7 +455,7 @@ fn next_shared(old: u64, goes_on: bool) -> u64 needs { Hw } {
 }
 
 fn next_thread(old: u64, goes_on: bool) -> u64 needs { Hw } {
-    let t = if global(V_SHARING) == 0 { ready_take(Hw.cpu(), old) } else { next_shared(old, goes_on) }
+    let t = if global(V_SHARING) | global(V_NICED) == 0 { ready_take(Hw.cpu(), old) } else { next_shared(old, goes_on) }
     if t != 0 { return t }
     let me = this_cpu(C_INDEX)
     let n = global(V_CPUS)

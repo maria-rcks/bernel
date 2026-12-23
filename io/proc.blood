@@ -1127,6 +1127,8 @@ const L_GROUPS: u64 = 600
 const L_GROUPS_MOST: u64 = 700
 /// Its limits, all of them.
 const L_LIMITS: u64 = 3600
+/// 20 more than its nice value.
+const L_NICE: u64 = 3592
 
 /// Copy process `pid` to `to`, and hold its memory, whose address is then [[R_SPACE]] of the copy. With `thread`, state
 /// and name are that thread's.
@@ -1154,6 +1156,7 @@ fn look_at(pid: u64, serial: u64, thread: u64, to: u64) -> bool needs { Hw } {
         if t != 0 {
             Hw.w64(to + L_PENDING, Hw.r64(t + T_PENDING))
             Hw.w64(to + L_BLOCKED, Hw.r64(t + T_MASK))
+            Hw.w64(to + L_NICE, nice_shown(t))
         }
         Hw.copy(to + L_NAME, if t == 0 { r + R_NAME } else { thread_name(t, false) }, 16)
         let (ignored, caught) = signals_kept(r)
@@ -1290,7 +1293,14 @@ fn process_stat(x: u64, r: u64, space: u64, id: u64) needs { Hw } {
         out(x, 32)
         say_dec(x, hundredths(v))
     }
-    say(x, " 20 0 ")
+    // Priority and nice value. An ended process has the usual ones.
+    let nice = if Hw.r8(r + L_STATE) == 'Z' { 20 } else { Hw.r64(r + L_NICE) }
+    out(x, 32)
+    say_dec(x, nice)
+    out(x, 32)
+    if nice < 20 { out(x, '-') }
+    say_dec(x, if nice < 20 { 20 - nice } else { nice - 20 })
+    out(x, 32)
     say_dec(x, larger(Hw.r64(r + L_THREADS), 1))
     say(x, " 0 ")
     say_dec(x, Hw.r64(r + R_STARTED) / 10_000_000)

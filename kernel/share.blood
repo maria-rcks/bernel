@@ -10,7 +10,7 @@ namespace bernel
 
 pub const WEIGHT_USUAL: u64 = 100
 /// How far a group that slept may be behind the others, in ns. It gets that much at once when it wakes, and no more.
-const BEHIND_MOST: u64 = 50_000_000
+pub const BEHIND_MOST: u64 = 50_000_000
 
 @inline
 fn group_of_thread(t: u64) -> u64 needs { Hw } {
@@ -32,7 +32,7 @@ fn group_depth(g: u64) -> u64 needs { Hw } {
 pub fn goes_first(x: u64, y: u64, margin: u64) -> bool needs { Hw } {
     let a = group_of_thread(x)
     let b = group_of_thread(y)
-    if a == b { return false }
+    if a == b { return global(V_NICED) != 0 && Hw.vr64(x + T_TIME) + margin < Hw.vr64(y + T_TIME) }
     // The groups right below the first one that has both, or 0 for a thread that is in that one itself.
     let under_a: u64 = 0
     let under_b: u64 = 0

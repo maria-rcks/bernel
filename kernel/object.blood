@@ -23,7 +23,7 @@ pub const KINDS: u64 = 64
 @inline
 fn object_size(kind: u64) -> u64 {
     match kind {
-        K_THREAD => 512,
+        K_THREAD => 576,
         K_PROCESS => 576,
         K_FILE => 128,
         K_PIPE => 288,
@@ -31,7 +31,7 @@ fn object_size(kind: u64) -> u64 {
         K_SPACE => SPACE_SIZE,
         K_AREA => AREA_SIZE,
         K_SIGNAL_QUEUE => 48,
-        K_LIMITS => LIMITS_WHOLE,
+        K_LIMITS => LIMITS_SIZE,
         _ => io_object_size(kind),
     }
 }

@@ -31,6 +31,7 @@
 - signals with handlers, masks, stops, alternate stacks and restarted calls; futexes; `poll`
 - areas, demand paging, `mmap`, `munmap`, `mprotect` and `brk` for anonymous memory, private or shared with children
 - control groups (`cgroup2`) with `cpu.weight`, `cpu.max`, `pids.max` and `memory.max`, told of the last process that ends, killed at once, and `clone3` straight into one
+- nice values and the policy for idle work, by thread, and what programs ask about their scheduling
 - `pidfd_open`, `pidfd_send_signal`, a descriptor from `clone`, and `waitid`
 - about 190 system calls
 - ext4 on virtio disks, read and written, with its journal: what `mke2fs` makes today, 4 KiB blocks only. Either system can recover the other's disk
@@ -49,7 +50,7 @@
 
 - nothing in `/sys` but the place for control groups, no IPv6 over a card: [docs/network.md](docs/network.md) has the plan
 - of files: `fallocate`, extended attributes and `inotify`; `nosuid`, `nodev` and `noexec` are accepted but do nothing yet
-- `timer_create`, real-time signals that queue, priorities and namespaces
+- `timer_create`, real-time signals that queue, real-time policies and namespaces
 
 ## Checked
 
