@@ -76,6 +76,7 @@ pub fn kind_queue(f: u64, write: bool) -> u64 needs { Hw } {
         KIND_SIGNALS => Hw.r64(this_process() + R_SIGNAL_QUEUE),
         KIND_SOCKET => socket_queue(f, write),
         KIND_PROC => proc_queue(f),
+        KIND_PIDFD => file_data(f) + HD_QUEUE,
         _ => {
             panic("a file without a queue said EAGAIN")
             0
@@ -88,6 +89,7 @@ pub fn kind_waits(f: u64) -> bool needs { Hw } {
     match file_kind(f) {
         KIND_PIPE | KIND_FIFO | KIND_TERMINAL | KIND_PTY | KIND_EPOLL | KIND_EVENT | KIND_TIMER | KIND_SIGNALS | KIND_SOCKET => true,
         KIND_PROC => proc_waits(f),
+        KIND_PIDFD => true,
         _ => false,
     }
 }
@@ -123,6 +125,7 @@ pub fn kind_poll(f: u64) -> u64 needs { Hw } {
         KIND_SIGNALS => signals_poll(file_data(f)),
         KIND_SOCKET => socket_poll(f),
         KIND_PROC => proc_poll(f),
+        KIND_PIDFD => handle_poll(file_data(f)),
         _ => IN | OUT,
     }
 }
@@ -147,6 +150,7 @@ pub fn kind_close(f: u64) needs { Hw } {
         KIND_EVENT => object_free(K_EVENT, file_data(f)),
         KIND_TIMER => timer_close(file_data(f)),
         KIND_SIGNALS => object_free(K_SIGNALS, file_data(f)),
+        KIND_PIDFD => handle_drop(file_data(f)),
         KIND_SOCKET => socket_close(f),
         _ => open_close(f),
     }

@@ -125,9 +125,9 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             0
         }
         39 => Hw.r64(this_process() + R_ID),
-        56 => process_clone(frame, a & 0xffff_ff00, b, c, arg(frame, F_R10), arg(frame, F_R8), a & 0xff, 0)?,
-        57 => process_clone(frame, 0, 0, 0, 0, 0, SIGCHLD, 0)?,
-        58 => process_clone(frame, 0x4100, 0, 0, 0, 0, SIGCHLD, 0)?,
+        56 => clone(frame, a & 0xffff_ff00, b, c, a & 0xff)?,
+        57 => process_clone(frame, 0, 0, 0, 0, 0, SIGCHLD, 0, 0)?,
+        58 => process_clone(frame, 0x4100, 0, 0, 0, 0, SIGCHLD, 0, 0)?,
         59 => {
             process_exec(a, b, c)?
             0
@@ -390,6 +390,12 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             0
         }
         435 => process_clone_list(frame, a, b)?,
+        247 => process_wait_id(a & 0xffff_ffff, b & 0xffff_ffff, c, arg(frame, F_R10) & 0xffff_ffff, arg(frame, F_R8))?,
+        434 => pidfd_open(a & 0xffff_ffff, b & 0xffff_ffff)?,
+        424 => {
+            pidfd_signal(a & 0xffff_ffff, b & 0xffff_ffff, c, arg(frame, F_R10) & 0xffff_ffff)?
+            0
+        }
         436 => close_range(a & 0xffff_ffff, b & 0xffff_ffff, c)?,
         318 => getrandom(a, b, c)?,
         _ => io_call(frame, nr)?,
@@ -514,6 +520,12 @@ fn sysinfo(to: u64) needs { Hw } fails { Errno } {
 @inline
 @overflow(wrap)
 fn sign32(v: u64) -> u64 { ((v & 0xffff_ffff) ^ 0x8000_0000) - 0x8000_0000 }
+
+/// `clone` has no room for the place of a descriptor. It takes that of the child's number, so nobody can have both.
+fn clone(frame: u64, flags: u64, stack: u64, parent_tid: u64, sig: u64) -> u64 needs { Hw } fails { Errno } {
+    if flags & CLONE_PIDFD != 0 && flags & CLONE_PARENT_SETTID != 0 { fail EINVAL }
+    process_clone(frame, flags, stack, parent_tid, arg(frame, F_R10), arg(frame, F_R8), sig, 0, parent_tid)?
+}
 
 fn wait(who: u64, status: u64, options: u64, usage: u64) -> u64 needs { Hw } fails { Errno } {
     process_wait(sign32(who), status, options & 0xffff_ffff, usage)?

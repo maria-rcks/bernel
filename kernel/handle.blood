@@ -1,0 +1,118 @@
+/// Descriptors that stand for a process, `pidfd`. A number may belong to another process a moment later; such a
+/// descriptor never does.
+///
+/// What is behind one is an object the process and all its descriptors share. It outlives the process and says that it
+/// is over.
+namespace bernel
+
+pub const KIND_PIDFD: u64 = 39
+pub const K_HANDLE: u64 = 25
+const HD_COUNT: u64 = 0
+/// Wakes when the process ends.
+pub const HD_QUEUE: u64 = 8
+const HD_ID: u64 = 40
+const HD_SERIAL: u64 = 48
+const HD_OVER: u64 = 56
+
+/// The handle of a process, or 0 as long as nobody asked for one.
+pub const R_HANDLE: u64 = 528
+
+/// The handle of `r`, or of the process with number `id` when `r` is 0, with a reference.
+fn handle_get(r: u64, id: u64) -> u64 needs { Hw } fails { Errno } {
+    let new = object_new(K_HANDLE)?
+    let flags = family_lock()
+    let p = if r != 0 { r } else { process_find(id) }
+    if p == 0 {
+        let thread = thread_process(id) != 0
+        family_unlock(flags)
+        object_free(K_HANDLE, new)
+        if thread { fail EINVAL }
+        fail ESRCH
+    }
+    let h = Hw.r64(p + R_HANDLE)
+    if h == 0 {
+        h = new
+        new = 0
+        Hw.w64(h + HD_COUNT, 1)
+        Hw.w64(p + R_HANDLE, h)
+        handle_named(p)
+        Hw.vw64(h + HD_OVER, Hw.r64(p + R_ZOMBIE))
+    }
+    let _ = Hw.add64(h + HD_COUNT, 1)
+    family_unlock(flags)
+    if new != 0 { object_free(K_HANDLE, new) }
+    h
+}
+
+/// The process has a number now. With the family locked.
+pub fn handle_named(r: u64) needs { Hw } {
+    let h = Hw.r64(r + R_HANDLE)
+    if h == 0 { return }
+    Hw.w64(h + HD_ID, Hw.r64(r + R_ID))
+    Hw.w64(h + HD_SERIAL, Hw.r64(r + R_SERIAL))
+}
+
+/// It ended. With the family locked.
+pub fn handle_over(r: u64) needs { Hw } {
+    let h = Hw.r64(r + R_HANDLE)
+    if h == 0 { return }
+    Hw.store_rel64(h + HD_OVER, 1)
+    wake(h + HD_QUEUE, IN, EVERYONE)
+}
+
+pub fn handle_drop(h: u64) needs { Hw } { if h != 0 && Hw.add64(h + HD_COUNT, 0xffff_ffff_ffff_ffff) == 1 { object_free(K_HANDLE, h) } }
+
+pub fn handle_poll(h: u64) -> u64 needs { Hw } { if Hw.load_acq64(h + HD_OVER) != 0 { IN } else { 0 } }
+
+/// A descriptor for `r`, or for process `id`.
+pub fn handle_open(r: u64, id: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    let h = handle_get(r, id)?
+    let f = file_new(KIND_PIDFD, h, O_RDWR | (flags & O_NONBLOCK)) catch { e => {
+        handle_drop(h)
+        fail e
+    } }
+    fd_new(f, 0, true)?
+}
+
+/// `pidfd_open`.
+pub fn pidfd_open(id: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if flags & (O_NONBLOCK ^ 0xffff_ffff_ffff_ffff) != 0 || id == 0 || id >= 1 << 31 { fail EINVAL }
+    handle_open(0, id, flags)?
+}
+
+/// The process behind handle `h`, if its parent hasn't asked for it yet, or 0. With the family locked.
+fn handle_process(h: u64) -> u64 needs { Hw } {
+    let r = process_find(Hw.r64(h + HD_ID))
+    if r != 0 && Hw.r64(r + R_SERIAL) == Hw.r64(h + HD_SERIAL) { r } else { 0 }
+}
+
+/// The serial number a descriptor stands for, for [[process_wait_id]], and whether it shouldn't wait.
+pub fn handle_asked(fd: u64) -> (u64, bool) needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let ok = file_kind(f) == KIND_PIDFD
+    let serial: u64 = if ok { Hw.r64(file_data(f) + HD_SERIAL) } else { 0 }
+    let hurry = file_flags(f) & O_NONBLOCK != 0
+    file_drop(f)
+    if !ok { fail EBADF }
+    (serial, hurry)
+}
+
+/// `pidfd_send_signal`.
+pub fn pidfd_signal(fd: u64, sig: u64, info: u64, how: u64) needs { Hw } fails { Errno } {
+    if how != 0 { fail EINVAL }
+    let f = fd_file(fd)?
+    let r: Result<u64, Errno> = try {
+        if file_kind(f) != KIND_PIDFD { fail EBADF }
+        if sig > 64 || (info != 0 && get_user64(info)? & 0xffff_ffff != sig) { fail EINVAL }
+        let flags = family_lock()
+        let p = handle_process(file_data(f))
+        let refused = p != 0 && !may_signal(p, sig)
+        if p != 0 && !refused && sig != 0 { signal_post(p, 0, sig, 0, Hw.r64(this_process() + R_ID), 0) }
+        family_unlock(flags)
+        if p == 0 { fail ESRCH }
+        if refused { fail EPERM }
+        0
+    }
+    file_drop(f)
+    let _ = unpack(r)?
+}

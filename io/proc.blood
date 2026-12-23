@@ -642,6 +642,7 @@ fn file_text(f: u64, page: u64) -> Bytes needs { Hw } {
         KIND_EVENT => text_add(empty, "anon_inode:[eventfd]"),
         KIND_TIMER => text_add(empty, "anon_inode:[timerfd]"),
         KIND_SIGNALS => text_add(empty, "anon_inode:[signalfd]"),
+        KIND_PIDFD => text_add(empty, "anon_inode:[pidfd]"),
         _ => {
             let a = text_add(empty, "socket:[")
             let b = number_text(page + a.len, file_data(f) & 0xffff_ffff)

@@ -354,6 +354,7 @@ fn family_join(t: u64, r: u64, maker: u64, sibling: bool, into: u64) needs { Hw 
         let made = global(V_FIGURES) + FG_MADE
         Hw.w64(made, Hw.r64(made) + 1)
         Hw.w64(r + R_SERIAL, Hw.r64(made))
+        handle_named(r)
         Hw.w64(r + R_STARTED, nanos())
         Hw.w64(r + R_PARENT, parent)
         Hw.w64(r + R_PARENT_ID, if parent == 0 { 0 } else { Hw.r64(parent + R_ID) })
@@ -389,11 +390,13 @@ const CLONE_SIGHAND: u64 = 0x800
 const CLONE_VFORK: u64 = 0x4000
 const CLONE_THREAD: u64 = 0x1_0000
 const CLONE_SETTLS: u64 = 0x8_0000
-const CLONE_PARENT_SETTID: u64 = 0x10_0000
+pub const CLONE_PARENT_SETTID: u64 = 0x10_0000
 const CLONE_CHILD_CLEARTID: u64 = 0x20_0000
 const CLONE_CHILD_SETTID: u64 = 0x100_0000
 /// In place of the maker, its parent becomes the parent.
 const CLONE_PARENT: u64 = 0x8000
+/// Give the maker a descriptor for the child.
+pub const CLONE_PIDFD: u64 = 0x1000
 /// Only for `clone3`: the child begins without the maker's signal handlers.
 const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000
 /// Be born in another control group than the maker's. Only in the list of [[process_clone_list]].
@@ -401,10 +404,10 @@ const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000
 /// These ask for what is so anyway, or is about debuggers and System V semaphores, which don't exist: DETACHED, SYSVSEM,
 /// PTRACE, UNTRACED, IO.
 const CLONE_NOTHING: u64 = 0x40_0000 | 0x4_0000 | 0x2000 | 0x80_0000 | 0x8000_0000
-const CLONE_KNOWN: u64 = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_VFORK | CLONE_PARENT | CLONE_THREAD | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID | CLONE_CLEAR_SIGHAND | CLONE_NOTHING
+const CLONE_KNOWN: u64 = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_VFORK | CLONE_PARENT | CLONE_THREAD | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID | CLONE_CLEAR_SIGHAND | CLONE_PIDFD | CLONE_NOTHING
 
 /// `fork`, `vfork`, `clone` and `pthread_create`: a new thread that returns 0 from this same system call.
-pub fn process_clone(frame: u64, flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64, exit_signal: u64, into: u64) -> u64 needs { Hw } fails { Errno } {
+pub fn process_clone(frame: u64, flags: u64, stack: u64, parent_tid: u64, child_tid: u64, tls: u64, exit_signal: u64, into: u64, pidfd_at: u64) -> u64 needs { Hw } fails { Errno } {
     // Whoever asks for something this kernel can't do must hear of it.
     if flags & (CLONE_KNOWN ^ ALL_ONES) != 0 || exit_signal > 64 { fail EINVAL }
     if flags & (CLONE_CLEAR_SIGHAND | CLONE_SIGHAND) == CLONE_CLEAR_SIGHAND | CLONE_SIGHAND { fail EINVAL }
@@ -416,6 +419,7 @@ pub fn process_clone(frame: u64, flags: u64, stack: u64, parent_tid: u64, child_
     // Processes that share files or handlers but aren't one: nothing needs them yet.
     if !is_thread && shares & (CLONE_SIGHAND | CLONE_FILES | CLONE_FS) != 0 { fail EINVAL }
     if flags & CLONE_SETTLS != 0 && tls >= USER_END { fail EPERM }
+    if flags & CLONE_PIDFD != 0 && is_thread { fail EINVAL }
     if !limit_processes() { fail EAGAIN }
 
     let t = thread_new(RUN_USER, 0)?
@@ -472,10 +476,20 @@ pub fn process_clone(frame: u64, flags: u64, stack: u64, parent_tid: u64, child_
         Hw.w64(r + R_EXIT_SIGNAL, if sibling { Hw.r64(mine + R_EXIT_SIGNAL) } else { exit_signal })
         if flags & CLONE_CLEAR_SIGHAND != 0 { signals_reset(r) }
     }
-    let joined = try { family_join(t, r, if is_thread { 0 } else { mine }, !is_thread && sibling, into)?; 0u64 }
+    let fd = ALL_ONES
+    let joined = try {
+        if flags & CLONE_PIDFD != 0 {
+            fd = handle_open(r, 0, 0)?
+            put_user32(pidfd_at, fd.to_u32())?
+        }
+        family_join(t, r, if is_thread { 0 } else { mine }, !is_thread && sibling, into)?
+        0u64
+    }
     Hw.store_rel64(me + T_FORKS, 0)
     if joined is .Err(e) {
+        if fd != ALL_ONES { file_drop(fd_swap(fd, 0, false) ?? 0) }
         if !is_thread {
+            handle_drop(Hw.r64(r + R_HANDLE))
             process_empty(r)
             space_drop(Hw.r64(r + R_SPACE))
             frame_free(Hw.r64(r + R_SIGNALS) - DIRECT)
@@ -628,6 +642,7 @@ fn process_end(r: u64) needs { Hw } {
     unlock(r + R_LOCK, signals)
     let parent = Hw.r64(r + R_PARENT)
     let told = Hw.r64(r + R_EXIT_SIGNAL)
+    handle_over(r)
     if parent == 0 || (told == SIGCHLD && signal_unwanted_child(parent)) { process_forget(r) } else { Hw.w64(r + R_ZOMBIE, 1) }
     if parent != 0 {
         if told != 0 { signal_post(parent, 0, told, if status & 0x7f == 0 { 1 } else { 2 }, id, status) }
@@ -651,6 +666,7 @@ fn process_forget(r: u64) needs { Hw } {
     Hw.w64(global(V_IDS) + Hw.r64(r + R_ID) * 16 + 8, 0)
     signals_let_go(Hw.r64(r + R_SIGNAL_QUEUE))
     group_drop(Hw.r64(r + R_CGROUP))
+    handle_drop(Hw.r64(r + R_HANDLE))
     object_free(K_LIMITS, Hw.r64(r + R_LIMITS))
     object_free(K_PROCESS, r)
 }
@@ -663,63 +679,115 @@ const WCONTINUED: u64 = 8
 const WALL: u64 = 0x4000_0000
 const WCLONE: u64 = 0x8000_0000
 
+const WEXITED: u64 = 4
+/// Only look, and leave it for the next one who asks.
+const WNOWAIT: u64 = 0x100_0000
+
+/// Which children are asked for: all, one by its number, those of a group, or one by its serial number.
+const ASK_ALL: u64 = 0
+const ASK_ID: u64 = 1
+const ASK_GROUP: u64 = 2
+const ASK_SERIAL: u64 = 3
+
+/// A child there is something to say about, or 0. Its status is in the form of `wait4`.
+@derive(Copy)
+struct Found { id: u64, uid: u64, status: u64, used: Used }
+
 /// `wait4`. `who` is a number, 0 for the own group, -1 for any child, or the negative of a group.
 @overflow(wrap)
 pub fn process_wait(who: u64, status_at: u64, options: u64, usage_at: u64) -> u64 needs { Hw } fails { Errno } {
     if options & ((WNOHANG | WUNTRACED | WCONTINUED) ^ ALL_ONES) & 0x1fff_ffff != 0 { fail EINVAL }
+    let kind = if who == ALL_ONES { ASK_ALL } else { if who == 0 || who >> 63 == 1 { ASK_GROUP } else { ASK_ID } }
+    let c = child_wait(kind, if who >> 63 == 1 { 0 - who } else { who }, options | WEXITED)?
+    if c.id == 0 { return 0 }
+    if status_at != 0 { put_user32(status_at, c.status.to_u32())? }
+    if usage_at != 0 { usage_out(usage_at, c.used, 0)? }
+    c.id
+}
+
+/// `waitid`: `kind` says what `who` is, a process's number (1), a group's (2) or a descriptor (3).
+pub fn process_wait_id(kind: u64, who: u64, info: u64, options: u64, usage_at: u64) -> u64 needs { Hw } fails { Errno } {
+    if options & ((WNOHANG | WUNTRACED | WEXITED | WCONTINUED | WNOWAIT) ^ ALL_ONES) & 0x1fff_ffff != 0 { fail EINVAL }
+    if options & (WEXITED | WUNTRACED | WCONTINUED) == 0 || kind > 3 { fail EINVAL }
+    if who >= 1 << 31 && kind != 0 || (kind == ASK_ID && who == 0) { fail EINVAL }
+    let hurry = false
+    let id = who
+    if kind == ASK_SERIAL {
+        let (serial, soon) = handle_asked(who)?
+        id = serial
+        hurry = soon && options & WNOHANG == 0
+    }
+    let c = child_wait(kind, id, options | (if hurry { WNOHANG } else { 0 }))?
+    if c.id == 0 && hurry { fail EAGAIN }
+    if usage_at != 0 && c.id != 0 { usage_out(usage_at, c.used, 0)? }
+    if info == 0 { return 0 }
+    if !user_range(info, 128) { fail EFAULT }
+    // How it ended, or that it stopped or goes on, and with which status or signal.
+    let (code, status): (u64, u64) = if c.id == 0 { (0, 0) } else {
+        if c.status == 0xffff { (6, SIGCONT) } else {
+            if c.status & 0xff == 0x7f { (5, c.status >> 8) } else { if c.status & 0x7f == 0 { (1, c.status >> 8) } else { (2, c.status & 0x7f) } }
+        }
+    }
+    put_user64(info, if c.id == 0 { 0 } else { SIGCHLD })?
+    put_user64(info + 8, code)?
+    put_user64(info + 16, c.id | (c.uid << 32))?
+    put_user32(info + 24, status.to_u32())?
+    0
+}
+
+fn child_wait(kind: u64, who: u64, options: u64) -> Found needs { Hw } fails { Errno } {
     let r = this_process()
-    let group: u64 = if who == 0 { Hw.r64(r + R_GROUP) } else { if who >> 63 == 1 && who != ALL_ONES { 0 - who } else { 0 } }
+    let nothing = Found { id: 0, uid: 0, status: 0, used: Used { user: 0, kernel: 0 } }
     while true {
         wait_add(r + R_CHILD_QUEUE, thread_waiter(), IN, this_thread())
         sleep_prepare()
         let any = false
-        let found: u64 = 0
-        let status: u64 = 0
-        let used = Used { user: 0, kernel: 0 }
+        let found = nothing
         let flags = family_lock()
+        let group: u64 = if kind == ASK_GROUP && who == 0 { Hw.r64(r + R_GROUP) } else { who }
         let c = Hw.r64(r + R_CHILD)
-        while c != 0 && found == 0 {
+        while c != 0 && found.id == 0 {
             let next = Hw.r64(c + R_SIBLING_NEXT)
             // Children made with another signal than CHLD only count for who asks for them.
             let other = Hw.r64(c + R_EXIT_SIGNAL) != SIGCHLD
             let counts = options & WALL != 0 || other == (options & WCLONE != 0)
-            if counts && (who == ALL_ONES || (group != 0 && Hw.r64(c + R_GROUP) == group) || Hw.r64(c + R_ID) == who) {
+            let asked = match kind { ASK_ALL => true, ASK_ID => Hw.r64(c + R_ID) == who, ASK_GROUP => Hw.r64(c + R_GROUP) == group, _ => Hw.r64(c + R_SERIAL) == who }
+            if counts && asked {
                 any = true
-                let news = Hw.r64(c + R_NEWS)
+                let id = Hw.r64(c + R_ID)
+                let uid = Hw.r64(c + R_UID)
                 if Hw.r64(c + R_ZOMBIE) == 1 {
-                    found = Hw.r64(c + R_ID)
-                    status = Hw.r64(c + R_STATUS)
-                    // With what its own children used, as far as it asked for them.
-                    used = Used { user: Hw.r64(c + R_USER) + Hw.r64(c + R_KIDS_USER), kernel: Hw.r64(c + R_KERNEL) + Hw.r64(c + R_KIDS_KERNEL) }
-                    Hw.vw64(r + R_KIDS_USER, Hw.r64(r + R_KIDS_USER) + used.user)
-                    Hw.vw64(r + R_KIDS_KERNEL, Hw.r64(r + R_KIDS_KERNEL) + used.kernel)
-                    process_forget(c)
+                    if options & WEXITED != 0 {
+                        // With what its own children used, as far as it asked for them.
+                        let used = Used { user: Hw.r64(c + R_USER) + Hw.r64(c + R_KIDS_USER), kernel: Hw.r64(c + R_KERNEL) + Hw.r64(c + R_KIDS_KERNEL) }
+                        found = Found { id, uid, status: Hw.r64(c + R_STATUS), used }
+                        if options & WNOWAIT == 0 {
+                            Hw.vw64(r + R_KIDS_USER, Hw.r64(r + R_KIDS_USER) + used.user)
+                            Hw.vw64(r + R_KIDS_KERNEL, Hw.r64(r + R_KIDS_KERNEL) + used.kernel)
+                            process_forget(c)
+                        }
+                    }
                 } else {
                     let stopped = Hw.r64(c + R_STOPPED)
-                    if news != 0 && ((stopped != 0 && options & WUNTRACED != 0) || (stopped == 0 && options & WCONTINUED != 0)) {
-                        found = Hw.r64(c + R_ID)
-                        status = if stopped != 0 { (stopped << 8) | 0x7f } else { 0xffff }
-                        Hw.w64(c + R_NEWS, 0)
+                    if Hw.r64(c + R_NEWS) != 0 && ((stopped != 0 && options & WUNTRACED != 0) || (stopped == 0 && options & WCONTINUED != 0)) {
+                        found = Found { id, uid, status: if stopped != 0 { (stopped << 8) | 0x7f } else { 0xffff }, used: process_used(c) }
+                        if options & WNOWAIT == 0 { Hw.w64(c + R_NEWS, 0) }
                     }
                 }
             }
             c = next
         }
         family_unlock(flags)
-        let wait = found == 0 && any && options & WNOHANG == 0
+        let wait = found.id == 0 && any && options & WNOHANG == 0
         let stopped = wait && signal_waits()
         if wait && !stopped { wait_sleep(thread_waiter(), NEVER) } else { sleep_cancel() }
         let _ = wait_remove(thread_waiter())
-        if found != 0 {
-            if status_at != 0 { put_user32(status_at, status.to_u32())? }
-            if usage_at != 0 { usage_out(usage_at, used, 0)? }
-            return found
-        }
+        if found.id != 0 { return found }
         if !any { fail ECHILD }
-        if options & WNOHANG != 0 { return 0 }
+        if options & WNOHANG != 0 { return nothing }
         if stopped { fail RESTART }
     }
-    0
+    nothing
 }
 
 /// Where the 16 bytes of a thread's name are. The first thread's is its process's, and others share it until they are
@@ -844,7 +912,7 @@ pub fn process_clone_list(frame: u64, at: u64, size: u64) -> u64 needs { Hw } fa
             if size < 88 || flags & CLONE_THREAD != 0 { fail EINVAL }
             into = group_of(Hw.r64(l + 80))?
         }
-        process_clone(frame, flags & (CLONE_INTO_CGROUP ^ ALL_ONES), stack + stack_size, Hw.r64(l + 24), Hw.r64(l + 16), Hw.r64(l + 56), sig, into)?
+        process_clone(frame, flags & (CLONE_INTO_CGROUP ^ ALL_ONES), stack + stack_size, Hw.r64(l + 24), Hw.r64(l + 16), Hw.r64(l + 56), sig, into, Hw.r64(l + 8))?
     }
     if into != 0 { group_drop(into) }
     frame_free(page)

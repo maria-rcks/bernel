@@ -1,0 +1,61 @@
+ended: 0, signal 17, code 1, the one 1, status 7, errno 0
+again: -1 No child process
+only a look: 0, signal 17, code 1, the one 1, status 7, errno 0
+and now for good: 0, signal 17, code 1, the one 1, status 7, errno 0
+nobody left: -1 No child process
+not yet: 0, signal 0, code 0, the one 1, status 0, errno 0
+stopped: 0, signal 17, code 5, the one 1, status 19, errno 0
+told once: 0, signal 0, code 0, the one 1, status 0, errno 0
+goes on: 0, signal 17, code 6, the one 1, status 18, errno 0
+not asked for: 0, signal 0, code 0, the one 1, status 0, errno 0
+killed: 0, signal 17, code 2, the one 1, status 9, errno 0
+of the own group: 0, signal 17, code 1, the one 1, status 7, errno 0
+of its group: 0, signal 17, code 1, the one 1, status 3, errno 0
+nothing asked for: -1 Invalid argument
+unknown wishes: -1 Invalid argument
+unknown kind: -1 Invalid argument
+number 0: -1 Invalid argument
+negative: -1 Invalid argument
+no place to write: 0 
+a bad place: -1 Bad address
+and it is gone: -1 No child process
+open: 0 
+closes on exec 1, flags 0
+ready 0
+read: -1 Invalid argument
+write: -1 Invalid argument
+signal 0: 0 
+a bad signal: -1 Invalid argument
+epoll 0
+kill: 0 
+ready 1, epoll 1
+signal to a zombie: 0 
+open a zombie: 0 
+by descriptor: 0, signal 17, code 2, the one 1, status 15, errno 0
+still ready 1
+signal: -1 No such process
+again: -1 No child process
+open it now: -1 No such process
+without waiting: -1 Resource temporarily unavailable
+ready 1
+and then: 0, signal 17, code 1, the one 1, status 9, errno 0
+nobody: -1 No such process
+0: -1 Invalid argument
+-1: -1 Invalid argument
+unknown flags: -1 Invalid argument
+a signal by another file: -1 Bad file descriptor
+no file: -1 Bad file descriptor
+wait by another file: -1 Bad file descriptor
+not a child: -1 No child process
+to itself: 0 
+a thread's number: refused
+clone3 gave one 1, closes on exec 1
+its child: 0, signal 17, code 1, the one 1, status 5, errno 0
+clone gave one 1
+its child: 0, signal 17, code 1, the one 1, status 6, errno 0
+two places in one: -1 Invalid argument
+a brother sees 0, then 1
+may not wait: -1 No child process
+ended by 9
+the number again, not the process: -1 No such process
+done
