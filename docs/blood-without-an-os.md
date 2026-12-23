@@ -1,6 +1,6 @@
 # Blood without an operating system
 
-What Blood 0.0.19 needs before it runs as a kernel, found while booting this one.
+What Blood 0.0.19 needs before it runs as a kernel, found while booting this one. 0.0.20 builds it the same way.
 
 ## What works as it is
 

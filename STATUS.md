@@ -161,7 +161,7 @@ Read these with care. bernel does less per call: no accounting, no memory or pro
 
 ## Build and run
 
-Needs Blood 0.0.19, clang, LLVM and lld 18, QEMU, and for the test programs `musl-gcc` and `cpio`.
+Needs Blood 0.0.20, clang, LLVM and lld 18, QEMU, and for the test programs `musl-gcc` and `cpio`.
 
     tools/build.sh && tools/archive.sh
     ARCHIVE=out/programs.cpio CPUS=4 tools/run.sh init=/hello
