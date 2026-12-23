@@ -36,5 +36,14 @@ brk up again: 1
 and zero: 0 
 64 MiB: -1 Bad address
 unmap it: 0 
+a child with much memory, 0: 0, its maker's: 0
+a child with much memory, 1: 0, its maker's: 0
+a child with much memory, 2: 0, its maker's: 0
+a child with much memory, 3: 0, its maker's: 0
+a child with much memory, 4: 0, its maker's: 0
+a child with much memory, 5: 0, its maker's: 0
+a child with much memory, 6: 0, its maker's: 0
+a child with much memory, 7: 0, its maker's: 0
+the maker writes: 0
 no such call: -1 Function not implemented
 arch_prctl: -1 Invalid argument

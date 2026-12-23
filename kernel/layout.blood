@@ -125,6 +125,8 @@ pub const V_TEST_LOCK: u64 = 4224
 pub const V_STACK_LOCK: u64 = 4288
 /// Numbers, and who is whose parent, child and group.
 pub const V_FAMILY_LOCK: u64 = 4352
+/// The page tables that several spaces share.
+pub const V_SHARED_LOCK: u64 = 4416
 
 /// One processor's block. `%gs` points at it.
 pub const C_SELF: u64 = 0

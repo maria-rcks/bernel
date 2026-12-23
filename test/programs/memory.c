@@ -2,6 +2,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdio.h>
+#include <pthread.h>
+#include <sys/wait.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -12,6 +14,29 @@ static void say(const char *what, long r) { printf("%s: %ld %s\n", what, r < 0 ?
 static long same(void *p, void *want) { return p == want ? 1 : p == MAP_FAILED ? -1 : 0; }
 // musl's sbrk only answers 0, so this asks the kernel.
 static char *move(char *to) { return (char *)syscall(SYS_brk, to); }
+// A program with much memory forks: who writes, unmaps, protects or moves a part of it must not change what others see.
+#define BIG (9l << 20)
+#define STEP 4096
+static char *much; static void *writes(void *a) { for (long i = (long)a * STEP; i < BIG; i += 4 * STEP) much[i + 1] = 9; return 0; }
+static long wrong(char *p, long from, long to, int add) { long n = 0; for (long i = from; i < to; i += STEP) n += p[i] != (char)(i / STEP + add); return n; }
+static long part(int what) {
+    long a = 3l << 20, b = 6l << 20, n = 0; pthread_t t[4]; int s;
+    if (what == 0) { for (long i = 0; i < BIG; i += STEP) much[i]++; return wrong(much, 0, BIG, 1); }
+    if (what == 1) { n = mprotect(much + a, b - a, PROT_READ); n += read(-1, 0, 0) != -1; mprotect(much + a, b - a, PROT_READ | PROT_WRITE); for (long i = a; i < b; i += STEP) much[i]++; return n + wrong(much, 0, a, 0) + wrong(much, a, b, 1) + wrong(much, b, BIG, 0); }
+    if (what == 2) { n = munmap(much + a, b - a); n += mmap(much + a, b - a, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != much + a; for (long i = a; i < b; i++) n += much[i] != 0; return n + wrong(much, 0, a, 0) + wrong(much, b, BIG, 0); }
+    if (what == 3) { n = madvise(much + a, b - a, MADV_DONTNEED); for (long i = a; i < b; i += STEP) n += much[i] != 0; return n + wrong(much, 0, a, 0) + wrong(much, b, BIG, 0); }
+    if (what == 4) { char *p = mremap(much, BIG, 2 * BIG, MREMAP_MAYMOVE); for (long i = BIG; i < 2 * BIG; i += STEP) n += p[i] != 0; p[5] = 1; return n + wrong(p, 0, BIG, 0); }
+    if (what == 5) { for (long i = 0; i < 4; i++) pthread_create(t + i, 0, writes, (void *)i); for (int i = 0; i < 4; i++) pthread_join(t[i], 0); for (long i = 0; i < BIG; i += STEP) n += much[i + 1] != 9; return n + wrong(much, 0, BIG, 0); }
+    if (what == 6) { int p = fork(); if (!p) { for (long i = 0; i < BIG; i += 3 * STEP) much[i] = 77; _exit(0); } for (long i = 0; i < BIG; i += STEP) much[i] += 2; waitpid(p, &s, 0); return s + wrong(much, 0, BIG, 2); }
+    int p = fork(); if (!p) { mprotect(much + a, b - a, PROT_NONE); int q = fork(); if (!q) { mprotect(much + a, b - a, PROT_READ); _exit(wrong(much, 0, BIG, 0) != 0); } waitpid(q, &s, 0); much[a - 1] = 1; _exit(s != 0); } waitpid(p, &s, 0); return s + wrong(much, 0, BIG, 0);
+}
+static void forks(void) {
+    int s, go[2]; char c; much = mmap(0, BIG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); for (long i = 0; i < BIG; i += STEP) much[i] = i / STEP;
+    for (int w = 0; w < 8; w++) { fflush(stdout); int p = fork(); if (!p) _exit(part(w) != 0); waitpid(p, &s, 0); printf("a child with much memory, %d: %d, its maker's: %ld\n", w, s, wrong(much, 0, BIG, 0)); }
+    // And the other way: the child must not see what its maker writes later.
+    fflush(stdout); pipe(go); int p = fork(); if (!p) { read(go[0], &c, 1); _exit(wrong(much, 0, BIG, 0) != 0); } for (long i = 0; i < BIG; i += STEP) much[i]++; munmap(much + (2 << 20), 2 << 20); write(go[1], "g", 1), waitpid(p, &s, 0), printf("the maker writes: %d\n", s);
+    munmap(much, BIG);
+}
 int main(void) {
     setvbuf(stdout, 0, _IONBF, 0);
     int rw = PROT_READ | PROT_WRITE, pa = MAP_PRIVATE | MAP_ANONYMOUS;
@@ -70,6 +95,7 @@ int main(void) {
     for (long i = 0; i < 64 << 20; i += 4096) { big[i] = i >> 12; sum += big[i]; }
     say("64 MiB", sum);
     say("unmap it", munmap(big, 64 << 20));
+    forks();
     say("no such call", syscall(999));
     say("arch_prctl", syscall(SYS_arch_prctl, 0x7777, 0));
     // Linux drops what the serial port still holds when its first program ends.

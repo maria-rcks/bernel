@@ -81,6 +81,19 @@ A handler starts with its registers and a description of the signal on the progr
 
 Asterinas unmaps a page in 7 ns. What is left here is a write to each page, to put it on the list of free ones.
 
+## A fork of much memory
+
+`fork` copied each entry of the page tables and counted each page once more, though most children soon end or start another program. Now parent and child share the last level's table wherever private memory without a file fills all 2 MiB of it, and only who changes something there gets a copy. With 64 MiB, `fork`, exit and wait went from 361 (354 to 374) to 23 µs (22 to 30), three boots each in turn; the other rows overlap.
+
+Is that work only put off? The same fork, and then, in microseconds, two boots each:
+
+| | Before | After | Ubuntu's Linux |
+|---|---|---|---|
+| the parent writes one page in each 2 MiB | 398, 451 | 239, 226 | 843 |
+| the parent writes every page | 14,309, 14,620 | 14,286, 14,026 | 25,402 |
+| the child writes every page | 14,053, 14,155 | 14,017, 13,933 | 23,128 |
+| the child unmaps all of it | 435, 431 | 292, 285 | 1,017 |
+
 ## Threads that share a memory map
 
 `bench/churn.c`, thousands a second, 8 processors, middle of five or six boots each, in turn, on one machine that lost about 1% of its time or less. The ranges are wide here, often a third up and down, so only large differences count. Against the small Linux of `bench/boot.py`: 35 for mapping, touching and unmapping a page with 8 threads, 106 without touching, 1820 page faults.

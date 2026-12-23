@@ -228,6 +228,15 @@ pub fn frames_free(list: u64, n: u64) needs { Hw } {
     }
 }
 
+/// Give up a frame that lists others, and say whether nobody else has it. Then the caller lets go of those, and only then
+/// of the frame, with [[frame_free]].
+pub fn frame_leave(frame: u64) -> bool needs { Hw } {
+    let at = share_at(frame)
+    if Hw.load_acq32(at) != 0 && Hw.add32(at, 0xffff_ffff) != 0 { return false }
+    Hw.w32(at, 0)
+    true
+}
+
 fn frame_release(frame: u64) needs { Hw } {
     let flags = Hw.irq_save()
     frame_put(Hw.cpu(), frame)

@@ -56,7 +56,7 @@ A virtual machine with 16 processors of an AMD EPYC and 32 GiB, with the kernels
 
 | | Version |
 |---|---|
-| bernel | commit `4576e6e`, built with Blood 0.0.20 |
+| bernel | commit `a9379a2`, built with Blood 0.0.20 |
 | Ubuntu's Linux | 7.0.0-44 as it comes, and once more with `mitigations=off` |
 | small Linux | 6.12.63 with Firecracker's guest configuration, plus PCI and a serial console. Its defenses are on |
 | [Asterinas](https://github.com/asterinas/asterinas) | 0.19.0, `make kernel RELEASE_LTO=1 BOOT_PROTOCOL=pvh`, with one dependency held at the version of its own lock file |

@@ -40,6 +40,8 @@ const S_ALONE: u64 = 208
 const S_SEEN: u64 = 216
 /// The top level a program runs on, where that isn't the kernel's: see metal/isolate.blood. Its lower half is the same.
 const S_VISIBLE: u64 = 224
+/// 1 once it shared a page table with another space, see [[table_own]].
+const S_SHARES_TABLES: u64 = 232
 pub const SPACE_SIZE: u64 = 256
 
 pub const PROT_READ: u64 = 1
@@ -212,6 +214,7 @@ pub fn space_drop(space: u64) needs { Hw } {
 fn table_free(entry: u64, level: u64) needs { Hw } {
     if entry == 0 { return }
     let page = entry & PTE_ADDR
+    if level == 1 && !frame_leave(page) { return }
     if level > 0 {
         give_way()
         for i in 0..512 { table_free(Hw.r64(DIRECT + page + i * 8), level - 1) }
@@ -282,11 +285,19 @@ fn elsewhere(space: u64) -> bool needs { Hw } {
 
 // ---- pages
 
+/// What the last level's table covers.
+const TABLE_SPAN: u64 = 0x20_0000
+
 /// The page table entry of `va`, as an address. 0 when a table on the way is missing and `make` is false or memory is out.
-fn page_slot(space: u64, va: u64, make: bool) -> u64 needs { Hw } {
+/// With `make` the table is this space's own, so the entry may be changed.
+@inline
+fn page_slot(space: u64, va: u64, make: bool) -> u64 needs { Hw } { slot_at(space, va, make, 12) }
+
+/// The same for the entry that covers `1 << stop` bytes.
+fn slot_at(space: u64, va: u64, make: bool, stop: u64) -> u64 needs { Hw } {
     let table = Hw.r64(space + S_PML4)
     let shift: u64 = 39
-    while shift > 12 {
+    while shift > stop {
         let slot = DIRECT + table + ((va >> shift) & 511) * 8
         let e = Hw.r64(slot)
         if e & PTE_P == 0 {
@@ -303,10 +314,84 @@ fn page_slot(space: u64, va: u64, make: bool) -> u64 needs { Hw } {
             // Who sees the new entry before this is done faults once more, and finds it then.
             if shift == 39 && Hw.r64(space + S_VISIBLE) != 0 { Hw.store_rel64(DIRECT + Hw.r64(space + S_VISIBLE) + ((va >> 39) & 511) * 8, e) }
         }
+        if make && e & PTE_W == 0 {
+            e = table_own(space, slot)
+            if e == 0 { return 0 }
+        }
         table = e & PTE_ADDR
         shift -= 9
     }
-    DIRECT + table + ((va >> 12) & 511) * 8
+    DIRECT + table + ((va >> stop) & 511) * 8
+}
+
+/// A fork shares the last level's tables of large private memory, see [[tables_share]]. The entry above such a table
+/// gives no right to write, in every space that has it, and nobody changes the table. Whoever wants to comes here first
+/// and gets a copy, or the table itself when all others are gone. Returns the new entry at `slot`, or 0 without memory.
+@inline(never)
+fn table_own(space: u64, slot: u64) -> u64 needs { Hw } {
+    let page = frame_unclean()
+    let own = Hw.at_k_vars() + V_SHARED_LOCK
+    let flags = lock(own)
+    let e = Hw.r64(slot)
+    let old = e & PTE_ADDR
+    let mine = e & PTE_W != 0 || frame_mine(old)
+    if mine {
+        // Another thread's fault was faster, or the others are gone.
+        e = e | PTE_W
+        Hw.store_rel64(slot, e)
+    } else {
+        if page != 0 {
+            for i in 0..512 {
+                let p = Hw.r64(DIRECT + old + i * 8)
+                if p != 0 {
+                    // From now on both may write there, so each page needs a copy first.
+                    if p & PTE_W != 0 {
+                        p = p & (PTE_W ^ 0xffff_ffff_ffff_ffff)
+                        Hw.w64(DIRECT + old + i * 8, p)
+                    }
+                    frame_share(p & PTE_ADDR)
+                }
+                Hw.w64(DIRECT + page + i * 8, p)
+            }
+            e = page | PTE_P | PTE_W | PTE_U
+            Hw.store_rel64(slot, e)
+        } else { e = 0 }
+    }
+    unlock(own, flags)
+    if mine {
+        if page != 0 { frame_free(page) }
+        return e
+    }
+    if e == 0 { return 0 }
+    // Processors may remember where the old table is, and it may be gone once this space has let go of it.
+    forget(space)
+    table_free(old, 1)
+    e
+}
+
+/// Before entries in `from..to` are changed that are there: make their tables this space's own. The space is held alone.
+fn tables_own(space: u64, from: u64, to: u64) needs { Hw } fails { Errno } {
+    if Hw.r64(space + S_SHARES_TABLES) == 0 { return }
+    let at = next_touched(space, from, to)
+    while at < to {
+        let slot = slot_at(space, at, false, 21)
+        if Hw.r64(slot) & PTE_W == 0 && table_own(space, slot) == 0 { fail ENOMEM }
+        at = next_touched(space, round_down(at, TABLE_SPAN) + TABLE_SPAN, to)
+    }
+}
+
+/// For a fork: let `new` have the table at `at` too. False without memory.
+fn table_share(space: u64, new: u64, at: u64) -> bool needs { Hw } {
+    let slot = slot_at(space, at, false, 21)
+    let to = slot_at(new, at, true, 21)
+    if to == 0 { return false }
+    let e = Hw.r64(slot) & (PTE_W ^ 0xffff_ffff_ffff_ffff)
+    Hw.w64(slot, e)
+    frame_share(e & PTE_ADDR)
+    Hw.w64(to, e)
+    Hw.w64(space + S_SHARES_TABLES, 1)
+    Hw.w64(new + S_SHARES_TABLES, 1)
+    true
 }
 
 /// Marks an entry that keeps its frame while the program has no rights to the page. The entry isn't present, so not
@@ -555,6 +640,7 @@ fn page_range(from: u64, len: u64) -> bool { from & (PAGE - 1) == 0 && len != 0 
 fn unmap(space: u64, from: u64, len: u64) needs { Hw } fails { Errno } {
     if !page_range(from, len) { fail EINVAL }
     let to = from + round_up(len, PAGE)
+    tables_own(space, from, to)?
     area_split(space, from)?
     area_split(space, to)?
     let x = area_find(space, from)
@@ -608,6 +694,7 @@ fn protect(space: u64, from: u64, len: u64, prot: u64) needs { Hw } fails { Errn
         at = a.to
         x = area_next(x)
     }
+    tables_own(space, from, to)?
     area_split(space, from)?
     area_split(space, to)?
     space_changed(space)
@@ -718,6 +805,7 @@ fn remap(space: u64, from: u64, old_len: u64, new_len: u64, may_move: bool, to: 
 
 fn pages_move(space: u64, from: u64, to: u64, len: u64) -> u64 needs { Hw } fails { Errno } {
     // Every table first, so nothing can fail half way.
+    tables_own(space, from, from + len)?
     let at = next_touched(space, from, from + len)
     while at < from + len {
         stroll(at)
@@ -823,6 +911,11 @@ pub fn space_forget(space: u64, from: u64, len: u64) needs { Hw } fails { Errno 
     if !user_range(from, len) { fail ENOMEM }
     let to = from + round_up(len, PAGE)
     space_lock(space)
+    let own = try { tables_own(space, from, to)?; 0u64 }
+    if own is .Err(e) {
+        space_unlock(space)
+        fail e
+    }
     let at = from
     let hole = false
     let x = area_find(space, from)
@@ -853,6 +946,7 @@ pub fn space_fork(space: u64) -> u64 needs { Hw } fails { Errno } {
     new
 }
 
+@overflow(wrap)
 fn fork_pages(space: u64, new: u64) -> bool needs { Hw } {
     Hw.w64(new + S_BRK, Hw.r64(space + S_BRK))
     Hw.w64(new + S_BRK_START, Hw.r64(space + S_BRK_START))
@@ -863,9 +957,22 @@ fn fork_pages(space: u64, new: u64) -> bool needs { Hw } {
         if !made { return false }
         if a.file != 0 { file_keep(a.file) }
         if a.shared == 1 && a.file == 0 && !fill(space, a) { return false }
+        let whole = a.shared == 0 && a.file == 0
+        let looked = NONE
         let at = next_touched(space, a.from, a.to)
         while at < a.to {
             stroll(at)
+            if at % TABLE_SPAN == 0 && whole && a.to - at >= TABLE_SPAN {
+                if !table_share(space, new, at) { return false }
+                at = next_touched(space, at + TABLE_SPAN, a.to)
+                continue
+            }
+            if at / TABLE_SPAN != looked {
+                // Shared by an earlier fork, and since then only a part of it is still like that.
+                looked = at / TABLE_SPAN
+                let above = slot_at(space, at, false, 21)
+                if Hw.r64(above) & PTE_W == 0 && table_own(space, above) == 0 { return false }
+            }
             let slot = page_slot(space, at, false)
             let e = Hw.r64(slot)
             if e != 0 {
@@ -882,6 +989,8 @@ fn fork_pages(space: u64, new: u64) -> bool needs { Hw } {
         }
         x = area_next(x)
     }
+    // Those in shared tables were not counted one by one.
+    pages_count(new, space_pages(space) - space_pages(new))
     true
 }
 
