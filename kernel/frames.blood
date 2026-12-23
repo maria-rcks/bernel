@@ -90,13 +90,14 @@ fn frontier_take(len: u64, align: u64) -> u64 needs { Hw } {
 
 /// Give a processor whose list is empty a batch: one of its own, or one of the shared list.
 ///
-/// A free frame's first word is the next frame of its batch, and the first frame's second word is the next batch. So a
-/// batch changes hands with one write, and nobody walks along it. Its frames are in no cache by then.
+/// A batch is known by its first frame. That one holds the next batch in its first word and the addresses of the other 31
+/// in the words after it. So a batch changes hands with one write, and a free frame isn't touched: it is in no near cache
+/// by then.
 @inline(never)
 fn refill(cpu: u64) needs { Hw } {
     let own = Hw.r64(cpu + C_BATCH)
     if own != 0 {
-        Hw.w64(cpu + C_BATCH, Hw.r64(DIRECT + own + 8))
+        Hw.w64(cpu + C_BATCH, Hw.r64(DIRECT + own))
         Hw.w64(cpu + C_BATCHES, Hw.r64(cpu + C_BATCHES) - 1)
         Hw.w64(cpu + C_FRAMES, own)
         Hw.w64(cpu + C_FRAMES_LEN, BATCH)
@@ -105,12 +106,12 @@ fn refill(cpu: u64) needs { Hw } {
     let vars = Hw.at_k_vars()
     // This brings the word that is needed under the lock closer. It may be out of date: then it was for nothing.
     let near = Hw.vr64(vars + V_FRAME_LIST)
-    if near != 0 { let _ = Hw.vr64(DIRECT + near + 8) }
+    if near != 0 { let _ = Hw.vr64(DIRECT + near) }
     let flags = lock(vars + V_FRAME_LOCK)
     let head = Hw.r64(vars + V_FRAME_LIST)
     let got = BATCH
     let new: u64 = 0
-    if head != 0 { Hw.w64(vars + V_FRAME_LIST, Hw.r64(DIRECT + head + 8)) } else {
+    if head != 0 { Hw.w64(vars + V_FRAME_LIST, Hw.r64(DIRECT + head)) } else {
         new = frontier_take(BATCH * PAGE, PAGE)
         if new == 0 {
             // The last ones are scattered.
@@ -118,8 +119,7 @@ fn refill(cpu: u64) needs { Hw } {
             while got < BATCH {
                 let frame = frontier_take(PAGE, PAGE)
                 if frame == 0 { break }
-                Hw.w64(DIRECT + frame, head)
-                head = frame
+                if got == 0 { head = frame } else { Hw.w64(DIRECT + head + got * 8, frame) }
                 got += 1
             }
         }
@@ -127,7 +127,7 @@ fn refill(cpu: u64) needs { Hw } {
     Hw.w64(vars + V_FRAMES_FREE, Hw.r64(vars + V_FRAMES_FREE) - got)
     unlock(vars + V_FRAME_LOCK, flags)
     if new != 0 {
-        for i in 0..BATCH { Hw.w64(DIRECT + new + i * PAGE, if i + 1 < BATCH { new + (i + 1) * PAGE } else { 0 }) }
+        for i in 1..BATCH { Hw.w64(DIRECT + new + i * 8, new + i * PAGE) }
         head = new
     }
     Hw.w64(cpu + C_FRAMES, head)
@@ -146,11 +146,14 @@ pub fn frame_try() -> u64 needs { Hw } {
 pub fn frame_unclean() -> u64 needs { Hw } {
     let flags = Hw.irq_save()
     let cpu = Hw.cpu()
-    if Hw.r64(cpu + C_FRAMES) == 0 { refill(cpu) }
-    let frame = Hw.r64(cpu + C_FRAMES)
-    if frame != 0 {
-        Hw.w64(cpu + C_FRAMES, Hw.r64(DIRECT + frame))
-        Hw.w64(cpu + C_FRAMES_LEN, Hw.r64(cpu + C_FRAMES_LEN) - 1)
+    if Hw.r64(cpu + C_FRAMES_LEN) == 0 { refill(cpu) }
+    let n = Hw.r64(cpu + C_FRAMES_LEN)
+    let frame: u64 = 0
+    if n != 0 {
+        // The one that holds the list goes last.
+        let head = Hw.r64(cpu + C_FRAMES)
+        frame = if n == 1 { head } else { Hw.r64(DIRECT + head + (n - 1) * 8) }
+        Hw.w64(cpu + C_FRAMES_LEN, n - 1)
     }
     Hw.irq_restore(flags)
     frame
@@ -277,11 +280,10 @@ fn frame_release(frame: u64) needs { Hw } {
 /// Put a free frame on this processor's list. Interrupts are off.
 @inline
 fn frame_put(cpu: u64, frame: u64) needs { Hw } {
-    Hw.w64(DIRECT + frame, Hw.r64(cpu + C_FRAMES))
-    Hw.w64(cpu + C_FRAMES, frame)
-    let n = Hw.r64(cpu + C_FRAMES_LEN) + 1
-    Hw.w64(cpu + C_FRAMES_LEN, n)
-    if n == BATCH { frames_whole(cpu) }
+    let n = Hw.r64(cpu + C_FRAMES_LEN)
+    if n == 0 { Hw.w64(cpu + C_FRAMES, frame) } else { Hw.w64(DIRECT + Hw.r64(cpu + C_FRAMES) + n * 8, frame) }
+    Hw.w64(cpu + C_FRAMES_LEN, n + 1)
+    if n + 1 == BATCH { frames_whole(cpu) }
 }
 
 /// The short list is a whole batch: put it with the others, and give the one before it away if there are enough.
@@ -290,18 +292,17 @@ fn frames_whole(cpu: u64) needs { Hw } {
     let head = Hw.r64(cpu + C_FRAMES)
     let before = Hw.r64(cpu + C_BATCH)
     let n = Hw.r64(cpu + C_BATCHES)
-    Hw.w64(cpu + C_FRAMES, 0)
     Hw.w64(cpu + C_FRAMES_LEN, 0)
     Hw.w64(cpu + C_BATCH, head)
     if n < KEEP {
-        Hw.w64(DIRECT + head + 8, before)
+        Hw.w64(DIRECT + head, before)
         Hw.w64(cpu + C_BATCHES, n + 1)
         return
     }
-    Hw.w64(DIRECT + head + 8, Hw.r64(DIRECT + before + 8))
+    Hw.w64(DIRECT + head, Hw.r64(DIRECT + before))
     let vars = Hw.at_k_vars()
     let flags = lock(vars + V_FRAME_LOCK)
-    Hw.w64(DIRECT + before + 8, Hw.r64(vars + V_FRAME_LIST))
+    Hw.w64(DIRECT + before, Hw.r64(vars + V_FRAME_LIST))
     Hw.w64(vars + V_FRAME_LIST, before)
     Hw.w64(vars + V_FRAMES_FREE, Hw.r64(vars + V_FRAMES_FREE) + BATCH)
     unlock(vars + V_FRAME_LOCK, flags)

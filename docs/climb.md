@@ -78,8 +78,13 @@ A handler starts with its registers and a description of the signal on the progr
 |---|---|---|---|---|
 | don't clear a pipe's pages before they are written | 64 KiB through a pipe | 2,194 (2,166 to 2,310) | 1,810 (1,765 to 1,861) | yes |
 | unmapping turns interrupts off once for 32 pages, not for each | unmapping a touched page | 12 (12 to 13) | 10 (10 to 11) | yes |
+| unmapping goes along the entries of a page table instead of walking all levels for each page, twice | the same | 11 (10 to 11) | 7.0 (6.9 to 8.3) | yes |
+| 32 pages are linked and handed over as a whole batch | the same | 7.0 (6.9 to 8.3) | 7.0 (6.9 to 7.2) | no |
+| the first page of a batch lists the other 31, so nothing is written to those | the same | 7.2 (7.0 to 8.0) | 4.2 (4.2 to 4.4) | yes |
+| a pipe's pages stay with it until it closes | 64 KiB through a pipe | 1,905 (1,883 to 1,975) | 1,888 (1,797 to 2,178) | no |
+| copying 8 bytes at a time instead of one (`rep movsq`) | the same | 1,905 (1,883 to 1,975) | 2,193 (1,976 to 2,918) | no |
+| a large write borrows 16 frames in a row, so it is one copy instead of 16 | the same | 1,853 (1,814 to 1,890) | 1,466 (1,453 to 1,592) | yes |
 
-Asterinas unmaps a page in 7 ns. What is left here is a write to each page, to put it on the list of free ones.
 
 ## A fork of much memory
 
