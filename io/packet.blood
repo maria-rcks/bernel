@@ -1,0 +1,291 @@
+/// Packets on their way, and the bytes they carry.
+///
+/// The bytes of a stream sit in chunks: up to 384 bytes in the object itself, or up to 64 KiB in frames. A chunk is
+/// filled once by who sends and never moves. Packets, and the queues at both ends, only point into it, so within one
+/// machine the bytes are copied once in and once out.
+namespace bernel
+
+// ---- chunks
+
+const CH_USERS: u64 = 0
+/// How many bytes were filled in. It only grows, and only at the sender's hand.
+pub const CH_LEN: u64 = 8
+pub const CH_ROOM: u64 = 16
+/// The next one of the sender's queue, and the position in the stream of the first byte.
+pub const CH_NEXT: u64 = 24
+pub const CH_AT: u64 = 32
+const CH_FRAMES: u64 = 40
+const CH_DATA: u64 = 128
+const CH_OWN: u64 = 384
+pub const CHUNK_MOST: u64 = 0x1_0000
+
+/// Room for at least `len` bytes, at most [[CHUNK_MOST]].
+pub fn chunk_new(len: u64) -> u64 needs { Hw } fails { Errno } {
+    let c = object_new(K_CHUNK)?
+    Hw.w64(c + CH_USERS, 1)
+    Hw.w64(c + CH_ROOM, CH_OWN)
+    if len > CH_OWN {
+        let n = blocks_for(len, PAGE)
+        for i in 0..n {
+            let f = frame_unclean()
+            if f == 0 {
+                chunk_drop(c)
+                fail ENOMEM
+            }
+            Hw.w64(c + CH_DATA + i * 8, f)
+            Hw.w64(c + CH_FRAMES, i + 1)
+        }
+        Hw.w64(c + CH_ROOM, n * PAGE)
+    }
+    c
+}
+
+pub fn chunk_keep(c: u64) needs { Hw } { let _ = Hw.add64(c + CH_USERS, 1) }
+
+pub fn chunk_drop(c: u64) needs { Hw } {
+    // Alone with it there is nobody to race with.
+    if Hw.load_acq64(c + CH_USERS) != 1 && Hw.add64(c + CH_USERS, NONE) != 1 { return }
+    for i in 0..Hw.r64(c + CH_FRAMES) { frame_free(Hw.r64(c + CH_DATA + i * 8)) }
+    object_free(K_CHUNK, c)
+}
+
+/// Where byte `off` is, and in `n` how many follow it in a row. The caller knows that `off` lies within the room.
+fn chunk_at(c: u64, off: u64, mut n: u64) -> u64 needs { Hw } {
+    if Hw.r64(c + CH_FRAMES) == 0 {
+        n = CH_OWN - off
+        return c + CH_DATA + off
+    }
+    n = PAGE - off % PAGE
+    DIRECT + Hw.r64(c + CH_DATA + off / PAGE * 8) + off % PAGE
+}
+
+/// Fill `n` bytes from the program, from `from` on.
+pub fn chunk_fill(c: u64, from: u64, n: u64, mut v: Pieces) needs { Hw } fails { Errno } {
+    let off = from
+    while off < from + n {
+        let k: u64 = 0
+        let at = chunk_at(c, off, mut k)
+        k = smaller(k, from + n - off)
+        pieces_get(mut v, at, k)?
+        off += k
+    }
+}
+
+/// Copy `n` bytes to the program, from `from` on.
+pub fn chunk_give(c: u64, from: u64, n: u64, mut v: Pieces) needs { Hw } fails { Errno } {
+    let off = from
+    while off < from + n {
+        let k: u64 = 0
+        let at = chunk_at(c, off, mut k)
+        k = smaller(k, from + n - off)
+        pieces_put(mut v, at, k)?
+        off += k
+    }
+}
+
+/// Put the bytes of a small chunk behind those of another, if they fit.
+pub fn chunk_join(to: u64, c: u64) -> bool needs { Hw } {
+    let n = Hw.r64(c + CH_LEN)
+    let len = Hw.r64(to + CH_LEN)
+    if n > CH_OWN || len + n > Hw.r64(to + CH_ROOM) { return false }
+    let off: u64 = 0
+    while off < n {
+        let k: u64 = 0
+        let at = chunk_at(to, len + off, mut k)
+        k = smaller(k, n - off)
+        Hw.copy(at, c + CH_DATA + off, k)
+        off += k
+    }
+    Hw.store_rel64(to + CH_LEN, len + n)
+    true
+}
+
+// ---- packets: 256 bytes that say what the headers would
+
+pub const P_NEXT: u64 = 0
+pub const P_FLAGS: u64 = 8
+/// Positions as they are on the wire: 32 bits.
+pub const P_SEQ: u64 = 16
+pub const P_ACK: u64 = 24
+/// The window in bytes. In packets from a card it still has to be scaled, see [[P_SCALED]].
+pub const P_WINDOW: u64 = 32
+pub const P_SCALED: u64 = 40
+pub const P_CHUNK: u64 = 48
+pub const P_OFF: u64 = 56
+pub const P_LEN: u64 = 64
+pub const P_FROM: u64 = 72
+pub const P_TO: u64 = 88
+pub const P_FROM_PORT: u64 = 104
+pub const P_TO_PORT: u64 = 112
+/// Options of the first packet: the longest segment, and the shift of windows, or [[NONE]].
+pub const P_MSS: u64 = 120
+pub const P_SHIFT: u64 = 128
+/// Ranges that arrived out of order: how many, and pairs of 32-bit positions.
+pub const P_SACKS: u64 = 136
+pub const P_SACK: u64 = 144
+pub const SACKS_MOST: u64 = 4
+
+/// As in the header.
+pub const FIN: u64 = 1
+pub const SYN: u64 = 2
+pub const RST: u64 = 4
+pub const PSH: u64 = 8
+pub const ACK: u64 = 16
+
+/// A packet between two sides. 0 when there is no memory: then it is as good as lost, which every sender can stand.
+pub fn packet_new(from: Peer, to: Peer, flags: u64) -> u64 needs { Hw } {
+    let p = try { object_new(K_PACKET)? } catch { Errno { .. } => 0 }
+    if p == 0 { return 0 }
+    addr_put(p + P_FROM, from.addr)
+    addr_put(p + P_TO, to.addr)
+    Hw.w64(p + P_FROM_PORT, from.port)
+    Hw.w64(p + P_TO_PORT, to.port)
+    Hw.w64(p + P_FLAGS, flags)
+    Hw.w64(p + P_SCALED, 1)
+    Hw.w64(p + P_SHIFT, NONE)
+    p
+}
+
+/// Let it carry `n` bytes of a chunk.
+pub fn packet_load(p: u64, c: u64, off: u64, n: u64) needs { Hw } {
+    chunk_keep(c)
+    Hw.w64(p + P_CHUNK, c)
+    Hw.w64(p + P_OFF, off)
+    Hw.w64(p + P_LEN, n)
+}
+
+pub fn packet_unload(p: u64) needs { Hw } {
+    let c = Hw.r64(p + P_CHUNK)
+    if c != 0 { chunk_drop(c) }
+    Hw.w64(p + P_CHUNK, 0)
+}
+
+pub fn packet_free(p: u64) needs { Hw } {
+    packet_unload(p)
+    object_free(K_PACKET, p)
+}
+
+pub fn packet_from(p: u64) -> Peer needs { Hw } { Peer { addr: addr_at(p + P_FROM), port: Hw.r64(p + P_FROM_PORT), given: true } }
+pub fn packet_to(p: u64) -> Peer needs { Hw } { Peer { addr: addr_at(p + P_TO), port: Hw.r64(p + P_TO_PORT), given: true } }
+
+// ---- the list of work: every processor has its own. Whoever sends puts a packet on it with a lock held, and works
+// through it once that is let go, so two sides never call into each other. Kernel code only gives way where it says so,
+// so nobody else of this processor comes in between
+
+/// Byte 256 of what a processor keeps: first, last, and whether someone is at it.
+const L_WORK: u64 = 256
+
+pub fn packet_send(p: u64) needs { Hw } {
+    if p == 0 { return }
+    if global(V_NET_ROUGH) != 0 && rough(p) { return }
+    packet_line(p)
+}
+
+fn packet_line(p: u64) needs { Hw } {
+    let w = mine() + L_WORK
+    Hw.w64(p + P_NEXT, 0)
+    let last = Hw.r64(w + 8)
+    Hw.w64(if last == 0 { w } else { last + P_NEXT }, p)
+    Hw.w64(w + 8, p)
+}
+
+/// Deliver what is waiting, and what comes of it. No lock may be held.
+pub fn net_run() needs { Hw } {
+    let w = mine() + L_WORK
+    if Hw.r64(w) == 0 || Hw.r64(w + 16) != 0 { return }
+    Hw.w64(w + 16, 1)
+    while true {
+        let p = Hw.r64(w)
+        if p == 0 { break }
+        let next = Hw.r64(p + P_NEXT)
+        Hw.w64(w, next)
+        if next == 0 { Hw.w64(w + 8, 0) }
+        tcp_packet(p)
+    }
+    Hw.w64(w + 16, 0)
+}
+
+// ---- a bad line, to test with: `net=rough` loses, doubles and delays packets on purpose, `net=hostile` also sends an
+// altered copy of each
+
+const V_NET_ROUGH: u64 = V_IO + 672
+/// One packet that has to wait until others passed it.
+const V_NET_HELD: u64 = V_IO + 680
+
+pub fn packets_start() needs { Hw } { if has_word("net=rough") { set_global(V_NET_ROUGH, 1) } else { if has_word("net=hostile") { set_global(V_NET_ROUGH, 2) } } }
+
+/// True when the packet was dealt with here.
+fn rough(p: u64) -> bool needs { Hw } {
+    let r = random64()
+    if global(V_NET_ROUGH) == 2 {
+        hostile(p)
+        return false
+    }
+    if r % 100 < 4 {
+        packet_free(p)
+        return true
+    }
+    if (r >> 8) % 100 < 4 {
+        let again = try { object_new(K_PACKET)? } catch { Errno { .. } => 0 }
+        if again != 0 {
+            Hw.copy(again, p, 256)
+            if Hw.r64(p + P_CHUNK) != 0 { chunk_keep(Hw.r64(p + P_CHUNK)) }
+            packet_line(again)
+        }
+    }
+    if (r >> 16) % 100 < 10 {
+        let was = Hw.swap64(Hw.at_k_vars() + V_NET_HELD, p)
+        if was != 0 { packet_line(was) }
+        return true
+    }
+    false
+}
+
+/// What someone in between could make of a packet. Its bytes stay where they are: a card can't say it brought more than
+/// it did.
+@overflow(wrap)
+fn hostile(p: u64) needs { Hw } {
+    let q = try { object_new(K_PACKET)? } catch { Errno { .. } => 0 }
+    if q == 0 { return }
+    Hw.copy(q, p, 256)
+    if Hw.r64(p + P_CHUNK) != 0 { chunk_keep(Hw.r64(p + P_CHUNK)) }
+    let changes = 1 + random64() % 4
+    for i in 0..changes {
+        let r = random64()
+        let v = r >> 8
+        // Mostly numbers near the true one, which get furthest.
+        let near_by = if r & 0x80 != 0 { v & 0xffff_ffff } else { if v & 1 == 0 { v >> 1 & 0xfff } else { 0 - (v >> 1 & 0xfff) } }
+        match r % 9 {
+            0 | 1 => Hw.w64(q + P_FLAGS, v & 0x1f),
+            2 => Hw.w64(q + P_SEQ, (Hw.r64(q + P_SEQ) + near_by) & 0xffff_ffff),
+            3 => Hw.w64(q + P_ACK, (Hw.r64(q + P_ACK) + near_by) & 0xffff_ffff),
+            4 => Hw.w64(q + P_WINDOW, v & 0xffff),
+            5 => {
+                Hw.w64(q + P_SACKS, v % 6)
+                for k in 0..SACKS_MOST { Hw.w64(q + P_SACK + k * 8, (Hw.r64(p + P_ACK) + (random64() & 0xf_ffff_000f_ffff)) & 0xffff_ffff_ffff) }
+            }
+            6 => {
+                Hw.w64(q + P_MSS, v & 0xffff)
+                Hw.w64(q + P_SHIFT, v >> 16 & 0xff)
+                Hw.w64(q + P_SCALED, v >> 24 & 1)
+            }
+            7 => {
+                // Fewer bytes, from somewhere among them.
+                let len = Hw.r64(q + P_LEN)
+                if len != 0 {
+                    let off = v % len
+                    Hw.w64(q + P_OFF, Hw.r64(q + P_OFF) + off)
+                    Hw.w64(q + P_LEN, (v >> 20) % (len - off + 1))
+                }
+            }
+            _ => Hw.w64(q + (if v & 1 == 0 { P_TO_PORT } else { P_FROM_PORT }), v >> 1 & 0xffff),
+        }
+    }
+    packet_line(q)
+}
+
+/// Let go of the one that waits, so nothing is kept at the end.
+pub fn packets_end() needs { Hw } {
+    let was = Hw.swap64(Hw.at_k_vars() + V_NET_HELD, 0)
+    if was != 0 { packet_free(was) }
+}

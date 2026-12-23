@@ -1,6 +1,9 @@
 // Random system calls with arguments chosen to hurt. The kernel must survive; this program may well not.
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <sys/ioctl.h>
@@ -94,6 +97,12 @@ int main(int argc, char **argv) {
     int ep = syscall(SYS_epoll_create1, 0), other = syscall(SYS_epoll_create1, 0), event = syscall(SYS_eventfd2, 1, O_NONBLOCK), timer = syscall(SYS_timerfd_create, 1, O_NONBLOCK), sig = syscall(SYS_signalfd4, -1, &set, 8, O_NONBLOCK);
     int waits[] = {ep, other, event, timer, sig, master, 0};
     open(name, O_RDWR | O_NONBLOCK);
+    // Sockets of every kind, joined to each other. None of them blocks.
+    int socks[9], pair[2]; struct sockaddr_in here = {AF_INET, htons(1024 + getpid() % 60000), {htonl(0x7f000001)}}; socklen_t len = sizeof here;
+    for (int t = 0; t < 2; t++) socketpair(AF_UNIX, (t ? SOCK_DGRAM : SOCK_STREAM) | SOCK_NONBLOCK, 0, pair), socks[t * 2] = pair[0], socks[t * 2 + 1] = pair[1];
+    socks[4] = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0), bind(socks[4], (void *)&here, len), getsockname(socks[4], (void *)&here, &len), connect(socks[4], (void *)&here, len);
+    here.sin_port = htons(1024 + getpid() % 60000), socks[5] = socket(AF_INET, SOCK_STREAM, 0), bind(socks[5], (void *)&here, len), listen(socks[5], 4), getsockname(socks[5], (void *)&here, &len), socks[6] = socket(AF_INET, SOCK_STREAM, 0), connect(socks[6], (void *)&here, len), socks[7] = accept4(socks[5], 0, 0, SOCK_NONBLOCK), fcntl(socks[5], F_SETFL, O_NONBLOCK), fcntl(socks[6], F_SETFL, O_NONBLOCK), socks[8] = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    static struct sockaddr_in server; server = here;
     int i;
     for (i = 0; i < 20000; i++) {
         long n = draw() % 340;
@@ -113,6 +122,17 @@ int main(int argc, char **argv) {
         if (n == SYS_write || n == SYS_writev) a = master < 0 || draw() & 1 ? 77 : master + (draw() & 1);
         if (n == SYS_ioctl) { a = master >= 0 && draw() & 3 ? master + (draw() & 1) : a; if (draw() & 7) b = asks[draw() % (sizeof asks / sizeof *asks)]; }
         if (n == SYS_pipe2) b |= 04000;
+        if ((n >= SYS_socket && n <= SYS_getsockopt) || n == SYS_accept4 || n == SYS_recvmmsg || n == SYS_sendmmsg || (n == SYS_ioctl && !(draw() & 3))) {
+            // One that waits after all would keep this program forever, and so would lingering.
+            if (n == SYS_accept) n = SYS_accept4;
+            if (n == SYS_socket) a = (int[]){1, 2, 10}[draw() % 3], b = 1 + draw() % 2 | SOCK_NONBLOCK, c = 0;
+            else if (n == SYS_socketpair) a = 1, b |= SOCK_NONBLOCK;
+            else if (draw() & 15) a = socks[draw() % 9];
+            if ((n == SYS_setsockopt) && c == 13 || n == SYS_ioctl && b == 0x5421) continue;
+            if ((n == SYS_setsockopt || n == SYS_getsockopt) && draw() & 3) b = (int[]){1, 0, 6, 41}[draw() % 4], c = draw() % 70, c += c == 13;
+            if ((n == SYS_connect || n == SYS_bind) && draw() & 1) b = (unsigned long)&server, c = 16;
+            syscall(n, a, b, c, n == SYS_accept4 ? SOCK_NONBLOCK : pick(), n == SYS_recvmmsg ? (unsigned long)&soon : pick(), pick()); continue;
+        }
         if (n == SYS_wait4) c |= 1;
         // A pipe that waits after all would keep this program forever.
         if (n == SYS_fcntl && (b & 0xffffffff) == 4) continue;

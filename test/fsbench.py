@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prints one or more results of test/fsbench.sh as a table.
+"""Prints one or more results of test/fsbench.sh or test/netbench.sh as a table.
 
 Machines differ, and one machine differs from minute to minute. So bernel is only compared with Linux in the same round
 on the same machine: how many times as fast it was there. The table has the median of that over all rounds, and the
@@ -9,7 +9,8 @@ With --against OLD..., it shows how this result differs from an older one, in th
 """
 import argparse, collections, re, statistics
 KINDS = ('bernel:ext4', 'linux:ext4', 'linux:xfs', 'bernel:tmpfs', 'linux:tmpfs')
-PAIRS = (('ext4', 'bernel:ext4', ('linux:ext4', 'linux:xfs')), ('tmpfs', 'bernel:tmpfs', ('linux:tmpfs',)))
+PAIRS = (('ext4', 'bernel:ext4', ('linux:ext4', 'linux:xfs')), ('tmpfs', 'bernel:tmpfs', ('linux:tmpfs',)),
+         ('net', 'bernel:net', ('linux:net',)))
 
 def read(paths):
     rows, units = collections.OrderedDict(), {}

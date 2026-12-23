@@ -76,6 +76,10 @@ one crowded-processes 4 2G 33 'programs finished: 60' 'init=/process runs=60 at-
 one crowded-threads 6 2G 33 'programs finished: 30' 'init=/threads-glibc runs=30 at-once=6' &
 wait
 one unix-crowded 16 4G 33 'programs finished: 48' 'init=/unix runs=48 at-once=12'
+one inet-crowded 16 4G 33 'programs finished: 1$' 'init=/inet -- streams' &
+one inet-rough 4 2G 33 'short ones, wrong: 0' 'init=/inet net=rough -- rough' &
+one inet-hostile 6 2G 33 'still here' 'init=/inet net=hostile -- hostile' &
+wait
 one names 16 4G 33 'something wrong 0' 'init=/names -- 5'
 one everywhere 16 8G 33 'programs finished: 160' 'init=memory everywhere runs=10'
 one glibc-everywhere 16 8G 33 'programs finished: 1600' 'init=glibc everywhere runs=100'

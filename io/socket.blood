@@ -33,9 +33,14 @@ const ROOM_FIRST: u64 = 212992
 
 /// Bits of [[S_OPTIONS]] for the options that are only on or off: 1 shifted by the option's number.
 pub const OPTION_PASSCRED: u64 = 1 << 16
+pub const OPTION_REUSEADDR: u64 = 1 << 2
+pub const OPTION_REUSEPORT: u64 = 1 << 15
+pub const OPTION_BROADCAST: u64 = 1 << 6
+pub const OPTION_KEEPALIVE: u64 = 1 << 9
 
 const V_SOCKETS: u64 = V_IO + 552
 
+pub const MSG_OOB: u64 = 1
 pub const MSG_PEEK: u64 = 2
 pub const MSG_CTRUNC: u64 = 8
 pub const MSG_TRUNC: u64 = 0x20
@@ -44,6 +49,7 @@ const MSG_EOR: u64 = 0x80
 const MSG_WAITALL: u64 = 0x100
 const MSG_NOSIGNAL: u64 = 0x4000
 const MSG_WAITFORONE: u64 = 0x1_0000
+pub const MSG_MORE: u64 = 0x8000
 pub const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000
 
 /// Fill in the part all kinds share.
@@ -55,6 +61,9 @@ pub fn socket_begin(s: u64, family: u64, kind: u64, protocol: u64) needs { Hw } 
     Hw.w64(s + S_SEND_ROOM, ROOM_FIRST)
     Hw.w64(s + S_READ_ROOM, ROOM_FIRST)
 }
+
+@inline
+fn is_unix(s: u64) -> bool needs { Hw } { Hw.r64(s + S_FAMILY) == AF_UNIX }
 
 /// The socket behind an open file.
 fn socket_of(f: u64) -> u64 needs { Hw } fails { Errno } {
@@ -91,26 +100,33 @@ pub struct Ask {
     uid: u64
     gid: u64
     has_creds: bool
+    /// For the internet: who to send to or who sent it, the address it came to, and its time to live with its class above.
+    peer: Peer
+    here: Addr
+    ttl: u64
 }
 
-const ASK_SEND: u64 = 1
-const ASK_RECEIVE: u64 = 2
-const ASK_ACCEPT: u64 = 3
-const ASK_CONNECT: u64 = 4
+pub const ASK_SEND: u64 = 1
+pub const ASK_RECEIVE: u64 = 2
+pub const ASK_ACCEPT: u64 = 3
+pub const ASK_CONNECT: u64 = 4
 
 fn ask_new(what: u64, s: u64, v: Pieces, flags: u64) -> Ask needs { Hw } {
     let r = this_process()
-    Ask { what, s, v, flags, name: 0, name_len: 0, files: 0, other: 0, room: s + S_WRITERS, pid: Hw.r64(r + R_ID), uid: Hw.r64(r + R_UID), gid: Hw.r64(r + R_GID), has_creds: false }
+    Ask { what, s, v, flags, name: 0, name_len: 0, files: 0, other: 0, room: s + S_WRITERS, pid: Hw.r64(r + R_ID), uid: Hw.r64(r + R_UID), gid: Hw.r64(r + R_GID), has_creds: false, peer: NOBODY, here: ANY6, ttl: 0 }
 }
 
 /// One try. `EAGAIN` when it would have to wait, and then nothing has changed.
 fn ask_try(mut a: Ask) -> Result<u64, Errno> needs { Hw } {
-    match a.what {
-        ASK_SEND => try unix_send(mut a),
-        ASK_RECEIVE => try unix_receive(mut a),
-        ASK_ACCEPT => try unix_accept(mut a),
-        _ => try unix_connect(mut a),
+    if is_unix(a.s) {
+        return match a.what {
+            ASK_SEND => try unix_send(mut a),
+            ASK_RECEIVE => try unix_receive(mut a),
+            ASK_ACCEPT => try unix_accept(mut a),
+            _ => try unix_connect(mut a),
+        }
     }
+    try inet_ask(mut a)
 }
 
 /// Do it, waiting for as long as the socket and the flags allow.
@@ -216,17 +232,19 @@ pub fn socket_time(f: u64, write: bool) -> u64 needs { Hw } { Hw.vr64(file_data(
 
 pub fn socket_queue(f: u64, write: bool) -> u64 needs { Hw } { file_data(f) + (if write { S_WRITERS } else { S_READERS }) }
 
-pub fn socket_poll(f: u64) -> u64 needs { Hw } { unix_poll(file_data(f)) }
+pub fn socket_poll(f: u64) -> u64 needs { Hw } { if is_unix(file_data(f)) { unix_poll(file_data(f)) } else { inet_poll(file_data(f)) } }
 
-pub fn socket_close(f: u64) needs { Hw } { unix_close(file_data(f)) }
+pub fn socket_close(f: u64) needs { Hw } { close(file_data(f)) }
+
+fn close(s: u64) needs { Hw } { if is_unix(s) { unix_close(s) } else { inet_close(s) } }
 
 /// A descriptor for a new socket, whose only user it is.
 fn socket_file(s: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     let f = try { file_new(KIND_SOCKET, s, O_RDWR | (flags & O_NONBLOCK))? } catch { e => {
-        unix_close(s)
+        close(s)
         fail e
     } }
-    unix_has_file(s, f)
+    if is_unix(s) { unix_has_file(s, f) }
     fd_new(f, 0, flags & O_CLOEXEC != 0)?
 }
 
@@ -234,8 +252,11 @@ fn flags_right(flags: u64) needs { Hw } fails { Errno } { if flags & ((O_NONBLOC
 
 /// A socket without a name or another side.
 fn socket_new(family: u64, kind: u64, protocol: u64) -> u64 needs { Hw } fails { Errno } {
-    if family != AF_UNIX { fail EAFNOSUPPORT }
-    unix_new(kind & 0xff, protocol)?
+    match family {
+        AF_UNIX => unix_new(kind & 0xff, protocol)?,
+        AF_INET | AF_INET6 => inet_new(family, kind & 0xff, protocol)?,
+        _ => fail EAFNOSUPPORT,
+    }
 }
 
 // ---- the calls
@@ -250,6 +271,10 @@ pub fn call_socketpair(family: u64, kind: u64, protocol: u64, to: u64) -> u64 ne
     let flags = kind & 0xffff_ff00
     flags_right(flags)?
     let a = socket_new(family & 0xffff_ffff, kind & 0xff, protocol & 0xffff_ffff)?
+    if !is_unix(a) {
+        close(a)
+        fail ENOTSUP
+    }
     let b = try { socket_new(family & 0xffff_ffff, kind & 0xff, protocol & 0xffff_ffff)? } catch { e => {
         unix_close(a)
         fail e
@@ -309,13 +334,15 @@ fn call_with_name(fd: u64, at: u64, len: u64, what: u64) -> u64 needs { Hw } fai
         let name = name_in(at, len & 0xffff_ffff)?
         let r: Result<u64, Errno> = try {
             if name.len < 2 { fail EINVAL }
-            if le16(name.at) != Hw.r64(s + S_FAMILY) && !(what == NAMES_CONNECT && le16(name.at) == 0) { fail EINVAL }
-            if what == NAMES_BIND { unix_bind(s, name)? } else {
-                let a = ask_new(ASK_CONNECT, s, pieces_of(Buf { at: 0, left: 0, user: false }), 0)
+            if is_unix(s) && le16(name.at) != AF_UNIX && !(what == NAMES_CONNECT && le16(name.at) == 0) { fail EINVAL }
+            if what == NAMES_BIND { if is_unix(s) { unix_bind(s, name)? } else { inet_bind(s, name)? } } else {
+                let a = ask_new(ASK_CONNECT, s, pieces_of(Buf { at: 0, left: 0, user: false }), if file_flags(f) & O_NONBLOCK != 0 { MSG_DONTWAIT } else { 0 })
                 a.name = name.at
                 a.name_len = name.len
                 let r: Result<u64, Errno> = try { ask_do(f, mut a)? }
                 ask_end(a)
+                // It goes on by itself. Whoever asks again hears that.
+                if r is .Err(e) && e.code == EAGAIN.code && !is_unix(s) { fail if a.ttl != 0 { EINPROGRESS } else { EALREADY } }
                 let _ = unpack(r)?
             }
             0
@@ -333,7 +360,12 @@ pub fn call_connect(fd: u64, at: u64, len: u64) -> u64 needs { Hw } fails { Errn
 
 pub fn call_listen(fd: u64, most: u64) -> u64 needs { Hw } fails { Errno } {
     let f = fd_file(fd & 0xffff_ffff)?
-    let r: Result<u64, Errno> = try { unix_listen(socket_of(f)?, smaller(most & 0xffff_ffff, 4096))?; 0 }
+    let r: Result<u64, Errno> = try {
+        let s = socket_of(f)?
+        let n = smaller(most & 0xffff_ffff, 4096)
+        if is_unix(s) { unix_listen(s, n)? } else { if is_tcp(s) { tcp_listen(s, n)? } else { fail ENOTSUP } }
+        0
+    }
     file_drop(f)
     unpack(r)?
 }
@@ -345,7 +377,7 @@ pub fn call_accept(fd: u64, at: u64, len_at: u64, flags: u64) -> u64 needs { Hw 
         let a = ask_new(ASK_ACCEPT, socket_of(f)?, pieces_of(Buf { at: 0, left: 0, user: false }), 0)
         let new = ask_do(f, mut a)?
         let x = socket_file(new, flags)?
-        let told: Result<u64, Errno> = try { unix_name_out(new, true, at, len_at)?; 0 }
+        let told: Result<u64, Errno> = try { socket_name_out(new, true, at, len_at)?; 0 }
         if told is .Err(e) {
             fd_close(x)
             fail e
@@ -356,10 +388,22 @@ pub fn call_accept(fd: u64, at: u64, len_at: u64, flags: u64) -> u64 needs { Hw 
     unpack(r)?
 }
 
+fn socket_name_out(s: u64, other: bool, at: u64, len_at: u64) needs { Hw } fails { Errno } {
+    if is_unix(s) { unix_name_out(s, other, at, len_at)? } else { peer_name_out(s, inet_name(s, other)?, at, len_at)? }
+}
+
+/// An address of the internet to a program, with its length.
+fn peer_name_out(s: u64, p: Peer, at: u64, len_at: u64) needs { Hw } fails { Errno } {
+    if at == 0 { return }
+    let room = get_user32(len_at)?.to_u64()
+    if room >= 1 << 31 { fail EINVAL }
+    put_user32(len_at, peer_out(s, p, at, room)?.to_u32())?
+}
+
 /// Its own name, or that of the other side.
 pub fn call_name(fd: u64, at: u64, len_at: u64, other: bool) -> u64 needs { Hw } fails { Errno } {
     let f = fd_file(fd & 0xffff_ffff)?
-    let r: Result<u64, Errno> = try { unix_name_out(socket_of(f)?, other, at, len_at)?; 0 }
+    let r: Result<u64, Errno> = try { socket_name_out(socket_of(f)?, other, at, len_at)?; 0 }
     file_drop(f)
     unpack(r)?
 }
@@ -369,7 +413,7 @@ pub fn call_shutdown(fd: u64, how: u64) -> u64 needs { Hw } fails { Errno } {
     let r: Result<u64, Errno> = try {
         let s = socket_of(f)?
         if how & 0xffff_ffff > 2 { fail EINVAL }
-        unix_shutdown(s, (how & 0xffff_ffff) + 1)?
+        if is_unix(s) { unix_shutdown(s, (how & 0xffff_ffff) + 1)? } else { inet_shutdown(s, (how & 0xffff_ffff) + 1)? }
         0
     }
     file_drop(f)
@@ -397,7 +441,7 @@ fn send_named(f: u64, v: Pieces, flags: u64, name: u64, name_len: u64, files: u6
         a.has_creds = true
     }
     let n = Bytes { at: 0, len: 0 }
-    if name != 0 && name_len & 0xffff_ffff != 0 { n = name_in(name, name_len & 0xffff_ffff)? }
+    if name != 0 && name_len & 0xffff_ffff != 0 { if is_unix(a.s) { n = name_in(name, name_len & 0xffff_ffff)? } else { a.peer = peer_from_user(a.s, name, name_len & 0xffff_ffff)? } }
     a.name = n.at
     a.name_len = n.len
     let r: Result<u64, Errno> = try { send_all(f, mut a)? }
@@ -412,7 +456,7 @@ pub fn call_recvfrom(fd: u64, at: u64, len: u64, flags: u64, name: u64, name_len
         let a = ask_new(ASK_RECEIVE, socket_of(f)?, pieces_one(at, len)?, flags & 0xffff_ffff)
         let r: Result<u64, Errno> = try {
             let n = receive_all(f, mut a)?
-            if name != 0 { name_out(Bytes { at: a.name, len: a.name_len }, name, name_len)? }
+            if name != 0 { if a.peer.given { peer_name_out(a.s, a.peer, name, name_len)? } else { name_out(Bytes { at: a.name, len: a.name_len }, name, name_len)? } }
             n
         }
         receive_end(mut a)
@@ -498,9 +542,46 @@ fn send_message(f: u64, at: u64, flags: u64) -> u64 needs { Hw } fails { Errno }
     unpack(r)?
 }
 
+/// One note to go with a message: up to three words, `len` bytes of them.
+fn extra_put(at: u64, room: u64, mut used: u64, mut out: u64, what: u64, len: u64, a: u64, b: u64, c: u64) needs { Hw } fails { Errno } {
+    if room < used + 16 + len {
+        out = out | MSG_CTRUNC
+        return
+    }
+    put_user64(at + used, 16 + len)?
+    put_user64(at + used + 8, what)?
+    if len <= 4 { put_user32(at + used + 16, (a & 0xffff_ffff).to_u32())? } else {
+        put_user64(at + used + 16, a)?
+        if len == 12 { put_user32(at + used + 24, (b & 0xffff_ffff).to_u32())? }
+        if len == 20 {
+            put_user64(at + used + 24, b)?
+            put_user32(at + used + 32, (c & 0xffff_ffff).to_u32())?
+        }
+    }
+    used = smaller(round_up(used + 16 + len, 8), room)
+}
+
+/// What a program asked to know about a packet: where it came to and through which card, how far it may still go, and
+/// its class.
+fn inet_extras_out(a: Ask, at: u64, room: u64, mut used: u64, mut out: u64) needs { Hw } fails { Errno } {
+    let s = a.s
+    if Hw.vr64(s + I_FLAGS) & (F_TELL_HERE | F_TELL_TTL | F_TELL_TOS) == 0 { return }
+    let six = Hw.r64(s + S_FAMILY) == AF_INET6
+    if flag(s, F_TELL_HERE) {
+        let four = a.here.lo >> 32
+        if six { extra_put(at, room, mut used, mut out, 41 | (50 << 32), 20, a.here.hi, a.here.lo, 1)? } else { extra_put(at, room, mut used, mut out, 8 << 32, 12, 1 | (four << 32), four, 0)? }
+    }
+    if flag(s, F_TELL_TTL) { extra_put(at, room, mut used, mut out, if six { 41 | (52 << 32) } else { 2 << 32 }, 4, a.ttl & 0xff, 0, 0)? }
+    if flag(s, F_TELL_TOS) { extra_put(at, room, mut used, mut out, if six { 41 | (67 << 32) } else { 1 << 32 }, if six { 4 } else { 1 }, a.ttl >> 8, 0, 0)? }
+}
+
 /// Give a program what came with a message: as many descriptors as fit, and who sent it.
 fn extras_out(a: Ask, at: u64, room: u64, flags: u64, mut out: u64) -> u64 needs { Hw } fails { Errno } {
     let used: u64 = 0
+    if !is_unix(a.s) {
+        if a.peer.given { inet_extras_out(a, at, room, mut used, mut out)? }
+        return used
+    }
     let files = a.files
     if Hw.vr64(a.s + S_OPTIONS) & OPTION_PASSCRED != 0 {
         if room >= 28 {
@@ -545,11 +626,10 @@ fn receive_message(f: u64, at: u64, flags: u64) -> u64 needs { Hw } fails { Errn
         let n = receive_all(f, mut a)?
         // What the kind found out: whether something was cut off or a record ended.
         let out = a.flags >> 32
-        if name != 0 {
-            let have = get_user32(at + 8)?.to_u64()
-            if a.name != 0 { copy_out(name, a.name, smaller(have, a.name_len))? }
-        }
-        put_user32(at + 8, (if a.name != 0 { a.name_len } else { 0 }).to_u32())?
+        let have = get_user32(at + 8)?.to_u64()
+        let len: u64 = if a.name != 0 { a.name_len } else { 0 }
+        if name != 0 { if a.peer.given { len = peer_out(a.s, a.peer, name, have)? } else { if a.name != 0 { copy_out(name, a.name, smaller(have, a.name_len))? } } }
+        put_user32(at + 8, len.to_u32())?
         let used = extras_out(a, control, if control == 0 { 0 } else { smaller(room, LONGEST) }, flags, mut out)?
         put_user64(at + 40, used)?
         put_user32(at + 48, (out & 0xffff_ffff).to_u32())?
@@ -612,7 +692,15 @@ pub fn call_setsockopt(fd: u64, level: u64, what: u64, at: u64, len: u64) -> u64
     let f = fd_file(fd & 0xffff_ffff)?
     let r: Result<u64, Errno> = try {
         let s = socket_of(f)?
-        if level & 0xffff_ffff != SOL_SOCKET { fail ENOTSUP }
+        if level & 0xffff_ffff != SOL_SOCKET {
+            if is_unix(s) { fail ENOTSUP }
+            // These may also be a single byte.
+            if len & 0xffff_ffff == 0 { fail EINVAL }
+            let v = get_user32(at)?.to_u64()
+            inet_option_set(s, level & 0xffff_ffff, what & 0xffff_ffff, if len & 0xffff_ffff < 4 { v & 0xff } else { v })?
+            file_drop(f)
+            return 0
+        }
         if len & 0xffff_ffff < 4 { fail EINVAL }
         let v = get_user32(at)?.to_u64()
         match what & 0xffff_ffff {
@@ -630,8 +718,15 @@ pub fn call_setsockopt(fd: u64, level: u64, what: u64, at: u64, len: u64) -> u64
             // Those that are only on or off: debug, reuse, broadcast, keepalive, passcred and more.
             n if n == 1 || n == 2 || n == 5 || n == 6 || n == 9 || n == 10 || n == 15 || n == 16 || n == 29 || n == 34 => {
                 if v != 0 { let _ = Hw.or64(s + S_OPTIONS, 1 << n) } else { let _ = Hw.and64(s + S_OPTIONS, (1 << n) ^ NONE) }
+                if n == 9 && !is_unix(s) && is_tcp(s) { tcp_alive_begin(s) }
             }
-            12 | 13 => {}
+            12 => {}
+            // SO_LINGER: whether, and for how many seconds.
+            13 => {
+                if len & 0xffff_ffff < 8 { fail EINVAL }
+                let time = get_user32(at + 4)?.to_u64()
+                if !is_unix(s) && is_tcp(s) { Hw.w64(s + TC_LINGER, if v == 0 { 0 } else { smaller(time, 100_000) + 1 }) }
+            }
             _ => fail ENOPROTOOPT,
         }
         0
@@ -646,18 +741,38 @@ pub fn call_getsockopt(fd: u64, level: u64, what: u64, at: u64, len_at: u64) -> 
         let s = socket_of(f)?
         let room = get_user32(len_at)?.to_u64()
         if room >= 1 << 31 { fail EINVAL }
-        if level & 0xffff_ffff != SOL_SOCKET { fail ENOTSUP }
+        if level & 0xffff_ffff != SOL_SOCKET && is_unix(s) { fail ENOTSUP }
         let size: u64 = 4
         let low: u64 = 0
         let high: u64 = 0
-        match what & 0xffff_ffff {
+        if level & 0xffff_ffff == IPPROTO_TCP && is_tcp(s) && (what & 0xffff_ffff == 11 || what & 0xffff_ffff == 13) {
+            // The two that are more than a number: how it goes, and who decides how fast.
+            let page = frame_try()
+            if page == 0 { fail ENOMEM }
+            let n: u64 = 16
+            if what & 0xffff_ffff == 11 { n = tcp_info(s, DIRECT + page) } else { Hw.w64(DIRECT + page, 0x6f6e6572) }
+            let r: Result<u64, Errno> = try {
+                copy_out(at, DIRECT + page, smaller(room, n))?
+                put_user32(len_at, smaller(room, n).to_u32())?
+                0
+            }
+            frame_free(page)
+            let _ = unpack(r)?
+            file_drop(f)
+            return 0
+        }
+        if level & 0xffff_ffff != SOL_SOCKET { low = inet_option(s, level & 0xffff_ffff, what & 0xffff_ffff)? } else { match what & 0xffff_ffff {
             3 => low = Hw.r64(s + S_TYPE),
             4 => low = Hw.swap64(s + S_ERROR, 0),
             7 => low = Hw.r64(s + S_SEND_ROOM),
             8 => low = Hw.r64(s + S_READ_ROOM),
-            13 => size = 8,
+            13 => {
+                size = 8
+                if !is_unix(s) && is_tcp(s) && Hw.r64(s + TC_LINGER) != 0 { low = 1 | ((Hw.r64(s + TC_LINGER) - 1) << 32) }
+            }
             17 => {
                 size = 12
+                if !is_unix(s) { fail ENOPROTOOPT }
                 let (pid, uid, gid) = unix_peer(s)
                 low = pid | (uid << 32)
                 high = gid
@@ -668,12 +783,12 @@ pub fn call_getsockopt(fd: u64, level: u64, what: u64, at: u64, len_at: u64) -> 
                 low = t / 1_000_000_000
                 high = t % 1_000_000_000 / 1000
             }
-            30 => low = if unix_listens(s) { 1 } else { 0 },
+            30 => low = if is_unix(s) && unix_listens(s) || !is_unix(s) && Hw.r64(s + S_TYPE) == SOCK_STREAM && tcp_listens(s) { 1 } else { 0 },
             38 => low = Hw.r64(s + S_PROTOCOL),
             39 => low = Hw.r64(s + S_FAMILY),
             n if n == 1 || n == 2 || n == 5 || n == 6 || n == 9 || n == 10 || n == 15 || n == 16 || n == 29 || n == 34 => low = (Hw.vr64(s + S_OPTIONS) >> n) & 1,
             _ => fail ENOPROTOOPT,
-        }
+        } }
         let page = frame_try()
         if page == 0 { fail ENOMEM }
         Hw.w64(DIRECT + page, low)
@@ -694,8 +809,9 @@ pub fn call_getsockopt(fd: u64, level: u64, what: u64, at: u64, len_at: u64) -> 
 pub fn socket_ioctl(f: u64, what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
     let s = file_data(f)
     match what & 0xffff_ffff {
-        0x541b => put_user32(at, unix_waiting(s)?.to_u32())?,
-        0x5411 => put_user32(at, unix_unread(s).to_u32())?,
+        0x541b => put_user32(at, (if is_unix(s) { unix_waiting(s)? } else { inet_waiting(s)? }).to_u32())?,
+        0x5411 => put_user32(at, (if is_unix(s) { unix_unread(s) } else { inet_unread(s) }).to_u32())?,
+        n if n >> 8 == 0x89 => interface_ioctl(n, at)?,
         _ => fail ENOTTY,
     }
     0

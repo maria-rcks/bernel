@@ -44,7 +44,7 @@ const NAME_CHAINS: u64 = 16384
 const V_RENAMES: u64 = V_IO + 192
 const V_NAMES_MOST: u64 = V_IO + 200
 const V_NAMES_HAND: u64 = V_IO + 208
-const V_SECRET: u64 = V_IO + 216
+pub const V_SECRET: u64 = V_IO + 216
 pub const V_RENAME_MUTEX: u64 = V_IO + 256
 
 pub fn names_start() needs { Hw } {

@@ -13,13 +13,13 @@ const U_MUTEX: u64 = 264
 const U_STATE: u64 = 312
 const U_OTHER: u64 = 320
 /// The queue of messages: a lock, first, last, and bytes in it.
-const U_QUEUE: u64 = 336
-const U_FIRST: u64 = 352
+pub const U_QUEUE: u64 = 336
+pub const U_FIRST: u64 = 352
 const U_LAST: u64 = 360
-const U_BYTES: u64 = 368
-const U_MESSAGES: u64 = 376
+pub const U_BYTES: u64 = 368
+pub const U_MESSAGES: u64 = 376
 /// Held by who takes messages out, also while copying to the program.
-const U_TAKING: u64 = 384
+pub const U_TAKING: u64 = 384
 /// For a listening one: connections nobody accepted yet, in the same list as messages, linked here; and how many fit.
 const U_NEXT_WAITING: u64 = 432
 const U_WAITING_MOST: u64 = 440
@@ -59,7 +59,7 @@ const DATAGRAMS_MOST: u64 = 256
 // ---- a message: 512 bytes, with room for 376 of data or for the frames of 188 KiB
 
 const MS_NEXT: u64 = 0
-const MS_LEN: u64 = 8
+pub const MS_LEN: u64 = 8
 /// How much of a stream's message was read.
 const MS_READ: u64 = 16
 const MS_PID: u64 = 24
@@ -487,7 +487,7 @@ fn other_held(s: u64) -> u64 needs { Hw } {
 // ---- messages
 
 /// Room for `len` bytes, with the sender's credentials.
-fn message_new(a: Ask, len: u64) -> u64 needs { Hw } fails { Errno } {
+pub fn message_new(a: Ask, len: u64) -> u64 needs { Hw } fails { Errno } {
     let m = object_new(K_MESSAGE)?
     Hw.w64(m + MS_LEN, len)
     Hw.w64(m + MS_PID, a.pid)
@@ -507,7 +507,7 @@ fn message_new(a: Ask, len: u64) -> u64 needs { Hw } fails { Errno } {
     m
 }
 
-fn message_free(m: u64) needs { Hw } {
+pub fn message_free(m: u64) needs { Hw } {
     if Hw.r64(m + MS_IN_FRAMES) != 0 {
         for i in 0..MS_FRAMES { if Hw.r64(m + MS_DATA + i * 8) != 0 { frame_free(Hw.r64(m + MS_DATA + i * 8)) } }
     }
@@ -527,7 +527,7 @@ fn message_at(m: u64, off: u64, mut n: u64) -> u64 needs { Hw } {
     DIRECT + Hw.r64(m + MS_DATA + off / PAGE * 8) + off % PAGE
 }
 
-fn message_fill(m: u64, mut v: Pieces) needs { Hw } fails { Errno } {
+pub fn message_fill(m: u64, mut v: Pieces) needs { Hw } fails { Errno } {
     let off: u64 = 0
     while off < Hw.r64(m + MS_LEN) {
         let n: u64 = 0
@@ -538,7 +538,7 @@ fn message_fill(m: u64, mut v: Pieces) needs { Hw } fails { Errno } {
 }
 
 /// Hang a message into the queue of `to`. False when that side doesn't take any more.
-fn message_hang(to: u64, m: u64) -> bool needs { Hw } {
+pub fn message_hang(to: u64, m: u64) -> bool needs { Hw } {
     let flags = lock(to + U_QUEUE)
     let open = Hw.r64(to + S_SHUT) & SHUT_READ == 0
     if open {
@@ -554,7 +554,7 @@ fn message_hang(to: u64, m: u64) -> bool needs { Hw } {
 
 pub fn unix_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
     let s = a.s
-    if a.flags & 1 != 0 { fail ENOTSUP }
+    if a.flags & MSG_OOB != 0 { fail ENOTSUP }
     socket_error(s)?
     if Hw.vr64(s + S_SHUT) & SHUT_WRITE != 0 { fail EPIPE }
     if Hw.r64(s + S_TYPE) == SOCK_DGRAM { return datagram_send(mut a)? }
@@ -693,7 +693,7 @@ fn at_end(s: u64) -> bool needs { Hw } {
 
 pub fn unix_receive(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
     let s = a.s
-    if a.flags & 1 != 0 { fail ENOTSUP }
+    if a.flags & MSG_OOB != 0 { fail ENOTSUP }
     let kind = Hw.r64(s + S_TYPE)
     if kind != SOCK_DGRAM && Hw.vr64(s + U_STATE) != JOINED { fail if kind == SOCK_STREAM { EINVAL } else { ENOTCONN } }
     mutex_lock(s + U_TAKING)
@@ -737,7 +737,7 @@ fn room_made(s: u64) needs { Hw } {
 }
 
 /// The first message was read to its end. The caller holds [[U_TAKING]], so it still is the first.
-fn message_unhang(s: u64, m: u64) needs { Hw } {
+pub fn message_unhang(s: u64, m: u64) needs { Hw } {
     let flags = lock(s + U_QUEUE)
     let next = Hw.r64(m + MS_NEXT)
     Hw.store_rel64(s + U_FIRST, next)
@@ -748,7 +748,7 @@ fn message_unhang(s: u64, m: u64) needs { Hw } {
 }
 
 /// Copy bytes `off..off + n` of a message to the program.
-fn message_give(m: u64, from: u64, n: u64, mut v: Pieces) needs { Hw } fails { Errno } {
+pub fn message_give(m: u64, from: u64, n: u64, mut v: Pieces) needs { Hw } fails { Errno } {
     let off = from
     while off < from + n {
         let k: u64 = 0
@@ -953,7 +953,7 @@ pub fn unix_close(s: u64) needs { Hw } {
 }
 
 /// Everything in the queue, as a list, and the queue empty.
-fn queue_take(s: u64) -> u64 needs { Hw } {
+pub fn queue_take(s: u64) -> u64 needs { Hw } {
     let flags = lock(s + U_QUEUE)
     let m = Hw.r64(s + U_FIRST)
     Hw.w64(s + U_FIRST, 0)
@@ -965,7 +965,7 @@ fn queue_take(s: u64) -> u64 needs { Hw } {
     m
 }
 
-fn messages_free(list: u64) needs { Hw } {
+pub fn messages_free(list: u64) needs { Hw } {
     let m = list
     while m != 0 {
         let next = Hw.r64(m + MS_NEXT)

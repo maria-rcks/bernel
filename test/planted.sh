@@ -3,7 +3,7 @@
 # Usage: test/planted.sh [fault...]
 cd "$(dirname "$0")/.."
 here=$(pwd)
-all="getppid getuid exitstatus sleep readonly shortread sigmask cputime forkpid"
+all="getppid getuid exitstatus sleep readonly shortread sigmask cputime forkpid tcpreset"
 [ $# -gt 0 ] || set -- $all
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 # file, what to look for as a fixed text, what to put there. Fails when the text isn't there, so an outdated fault shows.
@@ -29,6 +29,7 @@ try() {
     shortread) plant io/node.blood '    let left = smaller(b.left, size - at)' '    let left = smaller(smaller(b.left, size - at), 4095)' && only="truth";;
     sigmask) plant kernel/signal.blood '1 => was & (m ^ 0xffff_ffff_ffff_ffff)' '1 => was' && only="truth";;
     cputime) plant kernel/account.blood 'Hw.vw64(t + T_USER, Hw.r64(t + T_USER) + 1)' '{}' && only="truth";;
+    tcpreset) plant io/tcp.blood '(unread || linger == 1)' 'false' && only="inet";;
     forkpid) plant kernel/process.blood 'Hw.w64(r + R_PARENT_ID, if parent == 0 { 0 } else { Hw.r64(parent + R_ID) })' 'Hw.w64(r + R_PARENT_ID, 1)' && only="truth";;
     *) echo "no such fault: $1"; false;;
   esac || { echo "FAIL $1 wasn't planted"; return; }

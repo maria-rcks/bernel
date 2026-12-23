@@ -1,0 +1,2070 @@
+/// TCP, from the RFCs: 9293 for the states and what each packet does, 6298 for the timer that sends again, 5681 for how
+/// much may be under way, 2018 and 6675 for holes, 5961 for packets made up by strangers, 6528 for the first position.
+///
+/// Positions in a stream are kept as 64-bit numbers that never wrap; only packets have 32 bits of them. The end of a
+/// stream takes one position, as the RFC has it.
+///
+/// One lock per connection, see [[tcp_enter]]: a packet that finds it taken is left to who holds it. Bytes are copied
+/// to and from the program without it.
+namespace bernel
+
+// ---- a connection. The first 512 bytes are [[io/inet.blood]]'s. The queue at 336 holds, for a listening socket, the
+// connections nobody accepted yet
+
+/// Its entry in the table of connections, see below.
+const TC_ENTRY: u64 = 512
+const TC_LOCK: u64 = 576
+const TC_STATE: u64 = 584
+
+// what it sends
+/// The first position not confirmed, the next one to send, and the end of what the program wrote.
+const TC_FIRST_OPEN: u64 = 592
+const TC_NEXT_OUT: u64 = 600
+const TC_WRITTEN: u64 = 608
+/// 1 when the program wants the stream to end after that.
+const TC_ENDS: u64 = 616
+/// How far the other side lets us send, the shift of its windows, and its longest segment.
+const TC_EDGE: u64 = 624
+const TC_SHIFT: u64 = 632
+const TC_MSS: u64 = 640
+/// Bytes that may be under way, and where growing slows down.
+const TC_UNDERWAY_MOST: u64 = 648
+const TC_SLOW_FROM: u64 = 656
+/// The time there and back, how much it varies, and how often in a row the timer ran out.
+const TC_ROUND: u64 = 664
+const TC_VARIES: u64 = 672
+const TC_TRIES: u64 = 680
+/// The one position being timed, and since when.
+const TC_TIMED: u64 = 688
+const TC_TIMED_AT: u64 = 696
+/// What counts as lost and is still to be sent again: from here to there, without what [[TC_SACKED]] has.
+const TC_AGAIN: u64 = 704
+const TC_AGAIN_END: u64 = 712
+/// Losses up to this position are one event.
+const TC_RECOVER: u64 = 720
+/// Confirmations in a row that confirmed nothing.
+const TC_SAME: u64 = 728
+/// The chunks from the first open position on, and the one the next position is in.
+const TC_CHUNKS: u64 = 736
+const TC_CHUNKS_LAST: u64 = 744
+const TC_CHUNK_NOW: u64 = 752
+/// Ranges the other side has beyond a hole: how many, and pairs in order.
+const TC_SACKED: u64 = 760
+const TC_SACKED_AT: u64 = 768
+const SACKED_MOST: u64 = 8
+
+// what it receives
+/// The next position to come, how far the program has read, how far we said there is room, what we confirmed.
+const TC_NEXT_IN: u64 = 904
+const TC_READ: u64 = 912
+const TC_TOLD: u64 = 920
+const TC_CONFIRMED: u64 = 928
+/// The queue in order. `FRONT` is the packet read last, or the stub; the first unread one is behind it. So the one who
+/// reads and the one who delivers never change the same word.
+const TC_FRONT: u64 = 936
+const TC_BACK: u64 = 944
+const TC_STUB: u64 = 952
+/// Packets behind a hole, in order.
+const TC_LATE: u64 = 960
+/// The position of the end, if we know it, and whether all before it is here.
+const TC_END_IN: u64 = 968
+const TC_ENDED: u64 = 976
+/// Memory in the queue: put in by packets, taken out by the program.
+const TC_COST_IN: u64 = 984
+const TC_COST_OUT: u64 = 992
+/// The program answers what it gets, so a confirmation can wait for the answer.
+const TC_TALKS: u64 = 1000
+
+// when to look at it again: 0 for never
+const TC_CONFIRM_AT: u64 = 1008
+const TC_AGAIN_AT: u64 = 1016
+const TC_ALIVE_AT: u64 = 1024
+const TC_GONE_AT: u64 = 1032
+/// When the timer thread looks, and its place in the wheel.
+const TC_LOOK_AT: u64 = 1040
+const TC_LOOK_NEXT: u64 = 1048
+const TC_LOOK_BEFORE: u64 = 1056
+const TC_LOOK_SLOT: u64 = 1064
+
+// listening and being accepted
+const TC_PARENT: u64 = 1072
+const TC_WAIT_NEXT: u64 = 1080
+const TC_WAIT_MOST: u64 = 1088
+/// Connections that didn't finish their first three packets.
+const TC_HALF: u64 = 1096
+
+const TC_OPTIONS: u64 = 1104
+/// 0, or one more than the seconds `close` may wait.
+pub const TC_LINGER: u64 = 1112
+const TC_ALIVE_IDLE: u64 = 1120
+const TC_ALIVE_EVERY: u64 = 1128
+const TC_ALIVE_COUNT: u64 = 1136
+const TC_ALIVE_TRIES: u64 = 1144
+const TC_HEARD: u64 = 1152
+const TC_MSS_ASKED: u64 = 1160
+pub const TC_SIZE: u64 = 1216
+
+/// In [[TC_OPTIONS]]: small pieces go at once; wait for whole segments; no program has it any more; it is in the table;
+/// `connect` hasn't told the program yet how it went.
+const O_NODELAY: u64 = 1
+const O_CORK: u64 = 2
+const O_ALONE: u64 = 4
+const O_IN_TABLE: u64 = 8
+const O_CONNECTS: u64 = 16
+
+const ST_NEW: u64 = 0
+const ST_LISTENS: u64 = 1
+const ST_ASKED: u64 = 2
+const ST_ANSWERED: u64 = 3
+const ST_OPEN: u64 = 4
+/// We ended first: not confirmed yet, confirmed.
+const ST_ENDING: u64 = 5
+const ST_ENDED: u64 = 6
+/// The other side ended first: we go on, we ended as well.
+const ST_LEFT: u64 = 7
+const ST_LAST: u64 = 8
+/// Both ended at once.
+const ST_BOTH: u64 = 9
+const ST_CLOSED: u64 = 10
+
+const MILLISECOND: u64 = 1_000_000
+const AGAIN_LEAST: u64 = 200 * MILLISECOND
+const AGAIN_MOST: u64 = 120_000 * MILLISECOND
+const AGAIN_FIRST: u64 = 1_000 * MILLISECOND
+const CONFIRM_LATE: u64 = 40 * MILLISECOND
+/// How long the memory of a finished connection keeps old packets away from a new one, and how long a side without a
+/// program waits for the other's end.
+const REST_FOR: u64 = 60_000 * MILLISECOND
+/// Longest segment within the machine, and where nothing is known.
+const MSS_LOOP: u64 = 65483
+const MSS_LEAST: u64 = 536
+/// Room for bytes to read and to send, unless the program says otherwise.
+pub const TCP_ROOM: u64 = 1 << 20
+
+pub fn tcp_new() -> u64 needs { Hw } fails { Errno } {
+    let t = object_new(K_TCP)?
+    Hw.w64(t + TC_FRONT, t + TC_STUB)
+    Hw.w64(t + TC_BACK, t + TC_STUB)
+    Hw.w64(t + TC_ALIVE_IDLE, 7200)
+    Hw.w64(t + TC_ALIVE_EVERY, 75)
+    Hw.w64(t + TC_ALIVE_COUNT, 9)
+    t
+}
+
+pub fn tcp_listens(t: u64) -> bool needs { Hw } { Hw.vr64(t + TC_STATE) == ST_LISTENS }
+
+/// Whether there is another side, and whether nothing was done with it yet.
+pub fn tcp_joined(t: u64) -> bool needs { Hw } { state(t) >= ST_ANSWERED && state(t) != ST_CLOSED }
+pub fn tcp_is_new(t: u64) -> bool needs { Hw } { state(t) == ST_NEW }
+
+fn state(t: u64) -> u64 needs { Hw } { Hw.vr64(t + TC_STATE) }
+fn has(t: u64, o: u64) -> bool needs { Hw } { Hw.vr64(t + TC_OPTIONS) & o != 0 }
+fn option_on(t: u64, o: u64, on: bool) needs { Hw } { let _ = if on { Hw.or64(t + TC_OPTIONS, o) } else { Hw.and64(t + TC_OPTIONS, o ^ NONE) } }
+
+/// The full position of 32 bits, given one that is near.
+@overflow(wrap)
+fn near(wire: u64, by: u64) -> u64 {
+    let d = (wire - by) & 0xffff_ffff
+    if d < 1 << 31 { by + d } else { by + d - (1 << 32) }
+}
+
+// ---- the lock. 0 is free, 1 is taken, and more is the address of the packet that came last meanwhile, plus 1
+
+/// Take it for a call from a program. The holder never sleeps, so it won't be long, unless the host paused it.
+fn tcp_enter(t: u64) needs { Hw } {
+    let tries: u64 = 0
+    while Hw.cas64(t + TC_LOCK, 0, 1) != 0 {
+        tries += 1
+        if tries % 1000 == 0 { thread_yield() } else { Hw.pause() }
+    }
+}
+
+/// Take it for a packet, or leave the packet to who has it.
+fn tcp_enter_with(t: u64, p: u64) -> bool needs { Hw } {
+    while true {
+        let was = Hw.vr64(t + TC_LOCK)
+        if was == 0 { if Hw.cas64(t + TC_LOCK, 0, 1) == 0 { return true } } else {
+            Hw.w64(p + P_NEXT, was - 1)
+            if Hw.cas64(t + TC_LOCK, was, p + 1) == was { return false }
+        }
+    }
+    false
+}
+
+/// Let go, after looking at every packet that came meanwhile. The object must outlive this.
+fn tcp_leave(t: u64) needs { Hw } {
+    while Hw.cas64(t + TC_LOCK, 1, 0) != 1 {
+        let list = Hw.swap64(t + TC_LOCK, 1) - 1
+        // The last one is first.
+        let turned: u64 = 0
+        while list != 0 {
+            let next = Hw.r64(list + P_NEXT)
+            Hw.w64(list + P_NEXT, turned)
+            turned = list
+            list = next
+        }
+        while turned != 0 {
+            let next = Hw.r64(turned + P_NEXT)
+            tcp_segment(t, turned)
+            turned = next
+        }
+    }
+}
+
+// ---- the table of connections. An entry is 64 bytes within its object, so looking for one touches one line of memory
+// for each entry of a chain
+
+const EN_NEXT: u64 = 0
+const EN_HERE: u64 = 8
+const EN_THERE: u64 = 24
+/// Our port, and the other one above it.
+const EN_PORTS: u64 = 40
+/// The object, and whether it is only the memory of a connection that ended.
+const EN_WHOSE: u64 = 48
+const EN_OLD: u64 = 56
+
+const V_TABLE: u64 = V_IO + 688
+const V_TABLE_MASK: u64 = V_IO + 696
+const TABLE_LOCKS: u64 = 256
+/// How many connections use each of our ports: 64 frames, made when first needed.
+const V_USES: u64 = V_IO + 704
+
+pub fn tcp_start() needs { Hw } {
+    let chains: u64 = 4096
+    while chains < 1 << 18 && chains * 64 < global(V_FRAMES_FREE) { chains *= 2 }
+    let frames = chains * 8 / PAGE + TABLE_LOCKS * 16 / PAGE
+    let at = frames_run(frames)
+    if at == 0 { panic("no memory for the table of connections") }
+    Hw.zero(DIRECT + at, frames * PAGE)
+    set_global(V_TABLE_MASK, chains - 1)
+    set_global(V_TABLE, DIRECT + at)
+    set_global(V_USES, DIRECT + frame())
+}
+
+fn entry_lock(hash: u64) -> u64 needs { Hw } { global(V_TABLE) + (global(V_TABLE_MASK) + 1) * 8 + hash % TABLE_LOCKS * 16 }
+fn entry_chain(hash: u64) -> u64 needs { Hw } { global(V_TABLE) + (hash & global(V_TABLE_MASK)) * 8 }
+
+fn entry_is(e: u64, here: Peer, there: Peer) -> bool needs { Hw } {
+    Hw.r64(e + EN_PORTS) == here.port | (there.port << 16) && Hw.r64(e + EN_THERE + 8) == there.addr.lo && Hw.r64(e + EN_HERE + 8) == here.addr.lo && Hw.r64(e + EN_THERE) == there.addr.hi && Hw.r64(e + EN_HERE) == here.addr.hi
+}
+
+/// The entry for these two sides, or 0. The caller must not sleep while it uses it.
+fn entry_look(here: Peer, there: Peer) -> u64 needs { Hw } {
+    let e = Hw.load_acq64(entry_chain(flow_hash(here, there)))
+    while e != 0 && !entry_is(e, here, there) { e = Hw.load_acq64(e + EN_NEXT) }
+    e
+}
+
+/// Put in an entry, unless these two sides have one. That may be the memory of an old one that `after` allows to
+/// replace: made before that time. Returns whether it went in, and in `old` what it replaced.
+fn entry_add(e: u64, whose: u64, here: Peer, there: Peer, after: u64, mut old: u64) -> bool needs { Hw } {
+    addr_put(e + EN_HERE, here.addr)
+    addr_put(e + EN_THERE, there.addr)
+    Hw.w64(e + EN_PORTS, here.port | (there.port << 16))
+    Hw.w64(e + EN_WHOSE, whose)
+    let hash = flow_hash(here, there)
+    let flags = lock(entry_lock(hash))
+    let chain = entry_chain(hash)
+    let at = chain
+    let o = Hw.r64(at)
+    while o != 0 && !entry_is(o, here, there) {
+        at = o + EN_NEXT
+        o = Hw.r64(at)
+    }
+    let free = o == 0
+    if o != 0 && Hw.r64(o + EN_OLD) != 0 && Hw.r64(Hw.r64(o + EN_WHOSE) + OLD_SINCE) < after {
+        Hw.store_rel64(at, Hw.r64(o + EN_NEXT))
+        old = Hw.r64(o + EN_WHOSE)
+        free = true
+    }
+    if free {
+        Hw.w64(e + EN_NEXT, Hw.r64(chain))
+        Hw.store_rel64(chain, e)
+    }
+    unlock(entry_lock(hash), flags)
+    free
+}
+
+/// Take an entry out, or put another in its place. False when it wasn't there any more.
+fn entry_leave(e: u64, new: u64) -> bool needs { Hw } {
+    let here = Peer { addr: addr_at(e + EN_HERE), port: Hw.r64(e + EN_PORTS) & 0xffff, given: true }
+    let there = Peer { addr: addr_at(e + EN_THERE), port: Hw.r64(e + EN_PORTS) >> 16, given: true }
+    let hash = flow_hash(here, there)
+    let flags = lock(entry_lock(hash))
+    let at = entry_chain(hash)
+    while Hw.r64(at) != 0 && Hw.r64(at) != e { at = Hw.r64(at) + EN_NEXT }
+    let found = Hw.r64(at) == e
+    if found {
+        if new != 0 { Hw.w64(new + EN_NEXT, Hw.r64(e + EN_NEXT)) }
+        Hw.store_rel64(at, if new != 0 { new } else { Hw.r64(e + EN_NEXT) })
+    }
+    unlock(entry_lock(hash), flags)
+    found
+}
+
+/// Where the count for a port is, or 0 when there never was one and `make` is false.
+fn uses_at(port: u64, make: bool) -> u64 needs { Hw } {
+    let at = global(V_USES) + port / 1024 * 8
+    let page = Hw.load_acq64(at)
+    if page == 0 {
+        if !make { return 0 }
+        let new = frame_try()
+        if new == 0 { return 0 }
+        // It stays, so it counts as the kernel's own.
+        let _ = Hw.add64(mine() + L_FRAMES, 1)
+        page = Hw.cas64(at, 0, DIRECT + new)
+        if page == 0 { page = DIRECT + new } else { io_frame_free(new) }
+    }
+    page + port % 1024 * 4
+}
+
+/// How many connections have this port on our side.
+pub fn port_uses(port: u64) -> u64 needs { Hw } {
+    let at = uses_at(port, false)
+    if at == 0 { 0 } else { Hw.vr32(at).to_u64() }
+}
+
+fn use_port(port: u64) needs { Hw } {
+    let at = uses_at(port, true)
+    if at != 0 { let _ = Hw.add32(at, 1) }
+}
+
+fn unuse_port(port: u64) needs { Hw } {
+    let at = uses_at(port, false)
+    if at != 0 && Hw.vr32(at) != 0 { let _ = Hw.add32(at, 0xffff_ffff) }
+}
+
+// ---- the memory of a connection that ended first here: it answers late packets, and keeps the two sides' ports apart
+// from a new connection for a minute. 128 bytes in a list for each processor, oldest first
+
+const OLD_NEXT: u64 = 0
+const OLD_SINCE: u64 = 8
+const OLD_NEXT_OUT: u64 = 32
+const OLD_NEXT_IN: u64 = 40
+/// 1 once it is out of the table.
+const OLD_GONE: u64 = 48
+const OLD_ENTRY: u64 = 64
+pub const OLD_SIZE: u64 = 128
+const L_OLD: u64 = 320
+const OLD_MOST: u64 = 16384
+/// Which port this processor gave last.
+const L_PORT_TURN: u64 = 384
+
+/// The connection is over: leave only a memory of it.
+fn tcp_rest(t: u64) needs { Hw } {
+    let o = try { object_new(K_TCP_OLD)? } catch { Errno { .. } => 0 }
+    if o != 0 {
+        Hw.w64(o + OLD_SINCE, nanos())
+        Hw.w64(o + OLD_NEXT_OUT, Hw.r64(t + TC_NEXT_OUT))
+        Hw.w64(o + OLD_NEXT_IN, Hw.r64(t + TC_NEXT_IN))
+        let e = o + OLD_ENTRY
+        Hw.copy(e + EN_HERE, t + TC_ENTRY + EN_HERE, 40)
+        Hw.w64(e + EN_WHOSE, o)
+        Hw.w64(e + EN_OLD, 1)
+        if has(t, O_IN_TABLE) && entry_leave(t + TC_ENTRY, e) {
+            option_on(t, O_IN_TABLE, false)
+            let list = mine() + L_OLD
+            let flags = lock(list)
+            let last = Hw.r64(list + 24)
+            Hw.w64(if last == 0 { list + 16 } else { last + OLD_NEXT }, o)
+            Hw.w64(list + 24, o)
+            let n = Hw.r64(list + 32) + 1
+            Hw.w64(list + 32, n)
+            unlock(list, flags)
+            if n > OLD_MOST { olds_end(list, NONE, n - OLD_MOST) }
+            looks_begin()
+            tcp_kill(t, 0)
+            // The port stays in use, see [[old_drop]].
+            use_port(Hw.r64(e + EN_PORTS) & 0xffff)
+            inet_drop(t)
+            return
+        }
+        object_free(K_TCP_OLD, o)
+    }
+    tcp_kill(t, 0)
+}
+
+/// Forget those that are old enough, at most `most`.
+fn olds_end(list: u64, before: u64, most: u64) needs { Hw } {
+    for i in 0..most {
+        let flags = lock(list)
+        let o = Hw.r64(list + 16)
+        let over = o != 0 && Hw.r64(o + OLD_SINCE) < before
+        if over {
+            let next = Hw.r64(o + OLD_NEXT)
+            Hw.w64(list + 16, next)
+            if next == 0 { Hw.w64(list + 24, 0) }
+            Hw.w64(list + 32, Hw.r64(list + 32) - 1)
+        }
+        unlock(list, flags)
+        if !over { return }
+        // Someone else may have put a new connection in its place.
+        if entry_leave(o + OLD_ENTRY, 0) { unuse_port(Hw.r64(o + OLD_ENTRY + EN_PORTS) & 0xffff) }
+        retire(K_TCP_OLD, o)
+    }
+}
+
+/// A late packet for one that ended.
+fn old_packet(o: u64, p: u64) needs { Hw } {
+    let flags = Hw.r64(p + P_FLAGS)
+    if flags & RST == 0 && (flags & (SYN | FIN) != 0 || Hw.r64(p + P_LEN) != 0) {
+        let a = packet_new(packet_to(p), packet_from(p), ACK)
+        if a != 0 {
+            Hw.w64(a + P_SEQ, Hw.r64(o + OLD_NEXT_OUT) & 0xffff_ffff)
+            Hw.w64(a + P_ACK, Hw.r64(o + OLD_NEXT_IN) & 0xffff_ffff)
+        }
+        packet_send(a)
+    }
+    packet_free(p)
+}
+
+// ---- timers: a wheel of 256 slots of 4 ms, each with a lock, and one thread that turns it. A connection is in it at
+// most once, at the earliest of its times or before. So moving a time further away is only a store
+
+const V_WHEEL: u64 = V_IO + 712
+const V_LOOKS_QUEUE: u64 = V_IO + 720
+const V_LOOKS_ON: u64 = V_IO + 752
+const SLOTS: u64 = 256
+const SLOT: u64 = 4 * MILLISECOND
+/// Byte 16 of a slot: its first connection.
+const SLOT_SIZE: u64 = 64
+
+pub fn looks_start() needs { Hw } {
+    let at = frames_run(SLOTS * SLOT_SIZE / PAGE)
+    if at == 0 { panic("no memory for the timers of connections") }
+    Hw.zero(DIRECT + at, SLOTS * SLOT_SIZE)
+    set_global(V_WHEEL, DIRECT + at)
+}
+
+/// Make sure the thread turns the wheel.
+fn looks_begin() needs { Hw } {
+    // What was just linked must be seen by the thread before this looks whether it sleeps.
+    Hw.fence()
+    if global(V_LOOKS_ON) != 0 || Hw.swap64(Hw.at_k_vars() + V_LOOKS_ON, 1) != 0 { return }
+    wake(Hw.at_k_vars() + V_LOOKS_QUEUE, IN, EVERYONE)
+}
+
+/// Look at a connection at `time` or a little later. The caller holds it.
+fn look_later(t: u64, time: u64) needs { Hw } {
+    let was = Hw.vr64(t + TC_LOOK_AT)
+    if was != 0 && was <= time + SLOT { return }
+    if was != 0 {
+        // Taken out by the thread at this moment: it comes back here by itself.
+        if !look_leave(t) { return }
+    } else { inet_keep(t) }
+    let now = nanos()
+    let far = now + (SLOTS - 2) * SLOT
+    let when = if time > far { far } else { larger(time, now + SLOT) }
+    let slot = global(V_WHEEL) + when / SLOT % SLOTS * SLOT_SIZE
+    let flags = lock(slot)
+    let first = Hw.r64(slot + 16)
+    Hw.w64(t + TC_LOOK_NEXT, first)
+    Hw.w64(t + TC_LOOK_BEFORE, 0)
+    Hw.w64(t + TC_LOOK_SLOT, slot)
+    Hw.vw64(t + TC_LOOK_AT, when)
+    if first != 0 { Hw.w64(first + TC_LOOK_BEFORE, t) }
+    Hw.w64(slot + 16, t)
+    unlock(slot, flags)
+    looks_begin()
+}
+
+/// Take a connection out of its slot. False when the thread has it already.
+fn look_leave(t: u64) -> bool needs { Hw } {
+    let slot = Hw.r64(t + TC_LOOK_SLOT)
+    let flags = lock(slot)
+    let there = Hw.r64(t + TC_LOOK_SLOT) == slot && Hw.vr64(t + TC_LOOK_AT) != 0
+    if there { look_unlink(slot, t) }
+    unlock(slot, flags)
+    there
+}
+
+fn look_unlink(slot: u64, t: u64) needs { Hw } {
+    let next = Hw.r64(t + TC_LOOK_NEXT)
+    let before = Hw.r64(t + TC_LOOK_BEFORE)
+    if next != 0 { Hw.w64(next + TC_LOOK_BEFORE, before) }
+    Hw.w64(if before != 0 { before + TC_LOOK_NEXT } else { slot + 16 }, next)
+    Hw.vw64(t + TC_LOOK_AT, 0)
+}
+
+pub const RUN_LOOKS: u64 = 20
+
+pub fn looks_run() needs { Hw } {
+    // It never ends, so nobody may wait for that.
+    let _ = Hw.add64(Hw.at_k_vars() + V_THREADS, NONE)
+    let at = nanos() / SLOT
+    while true {
+        let any = false
+        let now = nanos() / SLOT
+        // After a long pause of the host one round is enough.
+        if now > at + SLOTS { at = now - SLOTS }
+        while at <= now {
+            look_slot(global(V_WHEEL) + at % SLOTS * SLOT_SIZE)
+            at += 1
+        }
+        for i in 0..SLOTS { if Hw.vr64(global(V_WHEEL) + i * SLOT_SIZE + 16) != 0 { any = true } }
+        let time = nanos()
+        for i in 0..global(V_CPUS) {
+            let list = mine_of(i) + L_OLD
+            if Hw.vr64(list + 16) != 0 {
+                any = true
+                if time > REST_FOR { olds_end(list, time - REST_FOR, 4096) }
+            }
+        }
+        if any {
+            sleep_prepare()
+            sleep_until(larger(nanos() + MILLISECOND, at * SLOT))
+        } else {
+            // Say so first, then look again: who adds something after that wakes this thread.
+            set_global(V_LOOKS_ON, 0)
+            Hw.fence()
+            wait_add(Hw.at_k_vars() + V_LOOKS_QUEUE, thread_waiter(), IN, this_thread())
+            sleep_prepare()
+            let still = global(V_LOOKS_ON) == 0
+            for i in 0..SLOTS { if Hw.vr64(global(V_WHEEL) + i * SLOT_SIZE + 16) != 0 { still = false } }
+            if still { wait_sleep(thread_waiter(), nanos() + 1_000 * MILLISECOND) } else { sleep_cancel() }
+            let _ = wait_remove(thread_waiter())
+            set_global(V_LOOKS_ON, 1)
+            at = nanos() / SLOT
+            // What came in while nobody turned it may lie behind.
+            at = if at > SLOTS { at - SLOTS + 1 } else { 0 }
+        }
+    }
+}
+
+/// See to every connection of a slot whose time has come. Others stay for the next round.
+fn look_slot(slot: u64) needs { Hw } {
+    while Hw.vr64(slot + 16) != 0 {
+        let now = nanos()
+        let flags = lock(slot)
+        let t = Hw.r64(slot + 16)
+        while t != 0 && Hw.r64(t + TC_LOOK_AT) > now + SLOT { t = Hw.r64(t + TC_LOOK_NEXT) }
+        if t != 0 { look_unlink(slot, t) }
+        unlock(slot, flags)
+        if t == 0 { return }
+        tcp_enter(t)
+        tcp_look(t)
+        tcp_leave(t)
+        inet_drop(t)
+        net_run()
+        give_way()
+    }
+}
+
+/// The earliest thing a connection waits for.
+fn look_next(t: u64) needs { Hw } {
+    let time = NEVER
+    for i in 0..4 {
+        let at = Hw.r64(t + TC_CONFIRM_AT + i * 8)
+        if at != 0 { time = smaller(time, at) }
+    }
+    if time != NEVER { look_later(t, time) }
+}
+
+fn time_set(t: u64, which: u64, time: u64) needs { Hw } {
+    Hw.w64(t + which, time)
+    look_later(t, time)
+}
+
+/// Whatever is due.
+fn tcp_look(t: u64) needs { Hw } {
+    let now = nanos()
+    let confirm = Hw.r64(t + TC_CONFIRM_AT)
+    let again = Hw.r64(t + TC_AGAIN_AT)
+    let alive = Hw.r64(t + TC_ALIVE_AT)
+    let gone = Hw.r64(t + TC_GONE_AT)
+    if state(t) == ST_CLOSED || state(t) == ST_NEW { return }
+    if gone != 0 && gone <= now {
+        // Nobody is left who could want what still comes.
+        tcp_kill(t, 0)
+        return
+    }
+    if confirm != 0 && confirm <= now {
+        // No answer came that could have carried it.
+        Hw.w64(t + TC_TALKS, 0)
+        tcp_confirm(t)
+    }
+    if again != 0 && again <= now { tcp_timer(t, now) }
+    if alive != 0 && alive <= now && state(t) != ST_CLOSED { tcp_alive(t, now) }
+    if state(t) != ST_CLOSED { look_next(t) }
+}
+
+/// Nothing came for too long: everything under way counts as lost.
+fn tcp_timer(t: u64, now: u64) needs { Hw } {
+    let s = state(t)
+    let tries = Hw.r64(t + TC_TRIES) + 1
+    Hw.w64(t + TC_TRIES, tries)
+    let most: u64 = if s == ST_ASKED || s == ST_ANSWERED { 7 } else { if has(t, O_ALONE) { 9 } else { 16 } }
+    if tries > most {
+        tcp_kill(t, ETIMEDOUT.code)
+        return
+    }
+    Hw.w64(t + TC_TIMED_AT, 0)
+    Hw.w64(t + TC_AGAIN_AT, now + smaller(tcp_patience(t) << smaller(tries, 10), AGAIN_MOST))
+    if s == ST_ASKED {
+        tcp_first(t, SYN, false)
+        return
+    }
+    if s == ST_ANSWERED {
+        tcp_first(t, SYN | ACK, false)
+        return
+    }
+    let open = Hw.r64(t + TC_FIRST_OPEN)
+    let next = Hw.r64(t + TC_NEXT_OUT)
+    if open == next {
+        // Nothing under way, so this waits for room at the other side: ask.
+        if next < Hw.r64(t + TC_WRITTEN) + Hw.r64(t + TC_ENDS) { tcp_probe(t) } else { Hw.w64(t + TC_AGAIN_AT, 0) }
+        return
+    }
+    if tries == 1 { Hw.w64(t + TC_SLOW_FROM, larger(tcp_underway(t) / 2, 2 * Hw.r64(t + TC_MSS))) }
+    Hw.w64(t + TC_UNDERWAY_MOST, Hw.r64(t + TC_MSS))
+    // What the other side said it has beyond a hole it may have thrown away since.
+    Hw.w64(t + TC_SACKED, 0)
+    Hw.w64(t + TC_AGAIN, open)
+    Hw.w64(t + TC_AGAIN_END, next)
+    Hw.w64(t + TC_RECOVER, next)
+    Hw.w64(t + TC_SAME, 0)
+    tcp_out(t, false)
+}
+
+fn tcp_patience(t: u64) -> u64 needs { Hw } {
+    let round = Hw.r64(t + TC_ROUND)
+    if round == 0 { return AGAIN_FIRST }
+    smaller(larger(round + 4 * Hw.r64(t + TC_VARIES), AGAIN_LEAST), AGAIN_MOST)
+}
+
+/// A packet from before what is open: the other side answers with where it stands.
+@overflow(wrap)
+fn tcp_probe(t: u64) needs { Hw } { tcp_say(t, ACK, Hw.r64(t + TC_FIRST_OPEN) - 1) }
+
+/// Ask a silent side whether it is still there.
+fn tcp_alive(t: u64, now: u64) needs { Hw } {
+    Hw.w64(t + TC_ALIVE_AT, 0)
+    if Hw.vr64(t + S_OPTIONS) & OPTION_KEEPALIVE == 0 || state(t) < ST_OPEN { return }
+    let idle = Hw.r64(t + TC_HEARD) + Hw.r64(t + TC_ALIVE_IDLE) * 1_000 * MILLISECOND
+    if idle > now {
+        Hw.w64(t + TC_ALIVE_TRIES, 0)
+        Hw.w64(t + TC_ALIVE_AT, idle)
+        return
+    }
+    let tries = Hw.r64(t + TC_ALIVE_TRIES)
+    if tries >= Hw.r64(t + TC_ALIVE_COUNT) {
+        tcp_reset(t)
+        tcp_kill(t, ETIMEDOUT.code)
+        return
+    }
+    Hw.w64(t + TC_ALIVE_TRIES, tries + 1)
+    Hw.w64(t + TC_ALIVE_AT, now + Hw.r64(t + TC_ALIVE_EVERY) * 1_000 * MILLISECOND)
+    tcp_probe(t)
+}
+
+// ---- sending. All of this with the connection held
+
+fn tcp_here(t: u64) -> Peer needs { Hw } { Peer { addr: addr_at(t + I_HERE), port: Hw.r64(t + I_PORT), given: true } }
+fn tcp_there(t: u64) -> Peer needs { Hw } { Peer { addr: addr_at(t + I_THERE), port: Hw.r64(t + I_ITS_PORT), given: true } }
+
+/// The end of the window we offer. It never goes back, whatever the program asks for later.
+fn tcp_offer(t: u64) -> u64 needs { Hw } {
+    let room = Hw.r64(t + S_READ_ROOM)
+    let cost = Hw.vr64(t + TC_COST_IN) - Hw.vr64(t + TC_COST_OUT)
+    let told = Hw.r64(t + TC_TOLD)
+    // Many small packets take more memory than they carry.
+    if cost > room * 2 { return told }
+    larger(told, Hw.vr64(t + TC_READ) + room)
+}
+
+/// A packet with everything filled in that every one has.
+fn tcp_packet_new(t: u64, flags: u64, at: u64) -> u64 needs { Hw } {
+    let p = packet_new(tcp_here(t), tcp_there(t), flags)
+    if p == 0 { return 0 }
+    let next = Hw.r64(t + TC_NEXT_IN)
+    // The end of a stream takes a position, also when the window was full.
+    let told = larger(tcp_offer(t), next)
+    Hw.w64(p + P_SEQ, at & 0xffff_ffff)
+    if flags & ACK != 0 {
+        Hw.w64(p + P_ACK, next & 0xffff_ffff)
+        Hw.w64(t + TC_CONFIRMED, next)
+        Hw.w64(t + TC_CONFIRM_AT, 0)
+    }
+    Hw.w64(t + TC_TOLD, told)
+    Hw.w64(p + P_WINDOW, told - next)
+    if Hw.r64(t + TC_LATE) != 0 { tcp_tell_late(t, p) }
+    p
+}
+
+/// A packet without bytes.
+fn tcp_say(t: u64, flags: u64, at: u64) needs { Hw } { packet_send(tcp_packet_new(t, flags, at)) }
+
+fn tcp_confirm(t: u64) needs { Hw } { tcp_say(t, ACK, Hw.r64(t + TC_NEXT_OUT)) }
+
+fn tcp_reset(t: u64) needs { Hw } { tcp_say(t, RST | ACK, Hw.r64(t + TC_NEXT_OUT)) }
+
+/// The first packet of a side.
+fn tcp_first(t: u64, flags: u64, begin: bool) needs { Hw } {
+    let p = tcp_packet_new(t, flags, Hw.r64(t + TC_FIRST_OPEN))
+    if p != 0 {
+        Hw.w64(p + P_MSS, tcp_mss_of(t))
+        Hw.w64(p + P_SHIFT, 0)
+    }
+    if begin {
+        let now = nanos()
+        Hw.w64(t + TC_TIMED, Hw.r64(t + TC_NEXT_OUT))
+        Hw.w64(t + TC_TIMED_AT, now)
+        time_set(t, TC_AGAIN_AT, now + AGAIN_FIRST)
+    }
+    packet_send(p)
+}
+
+fn tcp_mss_of(t: u64) -> u64 needs { Hw } {
+    let asked = Hw.r64(t + TC_MSS_ASKED)
+    if asked != 0 { smaller(asked, MSS_LOOP) } else { MSS_LOOP }
+}
+
+/// Bytes between two positions that the other side has beyond a hole.
+fn tcp_sacked(t: u64, from: u64, to: u64) -> u64 needs { Hw } {
+    let sum: u64 = 0
+    for i in 0..Hw.r64(t + TC_SACKED) {
+        let a = larger(Hw.r64(t + TC_SACKED_AT + i * 16), from)
+        let b = smaller(Hw.r64(t + TC_SACKED_AT + i * 16 + 8), to)
+        if a < b { sum += b - a }
+    }
+    sum
+}
+
+/// Bytes that are on their way as far as we know: sent, not confirmed, and not taken for lost.
+fn tcp_underway(t: u64) -> u64 needs { Hw } {
+    let open = Hw.r64(t + TC_FIRST_OPEN)
+    let next = Hw.r64(t + TC_NEXT_OUT)
+    let again = larger(Hw.r64(t + TC_AGAIN), open)
+    let end = Hw.r64(t + TC_AGAIN_END)
+    let n = next - open
+    if Hw.r64(t + TC_SACKED) != 0 { n -= tcp_sacked(t, open, next) }
+    if again < end { n -= end - again - tcp_sacked(t, again, end) }
+    n
+}
+
+/// Send what may be sent. `push` says the program is waiting for it to go.
+fn tcp_out(t: u64, push: bool) needs { Hw } {
+    let s = state(t)
+    if s < ST_OPEN || s == ST_ENDED || s == ST_CLOSED { return }
+    let mss = Hw.r64(t + TC_MSS)
+    // First what was lost.
+    while Hw.r64(t + TC_AGAIN) < Hw.r64(t + TC_AGAIN_END) {
+        let underway = tcp_underway(t)
+        if underway != 0 && underway + mss > Hw.r64(t + TC_UNDERWAY_MOST) { return }
+        if !tcp_out_again(t) { return }
+    }
+    let written = Hw.r64(t + TC_WRITTEN)
+    let ends = Hw.r64(t + TC_ENDS)
+    while true {
+        let at = Hw.r64(t + TC_NEXT_OUT)
+        if at >= written + ends { return }
+        if at == written {
+            tcp_send_at(t, at, 0, FIN | ACK)
+            return
+        }
+        let edge = Hw.r64(t + TC_EDGE)
+        let open = Hw.r64(t + TC_FIRST_OPEN)
+        let n = written - at
+        if at + n > edge { n = if edge > at { edge - at } else { 0 } }
+        let underway = tcp_underway(t)
+        let most = Hw.r64(t + TC_UNDERWAY_MOST)
+        if underway != 0 && underway + smaller(n, mss) > most { return }
+        if n < mss {
+            if n != written - at {
+                // Little room at the other side. Wait for more, unless there is nothing else that would wake us.
+                if n == 0 || open != at {
+                    if open == at && Hw.r64(t + TC_AGAIN_AT) == 0 { time_set(t, TC_AGAIN_AT, nanos() + tcp_patience(t)) }
+                    return
+                }
+            } else {
+                // The end of what there is: wait for more while something is under way, unless asked not to.
+                if ends == 0 && !push && (has(t, O_CORK) || open != at && !has(t, O_NODELAY)) { return }
+            }
+        }
+        if !tcp_send_at(t, at, n, ACK) { return }
+    }
+}
+
+/// Send `n` bytes at a position, or as many as one packet and one chunk allow. False when there was no memory.
+fn tcp_send_at(t: u64, at: u64, n: u64, flags: u64) -> bool needs { Hw } {
+    let again = at < Hw.r64(t + TC_NEXT_OUT)
+    let len = smaller(n, Hw.r64(t + TC_MSS))
+    let c: u64 = 0
+    let off: u64 = 0
+    if len != 0 {
+        // Sending goes on where it was; what was lost is looked for from the start.
+        c = if again { Hw.r64(t + TC_CHUNKS) } else { Hw.r64(t + TC_CHUNK_NOW) }
+        if c == 0 { c = Hw.r64(t + TC_CHUNKS) }
+        while c != 0 && Hw.r64(c + CH_AT) + Hw.r64(c + CH_LEN) <= at { c = Hw.r64(c + CH_NEXT) }
+        if c == 0 { panic("a stream doesn't have what it was to send") }
+        if !again { Hw.w64(t + TC_CHUNK_NOW, c) }
+        off = at - Hw.r64(c + CH_AT)
+        len = smaller(len, Hw.r64(c + CH_LEN) - off)
+    }
+    let last = at + len == Hw.r64(t + TC_WRITTEN)
+    // The end goes along with the last bytes.
+    let end: u64 = if flags & FIN != 0 || last && Hw.r64(t + TC_ENDS) != 0 && (!again || at + len < Hw.r64(t + TC_NEXT_OUT)) { 1 } else { 0 }
+    let p = tcp_packet_new(t, ACK | (if last && len != 0 { PSH } else { 0 }) | (if end != 0 { FIN } else { 0 }), at)
+    if p == 0 {
+        if Hw.r64(t + TC_AGAIN_AT) == 0 { time_set(t, TC_AGAIN_AT, nanos() + AGAIN_LEAST) }
+        return false
+    }
+    if len != 0 { packet_load(p, c, off, len) }
+    let now = nanos()
+    let after = at + len + end
+    if !again {
+        Hw.w64(t + TC_NEXT_OUT, after)
+        if Hw.r64(t + TC_TIMED_AT) == 0 {
+            Hw.w64(t + TC_TIMED, after)
+            Hw.w64(t + TC_TIMED_AT, now)
+        }
+    } else {
+        // Its time would say nothing: the answer may be to the first one.
+        Hw.w64(t + TC_TIMED_AT, 0)
+        Hw.w64(t + TC_AGAIN, after)
+    }
+    if Hw.r64(t + TC_AGAIN_AT) == 0 { time_set(t, TC_AGAIN_AT, now + tcp_patience(t)) }
+    packet_send(p)
+    true
+}
+
+/// Send the next lost piece. False when nothing was sent.
+fn tcp_out_again(t: u64) -> bool needs { Hw } {
+    let at = larger(Hw.r64(t + TC_AGAIN), Hw.r64(t + TC_FIRST_OPEN))
+    let end = Hw.r64(t + TC_AGAIN_END)
+    for i in 0..Hw.r64(t + TC_SACKED) {
+        let a = Hw.r64(t + TC_SACKED_AT + i * 16)
+        let b = Hw.r64(t + TC_SACKED_AT + i * 16 + 8)
+        if at >= a && at < b { at = b }
+        if a > at { end = smaller(end, a) }
+    }
+    if at >= end {
+        // The rest has arrived.
+        Hw.w64(t + TC_AGAIN, larger(at, Hw.r64(t + TC_AGAIN)))
+        return true
+    }
+    let written = Hw.r64(t + TC_WRITTEN)
+    if at >= written { tcp_send_at(t, at, 0, FIN | ACK) } else { tcp_send_at(t, at, smaller(end, written) - at, ACK) }
+}
+
+// ---- a packet comes in
+
+/// The one place for packets of TCP, from the card or from this machine. It takes the packet.
+pub fn tcp_packet(p: u64) needs { Hw } {
+    let to = packet_to(p)
+    let from = packet_from(p)
+    let e = entry_look(to, from)
+    if e != 0 {
+        let whose = Hw.r64(e + EN_WHOSE)
+        if Hw.r64(e + EN_OLD) == 0 {
+            if tcp_enter_with(whose, p) {
+                tcp_segment(whose, p)
+                tcp_leave(whose)
+            }
+            return
+        }
+        // A new connection may take the place of one that ended.
+        if Hw.r64(p + P_FLAGS) & (SYN | ACK | RST) != SYN || !old_gives_way(whose, p) {
+            old_packet(whose, p)
+            return
+        }
+    }
+    let l = port_look(SOCK_STREAM, to, from)
+    if l == 0 || !tcp_asked(l, p) { packet_refuse(p) }
+    packet_free(p)
+}
+
+/// Whether the first packet of a new connection is later than all of the old one.
+fn old_gives_way(o: u64, p: u64) -> bool needs { Hw } {
+    let next = Hw.r64(o + OLD_NEXT_IN)
+    near(Hw.r64(p + P_SEQ), next) > next && entry_leave(o + OLD_ENTRY, 0)
+}
+
+/// Nobody has that port or that connection.
+fn packet_refuse(p: u64) needs { Hw } {
+    let flags = Hw.r64(p + P_FLAGS)
+    if flags & RST != 0 { return }
+    let r = packet_new(packet_to(p), packet_from(p), if flags & ACK != 0 { RST } else { RST | ACK })
+    if r == 0 { return }
+    if flags & ACK != 0 { Hw.w64(r + P_SEQ, Hw.r64(p + P_ACK)) } else { Hw.w64(r + P_ACK, (Hw.r64(p + P_SEQ) + Hw.r64(p + P_LEN) + (if flags & SYN != 0 { 1 } else { 0 }) + (if flags & FIN != 0 { 1 } else { 0 })) & 0xffff_ffff) }
+    packet_send(r)
+}
+
+/// The first position of a stream: a clock, and a number nobody outside can guess.
+@overflow(wrap)
+fn first_position(here: Peer, there: Peer) -> u64 needs { Hw } { (1 << 32) + ((nanos() / 64 + (mix(flow_hash(here, there) ^ 0x7365_7175_656e_6365) >> 16)) & 0xffff_ffff) }
+
+/// Somebody asks a listening socket for a connection. False when that isn't what the packet is.
+fn tcp_asked(l: u64, p: u64) -> bool needs { Hw } {
+    let flags = Hw.r64(p + P_FLAGS)
+    if flags & RST != 0 { return true }
+    if flags & ACK != 0 || flags & SYN == 0 { return false }
+    // Full: say nothing, they will ask again.
+    if Hw.vr64(l + U_MESSAGES) > Hw.r64(l + TC_WAIT_MOST) || Hw.vr64(l + TC_HALF) > larger(Hw.r64(l + TC_WAIT_MOST), 1024) { return true }
+    let t = try { tcp_new()? } catch { Errno { .. } => 0 }
+    if t == 0 { return true }
+    let here = packet_to(p)
+    let there = packet_from(p)
+    socket_begin(t, Hw.r64(l + S_FAMILY), SOCK_STREAM, IPPROTO_TCP)
+    Hw.w64(t + I_COUNT, 1)
+    addr_put(t + I_HERE, here.addr)
+    addr_put(t + I_THERE, there.addr)
+    Hw.w64(t + I_PORT, here.port)
+    Hw.w64(t + I_ITS_PORT, there.port)
+    // It inherits what was set on the one that listens.
+    Hw.w64(t + I_TTL, Hw.r64(l + I_TTL))
+    Hw.w64(t + I_TOS, Hw.r64(l + I_TOS))
+    Hw.w64(t + I_USER, Hw.r64(l + I_USER))
+    Hw.w64(t + I_FLAGS, F_JOINED | (Hw.r64(l + I_FLAGS) & F_ONLY6))
+    Hw.w64(t + S_OPTIONS, Hw.r64(l + S_OPTIONS))
+    Hw.w64(t + S_SEND_ROOM, Hw.r64(l + S_SEND_ROOM))
+    Hw.w64(t + S_READ_ROOM, Hw.r64(l + S_READ_ROOM))
+    Hw.w64(t + TC_OPTIONS, Hw.r64(l + TC_OPTIONS) & (O_NODELAY | O_CORK))
+    Hw.copy(t + TC_LINGER, l + TC_LINGER, 32)
+    Hw.w64(t + TC_MSS_ASKED, Hw.r64(l + TC_MSS_ASKED))
+    tcp_begin(t, here, there)
+    Hw.w64(t + TC_STATE, ST_ANSWERED)
+    Hw.w64(t + TC_LOCK, 1)
+    tcp_hears(t, p)
+    inet_keep(l)
+    Hw.w64(t + TC_PARENT, l)
+    let old: u64 = 0
+    if !entry_add(t + TC_ENTRY, t, here, there, 0, mut old) {
+        // Another processor was faster with the same packet.
+        inet_drop(l)
+        inet_drop(t)
+        return true
+    }
+    option_on(t, O_IN_TABLE, true)
+    use_port(here.port)
+    let _ = Hw.add64(l + TC_HALF, 1)
+    tcp_first(t, SYN | ACK, true)
+    tcp_leave(t)
+    true
+}
+
+/// Positions and limits of a new stream.
+fn tcp_begin(t: u64, here: Peer, there: Peer) needs { Hw } {
+    let first = first_position(here, there)
+    // After an old connection between the same ports, see [[tcp_place]].
+    let past = Hw.r64(t + TC_NEXT_OUT)
+    if past != 0 { first = larger(near(first & 0xffff_ffff, past), past + 0x1_0000) }
+    Hw.w64(t + TC_FIRST_OPEN, first)
+    Hw.w64(t + TC_NEXT_OUT, first + 1)
+    Hw.w64(t + TC_WRITTEN, first + 1)
+    Hw.w64(t + TC_AGAIN, 0)
+    Hw.w64(t + TC_AGAIN_END, 0)
+    Hw.w64(t + TC_RECOVER, first)
+    Hw.w64(t + TC_MSS, MSS_LEAST)
+    Hw.w64(t + TC_SLOW_FROM, NONE)
+    Hw.w64(t + TC_TRIES, 0)
+    Hw.w64(t + TC_SAME, 0)
+}
+
+/// What the other side's first packet says.
+fn tcp_hears(t: u64, p: u64) needs { Hw } {
+    let next = (1 << 32) + Hw.r64(p + P_SEQ) + 1
+    Hw.w64(t + TC_NEXT_IN, next)
+    Hw.w64(t + TC_READ, next)
+    Hw.w64(t + TC_TOLD, next)
+    Hw.w64(t + TC_CONFIRMED, next)
+    let its = Hw.r64(p + P_MSS)
+    let mss = smaller(if its == 0 { MSS_LEAST } else { larger(its, 64) }, tcp_mss_of(t))
+    Hw.w64(t + TC_MSS, mss)
+    Hw.w64(t + TC_UNDERWAY_MOST, 10 * mss)
+    let shift = Hw.r64(p + P_SHIFT)
+    Hw.w64(t + TC_SHIFT, if shift == NONE { 0 } else { smaller(shift, 14) })
+    Hw.w64(t + TC_EDGE, Hw.r64(t + TC_FIRST_OPEN) + 1 + Hw.r64(p + P_WINDOW))
+    Hw.w64(t + TC_HEARD, nanos())
+}
+
+/// One packet for a connection that is held. It takes the packet.
+fn tcp_segment(t: u64, p: u64) needs { Hw } {
+    let s = state(t)
+    let flags = Hw.r64(p + P_FLAGS)
+    if s == ST_ASKED {
+        tcp_answered(t, p, flags)
+        packet_free(p)
+        return
+    }
+    if s == ST_CLOSED || s == ST_NEW || s == ST_LISTENS {
+        // It ended while the packet was on its way here, and is out of the table by now. The packet may be the first of a
+        // new connection between the same ports, so it is looked up again.
+        if s == ST_CLOSED { packet_line(p) } else { packet_free(p) }
+        return
+    }
+    let next = Hw.r64(t + TC_NEXT_IN)
+    let at = near(Hw.r64(p + P_SEQ), next)
+    if s == ST_ANSWERED && flags & (SYN | ACK) == SYN | ACK && at + 1 == next {
+        // Both asked at the same moment, and this is the answer to ours. Its first position we have.
+        at = next
+        flags = flags ^ SYN
+    }
+    let len = Hw.r64(p + P_LEN)
+    let end = at + len + (if flags & FIN != 0 { 1 } else { 0 })
+    let told = Hw.r64(t + TC_TOLD)
+    // It must touch what we wait for.
+    if at > told || end < next || end == next && at < next {
+        if flags & RST == 0 { tcp_confirm(t) }
+        packet_free(p)
+        return
+    }
+    if flags & RST != 0 {
+        // Only the exact position counts, so a stranger who guesses gets a question back, which the true one answers.
+        if at == next { tcp_kill(t, if s == ST_ANSWERED { 0 } else { if s == ST_LEFT { EPIPE.code } else { ECONNRESET.code } }) } else { tcp_confirm(t) }
+        packet_free(p)
+        return
+    }
+    if flags & SYN != 0 {
+        tcp_confirm(t)
+        packet_free(p)
+        return
+    }
+    if flags & ACK == 0 {
+        packet_free(p)
+        return
+    }
+    Hw.w64(t + TC_HEARD, nanos())
+    let open = Hw.r64(t + TC_FIRST_OPEN)
+    let ack = near(Hw.r64(p + P_ACK), open)
+    if s == ST_ANSWERED {
+        if ack <= open || ack > Hw.r64(t + TC_NEXT_OUT) {
+            packet_refuse(p)
+            packet_free(p)
+            return
+        }
+        if !tcp_opens(t) {
+            packet_free(p)
+            return
+        }
+    }
+    if ack > Hw.r64(t + TC_NEXT_OUT) {
+        tcp_confirm(t)
+        packet_free(p)
+        return
+    }
+    tcp_confirmed(t, p, ack, len)
+    s = state(t)
+    if s == ST_CLOSED {
+        packet_free(p)
+        return
+    }
+    if len != 0 || flags & FIN != 0 {
+        if has(t, O_ALONE) && len != 0 && at + len > next {
+            // Nobody will ever read this.
+            tcp_reset(t)
+            tcp_kill(t, 0)
+            packet_free(p)
+            return
+        }
+        tcp_takes(t, p, at, len, flags & FIN != 0)
+    } else { packet_free(p) }
+    if state(t) != ST_CLOSED { tcp_out(t, false) }
+}
+
+/// An answer to our first packet, or the other side asked at the same moment.
+fn tcp_answered(t: u64, p: u64, flags: u64) needs { Hw } {
+    let next = Hw.r64(t + TC_NEXT_OUT)
+    let ack = near(Hw.r64(p + P_ACK), next)
+    if flags & ACK != 0 && ack != next {
+        if flags & RST == 0 {
+            // The other side still has an old connection between these ports. This ends it, so ask again at once, but not
+            // without end.
+            packet_refuse(p)
+            let again = Hw.r64(t + TC_SAME)
+            if again < 3 {
+                Hw.w64(t + TC_SAME, again + 1)
+                tcp_first(t, SYN, false)
+            }
+        }
+        return
+    }
+    if flags & RST != 0 {
+        if flags & ACK != 0 { tcp_kill(t, ECONNREFUSED.code) }
+        return
+    }
+    if flags & SYN == 0 { return }
+    tcp_hears(t, p)
+    if flags & ACK == 0 {
+        Hw.vw64(t + TC_STATE, ST_ANSWERED)
+        tcp_first(t, SYN | ACK, false)
+        return
+    }
+    tcp_time(t, ack)
+    Hw.w64(t + TC_FIRST_OPEN, ack)
+    Hw.w64(t + TC_EDGE, ack + Hw.r64(p + P_WINDOW))
+    Hw.w64(t + TC_AGAIN_AT, 0)
+    Hw.w64(t + TC_TRIES, 0)
+    Hw.w64(t + TC_SAME, 0)
+    tcp_opened(t)
+    tcp_confirm(t)
+    tcp_out(t, false)
+}
+
+/// Both sides agree: from now on bytes may flow.
+fn tcp_opened(t: u64) needs { Hw } {
+    Hw.store_rel64(t + TC_STATE, ST_OPEN)
+    if Hw.vr64(t + S_OPTIONS) & OPTION_KEEPALIVE != 0 { time_set(t, TC_ALIVE_AT, nanos() + Hw.r64(t + TC_ALIVE_IDLE) * 1_000 * MILLISECOND) }
+    wake(t + S_WRITERS, OUT, EVERYONE)
+}
+
+/// The third packet came: hand the connection to the socket that listens. False when that has no room.
+fn tcp_opens(t: u64) -> bool needs { Hw } {
+    let l = Hw.r64(t + TC_PARENT)
+    if l == 0 {
+        // We asked, too, at the same moment.
+        tcp_opened(t)
+        return true
+    }
+    let flags = lock(l + U_QUEUE)
+    let listens = state(l) == ST_LISTENS
+    let room = Hw.r64(l + U_MESSAGES) <= Hw.r64(l + TC_WAIT_MOST)
+    if listens && room {
+        inet_keep(t)
+        tcp_opened(t)
+        Hw.w64(t + TC_WAIT_NEXT, 0)
+        let last = Hw.r64(l + U_LAST)
+        Hw.w64(if last == 0 { l + U_FIRST } else { last + TC_WAIT_NEXT }, t)
+        Hw.w64(l + U_LAST, t)
+        Hw.w64(l + U_MESSAGES, Hw.r64(l + U_MESSAGES) + 1)
+    }
+    unlock(l + U_QUEUE, flags)
+    if !listens {
+        tcp_reset(t)
+        tcp_kill(t, 0)
+        return false
+    }
+    if !room { return false }
+    Hw.w64(t + TC_PARENT, 0)
+    let _ = Hw.add64(l + TC_HALF, NONE)
+    wake(l + S_READERS, IN, 1)
+    inet_drop(l)
+    true
+}
+
+/// A round trip was measured.
+fn tcp_time(t: u64, ack: u64) needs { Hw } {
+    let since = Hw.r64(t + TC_TIMED_AT)
+    if since == 0 || ack < Hw.r64(t + TC_TIMED) { return }
+    Hw.w64(t + TC_TIMED_AT, 0)
+    let took = larger(nanos() - since, 1)
+    let round = Hw.r64(t + TC_ROUND)
+    if round == 0 {
+        Hw.w64(t + TC_ROUND, took)
+        Hw.w64(t + TC_VARIES, took / 2)
+        return
+    }
+    let off = if took > round { took - round } else { round - took }
+    Hw.w64(t + TC_VARIES, (3 * Hw.r64(t + TC_VARIES) + off) / 4)
+    Hw.w64(t + TC_ROUND, (7 * round + took) / 8)
+}
+
+/// What a packet confirms, how much room it reports, and what it says about holes.
+fn tcp_confirmed(t: u64, p: u64, ack: u64, len: u64) needs { Hw } {
+    let open = Hw.r64(t + TC_FIRST_OPEN)
+    let next = Hw.r64(t + TC_NEXT_OUT)
+    let edge = ack + (Hw.r64(p + P_WINDOW) << (if Hw.r64(p + P_SCALED) != 0 { 0 } else { Hw.r64(t + TC_SHIFT) }))
+    let wider = edge > Hw.r64(t + TC_EDGE)
+    if wider && ack >= open { Hw.w64(t + TC_EDGE, edge) }
+    let mss = Hw.r64(t + TC_MSS)
+    if Hw.r64(p + P_SACKS) != 0 { tcp_hears_late(t, p, ack) }
+    if ack > open {
+        let n = ack - open
+        tcp_time(t, ack)
+        Hw.w64(t + TC_FIRST_OPEN, ack)
+        Hw.w64(t + TC_TRIES, 0)
+        Hw.w64(t + TC_SAME, 0)
+        if Hw.r64(t + TC_SACKED) != 0 { tcp_sacked_trim(t, ack) }
+        tcp_let_go(t, ack)
+        let most = Hw.r64(t + TC_UNDERWAY_MOST)
+        if ack >= Hw.r64(t + TC_RECOVER) {
+            if most < Hw.r64(t + TC_SLOW_FROM) { most += smaller(n, 2 * mss) } else { most += larger(mss * smaller(n, mss) / most, 1) }
+            Hw.w64(t + TC_UNDERWAY_MOST, smaller(most, 1 << 30))
+        } else {
+            // A part of what was lost: the next hole begins here.
+            if Hw.r64(t + TC_AGAIN) <= ack && Hw.r64(t + TC_AGAIN_END) <= ack && Hw.r64(t + TC_SACKED) == 0 {
+                Hw.w64(t + TC_AGAIN, ack)
+                Hw.w64(t + TC_AGAIN_END, smaller(ack + mss, next))
+            }
+        }
+        if ack == next { Hw.w64(t + TC_AGAIN_AT, 0) } else { time_set(t, TC_AGAIN_AT, nanos() + tcp_patience(t)) }
+        if ack == Hw.r64(t + TC_WRITTEN) + 1 { tcp_end_confirmed(t) }
+        // A third free is enough to be worth waking someone.
+        let room = Hw.r64(t + S_SEND_ROOM)
+        if (Hw.r64(t + TC_WRITTEN) - smaller(ack, Hw.r64(t + TC_WRITTEN))) * 3 <= room * 2 { wake(t + S_WRITERS, OUT, 1) }
+        return
+    }
+    // It is there, even if it has no room.
+    if ack == open && (wider || open == next && !has(t, O_ALONE)) { Hw.w64(t + TC_TRIES, 0) }
+    if ack == open && len == 0 && !wider && open != next && Hw.r64(p + P_FLAGS) & FIN == 0 {
+        let same = Hw.r64(t + TC_SAME) + 1
+        Hw.w64(t + TC_SAME, same)
+        if (same == 3 || tcp_sacked(t, open, next) >= 3 * mss) && open >= Hw.r64(t + TC_RECOVER) { tcp_lost(t, open, next, mss) }
+    }
+}
+
+/// Something is missing at the other side while later bytes arrive.
+fn tcp_lost(t: u64, open: u64, next: u64, mss: u64) needs { Hw } {
+    let slow = larger(tcp_underway(t) * 7 / 10, 2 * mss)
+    Hw.w64(t + TC_SLOW_FROM, slow)
+    Hw.w64(t + TC_UNDERWAY_MOST, slow)
+    Hw.w64(t + TC_RECOVER, next)
+    let n = Hw.r64(t + TC_SACKED)
+    // Everything before the last range that arrived, or without such news just the first segment.
+    Hw.w64(t + TC_AGAIN, open)
+    Hw.w64(t + TC_AGAIN_END, if n != 0 { Hw.r64(t + TC_SACKED_AT + (n - 1) * 16) } else { smaller(open + mss, next) })
+}
+
+/// Chunks that are confirmed to their end.
+fn tcp_let_go(t: u64, ack: u64) needs { Hw } {
+    while true {
+        let c = Hw.r64(t + TC_CHUNKS)
+        if c == 0 || Hw.r64(c + CH_AT) + Hw.r64(c + CH_LEN) > ack { return }
+        let next = Hw.r64(c + CH_NEXT)
+        Hw.w64(t + TC_CHUNKS, next)
+        if next == 0 { Hw.w64(t + TC_CHUNKS_LAST, 0) }
+        if Hw.r64(t + TC_CHUNK_NOW) == c { Hw.w64(t + TC_CHUNK_NOW, next) }
+        chunk_drop(c)
+    }
+}
+
+/// The other side has seen that we ended.
+fn tcp_end_confirmed(t: u64) needs { Hw } {
+    match state(t) {
+        ST_ENDING => {
+            Hw.vw64(t + TC_STATE, ST_ENDED)
+            if has(t, O_ALONE) { time_set(t, TC_GONE_AT, nanos() + REST_FOR) }
+            wake(t + S_WRITERS, OUT | HUP, EVERYONE)
+        }
+        ST_BOTH => tcp_rest(t),
+        ST_LAST => tcp_kill(t, 0),
+        _ => {}
+    }
+}
+
+// ---- holes, as the other side reports them
+
+/// Add the ranges of a packet to those we know, which stay in order and apart. When there are too many, the last is
+/// forgotten: then those bytes may be sent once more.
+fn tcp_hears_late(t: u64, p: u64, ack: u64) needs { Hw } {
+    let next = Hw.r64(t + TC_NEXT_OUT)
+    for i in 0..smaller(Hw.r64(p + P_SACKS), SACKS_MOST) {
+        let w = Hw.r64(p + P_SACK + i * 8)
+        let a = near(w & 0xffff_ffff, ack)
+        let b = near(w >> 32, ack)
+        if a >= ack && a < b && b <= next { tcp_sacked_add(t, a, b) }
+    }
+    // In the middle of a recovery, new holes count as lost as well.
+    let n = Hw.r64(t + TC_SACKED)
+    if n != 0 && ack < Hw.r64(t + TC_RECOVER) {
+        let last = Hw.r64(t + TC_SACKED_AT + (n - 1) * 16)
+        if last > Hw.r64(t + TC_AGAIN_END) { Hw.w64(t + TC_AGAIN_END, last) }
+    }
+}
+
+fn tcp_sacked_add(t: u64, from: u64, to: u64) needs { Hw } {
+    let list = t + TC_SACKED_AT
+    let n = Hw.r64(t + TC_SACKED)
+    let a = from
+    let b = to
+    // Everything it touches becomes one with it.
+    let i: u64 = 0
+    while i < n {
+        let x = Hw.r64(list + i * 16)
+        let y = Hw.r64(list + i * 16 + 8)
+        if x <= b && a <= y {
+            a = smaller(a, x)
+            b = larger(b, y)
+            for k in i + 1..n {
+                Hw.w64(list + (k - 1) * 16, Hw.r64(list + k * 16))
+                Hw.w64(list + (k - 1) * 16 + 8, Hw.r64(list + k * 16 + 8))
+            }
+            n -= 1
+        } else { i += 1 }
+    }
+    let at: u64 = 0
+    while at < n && Hw.r64(list + at * 16) < a { at += 1 }
+    if at == SACKED_MOST { return }
+    if n == SACKED_MOST { n -= 1 }
+    let k = n
+    while k > at {
+        Hw.w64(list + k * 16, Hw.r64(list + (k - 1) * 16))
+        Hw.w64(list + k * 16 + 8, Hw.r64(list + (k - 1) * 16 + 8))
+        k -= 1
+    }
+    Hw.w64(list + at * 16, a)
+    Hw.w64(list + at * 16 + 8, b)
+    Hw.w64(t + TC_SACKED, n + 1)
+}
+
+/// Forget what was confirmed since.
+fn tcp_sacked_trim(t: u64, ack: u64) needs { Hw } {
+    let list = t + TC_SACKED_AT
+    let n = Hw.r64(t + TC_SACKED)
+    let k: u64 = 0
+    for i in 0..n {
+        let b = Hw.r64(list + i * 16 + 8)
+        if b > ack {
+            Hw.w64(list + k * 16, larger(Hw.r64(list + i * 16), ack))
+            Hw.w64(list + k * 16 + 8, b)
+            k += 1
+        }
+    }
+    Hw.w64(t + TC_SACKED, k)
+}
+
+/// Tell the other side what we have beyond a hole.
+fn tcp_tell_late(t: u64, p: u64) needs { Hw } {
+    let n: u64 = 0
+    let q = Hw.r64(t + TC_LATE)
+    while q != 0 && n < SACKS_MOST {
+        let a = Hw.r64(q + P_SEQ)
+        let b = a + Hw.r64(q + P_LEN)
+        q = Hw.r64(q + P_NEXT)
+        while q != 0 && Hw.r64(q + P_SEQ) == b {
+            b += Hw.r64(q + P_LEN)
+            q = Hw.r64(q + P_NEXT)
+        }
+        Hw.w64(p + P_SACK + n * 8, (a & 0xffff_ffff) | ((b & 0xffff_ffff) << 32))
+        n += 1
+    }
+    Hw.w64(p + P_SACKS, n)
+}
+
+// ---- bytes come in
+
+/// Memory a packet in the queue takes, besides its bytes.
+const PACKET_COST: u64 = 512
+
+/// Take the bytes and the end a packet brings. They touch the window. It takes the packet.
+fn tcp_takes(t: u64, p: u64, from: u64, count: u64, ends: bool) needs { Hw } {
+    let next = Hw.r64(t + TC_NEXT_IN)
+    let at = from
+    let len = count
+    if ends { if Hw.r64(t + TC_END_IN) == 0 { Hw.w64(t + TC_END_IN, at + len) } }
+    // Cut off what we have, and what is past the window or the end.
+    if at < next {
+        let d = smaller(next - at, len)
+        at += d
+        len -= d
+        Hw.w64(p + P_OFF, Hw.r64(p + P_OFF) + d)
+    }
+    let told = Hw.r64(t + TC_TOLD)
+    if at + len > told { len = if told > at { told - at } else { 0 } }
+    let end_in = Hw.r64(t + TC_END_IN)
+    if end_in != 0 && at + len > end_in { len = if end_in > at { end_in - at } else { 0 } }
+    Hw.w64(p + P_SEQ, at)
+    Hw.w64(p + P_LEN, len)
+    let late = false
+    let read = true
+    // Far too many small ones: as if it had been lost on the way.
+    if len != 0 && Hw.r64(t + TC_COST_IN) - Hw.vr64(t + TC_COST_OUT) > Hw.r64(t + S_READ_ROOM) * 4 {
+        packet_free(p)
+        return
+    }
+    if len == 0 { packet_free(p) } else {
+        if at == next {
+            tcp_hang(t, p)
+            next += len
+            let q = Hw.r64(t + TC_LATE)
+            late = q != 0
+            while q != 0 && Hw.r64(q + P_SEQ) <= next {
+                // The hole is closed, or part of it.
+                let after = Hw.r64(q + P_NEXT)
+                let a = Hw.r64(q + P_SEQ)
+                let n = Hw.r64(q + P_LEN)
+                Hw.w64(t + TC_LATE, after)
+                if a + n <= next { packet_free(q) } else {
+                    Hw.w64(q + P_OFF, Hw.r64(q + P_OFF) + (next - a))
+                    Hw.w64(q + P_LEN, a + n - next)
+                    Hw.w64(q + P_SEQ, next)
+                    next = a + n
+                    tcp_hang(t, q)
+                }
+                q = after
+            }
+        } else {
+            tcp_late(t, p, at, len)
+            read = false
+        }
+    }
+    // Written before it is seen that there is an end, which is looked at first.
+    Hw.store_rel64(t + TC_NEXT_IN, next)
+    if end_in != 0 && next == end_in && Hw.r64(t + TC_ENDED) == 0 {
+        Hw.w64(t + TC_NEXT_IN, next + 1)
+        Hw.store_rel64(t + TC_ENDED, 1)
+        tcp_confirm(t)
+        wake(t + S_READERS, IN | RDHUP | HUP, EVERYONE)
+        wake(t + S_WRITERS, RDHUP, EVERYONE)
+        match state(t) {
+            ST_OPEN => Hw.vw64(t + TC_STATE, ST_LEFT),
+            ST_ENDING => Hw.vw64(t + TC_STATE, ST_BOTH),
+            ST_ENDED => tcp_rest(t),
+            _ => {}
+        }
+        return
+    }
+    if !read || late || len == 0 {
+        // Say at once what is missing, or that it came.
+        tcp_confirm(t)
+        if read && len != 0 { wake(t + S_READERS, IN, 1) }
+        return
+    }
+    wake(t + S_READERS, IN, 1)
+    let mss = Hw.r64(t + TC_MSS)
+    if Hw.r64(t + TC_TALKS) == 0 || next - Hw.r64(t + TC_CONFIRMED) >= 2 * mss { tcp_confirm(t) } else { if Hw.r64(t + TC_CONFIRM_AT) == 0 { time_set(t, TC_CONFIRM_AT, nanos() + CONFIRM_LATE) } }
+}
+
+/// Behind the last packet in order. Only who holds the connection does this.
+fn tcp_hang(t: u64, p: u64) needs { Hw } {
+    Hw.w64(p + P_NEXT, 0)
+    Hw.w64(t + TC_COST_IN, Hw.r64(t + TC_COST_IN) + Hw.r64(p + P_LEN) + PACKET_COST)
+    let back = Hw.r64(t + TC_BACK)
+    Hw.w64(t + TC_BACK, p)
+    Hw.store_rel64(back + P_NEXT, p)
+}
+
+/// Keep a packet that came too early, in order and without overlap.
+fn tcp_late(t: u64, p: u64, from: u64, count: u64) needs { Hw } {
+    let at = from
+    let len = count
+    let link = t + TC_LATE
+    let q = Hw.r64(link)
+    let n: u64 = 0
+    while q != 0 && Hw.r64(q + P_SEQ) <= at {
+        let end = Hw.r64(q + P_SEQ) + Hw.r64(q + P_LEN)
+        if end > at {
+            let d = smaller(end - at, len)
+            at += d
+            len -= d
+            Hw.w64(p + P_OFF, Hw.r64(p + P_OFF) + d)
+        }
+        link = q + P_NEXT
+        q = Hw.r64(link)
+        n += 1
+    }
+    // Those it covers whole are not needed any more.
+    while q != 0 && Hw.r64(q + P_SEQ) + Hw.r64(q + P_LEN) <= at + len {
+        let after = Hw.r64(q + P_NEXT)
+        packet_free(q)
+        q = after
+        Hw.w64(link, q)
+    }
+    if q != 0 && at + len > Hw.r64(q + P_SEQ) { len = Hw.r64(q + P_SEQ) - at }
+    // Many holes cost time for every packet, and memory.
+    if len == 0 || n >= 1024 {
+        packet_free(p)
+        return
+    }
+    Hw.w64(p + P_SEQ, at)
+    Hw.w64(p + P_LEN, len)
+    Hw.w64(p + P_NEXT, q)
+    Hw.w64(link, p)
+}
+
+// ---- the end
+
+/// It is over, for `code` or for no error. The program may still read what came in time. The caller holds it.
+fn tcp_kill(t: u64, code: u64) needs { Hw } {
+    if state(t) == ST_CLOSED { return }
+    if code != 0 { Hw.vw64(t + S_ERROR, code) }
+    Hw.store_rel64(t + TC_STATE, ST_CLOSED)
+    for i in 0..4 { Hw.w64(t + TC_CONFIRM_AT + i * 8, 0) }
+    while Hw.r64(t + TC_CHUNKS) != 0 {
+        let c = Hw.r64(t + TC_CHUNKS)
+        Hw.w64(t + TC_CHUNKS, Hw.r64(c + CH_NEXT))
+        chunk_drop(c)
+    }
+    Hw.w64(t + TC_CHUNKS_LAST, 0)
+    Hw.w64(t + TC_CHUNK_NOW, 0)
+    while Hw.r64(t + TC_LATE) != 0 {
+        let p = Hw.r64(t + TC_LATE)
+        Hw.w64(t + TC_LATE, Hw.r64(p + P_NEXT))
+        packet_free(p)
+    }
+    let l = Hw.r64(t + TC_PARENT)
+    if l != 0 {
+        Hw.w64(t + TC_PARENT, 0)
+        let _ = Hw.add64(l + TC_HALF, NONE)
+        inet_drop(l)
+    }
+    unuse_port(Hw.r64(t + I_PORT))
+    let listed = has(t, O_IN_TABLE)
+    option_on(t, O_IN_TABLE, false)
+    if listed { let _ = entry_leave(t + TC_ENTRY, 0) }
+    wake(t + S_READERS, IN | RDHUP | HUP | ERR, EVERYONE)
+    wake(t + S_WRITERS, OUT | HUP | ERR, EVERYONE)
+    if Hw.vr64(t + TC_LOOK_AT) != 0 && look_leave(t) { inet_drop(t) }
+    // The table's own share. Whoever holds the lock has another, or doesn't sleep.
+    if listed { inet_drop(t) }
+}
+
+/// Everything the program didn't read. Nobody reads any more.
+fn tcp_unread_drop(t: u64) needs { Hw } {
+    mutex_lock(t + U_TAKING)
+    let front = Hw.r64(t + TC_FRONT)
+    while true {
+        let next = Hw.load_acq64(front + P_NEXT)
+        if next == 0 { break }
+        if front != t + TC_STUB { packet_free(front) }
+        front = next
+    }
+    // The last one stays as the end of the queue, without its bytes.
+    if front != t + TC_STUB { packet_unload(front) }
+    Hw.w64(t + TC_FRONT, front)
+    mutex_unlock(t + U_TAKING)
+}
+
+/// Free the last packet of the queue with the connection. Nobody can add to it any more.
+pub fn tcp_end(t: u64) needs { Hw } {
+    let front = Hw.r64(t + TC_FRONT)
+    while front != 0 {
+        let next = Hw.r64(front + P_NEXT)
+        if front != t + TC_STUB { packet_free(front) }
+        front = next
+    }
+    Hw.w64(t + TC_FRONT, t + TC_STUB)
+}
+
+// ---- what programs ask
+
+pub fn tcp_listen(t: u64, most: u64) needs { Hw } fails { Errno } {
+    mutex_lock(t + I_MUTEX)
+    let r: Result<u64, Errno> = try {
+        let s = state(t)
+        if s != ST_NEW && s != ST_LISTENS { fail EINVAL }
+        Hw.w64(t + TC_WAIT_MOST, most)
+        if s == ST_NEW {
+            if !flag(t, F_LISTED) { port_take(t, 0)? } else { if !port_listen(t) { fail EADDRINUSE } }
+            Hw.store_rel64(t + TC_STATE, ST_LISTENS)
+        }
+        0
+    }
+    mutex_unlock(t + I_MUTEX)
+    let _ = unpack(r)?
+}
+
+pub fn tcp_accept(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let l = a.s
+    if state(l) != ST_LISTENS { fail EINVAL }
+    if Hw.vr64(l + U_FIRST) == 0 { fail EAGAIN }
+    let flags = lock(l + U_QUEUE)
+    let t = Hw.r64(l + U_FIRST)
+    if t != 0 {
+        let next = Hw.r64(t + TC_WAIT_NEXT)
+        Hw.w64(l + U_FIRST, next)
+        if next == 0 { Hw.w64(l + U_LAST, 0) }
+        Hw.w64(l + U_MESSAGES, Hw.r64(l + U_MESSAGES) - 1)
+    }
+    unlock(l + U_QUEUE, flags)
+    if t == 0 { fail EAGAIN }
+    if Hw.vr64(l + U_FIRST) != 0 { wake(l + S_READERS, IN, 1) }
+    t
+}
+
+/// Begin or go on connecting. In `a.ttl` it notes that this very call began it.
+pub fn tcp_connect(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let t = a.s
+    let name = Bytes { at: a.name, len: a.name_len }
+    let s = state(t)
+    if le16(name.at) == 0 {
+        tcp_part(t)
+        return 0
+    }
+    if s == ST_ASKED || s == ST_ANSWERED && Hw.vr64(t + TC_PARENT) == 0 { fail EAGAIN }
+    if has(t, O_CONNECTS) {
+        // How it went is told once.
+        option_on(t, O_CONNECTS, false)
+        if s == ST_CLOSED {
+            let code = Hw.swap64(t + S_ERROR, 0)
+            tcp_renew(t)
+            fail if code != 0 { Errno { code } } else { ECONNABORTED }
+        }
+        return 0
+    }
+    if s == ST_CLOSED { tcp_renew(t) } else { if s != ST_NEW { fail EISCONN } }
+    let p = peer_from(t, name)?
+    if is_four(p.addr) && flag(t, F_ONLY6) { fail ENETUNREACH }
+    let to = Peer { addr: addr_aim(p.addr), port: p.port, given: true }
+    let from = addr_from(to.addr)?
+    mutex_lock(t + I_MUTEX)
+    let r: Result<u64, Errno> = try {
+        if state(t) != ST_NEW { fail EALREADY }
+        let four = Hw.r64(t + S_FAMILY) == AF_INET
+        if !flag(t, F_CHOSE_HERE) { addr_put(t + I_HERE, from) }
+        addr_put(t + I_THERE, to.addr)
+        Hw.vw64(t + I_ITS_PORT, to.port)
+        let done: Result<u64, Errno> = try { tcp_place(t, to)?; 0 }
+        if done is .Err(e) {
+            if !flag(t, F_CHOSE_HERE) { addr_put(t + I_HERE, if four { ANY4 } else { ANY6 }) }
+            fail e
+        }
+        flag_set(t, F_JOINED)
+        tcp_enter(t)
+        tcp_begin(t, tcp_here(t), to)
+        option_on(t, O_CONNECTS, true)
+        Hw.vw64(t + TC_STATE, ST_ASKED)
+        tcp_first(t, SYN, true)
+        tcp_leave(t)
+        0
+    }
+    mutex_unlock(t + I_MUTEX)
+    let _ = unpack(r)?
+    a.ttl = 1
+    net_run()
+    // Without waiting it is always under way first, even when it is done by now.
+    if a.flags & MSG_DONTWAIT != 0 { fail EAGAIN }
+    if state(t) == ST_ASKED || state(t) == ST_ANSWERED { fail EAGAIN }
+    tcp_connect(mut a)?
+}
+
+/// Into the table, with its own port or with any that is free for this other side.
+fn tcp_place(t: u64, to: Peer) needs { Hw } fails { Errno } {
+    // One left over from an earlier connection doesn't count.
+    let own: u64 = if flag(t, F_LISTED) { Hw.r64(t + I_PORT) } else { 0 }
+    let old: u64 = 0
+    // The two sides' ports of a connection that ended here may be used again after a second, because the new one's first
+    // position is later. Within the machine at once: no packet of the old one can still be on its way.
+    let now = nanos()
+    let after = if is_loop(to.addr) && global(V_NET_ROUGH) == 0 { NONE } else { if now > 1_000 * MILLISECOND { now - 1_000 * MILLISECOND } else { 0 } }
+    let here = addr_at(t + I_HERE)
+    if own != 0 {
+        if !entry_add(t + TC_ENTRY, t, Peer { addr: here, port: own, given: true }, to, after, mut old) { fail EADDRNOTAVAIL }
+    } else {
+        // In turn, so the next one is nearly always free: every processor has its own place in the row, and where the
+        // row begins for this other side nobody outside can guess.
+        let turn = mine() + L_PORT_TURN
+        let first = flow_hash(Peer { addr: here, port: 0, given: true }, to) % PORT_COUNT
+        let i: u64 = 0
+        while true {
+            if i == PORT_COUNT * 2 { fail EADDRNOTAVAIL }
+            let next = Hw.r64(turn) + 1
+            Hw.w64(turn, next)
+            // Once around without luck means the free ones are in someone else's places.
+            let port = PORT_FIRST + (if i < PORT_COUNT / global(V_CPUS) { first + next * global(V_CPUS) + this_cpu(C_INDEX) } else { first + i }) % PORT_COUNT
+            i += 1
+            if port_bound(t, port) { continue }
+            if entry_add(t + TC_ENTRY, t, Peer { addr: here, port, given: true }, to, after, mut old) {
+                Hw.w64(t + I_PORT, port)
+                break
+            }
+        }
+    }
+    if old != 0 {
+        unuse_port(Hw.r64(t + I_PORT))
+        // The other side may remember it, too.
+        Hw.w64(t + TC_NEXT_OUT, Hw.r64(old + OLD_NEXT_OUT))
+    }
+    use_port(Hw.r64(t + I_PORT))
+    inet_keep(t)
+    option_on(t, O_IN_TABLE, true)
+}
+
+/// Make a socket whose connection is over fit for another one.
+fn tcp_renew(t: u64) needs { Hw } {
+    tcp_unread_drop(t)
+    mutex_lock(t + I_MUTEX)
+    tcp_enter(t)
+    if state(t) == ST_CLOSED {
+        let four = Hw.r64(t + S_FAMILY) == AF_INET
+        flag_clear(t, F_JOINED)
+        addr_put(t + I_THERE, if four { ANY4 } else { ANY6 })
+        if !flag(t, F_CHOSE_HERE) { addr_put(t + I_HERE, if four { ANY4 } else { ANY6 }) }
+        for i in 0..12 { Hw.w64(t + TC_FIRST_OPEN + i * 8, 0) }
+        Hw.w64(t + TC_SACKED, 0)
+        Hw.w64(t + TC_END_IN, 0)
+        Hw.w64(t + TC_ENDED, 0)
+        Hw.w64(t + TC_TALKS, 0)
+        Hw.w64(t + TC_COST_IN, 0)
+        Hw.w64(t + TC_COST_OUT, 0)
+        Hw.w64(t + TC_READ, 0)
+        Hw.w64(t + TC_NEXT_IN, 0)
+        Hw.w64(t + TC_VARIES, 0)
+        Hw.w64(t + TC_TIMED_AT, 0)
+        Hw.w64(t + S_SHUT, 0)
+        option_on(t, O_CONNECTS, false)
+        Hw.store_rel64(t + TC_STATE, ST_NEW)
+    }
+    tcp_leave(t)
+    mutex_unlock(t + I_MUTEX)
+}
+
+/// `connect` with an address of no family: break the connection.
+fn tcp_part(t: u64) needs { Hw } {
+    let s = state(t)
+    if s == ST_LISTENS { tcp_listen_end(t) }
+    tcp_enter(t)
+    if state(t) >= ST_ASKED && state(t) != ST_CLOSED {
+        if state(t) >= ST_OPEN { tcp_reset(t) }
+        tcp_kill(t, 0)
+    }
+    tcp_leave(t)
+    net_run()
+    if state(t) == ST_CLOSED { tcp_renew(t) }
+}
+
+/// The least room for data that a sender sees, also when there is hardly any.
+fn tcp_room(t: u64) -> u64 needs { Hw } {
+    let inside = tcp_unread(t)
+    let room = Hw.r64(t + S_SEND_ROOM)
+    if inside >= room { 0 } else { room - inside }
+}
+
+pub fn tcp_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let t = a.s
+    let s = state(t)
+    if a.flags & MSG_OOB != 0 { fail ENOTSUP }
+    socket_error(t)?
+    if Hw.vr64(t + S_SHUT) & SHUT_WRITE != 0 || s == ST_NEW || s == ST_LISTENS || s == ST_CLOSED { fail EPIPE }
+    if s == ST_ASKED || s == ST_ANSWERED { fail EAGAIN }
+    if a.v.left == 0 { return 0 }
+    let room = tcp_room(t)
+    if room == 0 { fail EAGAIN }
+    let n = smaller(smaller(a.v.left, CHUNK_MOST), larger(room, 4096))
+    let c = chunk_new(n)?
+    let r: Result<u64, Errno> = try { chunk_fill(c, 0, n, mut a.v)?; 0 }
+    if r is .Err(e) {
+        chunk_drop(c)
+        fail e
+    }
+    Hw.w64(c + CH_LEN, n)
+    tcp_enter(t)
+    s = state(t)
+    if s != ST_OPEN && s != ST_LEFT || Hw.r64(t + TC_ENDS) != 0 {
+        tcp_leave(t)
+        chunk_drop(c)
+        socket_error(t)?
+        fail EPIPE
+    }
+    let at = Hw.r64(t + TC_WRITTEN)
+    let last = Hw.r64(t + TC_CHUNKS_LAST)
+    // Small pieces share a chunk. Those that couldn't go yet then go in one packet, and the rest saves memory.
+    if last != 0 && chunk_join(last, c) { chunk_drop(c) } else {
+        Hw.w64(c + CH_AT, at)
+        Hw.w64(if last == 0 { t + TC_CHUNKS } else { last + CH_NEXT }, c)
+        Hw.w64(t + TC_CHUNKS_LAST, c)
+        if Hw.r64(t + TC_CHUNK_NOW) == 0 { Hw.w64(t + TC_CHUNK_NOW, c) }
+    }
+    Hw.vw64(t + TC_WRITTEN, at + n)
+    // It answers what it got.
+    if Hw.r64(t + TC_CONFIRM_AT) != 0 || Hw.r64(t + TC_NEXT_IN) != Hw.r64(t + TC_CONFIRMED) { Hw.w64(t + TC_TALKS, 1) }
+    if a.flags & MSG_MORE != 0 {
+        let corked = has(t, O_CORK)
+        option_on(t, O_CORK, true)
+        tcp_out(t, false)
+        option_on(t, O_CORK, corked)
+    } else { tcp_out(t, false) }
+    tcp_leave(t)
+    net_run()
+    n
+}
+
+pub fn tcp_receive(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let t = a.s
+    let s = state(t)
+    if a.flags & MSG_OOB != 0 { fail EINVAL }
+    if s == ST_NEW || s == ST_LISTENS { fail ENOTCONN }
+    if s == ST_ASKED || s == ST_ANSWERED { fail EAGAIN }
+    a.flags = a.flags & 0xffff_ffff
+    mutex_lock(t + U_TAKING)
+    let r: Result<u64, Errno> = try { tcp_take(mut a)? }
+    mutex_unlock(t + U_TAKING)
+    let n = unpack(r)?
+    if a.flags & MSG_PEEK != 0 || n == 0 { return n }
+    // Say that there is room again when that is news: a lot of it, or any after there was none.
+    let room = Hw.r64(t + S_READ_ROOM)
+    let told = Hw.vr64(t + TC_TOLD)
+    let next = Hw.vr64(t + TC_NEXT_IN)
+    let could = Hw.vr64(t + TC_READ) + room
+    let left = if told > next { told - next } else { 0 }
+    if could > told && (could - told >= room / 2 || left < Hw.r64(t + TC_MSS) && could - told >= smaller(room / 4, Hw.r64(t + TC_MSS))) {
+        tcp_enter(t)
+        if state(t) >= ST_OPEN && state(t) != ST_CLOSED { tcp_confirm(t) }
+        tcp_leave(t)
+        net_run()
+    }
+    if Hw.vr64(Hw.r64(t + TC_FRONT) + P_NEXT) != 0 { wake(t + S_READERS, IN, 1) }
+    n
+}
+
+/// Copy what is there. The caller holds [[U_TAKING]], so nobody else takes anything out.
+fn tcp_take(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let t = a.s
+    let peek = a.flags & MSG_PEEK != 0
+    // The end is looked at first: what came before it is in the queue then.
+    let ended = Hw.load_acq64(t + TC_ENDED) != 0 || state(t) == ST_CLOSED || Hw.vr64(t + S_SHUT) & SHUT_READ != 0
+    let done: u64 = 0
+    let front = Hw.r64(t + TC_FRONT)
+    while a.v.left != 0 {
+        let p = Hw.load_acq64(front + P_NEXT)
+        if p == 0 { break }
+        let c = Hw.r64(p + P_CHUNK)
+        let len = Hw.r64(p + P_LEN)
+        let n = smaller(len, a.v.left)
+        if c != 0 && n != 0 {
+            let off = Hw.r64(p + P_OFF)
+            let r: Result<u64, Errno> = try { chunk_give(c, off, n, mut a.v)?; 0 }
+            if r is .Err(e) { if done != 0 { break } else { fail e } }
+            done += n
+            if !peek {
+                Hw.w64(p + P_OFF, off + n)
+                Hw.w64(p + P_LEN, len - n)
+                Hw.vw64(t + TC_READ, Hw.r64(t + TC_READ) + n)
+                Hw.vw64(t + TC_COST_OUT, Hw.r64(t + TC_COST_OUT) + n)
+            }
+        }
+        if !peek && n == len {
+            // This one is read. It stays as the end of the queue, and the one before it goes.
+            packet_unload(p)
+            Hw.w64(t + TC_FRONT, p)
+            Hw.vw64(t + TC_COST_OUT, Hw.r64(t + TC_COST_OUT) + PACKET_COST)
+            if front != t + TC_STUB { packet_free(front) }
+        } else { if !peek { break } }
+        front = p
+    }
+    if done != 0 { return done }
+    if a.v.left == 0 { return 0 }
+    socket_error(t)?
+    if !ended { fail EAGAIN }
+    0
+}
+
+pub fn tcp_poll(t: u64) -> u64 needs { Hw } {
+    let s = state(t)
+    if s == ST_LISTENS { return if Hw.vr64(t + U_FIRST) != 0 { IN } else { 0 } }
+    let ready: u64 = if Hw.vr64(t + S_ERROR) != 0 { ERR } else { 0 }
+    if s == ST_ASKED || s == ST_ANSWERED { return ready }
+    if s == ST_NEW { return ready | OUT | HUP }
+    let shut = Hw.vr64(t + S_SHUT)
+    let ended = Hw.vr64(t + TC_ENDED) != 0 || s == ST_CLOSED || shut & SHUT_READ != 0
+    if ended { ready = ready | IN | RDHUP }
+    if ended && (shut & SHUT_WRITE != 0 || s == ST_CLOSED) { ready = ready | HUP }
+    if tcp_unread_in(t) != 0 { ready = ready | IN }
+    if shut & SHUT_WRITE != 0 || s == ST_CLOSED || tcp_room(t) * 3 >= Hw.r64(t + S_SEND_ROOM) { ready = ready | OUT }
+    ready
+}
+
+pub fn tcp_waiting(t: u64) -> u64 needs { Hw } fails { Errno } {
+    let s = state(t)
+    if s == ST_LISTENS { fail EINVAL }
+    if s < ST_OPEN { return 0 }
+    tcp_unread_in(t)
+}
+
+/// Bytes to read. The three numbers change while this looks, so the order matters: none may be older than the one it is
+/// taken from.
+fn tcp_unread_in(t: u64) -> u64 needs { Hw } {
+    let read = Hw.load_acq64(t + TC_READ)
+    let ended = Hw.load_acq64(t + TC_ENDED)
+    Hw.vr64(t + TC_NEXT_IN) - ended - read
+}
+
+/// Bytes the other side hasn't confirmed.
+pub fn tcp_unread(t: u64) -> u64 needs { Hw } {
+    let written = Hw.vr64(t + TC_WRITTEN)
+    written - smaller(Hw.vr64(t + TC_FIRST_OPEN), written)
+}
+
+pub fn tcp_shutdown(t: u64, how: u64) needs { Hw } fails { Errno } {
+    let s = state(t)
+    if s == ST_LISTENS && how & SHUT_READ != 0 {
+        tcp_listen_end(t)
+        return
+    }
+    if s < ST_OPEN || s == ST_CLOSED { fail ENOTCONN }
+    let _ = Hw.or64(t + S_SHUT, how)
+    if how & SHUT_WRITE != 0 {
+        tcp_enter(t)
+        tcp_finish(t)
+        tcp_leave(t)
+        net_run()
+    }
+    wake(t + S_READERS, IN | RDHUP | HUP, EVERYONE)
+    wake(t + S_WRITERS, OUT | HUP, EVERYONE)
+}
+
+/// No more bytes from us. The caller holds it.
+fn tcp_finish(t: u64) needs { Hw } {
+    let s = state(t)
+    if s != ST_OPEN && s != ST_LEFT { return }
+    Hw.w64(t + TC_ENDS, 1)
+    Hw.vw64(t + TC_STATE, if s == ST_OPEN { ST_ENDING } else { ST_LAST })
+    tcp_out(t, true)
+}
+
+/// Stop listening. Connections nobody accepted are broken off.
+fn tcp_listen_end(t: u64) needs { Hw } {
+    let flags = lock(t + U_QUEUE)
+    let c = Hw.r64(t + U_FIRST)
+    Hw.vw64(t + TC_STATE, ST_CLOSED)
+    Hw.w64(t + U_FIRST, 0)
+    Hw.w64(t + U_LAST, 0)
+    Hw.w64(t + U_MESSAGES, 0)
+    unlock(t + U_QUEUE, flags)
+    while c != 0 {
+        let next = Hw.r64(c + TC_WAIT_NEXT)
+        tcp_enter(c)
+        if state(c) != ST_CLOSED {
+            tcp_reset(c)
+            tcp_kill(c, 0)
+        }
+        tcp_leave(c)
+        net_run()
+        inet_drop(c)
+        c = next
+    }
+    wake(t + S_READERS, IN | HUP, EVERYONE)
+}
+
+/// The last user of the socket is gone. The connection may go on for a while without one.
+pub fn tcp_close(t: u64) needs { Hw } {
+    let linger = Hw.r64(t + TC_LINGER)
+    if state(t) == ST_LISTENS { tcp_listen_end(t) }
+    let _ = Hw.or64(t + S_SHUT, SHUT_READ | SHUT_WRITE)
+    let unread = state(t) >= ST_OPEN && tcp_unread_in(t) != 0
+    tcp_unread_drop(t)
+    tcp_enter(t)
+    let s = state(t)
+    if s >= ST_OPEN && s != ST_CLOSED && (unread || linger == 1) {
+        // Bytes nobody read are an error for who sent them.
+        tcp_reset(t)
+        tcp_kill(t, 0)
+    }
+    if s == ST_ASKED || s == ST_ANSWERED { tcp_kill(t, 0) }
+    tcp_finish(t)
+    if linger <= 1 { tcp_alone(t) }
+    tcp_leave(t)
+    net_run()
+    if linger > 1 {
+        let end = nanos() + (linger - 1) * 1_000 * MILLISECOND
+        while tcp_unread(t) != 0 || state(t) == ST_ENDING || state(t) == ST_LAST {
+            if state(t) == ST_CLOSED || signal_waits() || nanos() >= end { break }
+            wait_add(t + S_WRITERS, thread_waiter(), OUT, this_thread())
+            sleep_prepare()
+            if state(t) == ST_ENDING || state(t) == ST_LAST { wait_sleep(thread_waiter(), end) } else { sleep_cancel() }
+            let _ = wait_remove(thread_waiter())
+        }
+        tcp_enter(t)
+        tcp_alone(t)
+        tcp_leave(t)
+    }
+    mutex_lock(t + I_MUTEX)
+    port_leave(t)
+    mutex_unlock(t + I_MUTEX)
+    inet_drop(t)
+}
+
+/// From here on nobody asks for it any more, so it must end by itself.
+fn tcp_alone(t: u64) needs { Hw } {
+    option_on(t, O_ALONE, true)
+    if state(t) == ST_ENDED { time_set(t, TC_GONE_AT, nanos() + REST_FOR) }
+}
+
+// ---- options
+
+pub fn tcp_option_set(t: u64, what: u64, v: u64) needs { Hw } fails { Errno } {
+    match what {
+        1 => {
+            option_on(t, O_NODELAY, v != 0)
+            if v != 0 { tcp_push(t) }
+        }
+        2 => {
+            if v < 88 || v > 32767 { fail EINVAL }
+            Hw.w64(t + TC_MSS_ASKED, v)
+        }
+        3 => {
+            option_on(t, O_CORK, v != 0)
+            if v == 0 { tcp_push(t) }
+        }
+        4 | 5 | 6 => {
+            if v < 1 || v > (if what == 6 { 127 } else { 32767 }) { fail EINVAL }
+            Hw.w64(t + TC_ALIVE_IDLE + (what - 4) * 8, v)
+            if what == 4 && state(t) >= ST_OPEN { tcp_alive_begin(t) }
+        }
+        // How often to ask, how long to wait for an end, for the first bytes, at most this window, no waiting with
+        // confirmations, how long unconfirmed bytes may take: accepted, and left to the kernel.
+        7 | 8 | 9 | 10 | 12 | 18 | 23 => {}
+        _ => fail ENOPROTOOPT,
+    }
+}
+
+/// Send what was held back.
+fn tcp_push(t: u64) needs { Hw } {
+    if state(t) < ST_OPEN { return }
+    tcp_enter(t)
+    tcp_out(t, true)
+    tcp_leave(t)
+    net_run()
+}
+
+/// `SO_KEEPALIVE` or its time changed on a connection.
+pub fn tcp_alive_begin(t: u64) needs { Hw } {
+    if state(t) < ST_OPEN || Hw.vr64(t + S_OPTIONS) & OPTION_KEEPALIVE == 0 { return }
+    tcp_enter(t)
+    if state(t) != ST_CLOSED { time_set(t, TC_ALIVE_AT, Hw.r64(t + TC_HEARD) + Hw.r64(t + TC_ALIVE_IDLE) * 1_000 * MILLISECOND) }
+    tcp_leave(t)
+}
+
+pub fn tcp_option(t: u64, what: u64) -> u64 needs { Hw } fails { Errno } {
+    match what {
+        1 => if has(t, O_NODELAY) { 1 } else { 0 },
+        2 => if state(t) >= ST_OPEN && state(t) != ST_CLOSED { Hw.r64(t + TC_MSS) } else { if Hw.r64(t + TC_MSS_ASKED) != 0 { Hw.r64(t + TC_MSS_ASKED) } else { MSS_LEAST } },
+        3 => if has(t, O_CORK) { 1 } else { 0 },
+        4 | 5 | 6 => Hw.r64(t + TC_ALIVE_IDLE + (what - 4) * 8),
+        7 => 6,
+        8 => 60,
+        9 | 18 | 10 => 0,
+        12 => if Hw.r64(t + TC_TALKS) != 0 { 0 } else { 1 },
+        _ => fail ENOPROTOOPT,
+    }
+}
+
+/// `struct tcp_info`, as far as this has it, into a zeroed frame. Returns its length.
+pub fn tcp_info(t: u64, w: u64) -> u64 needs { Hw } {
+    tcp_enter(t)
+    let mss = larger(Hw.r64(t + TC_MSS), 1)
+    let open = Hw.r64(t + TC_FIRST_OPEN)
+    let next = Hw.r64(t + TC_NEXT_OUT)
+    Hw.w8(w, tcp_state_told(t).to_u8())
+    Hw.w8(w + 2, smaller(Hw.r64(t + TC_TRIES), 255).to_u8())
+    put32(w + 8, tcp_patience(t) / 1000)
+    put32(w + 12, CONFIRM_LATE / 1000)
+    put32(w + 16, mss)
+    put32(w + 20, mss)
+    put32(w + 24, (next - open + mss - 1) / mss)
+    put32(w + 28, Hw.r64(t + TC_SACKED))
+    put32(w + 60, 65535)
+    put32(w + 64, Hw.r64(t + S_READ_ROOM))
+    put32(w + 68, Hw.r64(t + TC_ROUND) / 1000)
+    put32(w + 72, Hw.r64(t + TC_VARIES) / 1000)
+    put32(w + 76, smaller(Hw.r64(t + TC_SLOW_FROM) / mss, 0x7fff_ffff))
+    put32(w + 80, Hw.r64(t + TC_UNDERWAY_MOST) / mss)
+    put32(w + 84, mss)
+    tcp_leave(t)
+    104
+}
+
+/// The state, as `TCP_INFO` numbers it.
+fn tcp_state_told(t: u64) -> u64 needs { Hw } { match state(t) { ST_LISTENS => 10, ST_ASKED => 2, ST_ANSWERED => 3, ST_OPEN => 1, ST_ENDING => 4, ST_ENDED => 5, ST_LEFT => 8, ST_LAST => 9, ST_BOTH => 11, _ => 7 } }
+
+/// At the end of a run: let go of everything that only waits for time to pass.
+pub fn tcp_settle() needs { Hw } {
+    packets_end()
+    net_run()
+    for i in 0..global(V_CPUS) { olds_end(mine_of(i) + L_OLD, NONE, NONE) }
+    for i in 0..SLOTS {
+        let slot = global(V_WHEEL) + i * SLOT_SIZE
+        while Hw.vr64(slot + 16) != 0 {
+            let flags = lock(slot)
+            let t = Hw.r64(slot + 16)
+            if t != 0 { look_unlink(slot, t) }
+            unlock(slot, flags)
+            if t == 0 { break }
+            tcp_enter(t)
+            if has(t, O_ALONE) { tcp_kill(t, 0) }
+            tcp_leave(t)
+            inet_drop(t)
+            net_run()
+        }
+    }
+}

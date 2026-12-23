@@ -1,0 +1,346 @@
+no such type: -1 Socket type not supported
+wrong protocol: -1 Protocol not supported
+no pairs: -1 Not supported
+== a datagram before the card is up is no test: this turns it on
+up: 0 
+flags: 0 
+49
+index: 0 
+1
+name: 0 
+lo
+mtu: 0 
+65536
+address: 0 
+127.0.0.1
+mask: 0 
+255.0.0.0
+kind: 0 
+772
+no such card: -1 No such device
+== udp
+new: here 0.0.0.0 port 0, 16
+new: -1 Socket not connected
+new: ready 4
+nothing yet: -1 Resource temporarily unavailable
+bind: 0 
+bound: here 127.0.0.1 port 5000, 16
+again: -1 Invalid argument
+taken: -1 Address in use
+taken for all: -1 Address in use
+another address: 0 
+bound: here 127.0.0.2 port 5000, 16
+not ours: -1 Address not available
+short: -1 Invalid argument
+wrong family: -1 Address family not supported by protocol
+send: 5 
+came: ready 5
+waiting: 5 
+take: 5 'hello' from 127.0.0.2 port 5000, 16
+no more: -1 Resource temporarily unavailable
+empty: ready 4
+without a name: 1 
+got one: here 0.0.0.0 some port, 16
+take: 1 'x' from 127.0.0.1 some port, 16
+to another of ours: 1 
+take: 1 'x' from 127.0.0.1 some port, 16
+nobody named: -1 Destination address required
+port 0: -1 Invalid argument
+nowhere: -1 Network unreachable
+everyone: -1 Network unreachable
+empty: 0 
+empty one: ready 5
+empty one: 0 '' from 127.0.0.1 some port, 16
+to nobody: 1 
+no error: 0 
+0.0.0.0 is here: 1 
+take: 1 'z' from 127.0.0.1 some port, 16
+join: 0 
+joined: here 127.0.0.1 some port, 16
+joined: there 127.0.0.1 port 5000, 16
+send: 6 
+take: 6 'joined' from 127.0.0.1 some port, 16
+answer: 4 
+answer: 4 'back' from 127.0.0.1 port 5000, 16
+a stranger: 3 
+not heard: -1 Resource temporarily unavailable
+elsewhere: 4 
+take: 4 'else' from 127.0.0.1 some port, 16
+join nobody: 0 
+send: 1 
+refused: ready c
+refused: -1 Connection refused
+then again: 1 
+on reading: -1 Connection refused
+once: -1 Resource temporarily unavailable
+asked for: 111 
+gone: 0 
+part: 0 
+parted: here 0.0.0.0 port 0, 16
+parted: -1 Socket not connected
+join far: -1 Network unreachable
+longest: 65507 
+longer: -1 Message too large
+longest: 3 'who' from 127.0.0.2 port 5000, 16
+peek: 4 
+whole length: 65507 
+cut: 4 
+the rest is lost: 4 
+tell address: 0 
+tell ttl: 0 
+tell class: 0 
+ttl: 0 
+class: 0 
+7 16
+recvmsg: 3 
+flags 28, name 16, notes 0
+recvmsg: 1 
+flags 8, name 16, notes 0
+rest: 1 'n' from 127.0.0.1 some port, 16
+ttl too big: -1 Invalid argument
+ttl 0: -1 Invalid argument
+unknown: -1 Protocol not available
+unknown level: -1 Protocol not available
+shut unjoined: -1 Socket not connected
+shut writing: 0 
+write: -1 Broken pipe
+half: ready 2015
+shut reading: 0 
+read: 0 
+shut: ready 2015
+listen: -1 Not supported
+accept: -1 Not supported
+first: 0 
+only one shares: -1 Address in use
+both share: 0 
+for all: -1 Resource temporarily unavailable
+closer: 6 'closer' from 127.0.0.1 some port, 16
+for all: 5 'other' from 127.0.0.1 some port, 16
+closer: -1 Resource temporarily unavailable
+group: 0 
+group: 0 
+group: 0 
+group: 0 
+shared by all: 1
+room: 20000 
+all sent: 500 
+some lost: 1 
+waits a while: -1 Resource temporarily unavailable
+waits for it: 4 
+== udp over 6
+new 6: here :: port 0, 28
+only 6: 0 
+bind: 0 
+bound: here :: port 5010, 28
+4 is taken as well: -1 Address in use
+too late: -1 Invalid argument
+6 to 6: 3 
+take: 3 'six' from ::1 some port, 28
+got one: here :: some port, 28
+4 to 6: 4 
+take: 4 'four' from ::ffff:127.0.0.1 some port, 28
+answer: 4 
+answer: 4 'back' from 127.0.0.1 port 5010, 16
+6 by 4: 6 
+take: 6 'mapped' from ::ffff:127.0.0.1 some port, 28
+tell address: 0 
+tell ttl: 0 
+tell class: 0 
+recvmsg: 1 
+flags 8, name 28, notes 0
+bind: 0 
+4 is free: -1 Invalid argument
+4 is free: 0 
+not to 6: -1 Resource temporarily unavailable
+to 4: 1 '4' from 127.0.0.1 port 5011, 16
+join 4: -1 Network unreachable
+join 6: 0 
+joined: here ::1 port 5011, 28
+joined: there ::1 port 5011, 28
+join 4: 0 
+joined: here ::ffff:127.0.0.1 some port, 28
+joined: there ::ffff:127.0.0.1 port 5011, 28
+4 on 4: 64 
+6 option on 4: -1 Protocol not available
+short name: -1 Invalid argument
+6 on 4: -1 Address family not supported by protocol
+== tcp
+new: here 0.0.0.0 port 0, 16
+new: ready 14
+read: -1 Socket not connected
+write: -1 Broken pipe
+accept: -1 Invalid argument
+shut: -1 Socket not connected
+new: -1 Socket not connected
+bind: 0 
+listen: 0 
+listens: here 127.0.0.1 port 6000, 16
+listens: ready 0
+is it: 1 
+read: -1 Socket not connected
+write: -1 Broken pipe
+join: -1 Socket is connected
+waiting: -1 Invalid argument
+bind again: -1 Invalid argument
+listen again: 0 
+nobody yet: -1 Resource temporarily unavailable
+state 10
+join: 0 
+joined: here 127.0.0.1 some port, 16
+joined: there 127.0.0.1 port 6000, 16
+joined: ready 4
+somebody: ready 1
+accepted: 1 
+from 127.0.0.1 some port, 16, flags 1 802
+accepted: here 127.0.0.1 port 6000, 16
+accepted: there 127.0.0.1 some port, 16
+join twice: -1 Socket is connected
+states 1 1
+nothing: -1 Resource temporarily unavailable
+send: 11 
+came: ready 5
+waiting: 11 
+a part: 5 
+hello
+peek: 3 
+ wo
+the rest: 6 
+ world
+nothing: -1 Resource temporarily unavailable
+nothing to send: 0 
+name of a sender: -1 Resource temporarily unavailable
+name of a sender: 2 'ab' from ? port 0, 0
+send with a name: 2 
+read: 2 
+wait for all: 6 
+onetwo
+shut writing: 0 
+write: -1 Broken pipe
+half, here: ready 4
+half, there: ready 2005
+the end: 0 
+still: 0 
+state 8
+back: 4 
+read: 4 
+the end: 0 
+over: ready 2015
+state 7
+write: -1 Broken pipe
+over: -1 Socket not connected
+shut: -1 Socket not connected
+shut reading: 0 
+shut: ready 2005
+read: 0 
+write: 1 
+read: 1 
+other: ready 4
+both shut: ready 2015
+reset: ready 201d
+read: -1 Connection reset by peer
+then: 0 
+write: -1 Broken pipe
+state 7
+linger: 0 
+write: -1 Connection reset by peer
+read: 6 
+one goes: 1 
+next: -1 Broken pipe
+read: 0 
+linger 1 2
+read: 4 
+refused: -1 Connection refused
+refused: here 0.0.0.0 some port, 16
+refused: ready 14
+no error left: 0 
+once more: -1 Connection refused
+now one is: 0 
+far away: -1 Network unreachable
+wrong family: -1 Address family not supported by protocol
+short: -1 Invalid argument
+begin: -1 Operation in progress
+begun: ready 4
+ask: 0 
+ask again: -1 Socket is connected
+begin: -1 Operation in progress
+failed: ready 201d
+why: 111 
+why, once: 0 
+ask: -1 Connection aborted
+ask: -1 Connection refused
+part: 0 
+parted: here 0.0.0.0 some port, 16
+parted: -1 Socket not connected
+another: 0 
+taken: -1 Address in use
+taken for all: -1 Address in use
+still: -1 Address in use
+another address: 0 
+one: 0 
+two: 0 
+one listens: 0 
+two listens: -1 Address in use
+two listens: 0 
+in use: -1 Address in use
+not in the way: 0 
+listen: 0 
+still joined: 1 
+rests: -1 Address in use
+may: 0 
+listen without a name: 0 
+got one: here 0.0.0.0 some port, 16
+join: 0 
+gone: -1 Connection refused
+from a port: 0 
+from a port: here 127.0.0.1 port 6005, 16
+sees it: there 127.0.0.1 port 6005, 16
+same port: 0 
+same two sides: -1 Address not available
+to itself: 0 
+write: 2 
+read: 2 
+got in: 2 
+nodelay: 0 
+nodelay: 1 
+cork: 0 
+idle: 7200 
+every: 75 
+count: 9 
+set: 0 
+idle: 5 
+too long: -1 Invalid argument
+keep: 0 
+unknown: -1 Protocol not available
+of tcp on udp: -1 Protocol not available
+mss: 536 
+mss is large: 1 
+cork: 0 
+not yet: -1 Resource temporarily unavailable
+now: 9 
+not yet: -1 Resource temporarily unavailable
+now: 6 
+all of it, then the end: 1 
+back: 2 
+waits a while: -1 Resource temporarily unavailable
+full in the end: 1 
+full: ready 0
+still full: -1 Resource temporarily unavailable
+room again: ready 4
+== tcp over 6
+6 to 6: 0 
+from ::1 some port, 28
+accepted: here ::1 port 6010, 28
+read: 3 
+4 to 6: 0 
+from ::ffff:127.0.0.1 some port, 28
+accepted: here ::ffff:127.0.0.1 port 6010, 28
+joined: there 127.0.0.1 port 6010, 16
+read: 4 
+mapped: 0 
+mapped: here ::ffff:127.0.0.1 some port, 28
+mapped: there ::ffff:127.0.0.1 port 6010, 28
+4 is taken: -1 Address in use
+== streams
+one stream, wrong: 0
+eight streams, wrong: 0
+short ones, wrong: 0

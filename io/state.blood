@@ -32,6 +32,11 @@ pub const K_LOGGED: u64 = 47
 pub const K_TRANSACTION: u64 = 48
 pub const K_UNIX: u64 = 49
 pub const K_MESSAGE: u64 = 50
+pub const K_UDP: u64 = 51
+pub const K_TCP: u64 = 52
+pub const K_CHUNK: u64 = 53
+pub const K_PACKET: u64 = 54
+pub const K_TCP_OLD: u64 = 55
 
 /// Set up before any device.
 pub fn state_start() needs { Hw } {

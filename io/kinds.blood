@@ -238,6 +238,11 @@ pub fn io_object_size(kind: u64) -> u64 {
         K_UNIX => 704,
         K_MESSAGE => 512,
         K_TEXT => TEXT_SIZE,
+        K_UDP => I_SIZE,
+        K_TCP => TC_SIZE,
+        K_CHUNK => 512,
+        K_PACKET => 256,
+        K_TCP_OLD => OLD_SIZE,
         _ => 64,
     }
 }
@@ -249,6 +254,10 @@ pub fn io_start() needs { Hw } {
     nodes_start()
     names_start()
     unix_start()
+    inet_start()
+    tcp_start()
+    looks_start()
+    packets_start()
     let ok = try { files_start()?; true } catch { Errno { .. } => false }
     if !ok { panic("no memory for the first files") }
     terminals_start()
@@ -262,7 +271,7 @@ pub fn io_start() needs { Hw } {
         false
     } }
     if !root { panic("there is no root file system") }
-    let writer = try { thread_start(thread_new(RUN_WRITER, 0)?); true } catch { Errno { .. } => false }
+    let writer = try { thread_start(thread_new(RUN_WRITER, 0)?); thread_start(thread_new(RUN_LOOKS, 0)?); true } catch { Errno { .. } => false }
     if !writer { panic("no memory for the thread that writes back") }
     metal_start()
     if has_word("test=card") { cards_test() }
@@ -274,6 +283,7 @@ pub fn io_start() needs { Hw } {
 /// Do now what is otherwise done a moment later, so that whoever counts sees nothing that only waits to be freed.
 pub fn io_settle() needs { Hw } {
     flying_look()
+    tcp_settle()
     mounts_end()
 }
 
@@ -289,6 +299,7 @@ pub fn io_thread(what: u64, arg: u64) needs { Hw } {
     match what {
         RUN_DISK_TEST => disk_test_thread(arg),
         RUN_WRITER => writer_run(),
+        RUN_LOOKS => looks_run(),
         RUN_TERMINAL => terminal_run(),
         RUN_USB => usb_run(),
         RUN_TIMERS => timers_run(),

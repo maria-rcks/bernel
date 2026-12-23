@@ -1,0 +1,520 @@
+/// What all sockets of the internet share: addresses, ports, options, and which socket a packet belongs to.
+///
+/// Every address is kept as 128 bits, an IPv4 one in the form `::ffff:1.2.3.4`. So there is one table and one way to
+/// compare, whichever family the program used.
+namespace bernel
+
+pub const AF_INET: u64 = 2
+pub const AF_INET6: u64 = 10
+
+// ---- a socket: what comes after [[io/socket.blood]]'s part. From 336 to 432 it has the same queue as a Unix socket, so
+// the functions for messages work on both
+
+/// How many use it: its file, and what else points to it for longer than a moment.
+pub const I_COUNT: u64 = 256
+/// Held while its addresses change.
+pub const I_MUTEX: u64 = 264
+pub const I_FLAGS: u64 = 312
+/// The next one in its chain of bound sockets.
+pub const I_NEXT: u64 = 320
+/// Its own address and the other side's, each as two words in the order of the wire.
+pub const I_HERE: u64 = 432
+pub const I_THERE: u64 = 448
+/// The ports, as numbers.
+pub const I_PORT: u64 = 464
+pub const I_ITS_PORT: u64 = 472
+pub const I_TTL: u64 = 480
+pub const I_TOS: u64 = 488
+/// Who made it, for sharing a port.
+pub const I_USER: u64 = 496
+pub const I_SIZE: u64 = 512
+
+/// In [[I_FLAGS]]: it is in the table of ports; the program chose the address, the port; it has another side; only IPv6.
+pub const F_LISTED: u64 = 1
+pub const F_CHOSE_HERE: u64 = 2
+pub const F_CHOSE_PORT: u64 = 4
+pub const F_JOINED: u64 = 8
+pub const F_ONLY6: u64 = 16
+/// What it wants to know about each packet: the address it came to, its time to live, its class, errors.
+pub const F_TELL_HERE: u64 = 32
+pub const F_TELL_TTL: u64 = 64
+pub const F_TELL_TOS: u64 = 128
+pub const F_TELL_ERRORS: u64 = 256
+
+pub fn flag(s: u64, f: u64) -> bool needs { Hw } { Hw.vr64(s + I_FLAGS) & f != 0 }
+pub fn flag_set(s: u64, f: u64) needs { Hw } { let _ = Hw.or64(s + I_FLAGS, f) }
+pub fn flag_clear(s: u64, f: u64) needs { Hw } { let _ = Hw.and64(s + I_FLAGS, f ^ NONE) }
+
+// ---- addresses
+
+@derive(Copy)
+pub struct Addr { hi: u64, lo: u64 }
+
+/// The second word of an IPv4 address, without the address.
+const FOUR: u64 = 0xffff_0000
+pub const ANY6: Addr = Addr { hi: 0, lo: 0 }
+pub const ANY4: Addr = Addr { hi: 0, lo: FOUR }
+pub const LOOP4: Addr = Addr { hi: 0, lo: 0x0100_007f_ffff_0000 }
+pub const LOOP6: Addr = Addr { hi: 0, lo: 0x0100_0000_0000_0000 }
+
+pub fn addr4(a: u64) -> Addr { Addr { hi: 0, lo: (a << 32) | FOUR } }
+pub fn is_four(a: Addr) -> bool { a.hi == 0 && a.lo & 0xffff_ffff == FOUR }
+pub fn is_any(a: Addr) -> bool { a.hi == 0 && (a.lo == 0 || a.lo == FOUR) }
+pub fn addr_same(a: Addr, b: Addr) -> bool { a.hi == b.hi && a.lo == b.lo }
+pub fn is_loop(a: Addr) -> bool { if is_four(a) { (a.lo >> 32) & 0xff == 127 } else { addr_same(a, LOOP6) } }
+fn is_multi(a: Addr) -> bool { if is_four(a) { (a.lo >> 32) & 0xf0 == 0xe0 } else { a.hi & 0xff == 0xff } }
+pub fn addr_at(at: u64) -> Addr needs { Hw } { Addr { hi: Hw.vr64(at), lo: Hw.vr64(at + 8) } }
+
+pub fn addr_put(at: u64, a: Addr) needs { Hw } {
+    Hw.vw64(at, a.hi)
+    Hw.vw64(at + 8, a.lo)
+}
+
+/// Whether this machine has that address.
+pub fn addr_ours(a: Addr) -> bool { is_loop(a) }
+
+/// Where a packet to `to` leaves from, if the socket has no address of its own.
+pub fn addr_from(to: Addr) -> Addr fails { Errno } {
+    if is_loop(to) { return if is_four(to) { LOOP4 } else { LOOP6 } }
+    fail ENETUNREACH
+}
+
+/// Nowhere in particular means here.
+pub fn addr_aim(to: Addr) -> Addr { if is_any(to) { if is_four(to) { LOOP4 } else { LOOP6 } } else { to } }
+
+pub fn turn16(n: u64) -> u64 { ((n & 0xff) << 8) | ((n >> 8) & 0xff) }
+
+/// An address and a port.
+@derive(Copy)
+pub struct Peer { addr: Addr, port: u64, given: bool }
+
+pub const NOBODY: Peer = Peer { addr: ANY6, port: 0, given: false }
+
+/// What the first 24 bytes of a `struct sockaddr_in` or `sockaddr_in6` say, for a socket of this family.
+pub fn peer_of(family: u64, a: u64, b: u64, c: u64, len: u64) -> Peer fails { Errno } {
+    let its = a & 0xffff
+    let port = turn16(a >> 16)
+    if len < 16 { fail EINVAL }
+    // An IPv6 socket may name an IPv4 address in its own form, too.
+    if its == AF_INET || (its == 0 && family == AF_INET) { return Peer { addr: addr4(a >> 32), port, given: true } }
+    if its != AF_INET6 || family != AF_INET6 { fail EAFNOSUPPORT }
+    if len < 24 { fail EINVAL }
+    Peer { addr: Addr { hi: b, lo: c }, port, given: true }
+}
+
+pub fn peer_from_user(s: u64, at: u64, len: u64) -> Peer needs { Hw } fails { Errno } {
+    let family = Hw.r64(s + S_FAMILY)
+    if len < 16 || len > 128 { fail EINVAL }
+    let long = family == AF_INET6 && len >= 24
+    peer_of(family, get_user64(at)?, if long { get_user64(at + 8)? } else { 0 }, if long { get_user64(at + 16)? } else { 0 }, len)?
+}
+
+/// The same for a name that was copied into the kernel, with zeros after it.
+pub fn peer_from(s: u64, name: Bytes) -> Peer needs { Hw } fails { Errno } { peer_of(Hw.r64(s + S_FAMILY), Hw.r64(name.at), Hw.r64(name.at + 8), Hw.r64(name.at + 16), name.len)? }
+
+/// Tell a program an address, in the form of the socket's family: as much as it has room for. Returns the whole length.
+pub fn peer_out(s: u64, p: Peer, at: u64, room: u64) -> u64 needs { Hw } fails { Errno } {
+    let port = turn16(p.port) << 16
+    if Hw.r64(s + S_FAMILY) == AF_INET {
+        let w = AF_INET | port | (p.addr.lo >> 32 << 32)
+        if room >= 16 {
+            put_user64(at, w)?
+            put_user64(at + 8, 0)?
+        } else { words_out(at, room, w, 0, 0)? }
+        return 16
+    }
+    // `::` is one address in both forms.
+    let lo = if is_any(p.addr) { 0 } else { p.addr.lo }
+    if room >= 28 {
+        put_user64(at, AF_INET6 | port)?
+        put_user64(at + 8, p.addr.hi)?
+        put_user64(at + 16, lo)?
+        put_user32(at + 24, 0)?
+    } else { words_out(at, room, AF_INET6 | port, p.addr.hi, lo)? }
+    28
+}
+
+/// Three words, cut to the room there is.
+fn words_out(at: u64, room: u64, a: u64, b: u64, c: u64) needs { Hw } fails { Errno } {
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let w = DIRECT + page
+    Hw.w64(w, a)
+    Hw.w64(w + 8, b)
+    Hw.w64(w + 16, c)
+    let r: Result<u64, Errno> = try { copy_out(at, w, smaller(room, 28))?; 0 }
+    frame_free(page)
+    let _ = unpack(r)?
+}
+
+// ---- ports: for each protocol a table of 4,096 chains, read without a lock, and 64 locks to change them
+
+const V_PORTS: u64 = V_IO + 664
+const PORT_CHAINS: u64 = 4096
+const PORT_LOCKS: u64 = 64
+/// From here on ports are given to who didn't choose one, as many as on Linux.
+const PORT_FIRST: u64 = 32768
+const PORT_COUNT: u64 = 28232
+
+/// Eight frames of chains and one of locks for UDP, and the same for TCP.
+pub fn inet_start() needs { Hw } {
+    let at = frames_run(18)
+    if at == 0 { panic("no memory for the table of ports") }
+    Hw.zero(DIRECT + at, 18 * PAGE)
+    set_global(V_PORTS, DIRECT + at)
+}
+
+pub fn ports_of(kind: u64) -> u64 needs { Hw } { global(V_PORTS) + (if kind == SOCK_STREAM { 9 * PAGE } else { 0 }) }
+
+fn port_chain(kind: u64, port: u64) -> u64 needs { Hw } { ports_of(kind) + port % PORT_CHAINS * 8 }
+
+fn port_lock(kind: u64, port: u64) -> u64 needs { Hw } { ports_of(kind) + 8 * PAGE + port % PORT_LOCKS * 64 }
+
+/// Whether two sockets can't both have a port, by their addresses.
+fn overlap(a: u64, b: u64) -> bool needs { Hw } {
+    let x = addr_at(a + I_HERE)
+    let y = addr_at(b + I_HERE)
+    // `::` stands for IPv4 as well, unless its owner wants only IPv6.
+    let all_x = x.lo == 0 && x.hi == 0 && !flag(a, F_ONLY6)
+    let all_y = y.lo == 0 && y.hi == 0 && !flag(b, F_ONLY6)
+    if all_x || all_y { return true }
+    if is_four(x) != is_four(y) { return false }
+    is_any(x) || is_any(y) || addr_same(x, y)
+}
+
+fn port_clashes(s: u64, o: u64) -> bool needs { Hw } {
+    if !overlap(s, o) { return false }
+    let mine = Hw.vr64(s + S_OPTIONS)
+    let its = Hw.vr64(o + S_OPTIONS)
+    if mine & its & OPTION_REUSEPORT != 0 && Hw.r64(s + I_USER) == Hw.r64(o + I_USER) { return false }
+    mine & its & OPTION_REUSEADDR == 0 || Hw.r64(o + S_TYPE) == SOCK_STREAM && tcp_listens(o)
+}
+
+/// Give a socket this port, if nobody has it.
+fn port_try(s: u64, port: u64) -> bool needs { Hw } {
+    let kind = Hw.r64(s + S_TYPE)
+    let chain = port_chain(kind, port)
+    let flags = lock(port_lock(kind, port))
+    let o = Hw.r64(chain)
+    // Connections that still use it are in the way, unless the program says they aren't.
+    let free = kind != SOCK_STREAM || Hw.vr64(s + S_OPTIONS) & OPTION_REUSEADDR != 0 || port_uses(port) == 0
+    while o != 0 && free {
+        if Hw.r64(o + I_PORT) == port && port_clashes(s, o) { free = false }
+        o = Hw.r64(o + I_NEXT)
+    }
+    if free {
+        Hw.w64(s + I_PORT, port)
+        Hw.w64(s + I_NEXT, Hw.r64(chain))
+        Hw.store_rel64(chain, s)
+        flag_set(s, F_LISTED)
+    }
+    unlock(port_lock(kind, port), flags)
+    free
+}
+
+/// Give a socket this port or, for 0, any free one. The caller holds its mutex.
+pub fn port_take(s: u64, port: u64) needs { Hw } fails { Errno } {
+    if port != 0 {
+        if !port_try(s, port) { fail EADDRINUSE }
+        return
+    }
+    let first = random64() % PORT_COUNT
+    for i in 0..PORT_COUNT {
+        if port_try(s, PORT_FIRST + (first + i) % PORT_COUNT) { return }
+    }
+    fail EADDRINUSE
+}
+
+/// Whether any socket was given this port by `bind`.
+pub fn port_bound(s: u64, port: u64) -> bool needs { Hw } {
+    let o = Hw.load_acq64(port_chain(Hw.r64(s + S_TYPE), port))
+    while o != 0 {
+        if Hw.vr64(o + I_PORT) == port { return true }
+        o = Hw.load_acq64(o + I_NEXT)
+    }
+    false
+}
+
+/// Whether this one may listen on its port: two may have the same with `SO_REUSEADDR`, but only one may listen.
+pub fn port_listen(s: u64) -> bool needs { Hw } {
+    let port = Hw.r64(s + I_PORT)
+    let flags = lock(port_lock(SOCK_STREAM, port))
+    let o = Hw.r64(port_chain(SOCK_STREAM, port))
+    let free = true
+    while o != 0 && free {
+        if o != s && Hw.r64(o + I_PORT) == port && tcp_listens(o) && port_clashes(s, o) { free = false }
+        o = Hw.r64(o + I_NEXT)
+    }
+    unlock(port_lock(SOCK_STREAM, port), flags)
+    free
+}
+
+/// Out of the table. Who still looks at it goes on along the chain, because the link stays.
+pub fn port_leave(s: u64) needs { Hw } {
+    if !flag(s, F_LISTED) { return }
+    let kind = Hw.r64(s + S_TYPE)
+    let port = Hw.r64(s + I_PORT)
+    let flags = lock(port_lock(kind, port))
+    let at = port_chain(kind, port)
+    while Hw.r64(at) != 0 && Hw.r64(at) != s { at = Hw.r64(at) + I_NEXT }
+    if Hw.r64(at) == s { Hw.store_rel64(at, Hw.r64(s + I_NEXT)) }
+    unlock(port_lock(kind, port), flags)
+    flag_clear(s, F_LISTED)
+}
+
+/// How well a bound socket fits a packet: 0 not at all. The more it names, the better.
+fn port_fits(o: u64, to: Peer, from: Peer) -> u64 needs { Hw } {
+    if Hw.vr64(o + I_PORT) != to.port || Hw.r64(o + S_TYPE) == SOCK_STREAM && !tcp_listens(o) { return 0 }
+    let its = addr_at(o + I_HERE)
+    let fit: u64 = 1
+    if is_any(its) {
+        if is_four(to.addr) {
+            // `::` takes IPv4 unless told not to.
+            if its.lo == 0 && flag(o, F_ONLY6) { return 0 }
+            if its.lo != 0 { fit += 1 }
+        } else { if its.lo != 0 { return 0 } }
+    } else {
+        if !addr_same(its, to.addr) { return 0 }
+        fit += 4
+    }
+    if flag(o, F_JOINED) {
+        if Hw.vr64(o + I_ITS_PORT) != from.port || !addr_same(addr_at(o + I_THERE), from.addr) { return 0 }
+        fit += 8
+    }
+    fit
+}
+
+/// The bound socket for a packet, or 0. The caller must not sleep while it uses it. Among several that share a port the
+/// two addresses decide, so a flow stays with one.
+pub fn port_look(kind: u64, to: Peer, from: Peer) -> u64 needs { Hw } {
+    let best: u64 = 0
+    let best_fit: u64 = 0
+    let same: u64 = 0
+    let o = Hw.load_acq64(port_chain(kind, to.port))
+    while o != 0 {
+        let fit = port_fits(o, to, from)
+        if fit > best_fit {
+            best = o
+            best_fit = fit
+            same = 1
+        } else {
+            if fit != 0 && fit == best_fit && Hw.vr64(o + S_OPTIONS) & OPTION_REUSEPORT != 0 {
+                same += 1
+                if flow_hash(to, from) % same == 0 { best = o }
+            }
+        }
+        o = Hw.load_acq64(o + I_NEXT)
+    }
+    best
+}
+
+/// One number for a flow, which nobody outside can guess.
+@overflow(wrap)
+pub fn flow_hash(a: Peer, b: Peer) -> u64 needs { Hw } {
+    let h = mix(global(V_SECRET) ^ a.addr.lo ^ (a.port << 16) ^ b.port)
+    h = mix(h ^ b.addr.lo)
+    if a.addr.hi | b.addr.hi != 0 { h = mix(mix(h ^ a.addr.hi) ^ b.addr.hi) }
+    h
+}
+
+// ---- making and naming one
+
+pub fn inet_new(family: u64, kind: u64, protocol: u64) -> u64 needs { Hw } fails { Errno } {
+    let s: u64 = match kind {
+        SOCK_DGRAM => {
+            if protocol != 0 && protocol != IPPROTO_UDP { fail EPROTONOSUPPORT }
+            let s = object_new(K_UDP)?
+            socket_begin(s, family, SOCK_DGRAM, IPPROTO_UDP)
+            s
+        }
+        SOCK_STREAM => {
+            if protocol != 0 && protocol != IPPROTO_TCP { fail EPROTONOSUPPORT }
+            let s = tcp_new()?
+            socket_begin(s, family, SOCK_STREAM, IPPROTO_TCP)
+            Hw.w64(s + S_SEND_ROOM, TCP_ROOM)
+            Hw.w64(s + S_READ_ROOM, TCP_ROOM)
+            s
+        }
+        3 => fail if my_uid() != 0 { EPERM } else { EPROTONOSUPPORT },
+        _ => fail ESOCKTNOSUPPORT,
+    }
+    Hw.w64(s + I_COUNT, 1)
+    Hw.w64(s + I_TTL, 64)
+    Hw.w64(s + I_USER, my_uid())
+    addr_put(s + I_HERE, if family == AF_INET { ANY4 } else { ANY6 })
+    addr_put(s + I_THERE, if family == AF_INET { ANY4 } else { ANY6 })
+    s
+}
+
+pub const IPPROTO_TCP: u64 = 6
+pub const IPPROTO_UDP: u64 = 17
+
+pub fn inet_keep(s: u64) needs { Hw } { let _ = Hw.add64(s + I_COUNT, 1) }
+
+pub fn inet_drop(s: u64) needs { Hw } {
+    if Hw.add64(s + I_COUNT, NONE) != 1 { return }
+    if is_tcp(s) {
+        tcp_end(s)
+        retire(K_TCP, s)
+    } else { retire(K_UDP, s) }
+}
+
+@inline
+pub fn is_tcp(s: u64) -> bool needs { Hw } { Hw.r64(s + S_TYPE) == SOCK_STREAM }
+
+// ---- what the shared layer asks, for either protocol
+
+pub fn inet_ask(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let tcp = is_tcp(a.s)
+    match a.what {
+        ASK_SEND => if tcp { tcp_send(mut a)? } else { udp_send(mut a)? },
+        ASK_RECEIVE => if tcp { tcp_receive(mut a)? } else { udp_receive(mut a)? },
+        ASK_ACCEPT => if tcp { tcp_accept(mut a)? } else { fail ENOTSUP },
+        _ => {
+            if tcp { return tcp_connect(mut a)? }
+            udp_connect(a.s, Bytes { at: a.name, len: a.name_len })?
+            0
+        }
+    }
+}
+
+pub fn inet_poll(s: u64) -> u64 needs { Hw } { if is_tcp(s) { tcp_poll(s) } else { udp_poll(s) } }
+pub fn inet_close(s: u64) needs { Hw } { if is_tcp(s) { tcp_close(s) } else { udp_close(s) } }
+pub fn inet_shutdown(s: u64, how: u64) needs { Hw } fails { Errno } { if is_tcp(s) { tcp_shutdown(s, how)? } else { udp_shutdown(s, how)? } }
+pub fn inet_waiting(s: u64) -> u64 needs { Hw } fails { Errno } { if is_tcp(s) { tcp_waiting(s)? } else { udp_waiting(s) } }
+pub fn inet_unread(s: u64) -> u64 needs { Hw } { if is_tcp(s) { tcp_unread(s) } else { 0 } }
+
+pub fn inet_bind(s: u64, name: Bytes) needs { Hw } fails { Errno } {
+    let family = Hw.r64(s + S_FAMILY)
+    if name.len < (if family == AF_INET { 16 } else { 24 }) { fail EINVAL }
+    let its = le16(name.at)
+    if its != family && !(family == AF_INET && its == 0 && Hw.r32(name.at + 4) == 0) { fail EAFNOSUPPORT }
+    let p = peer_from(s, name)?
+    if family == AF_INET6 && flag(s, F_ONLY6) && is_four(p.addr) { fail EINVAL }
+    if !is_any(p.addr) && !addr_ours(p.addr) && !is_multi(p.addr) { fail EADDRNOTAVAIL }
+    if p.port != 0 && p.port < 1024 && my_uid() != 0 { fail EACCES }
+    mutex_lock(s + I_MUTEX)
+    let r: Result<u64, Errno> = try {
+        if flag(s, F_LISTED) || is_tcp(s) && !tcp_is_new(s) { fail EINVAL }
+        addr_put(s + I_HERE, p.addr)
+        port_take(s, p.port)?
+        flag_set(s, (if is_any(p.addr) { 0 } else { F_CHOSE_HERE }) | (if p.port != 0 { F_CHOSE_PORT } else { 0 }))
+        0
+    }
+    if r is .Err(_) && Hw.r64(s + I_PORT) == 0 { addr_put(s + I_HERE, if family == AF_INET { ANY4 } else { ANY6 }) }
+    mutex_unlock(s + I_MUTEX)
+    let _ = unpack(r)?
+}
+
+/// Its own address or, if it has another side, that one's.
+pub fn inet_name(s: u64, other: bool) -> Peer needs { Hw } fails { Errno } {
+    if !other { return Peer { addr: addr_at(s + I_HERE), port: Hw.vr64(s + I_PORT), given: true } }
+    if !flag(s, F_JOINED) || is_tcp(s) && !tcp_joined(s) { fail ENOTCONN }
+    Peer { addr: addr_at(s + I_THERE), port: Hw.vr64(s + I_ITS_PORT), given: true }
+}
+
+// ---- options of IP
+
+const IPV6_LEVEL: u64 = 41
+
+/// The bit of [[I_FLAGS]] for an option that is only on or off, or 0.
+fn option_flag(level: u64, what: u64) -> u64 {
+    if level == 0 { return match what { 8 => F_TELL_HERE, 11 => F_TELL_ERRORS, 12 => F_TELL_TTL, 13 => F_TELL_TOS, _ => 0 } }
+    match what { 26 => F_ONLY6, 49 => F_TELL_HERE, 25 => F_TELL_ERRORS, 51 => F_TELL_TTL, 66 => F_TELL_TOS, _ => 0 }
+}
+
+pub fn inet_option_set(s: u64, level: u64, what: u64, v: u64) needs { Hw } fails { Errno } {
+    if level == IPPROTO_TCP && is_tcp(s) {
+        tcp_option_set(s, what, v)?
+        return
+    }
+    if level == IPV6_LEVEL && Hw.r64(s + S_FAMILY) != AF_INET6 { fail ENOPROTOOPT }
+    let f = option_flag(level, what)
+    if f != 0 {
+        if f == F_ONLY6 && Hw.r64(s + I_PORT) != 0 { fail EINVAL }
+        if v != 0 { flag_set(s, f) } else { flag_clear(s, f) }
+        return
+    }
+    let signed = v == 0xffff_ffff
+    if (level == 0 && what == 2) || (level == IPV6_LEVEL && what == 16) {
+        if !signed && (v > 255 || v == 0 && level == 0) { fail EINVAL }
+        Hw.w64(s + I_TTL, if signed { 64 } else { v })
+        return
+    }
+    if (level == 0 && what == 1) || (level == IPV6_LEVEL && what == 67) {
+        if !signed && level != 0 && v > 255 { fail EINVAL }
+        Hw.w64(s + I_TOS, if signed { 0 } else { v & 0xff })
+        return
+    }
+    // Finding out how long a packet may be, and joining groups on loopback: nothing to do yet.
+    if (level == 0 && what == 10) || (level == IPV6_LEVEL && what == 23) { return }
+    fail ENOPROTOOPT
+}
+
+pub fn inet_option(s: u64, level: u64, what: u64) -> u64 needs { Hw } fails { Errno } {
+    if level == IPPROTO_TCP && is_tcp(s) { return tcp_option(s, what)? }
+    if level == IPV6_LEVEL && Hw.r64(s + S_FAMILY) != AF_INET6 { fail ENOPROTOOPT }
+    let f = option_flag(level, what)
+    if f != 0 { return if flag(s, f) { 1 } else { 0 } }
+    if (level == 0 && what == 2) || (level == IPV6_LEVEL && what == 16) { return Hw.r64(s + I_TTL) }
+    if (level == 0 && what == 1) || (level == IPV6_LEVEL && what == 67) { return Hw.r64(s + I_TOS) }
+    if (level == 0 && what == 10) || (level == IPV6_LEVEL && what == 23) { return 1 }
+    fail ENOPROTOOPT
+}
+
+// ---- cards, as the old calls ask for them: `struct ifreq` is a name of 16 bytes and 24 more. Only `lo` so far
+
+pub fn interface_ioctl(what: u64, at: u64) needs { Hw } fails { Errno } {
+    if what == 0x8912 {
+        // SIOCGIFCONF: a list of name and address, as long as there is room.
+        let room = get_user32(at)?.to_u64()
+        let to = get_user64(at + 8)?
+        if to != 0 && room < 1 << 31 && room >= 40 {
+            put_user64(to, 0x6f6c)?
+            put_user64(to + 8, 0)?
+            put_user64(to + 16, AF_INET | (0x0100_007f << 32))?
+            put_user64(to + 24, 0)?
+            put_user64(to + 32, 0)?
+        }
+        put_user32(at, if to == 0 || room >= 40 { 40 } else { 0 })?
+        return
+    }
+    if what == 0x8910 {
+        if get_user32(at + 16)? != 1 { fail ENODEV }
+        put_user64(at, 0x6f6c)?
+        put_user64(at + 8, 0)?
+        return
+    }
+    if get_user64(at)? & 0xff_ffff != 0x6f6c { fail ENODEV }
+    match what {
+        // Up, loopback, running.
+        0x8913 => {
+            let _ = user_put16(at + 16, 0x49)?
+        }
+        // Up is all it can be.
+        0x8914 => if my_uid() != 0 { fail EPERM },
+        0x8915 => interface_address(at, 0x0100_007f)?,
+        0x8917 | 0x8919 => interface_address(at, 0)?,
+        0x891b => interface_address(at, 0xff)?,
+        0x891d => put_user32(at + 16, 0)?,
+        0x8921 => put_user32(at + 16, 65536)?,
+        0x8927 => {
+            put_user64(at + 16, 772)?
+            put_user64(at + 24, 0)?
+        }
+        0x8933 => put_user32(at + 16, 1)?,
+        0x8942 => put_user32(at + 16, 1000)?,
+        _ => fail EINVAL,
+    }
+}
+
+fn interface_address(at: u64, a: u64) needs { Hw } fails { Errno } {
+    put_user64(at + 16, AF_INET | (a << 32))?
+    put_user64(at + 24, 0)?
+}
+
+/// Two bytes; the two after them stay.
+fn user_put16(at: u64, v: u64) -> u64 needs { Hw } fails { Errno } {
+    put_user32(at, ((get_user32(at)?.to_u64() & 0xffff_0000) | v).to_u32())?
+    0
+}

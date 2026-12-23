@@ -1,0 +1,189 @@
+/// UDP: datagrams that arrive whole or not at all. One waits in its receiver's queue as the same kind of message Unix
+/// sockets use, with the addresses in its head.
+namespace bernel
+
+const MS_FROM_ADDR: u64 = 80
+const MS_FROM_PORT: u64 = 96
+const MS_TO_ADDR: u64 = 104
+/// Time to live, and the class above it.
+const MS_TTL: u64 = 120
+
+/// The most a datagram can carry, over IPv4 and over IPv6.
+const DATAGRAM_MOST4: u64 = 65507
+const DATAGRAM_MOST6: u64 = 65527
+/// What a waiting datagram counts besides its bytes, about as on Linux.
+const DATAGRAM_COST: u64 = 768
+
+pub fn udp_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let s = a.s
+    if a.flags & MSG_OOB != 0 { fail ENOTSUP }
+    let n = a.v.left
+    if n > DATAGRAM_MOST6 { fail EMSGSIZE }
+    let to = a.peer
+    if !to.given {
+        if !flag(s, F_JOINED) { fail EDESTADDRREQ }
+        to = Peer { addr: addr_at(s + I_THERE), port: Hw.vr64(s + I_ITS_PORT), given: false }
+    } else { if to.port == 0 { fail EINVAL } }
+    socket_error(s)?
+    if Hw.vr64(s + S_SHUT) & SHUT_WRITE != 0 { fail EPIPE }
+    if is_four(to.addr) {
+        if flag(s, F_ONLY6) { fail ENETUNREACH }
+        if n > DATAGRAM_MOST4 { fail EMSGSIZE }
+    }
+    to.addr = addr_aim(to.addr)
+    let from = Peer { addr: addr_at(s + I_HERE), port: 0, given: true }
+    if is_any(from.addr) { from.addr = addr_from(to.addr)? } else { let _ = addr_from(to.addr)? }
+    if to.addr.lo == 0xffff_ffff_ffff_0000 && Hw.vr64(s + S_OPTIONS) & OPTION_BROADCAST == 0 { fail EACCES }
+    if Hw.vr64(s + I_PORT) == 0 { udp_name(s)? }
+    from.port = Hw.vr64(s + I_PORT)
+    let m = message_new(a, n)?
+    let r: Result<u64, Errno> = try { message_fill(m, mut a.v)?; 0 }
+    if r is .Err(e) {
+        message_free(m)
+        fail e
+    }
+    addr_put(m + MS_FROM_ADDR, from.addr)
+    Hw.w64(m + MS_FROM_PORT, from.port)
+    addr_put(m + MS_TO_ADDR, to.addr)
+    Hw.w64(m + MS_TTL, Hw.r64(s + I_TTL) | (Hw.r64(s + I_TOS) << 8))
+    if !udp_deliver(m, to, from) && !a.peer.given {
+        // Nobody has that port, and the other side says so. Only who is joined to it hears that.
+        Hw.vw64(s + S_ERROR, ECONNREFUSED.code)
+        wake(s + S_READERS, IN | ERR, EVERYONE)
+    }
+    n
+}
+
+/// Any free port for one who sends without having asked for one.
+fn udp_name(s: u64) needs { Hw } fails { Errno } {
+    mutex_lock(s + I_MUTEX)
+    let r: Result<u64, Errno> = try { if Hw.r64(s + I_PORT) == 0 { port_take(s, 0)? }; 0 }
+    mutex_unlock(s + I_MUTEX)
+    let _ = unpack(r)?
+}
+
+/// Hang a datagram into the queue of whoever has that port. When that one has no room it is lost, as UDP does. False
+/// when there is nobody. The message is used up either way.
+pub fn udp_deliver(m: u64, to: Peer, from: Peer) -> bool needs { Hw } {
+    let o = port_look(SOCK_DGRAM, to, from)
+    if o == 0 {
+        message_free(m)
+        return false
+    }
+    if Hw.vr64(o + U_BYTES) + Hw.vr64(o + U_MESSAGES) * DATAGRAM_COST > Hw.r64(o + S_READ_ROOM) || !message_hang(o, m) { message_free(m) } else { wake(o + S_READERS, IN, 1) }
+    true
+}
+
+pub fn udp_receive(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let s = a.s
+    if a.flags & MSG_OOB != 0 { fail ENOTSUP }
+    mutex_lock(s + U_TAKING)
+    let r: Result<u64, Errno> = try {
+        socket_error(s)?
+        let m = Hw.load_acq64(s + U_FIRST)
+        if m == 0 {
+            if Hw.vr64(s + S_SHUT) & SHUT_READ == 0 { fail EAGAIN }
+            a.flags = a.flags & 0xffff_ffff
+            0
+        } else { udp_take(mut a, m)? }
+    }
+    mutex_unlock(s + U_TAKING)
+    let n = unpack(r)?
+    if Hw.vr64(s + U_FIRST) != 0 { wake(s + S_READERS, IN, 1) }
+    n
+}
+
+/// Copy the first datagram to the program. What doesn't fit is lost.
+fn udp_take(mut a: Ask, m: u64) -> u64 needs { Hw } fails { Errno } {
+    let len = Hw.r64(m + MS_LEN)
+    let n = smaller(len, a.v.left)
+    let r: Result<u64, Errno> = try { message_give(m, 0, n, mut a.v)?; 0 }
+    a.peer = Peer { addr: addr_at(m + MS_FROM_ADDR), port: Hw.r64(m + MS_FROM_PORT), given: true }
+    a.here = addr_at(m + MS_TO_ADDR)
+    a.ttl = Hw.r64(m + MS_TTL)
+    if a.flags & MSG_PEEK == 0 {
+        // Linux takes it out as well when the program's buffer turns out to be bad.
+        message_unhang(a.s, m)
+        message_free(m)
+    }
+    let _ = unpack(r)?
+    let whole = a.flags & MSG_TRUNC != 0
+    a.flags = (a.flags & 0xffff_ffff) | ((if len > n { MSG_TRUNC } else { 0 }) << 32)
+    if whole { len } else { n }
+}
+
+/// Join it to one other side, or to none with an address of no family.
+pub fn udp_connect(s: u64, name: Bytes) needs { Hw } fails { Errno } {
+    let apart = le16(name.at) == 0
+    let p = if apart { NOBODY } else { peer_from(s, name)? }
+    if !apart && is_four(p.addr) && flag(s, F_ONLY6) { fail ENETUNREACH }
+    mutex_lock(s + I_MUTEX)
+    let r: Result<u64, Errno> = try {
+        let four = Hw.r64(s + S_FAMILY) == AF_INET
+        flag_clear(s, F_JOINED)
+        if apart {
+            addr_put(s + I_THERE, if four { ANY4 } else { ANY6 })
+            Hw.vw64(s + I_ITS_PORT, 0)
+            if !flag(s, F_CHOSE_HERE) { addr_put(s + I_HERE, if four { ANY4 } else { ANY6 }) }
+            if !flag(s, F_CHOSE_PORT) {
+                port_leave(s)
+                Hw.vw64(s + I_PORT, 0)
+            }
+        } else {
+            let to = addr_aim(p.addr)
+            let from = addr_from(to)?
+            if !flag(s, F_CHOSE_HERE) { addr_put(s + I_HERE, from) }
+            if Hw.r64(s + I_PORT) == 0 { port_take(s, 0)? }
+            addr_put(s + I_THERE, to)
+            Hw.vw64(s + I_ITS_PORT, p.port)
+            Hw.fence()
+            flag_set(s, F_JOINED)
+        }
+        0
+    }
+    mutex_unlock(s + I_MUTEX)
+    let _ = unpack(r)?
+}
+
+pub fn udp_poll(s: u64) -> u64 needs { Hw } {
+    let shut = Hw.vr64(s + S_SHUT)
+    let ready = OUT
+    if Hw.vr64(s + U_FIRST) != 0 { ready = ready | IN }
+    if Hw.vr64(s + S_ERROR) != 0 { ready = ready | ERR }
+    if shut & SHUT_READ != 0 { ready = ready | IN | RDHUP }
+    if shut == SHUT_READ | SHUT_WRITE { ready = ready | HUP }
+    ready
+}
+
+/// How long the first datagram is.
+pub fn udp_waiting(s: u64) -> u64 needs { Hw } {
+    mutex_lock(s + U_TAKING)
+    let m = Hw.load_acq64(s + U_FIRST)
+    let n: u64 = if m == 0 { 0 } else { Hw.r64(m + MS_LEN) }
+    mutex_unlock(s + U_TAKING)
+    n
+}
+
+pub fn udp_shutdown(s: u64, how: u64) needs { Hw } fails { Errno } {
+    udp_shut(s, how)
+    // As on Linux: it says no, and does it.
+    if !flag(s, F_JOINED) { fail ENOTCONN }
+}
+
+fn udp_shut(s: u64, how: u64) needs { Hw } {
+    let flags = lock(s + U_QUEUE)
+    Hw.w64(s + S_SHUT, Hw.r64(s + S_SHUT) | how)
+    unlock(s + U_QUEUE, flags)
+    wake(s + S_READERS, IN | HUP | RDHUP, EVERYONE)
+    wake(s + S_WRITERS, OUT | HUP, EVERYONE)
+}
+
+pub fn udp_close(s: u64) needs { Hw } {
+    mutex_lock(s + I_MUTEX)
+    port_leave(s)
+    mutex_unlock(s + I_MUTEX)
+    // Whoever found it a moment ago can't hang anything into it after this.
+    udp_shut(s, SHUT_READ | SHUT_WRITE)
+    messages_free(queue_take(s))
+    inet_drop(s)
+}
