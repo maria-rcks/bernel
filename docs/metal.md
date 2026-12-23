@@ -2,7 +2,14 @@
 
 How bernel starts on a PC, and what it was written from.
 
-Not tried on a real machine yet. Everything here was checked in QEMU with OVMF only.
+Not tried on a real machine yet. Everything here was checked in QEMU with OVMF only:
+
+| Command | What it does |
+|---|---|
+| `test/pc.py` | starts the stick on 27 virtual PCs: types on them, plugs keyboards and hubs in and out, restarts and switches off, and checks that the stick writes nothing but its report |
+| `test/disks.sh` | NVMe and SATA under the ext4 stress test, disks that fail, answer late or never, and that a disk nobody named isn't written |
+| `test/cards.sh` | 2000 questions through each network card QEMU has |
+| `test/apart.py` | what a program's page tables show of the kernel, seen from outside, and NMIs between the two tables |
 
 ## Trying a machine
 
@@ -67,15 +74,19 @@ Not used yet: disks with sectors of other sizes than 512 bytes or, on NVMe, 4 Ki
 
 ## Network cards
 
-Intel's: those in chipsets (82579, I217 to I219) and the 82574, and the newer sort (82576, I210, I211, I350, I225, I226). `metal/card.blood` drives both with one pair of rings each. There is no network stack yet to use them. `test=card` asks QEMU's network 2000 questions and checks the answers. Only the 82574 and the 82576 could be tried, because QEMU has no others.
+| Cards | Where from | Tried with |
+|---|---|---|
+| Intel's in chipsets: 82579, I217 to I219 up to the 13th generation; and the 82574 | Intel's own driver for FreeBSD, with all it does around these cards' faults that concerns one pair of rings | the 82574 in QEMU; the chipsets' way forced on it |
+| Intel's 82576, I210, I211, I350, I225, I226 | the same | the 82576 in QEMU |
+| Realtek's RTL8168 and RTL8111, revisions B to H | Realtek's data sheet for revision B; for the later ones, which have none, FreeBSD's driver | the RTL8139C+ in QEMU, an older card with the same rings |
 
-The stick only listens for three seconds and **sends nothing**, so it can be tried in any network.
+There is no network stack yet to use them. `test/cards.sh` asks QEMU's network 2000 questions through each and checks the answers. The stick only listens for three seconds and **sends nothing**, so it can be tried in any network.
 
-Not there yet: Realtek's cards. QEMU has none of the kind that PCs have.
+Not there: Realtek's RTL8125 and its relatives, because the maker publishes no data sheet and QEMU has none; Intel's chipsets of 2023 and later; the small programs some Realtek cards want for their cable side; and waking a card that the firmware put to deep sleep, which can happen to an I218 or I219 without a cable.
 
 ## Processor bugs and microcode
 
-`metal/defend.blood` decides at boot what this processor needs. `defend=all` forces everything, and `defend=none` leaves out all but the separate page tables, which only `meltdown=allow` does.
+`metal/defend.blood` decides at boot what this processor needs. `defend=all` forces everything, and `defend=none` leaves out all but the separate page tables, which only `meltdown=allow` does. The stick's screen says what is on and what is missing.
 
 **Meltdown.** Affected are processors that aren't AMD's or Hygon's and don't say they are free of it, which means Intel's up to about 2018. What the separate tables cost there isn't known yet. Forced on an EPYC without the bug, in a nested virtual machine, middle of nine boots in turns, in nanoseconds:
 
@@ -91,11 +102,14 @@ Not there yet: Realtek's cards. QEMU has none of the kind that PCs have.
 The left column is the same as before the change, within its range, in all 15 rows of the test. Seen from outside, through QEMU's monitor, a running program's tables reached the kernel's memory in 40 of 40 looks with shared tables and in none with separate ones.
  The stick's screen says what is on and what is missing.
 
-An update of the processor's microcode is applied before the kernel asks what the processor can do, if the stick has one: `MICROCODE=file tools/stick.sh`, with a file as Intel publishes them. bernel doesn't contain any. The choice of the right update was checked with Intel's files; loading one was not, because a virtual machine can't. AMD's format isn't read yet.
+An update of the processor's microcode is applied before the kernel asks what the processor can do, if the stick has one: `MICROCODE=file tools/stick.sh`, with a file as Intel publishes them. bernel doesn't contain any. Two threads of one core must not load at the same time, so all processors take turns, and the second on a core finds it done. The choice of the right update is tested with Intel's files; loading one is not, because a virtual machine can't. AMD's format isn't read yet.
 
 `panic=60` restarts a machine a minute after a panic, for one that nobody watches.
 
-Two things that real machines do and QEMU doesn't are handled without having been seen: Intel's chipsets of 2012 to 2014 give their USB ports to an older controller first, and some firmware leaves the protection of memory from devices switched on.
+## What only real machines do
+
+- **USB ports on the wrong controller.** Intel's chipsets of 2012 to 2014 give their ports to an older controller first. Each port that may be moved is moved, and no other bit is touched. Read twice against the data sheets of the 7 and the mobile 8 series, never run.
+- **Memory closed to devices.** Some firmware leaves the protection of memory from devices, and the redirection of their interrupts, switched on. Tried with a kernel that switches both on by itself first: without the way out, disk and network are dead, with it both work. A third mechanism, protected ranges, is in the code as the specification has it, but QEMU doesn't have it.
 
 ## What isn't Blood, and why
 
@@ -116,8 +130,12 @@ Opened while writing:
 | USB controllers | Intel's *eXtensible Host Controller Interface for USB*, revision 1.2; FreeBSD's `sys/dev/usb/controller/xhcireg.h` and the defines of `xhci.h` (BSD-2-Clause, Hans Petter Selasky), for the numbers of bits. No code was taken |
 | NVMe | *NVM Express Base Specification* 2.0c; FreeBSD's `sys/dev/nvme/nvme.h` (BSD-2-Clause, Intel) for numbers |
 | SATA | the register names and numbers in FreeBSD's `sys/dev/ahci/ahci.h` (BSD-2-Clause, Alexander Motin and Søren Schmidt) |
-| Network cards | the register numbers in FreeBSD's `sys/dev/e1000` and `sys/dev/igc` headers (BSD-3-Clause, Intel) |
+| Intel's network cards | FreeBSD's `sys/dev/e1000` and `sys/dev/igc` (BSD-3-Clause, Intel; `if_em.c`, `if_igc.c` and `igc_txrx.c` BSD-2-Clause): headers, resets, rings, link and corrections. No code was taken over, but the order of steps and the numbers are theirs |
+| Realtek's | *RTL8111B/RTL8168B Registers Datasheet* 1.0; FreeBSD's `sys/dev/re/if_re.c` (BSD-4-Clause, Bill Paul) and `sys/dev/rl/if_rlreg.h` (BSD), for the revisions after B |
+| Chipsets | Intel's *7 Series / C216 Chipset Family PCH Datasheet* 326776-003, 17.1.33 to 17.1.36, and the *Mobile 4th Generation Core I/O Datasheet*, 13.1.33 to 13.1.36 |
+| Devices and memory | Intel's *Virtualization Technology for Directed I/O* 2.2 (D51397-006), 8.3, 10.4.4, 10.4.5 and 10.4.16 |
+| Microcode | two pages of Intel's manual, volume 3, 9.11.3 to 9.11.6; FreeBSD's `sys/x86/x86/ucode.c` and `ucode.h` (BSD-2-Clause) |
 | Defenses | the names and bits in FreeBSD's `sys/x86/include/specialreg.h` (BSD-3-Clause); Intel's published microcode files, as data to test with |
 | ACPI | the layout of the FADT in `actbl.h` of Intel's ACPICA, as FreeBSD has it |
 
-Written from general knowledge of the published documents, without them at hand, and checked against OVMF and QEMU: USB 2.0 and HID 1.11 (descriptors, hubs, the keyboard report), the key numbers of the HID usage tables, the PS/2 controller and its key numbers, ACPI's sleep and reset, Intel's registers for machine checks and the TSC, message interrupts of PCI, the working of AHCI and the ATA commands, USB storage and its SCSI commands, GPT and FAT32, SMBIOS, the processors' sensors, Intel's DMA remapping, the format of microcode files, Intel's and AMD's guidance on speculative execution, UEFI (system table, boot services, file, graphics output and memory map), the PE and ELF formats, the memory type table of Intel's manual, and the VT100 and ECMA-48 escape sequences. The letters were drawn for bernel.
+Written from general knowledge of the published documents, without them at hand, and checked against OVMF and QEMU: USB 2.0 and HID 1.11 (descriptors, hubs, the keyboard report), the key numbers of the HID usage tables, the PS/2 controller and its key numbers, ACPI's sleep and reset, Intel's registers for machine checks and the TSC, message interrupts of PCI, the working of AHCI and the ATA commands, USB storage and its SCSI commands, GPT and FAT32, SMBIOS, the processors' sensors, Intel's and AMD's guidance on speculative execution, UEFI (system table, boot services, file, graphics output and memory map), the PE and ELF formats, the memory type table of Intel's manual, and the VT100 and ECMA-48 escape sequences. The letters were drawn for bernel.
