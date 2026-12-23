@@ -111,6 +111,8 @@ int main(int argc, char **argv) {
     static struct sockaddr_in server; server = here;
     // And those that talk about the network itself: netlink, packets as they come, raw ones.
     int net = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, 0), tap = socket(AF_PACKET, SOCK_RAW | SOCK_NONBLOCK, 0x300), ping = socket(AF_INET, SOCK_RAW | SOCK_NONBLOCK, 1);
+    // Somebody watches the places it works in, and it sometimes more.
+    int hears = syscall(SYS_inotify_init1, O_NONBLOCK); syscall(SYS_inotify_add_watch, hears, "/", 0xfff), syscall(SYS_inotify_add_watch, hears, "/dev", 0xfff), syscall(SYS_inotify_add_watch, hears, ".", 0xfff);
     static struct { unsigned len; unsigned short type, flags; unsigned seq, pid; unsigned char body[240]; } ask;
     int i;
     for (i = 0; i < 20000; i++) {
@@ -130,6 +132,8 @@ int main(int argc, char **argv) {
         if (n == SYS_write && draw() & 255) c &= 0xffff;
         if (n == SYS_write || n == SYS_writev) a = master < 0 || draw() & 1 ? 77 : master + (draw() & 1);
         if (n == SYS_ioctl) { a = master >= 0 && draw() & 3 ? master + (draw() & 1) : a; if (draw() & 7) b = asks[draw() % (sizeof asks / sizeof *asks)]; }
+        if (n == SYS_inotify_add_watch || n == SYS_inotify_rm_watch) { a = draw() & 7 ? hears : a; if (draw() & 1) { syscall(n, a, n == SYS_inotify_rm_watch ? 1 + draw() % 8 : (unsigned long)(char *[]){"/", "/dev", "/dev/null", "/proc"}[draw() % 4], draw() & 1 ? 0xfff | draw() << 24 : c); syscall(SYS_read, hears, room, draw() % 5000); continue; } }
+        if (n == SYS_inotify_init || n == SYS_inotify_init1) { syscall(SYS_inotify_init1, O_NONBLOCK | (draw() & 1 ? c : 0)); continue; }
         if (n == SYS_pipe2) b |= 04000;
         if (n == SYS_sendto && !(draw() & 3)) {
             // A request that looks right at first, with small numbers and attributes of all lengths.

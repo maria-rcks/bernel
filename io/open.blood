@@ -15,6 +15,8 @@ pub const OP_NEXT: u64 = 64
 pub const OP_WRITERS: u64 = 88
 /// 1 for a program that runs.
 const OP_RUNS: u64 = 96
+/// 1 when opening it also cut it, which who watches hears after the opening.
+pub const OP_CUT: u64 = 104
 
 /// Open `at` as `flags` say. Takes over its references. `made` says this caller just created it, so its mode doesn't
 /// matter yet.
@@ -55,6 +57,7 @@ fn open_place(at: Place, flags: u64, made: bool) -> u64 needs { Hw } fails { Err
         S_IFREG if proc => proc_open(at, n, flags)?,
         S_IFREG => {
             let f = open_file(KIND_FILE, at, n, flags)?
+            if flags & O_TRUNC != 0 && !made { Hw.w64(file_data(f) + OP_CUT, 1) }
             if flags & O_TRUNC != 0 && Hw.vr64(n + N_SIZE) != 0 {
                 // Also one that is only opened for reading is cut, and that counts as writing.
                 let r: Result<u64, Errno> = try {
@@ -157,6 +160,7 @@ pub fn open_close(f: u64) needs { Hw } {
     let o = open_of(f)
     if o == 0 { return }
     let n = Hw.r64(o + OP_NODE)
+    told_file(f, if file_flags(f) & O_ACCESS != 0 { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE })
     locks_of_file(f, n)
     if writes_to_disk(file_kind(f), n, file_flags(f)) {
         mount_writer(Hw.r64(o + OP_MOUNT), NONE)
@@ -199,6 +203,7 @@ pub fn open_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno 
     let n = Hw.r64(o + OP_NODE)
     let got = node_read(n, mut b, at, o + OP_AHEAD)?
     if got != 0 { node_was_read(n, Hw.r64(o + OP_MOUNT)) }
+    told_file(f, IN_ACCESS)
     got
 }
 
@@ -210,6 +215,7 @@ pub fn open_write(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno
     // A limit for the size of files cuts the write, and the call ends there.
     b.left = limit_file(if want == HERE { Hw.vr64(n + N_SIZE) } else { at }, b.left)?
     let done = node_write(n, mut b, want, mut place)?
+    told_file(f, IN_MODIFY)
     // `O_SYNC` has two bits, of which `O_DSYNC` is one.
     if file_flags(f) & 0x1000 != 0 { fs_sync_node(n, file_flags(f) & 0x10_0000 == 0)? }
     done

@@ -44,12 +44,13 @@
 - a program that runs can't be written to, nor one run that is open for writing
 - locks on files: records of a process and of an open file, `flock`, waiting with a look for circles
 - pipes with names in the file system
+- `inotify`, for files, directories and what is unmounted
 - `readv`, `writev` and their four relatives; up to 4 KiB is written in one go, so lines of two programs don't mix
 
 ## Not there yet
 
 - nothing in `/sys` but the place for control groups, no IPv6 over a card: [docs/network.md](docs/network.md) has the plan
-- of files: `fallocate`, extended attributes and `inotify`; `nosuid`, `nodev` and `noexec` are accepted but do nothing yet
+- of files: `fallocate` and extended attributes; `nosuid`, `nodev` and `noexec` are accepted but do nothing yet
 - `timer_create`, real-time signals that queue, real-time policies and namespaces
 
 ## Checked

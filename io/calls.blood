@@ -74,7 +74,11 @@ pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         x if x >= 188 && x <= 199 => fail ENOTSUP,
         217 => call_getdents(a, b, c)?,
         221 => 0,
+        253 => call_inotify(0)?,
+        254 => call_watch_add(a, b, c)?,
+        255 => call_watch_remove(a, b)?,
         257 => call_open(a, b, c, d)?,
+        294 => call_inotify(a)?,
         258 => call_mknod(a, b, S_IFDIR | (c & 0x3ff), 0)?,
         259 => call_mknod(a, b, c, d)?,
         260 => call_chown(a, b, c, d, e)?,
@@ -270,7 +274,23 @@ pub fn path_open(name: Bytes, flags: u64, mode: u64) -> u64 needs { Hw } fails {
     unpack(r)?
 }
 
+fn call_watch_add(fd: u64, at: u64, wants: u64) -> u64 needs { Hw } fails { Errno } {
+    let p = place_of(AT_HERE, at, notify_walk(wants & 0xffff_ffff)?)?
+    let r: Result<u64, Errno> = try { watch_add(fd, node_of(p), wants & 0xffff_ffff)? }
+    place_let_go(p)
+    unpack(r)?
+}
+
 fn open_path(from: u64, path: Bytes, flags: u64, mode: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = open_walk(from, path, flags, mode)?
+    if watching() {
+        told_file(f, IN_OPEN)
+        if open_of(f) != 0 && Hw.r64(open_of(f) + OP_CUT) != 0 { told_file(f, IN_MODIFY) }
+    }
+    f
+}
+
+fn open_walk(from: u64, path: Bytes, flags: u64, mode: u64) -> u64 needs { Hw } fails { Errno } {
     let last = path
     let slash = false
     let follow: u64 = if flags & 0x2_0000 != 0 || flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL { 0 } else { WALK_FOLLOW }
@@ -343,6 +363,7 @@ fn open_make(dir: Place, t: Bytes, flags: u64, mode: u64, mut made: bool) -> u64
         fail EEXIST
     }
     mount_keep(dir.mount)
+    if made { told_in(d, Hw.r64(nm + NM_NODE), IN_CREATE, t) }
     open_new(Place { mount: dir.mount, name: nm }, flags & (if made { 0x200 ^ NONE } else { NONE }), made)?
 }
 
@@ -387,6 +408,7 @@ pub fn name_make_held(s: Spot, mode: u64, device: u64, target: Bytes) -> u64 nee
         nm
     }
     mutex_unlock(d + N_LOCK)
+    if r is .Ok(nm) { told_in(d, Hw.r64(nm + NM_NODE), IN_CREATE, s.name) }
     unpack(r)?
 }
 
@@ -447,6 +469,8 @@ fn link_make(p: Place, s: Spot) needs { Hw } fails { Errno } {
     }
     mutex_unlock(d + N_LOCK)
     let _ = unpack(r)?
+    told_node(n, IN_ATTRIB)
+    told_in(d, n, IN_CREATE, s.name)
 }
 
 fn call_unlink(fd: u64, at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
@@ -495,6 +519,9 @@ fn unlink_locked(s: Spot, d: u64, nm: u64, directory: bool) needs { Hw } fails {
     let r: Result<u64, Errno> = try { fs_unlink(d, s.name, n)?; 0 }
     mutex_unlock(n + N_LOCK)
     let _ = unpack(r)?
+    // The node is still there: the caller's name holds it.
+    if what != S_IFDIR { told_node(n, IN_ATTRIB) }
+    told_in(d, n, IN_DELETE, s.name)
     name_leave(nm)
 }
 
@@ -617,6 +644,7 @@ fn rename_locked(a: Spot, b: Spot, x: u64, y: u64, flags: u64) needs { Hw } fail
     }
     if old != 0 { mutex_unlock(old + N_LOCK) }
     let _ = unpack(r)?
+    told_moved(da, a.name, db, b.name, n, old)
     name_move(x, b.dir.name, b.name, y)?
 }
 
@@ -911,6 +939,7 @@ fn attributes_at(fd: u64, at: u64, flags: u64, what: u64, x: u64, y: u64) -> u64
         return unpack(r)?
     }
     let r: Result<u64, Errno> = try { attributes(p.mount, node_of(p), what, x, y)?; 0 }
+    if r is .Ok(_) { told_name(p.name, node_of(p), attributes_told(what, x, y)) }
     place_let_go(p)
     unpack(r)?
 }
@@ -924,9 +953,13 @@ fn attributes_file(f: u64, what: u64, x: u64, y: u64) needs { Hw } fails { Errno
 fn attributes_fd(fd: u64, what: u64, x: u64, y: u64) -> u64 needs { Hw } fails { Errno } {
     let f = fd_file(fd)?
     let r: Result<u64, Errno> = try { attributes_file(f, what, x, y)?; 0 }
+    if r is .Ok(_) { told_file(f, attributes_told(what, x, y)) }
     file_drop(f)
     unpack(r)?
 }
+
+/// Which event a change of attributes is: one time alone counts as reading or writing.
+fn attributes_told(what: u64, x: u64, y: u64) -> u64 { if what == CHANGE_TIMES && (x == NONE) != (y == NONE) { if y == NONE { IN_ACCESS } else { IN_MODIFY } } else { IN_ATTRIB } }
 
 fn call_chmod(fd: u64, at: u64, mode: u64) -> u64 needs { Hw } fails { Errno } { attributes_at(fd, at, 0, CHANGE_MODE, mode, 0)? }
 
@@ -988,6 +1021,7 @@ fn call_truncate(at: u64, size: u64) -> u64 needs { Hw } fails { Errno } {
         write_begin(node_of(p))?
         let r: Result<u64, Errno> = try { resize(node_of(p), size)? }
         write_end(node_of(p))
+        if r is .Ok(_) { told_name(p.name, node_of(p), IN_MODIFY) }
         unpack(r)?
     }
     place_let_go(p)
@@ -999,7 +1033,9 @@ fn call_ftruncate(fd: u64, size: u64) -> u64 needs { Hw } fails { Errno } {
     let f = fd_file(fd)?
     let r: Result<u64, Errno> = try {
         if file_kind(f) != KIND_FILE || file_flags(f) & 3 == 0 { fail EINVAL }
-        resize(file_node(f), size)?
+        let _ = resize(file_node(f), size)?
+        told_file(f, IN_MODIFY)
+        0
     }
     file_drop(f)
     unpack(r)?
@@ -1010,6 +1046,11 @@ fn call_ftruncate(fd: u64, size: u64) -> u64 needs { Hw } fails { Errno } {
 fn call_seek(fd: u64, by: u64, from: u64) -> u64 needs { Hw } fails { Errno } {
     let f = fd_file(fd)?
     let r: Result<u64, Errno> = try {
+        if file_kind(f) == KIND_NOTIFY {
+            // It has no position, but that is no error, as on Linux.
+            file_drop(f)
+            return 0
+        }
         if file_kind(f) != KIND_DIRECTORY && !kind_has_position(f) { fail ESPIPE }
         mutex_lock(f + O_LOCK)
         let r: Result<u64, Errno> = try { seek_to(f, by, from)? }
@@ -1046,6 +1087,7 @@ fn call_getdents(fd: u64, to: u64, room: u64) -> u64 needs { Hw } fails { Errno 
         mutex_lock(f + O_LOCK)
         let r: Result<u64, Errno> = try { list_names(f, to, room & 0xffff_ffff)? }
         mutex_unlock(f + O_LOCK)
+        if r is .Ok(_) { told_file(f, IN_ACCESS) }
         unpack(r)?
     }
     file_drop(f)
@@ -1129,6 +1171,12 @@ fn call_ioctl(fd: u64, what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
         let r: Result<u64, Errno> = try { socket_ioctl(f, what, at)? }
         file_drop(f)
         return unpack(r)?
+    }
+    if file_kind(f) == KIND_NOTIFY && what & 0xffff_ffff == 0x541b {
+        let left = notify_waiting(file_data(f))
+        file_drop(f)
+        put_user32(at, left.to_u32())?
+        return 0
     }
     let n = file_node(f)
     file_drop(f)

@@ -51,6 +51,9 @@ pub const N_USES: u64 = 376
 pub const N_SECTORS: u64 = 320
 /// The file system's own, from here to 640.
 pub const N_OWN: u64 = 384
+/// Who watches it, see `io/notify.blood`.
+pub const N_WATCHED: u64 = 640
+pub const NODE_SIZE: u64 = 656
 const NODE_DEAD: u64 = 0x8000_0000_0000_0000
 
 /// Its pages are the only copy.
@@ -189,7 +192,11 @@ pub fn node_drop(n: u64) needs { Hw } {
             continue
         }
         let was = Hw.cas64(n + N_COUNT, c, c - 1)
-        if was == c { return }
+        if was == c {
+            // Only a watch holds the node here for sure, and who watches it wants to know when it has gone.
+            if Hw.vr64(n + N_WATCHED) != 0 && Hw.vr64(n + N_LINKS) == 0 { watched_node_left(n) }
+            return
+        }
         c = was
     }
     let chain = node_chain(Hw.r64(n + N_FS), Hw.r64(n + N_NUMBER))
@@ -232,7 +239,7 @@ pub fn node_list(n: u64) needs { Hw } {
 }
 
 /// Take a node out of the list, if it is there. Its reference is the caller's then.
-fn node_unlist(n: u64) -> bool needs { Hw } {
+pub fn node_unlist(n: u64) -> bool needs { Hw } {
     if node_flags(n) & NODE_LISTED == 0 { return false }
     let fs = Hw.r64(n + N_FS)
     let flags = lock(fs + FS_LOCK)

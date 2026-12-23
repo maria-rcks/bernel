@@ -1,0 +1,403 @@
+/// `inotify`: a program hears what happens to files and in directories.
+///
+/// A node that is watched has a list of watches. Whatever changes a file calls [[told_name]] or one of its kind, and as long as
+/// nobody watches anything that ends after one look at a counter. A watch holds its node, so the node stays in memory; when only
+/// watches hold one that has no name left, it is gone, and they hear that last.
+///
+/// One spin lock guards all lists and queues. It is held for a few steps, and only by who touches something that is watched.
+namespace bernel
+
+pub const KIND_NOTIFY: u64 = 50
+
+// ---- an object of 320 bytes, for three things
+
+// an instance: a queue to wait in, then the events nobody read yet, first and last, how many and how many bytes to read, the
+// next number for a watch, and whether some were lost
+const NF_FIRST: u64 = 48
+const NF_LAST: u64 = 56
+const NF_COUNT: u64 = 64
+const NF_BYTES: u64 = 72
+const NF_NEXT: u64 = 80
+const NF_LOST: u64 = 88
+
+// a watch: the next one of its node, its neighbors among all, its node, its instance, its number and what it wants to hear
+const WT_NEXT: u64 = 0
+const WT_AFTER: u64 = 32
+const WT_BEFORE: u64 = 40
+const WT_NODE: u64 = 48
+const WT_INSTANCE: u64 = 56
+const WT_NUMBER: u64 = 64
+const WT_WANTS: u64 = 72
+
+// an event: the next one, what `read` shows of it, and up to 256 bytes of a name
+const EV_NEXT: u64 = 0
+const EV_NUMBER: u64 = 32
+const EV_WHAT: u64 = 40
+const EV_COOKIE: u64 = 48
+const EV_LEN: u64 = 56
+const EV_NAME: u64 = 64
+pub const NOTIFY_SIZE: u64 = 320
+
+pub const IN_ACCESS: u64 = 1
+pub const IN_MODIFY: u64 = 2
+pub const IN_ATTRIB: u64 = 4
+pub const IN_CLOSE_WRITE: u64 = 8
+pub const IN_CLOSE_NOWRITE: u64 = 0x10
+pub const IN_OPEN: u64 = 0x20
+const IN_MOVED_FROM: u64 = 0x40
+const IN_MOVED_TO: u64 = 0x80
+pub const IN_CREATE: u64 = 0x100
+pub const IN_DELETE: u64 = 0x200
+const IN_DELETE_SELF: u64 = 0x400
+const IN_MOVE_SELF: u64 = 0x800
+const IN_EVENTS: u64 = 0xfff
+const IN_UNMOUNT: u64 = 0x2000
+const IN_OVERFLOW: u64 = 0x4000
+const IN_IGNORED: u64 = 0x8000
+const IN_ONLYDIR: u64 = 0x100_0000
+const IN_DONT_FOLLOW: u64 = 0x200_0000
+const IN_EXCL_UNLINK: u64 = 0x400_0000
+const IN_MASK_CREATE: u64 = 0x1000_0000
+const IN_MASK_ADD: u64 = 0x2000_0000
+const IN_ISDIR: u64 = 0x4000_0000
+const IN_ONESHOT: u64 = 0x8000_0000
+
+/// Events that wait at one instance, as many as on Linux.
+const EVENTS_MOST: u64 = 16384
+
+/// A frame: how many watches there are, the last number that tied two halves of a rename, the lock, a mutex for who changes
+/// watches, and the first of all watches.
+const V_NOTIFY: u64 = V_IO + 96
+const NW_COUNT: u64 = 0
+const NW_COOKIE: u64 = 8
+const NW_LOCK: u64 = 16
+const NW_MUTEX: u64 = 32
+const NW_ALL: u64 = 80
+
+const NO_NAME: Bytes = Bytes { at: 0, len: 0 }
+
+pub fn notify_start() needs { Hw } { set_global(V_NOTIFY, DIRECT + frame()) }
+
+/// Whether anyone watches anything.
+@inline
+pub fn watching() -> bool needs { Hw } { Hw.vr64(global(V_NOTIFY)) != 0 }
+
+// ---- something happened
+
+/// To a file that is open.
+@inline
+pub fn told_file(f: u64, what: u64) needs { Hw } { if watching() && open_of(f) != 0 && file_kind(f) != KIND_PATH { told_name(Hw.r64(open_of(f) + OP_NAME), file_node(f), what) } }
+
+/// To the file behind a cached name: who watches its directory hears it with the name, who watches the file without.
+@inline(never)
+pub fn told_name(nm: u64, n: u64, what: u64) needs { Hw } {
+    if !watching() || n == 0 { return }
+    let all = what | (if node_kind(n) == S_IFDIR { IN_ISDIR } else { 0 })
+    let above = Hw.vr64(nm + NM_PARENT)
+    if above != 0 && above != nm {
+        let d = Hw.vr64(above + NM_NODE)
+        if d != 0 { told(d, all, name_text(nm), 0) }
+    }
+    told(n, all, NO_NAME, 0)
+}
+
+/// In a directory, to the name `t`, which `n` has or had.
+pub fn told_in(d: u64, n: u64, what: u64, t: Bytes) needs { Hw } { if watching() { told(d, what | (if n != 0 && node_kind(n) == S_IFDIR { IN_ISDIR } else { 0 }), t, 0) } }
+
+/// To a node alone.
+pub fn told_node(n: u64, what: u64) needs { Hw } { if watching() { told(n, what | (if node_kind(n) == S_IFDIR { IN_ISDIR } else { 0 }), NO_NAME, 0) } }
+
+/// `n` moved, and took the place of `old` if that isn't 0. Both halves have the same number.
+pub fn told_moved(da: u64, a: Bytes, db: u64, b: Bytes, n: u64, old: u64) needs { Hw } {
+    if !watching() { return }
+    let dir = if node_kind(n) == S_IFDIR { IN_ISDIR } else { 0 }
+    let cookie = Hw.add64(global(V_NOTIFY) + NW_COOKIE, 1) + 1 & 0xffff_ffff
+    told(da, IN_MOVED_FROM | dir, a, cookie)
+    told(db, IN_MOVED_TO | dir, b, cookie)
+    if old != 0 { told_node(old, IN_ATTRIB) }
+    told(n, IN_MOVE_SELF | dir, NO_NAME, 0)
+}
+
+@inline(never)
+fn told(n: u64, what: u64, t: Bytes, cookie: u64) needs { Hw } {
+    if Hw.vr64(n + N_WATCHED) == 0 { return }
+    let gone: u64 = 0
+    let flags = lock(global(V_NOTIFY) + NW_LOCK)
+    let at = n + N_WATCHED
+    while Hw.r64(at) != 0 {
+        let w = Hw.r64(at)
+        let wants = Hw.r64(w + WT_WANTS)
+        if wants & what & IN_EVENTS != 0 {
+            event_add(Hw.r64(w + WT_INSTANCE), Hw.r64(w + WT_NUMBER), what, t, cookie)
+            if wants & IN_ONESHOT != 0 {
+                watch_unlink(at, w)
+                Hw.w64(w + WT_NEXT, gone)
+                gone = w
+                continue
+            }
+        }
+        at = w + WT_NEXT
+    }
+    unlock(global(V_NOTIFY) + NW_LOCK, flags)
+    watches_free(gone)
+}
+
+/// Put an event into an instance's queue. The lock is held. The same one twice in a row is one, and what doesn't fit is lost,
+/// but said to be.
+fn event_add(i: u64, number: u64, what: u64, t: Bytes, cookie: u64) needs { Hw } {
+    if Hw.r64(i + NF_COUNT) >= EVENTS_MOST {
+        if Hw.r64(i + NF_LOST) != 0 { return }
+        Hw.w64(i + NF_LOST, 1)
+        event_put(i, 0xffff_ffff, IN_OVERFLOW, NO_NAME, 0)
+        return
+    }
+    let last = Hw.r64(i + NF_LAST)
+    if last != 0 && Hw.r64(last + EV_NUMBER) == number && Hw.r64(last + EV_WHAT) == what && Hw.r64(last + EV_COOKIE) == cookie && Hw.r64(last + EV_LEN) == t.len && (t.len == 0 || text_same(last + EV_NAME, t.at, t.len)) { return }
+    event_put(i, number, what, t, cookie)
+}
+
+fn event_put(i: u64, number: u64, what: u64, t: Bytes, cookie: u64) needs { Hw } {
+    let e = object_new(K_NOTIFY) ?? 0
+    if e == 0 { return }
+    let len = smaller(t.len, 255)
+    Hw.w64(e + EV_NUMBER, number)
+    Hw.w64(e + EV_WHAT, what)
+    Hw.w64(e + EV_COOKIE, cookie)
+    Hw.w64(e + EV_LEN, len)
+    if len != 0 { Hw.copy(e + EV_NAME, t.at, len) }
+    let last = Hw.r64(i + NF_LAST)
+    Hw.w64(if last == 0 { i + NF_FIRST } else { last + EV_NEXT }, e)
+    Hw.w64(i + NF_LAST, e)
+    Hw.w64(i + NF_BYTES, Hw.r64(i + NF_BYTES) + event_size(e))
+    Hw.store_rel64(i + NF_COUNT, Hw.r64(i + NF_COUNT) + 1)
+    wake(i, IN, EVERYONE)
+}
+
+/// What `read` needs for it: 16 bytes, and the name with at least one zero, up to a multiple of 16.
+fn event_size(e: u64) -> u64 needs { Hw } { 16 + (if Hw.r64(e + EV_LEN) == 0 { 0 } else { round_up(Hw.r64(e + EV_LEN) + 1, 16) }) }
+
+// ---- the end of a watch
+
+/// Take a watch out of its node's list, where `at` points to it, and out of the one of all, and tell its instance. The lock is
+/// held. [[watches_free]] does the rest without it.
+fn watch_unlink(at: u64, w: u64) needs { Hw } {
+    let page = global(V_NOTIFY)
+    Hw.w64(at, Hw.r64(w + WT_NEXT))
+    let after = Hw.r64(w + WT_AFTER)
+    let before = Hw.r64(w + WT_BEFORE)
+    Hw.w64(if before == 0 { page + NW_ALL } else { before + WT_AFTER }, after)
+    if after != 0 { Hw.w64(after + WT_BEFORE, before) }
+    Hw.vw64(page + NW_COUNT, Hw.r64(page + NW_COUNT) - 1)
+    event_add(Hw.r64(w + WT_INSTANCE), Hw.r64(w + WT_NUMBER), IN_IGNORED, NO_NAME, 0)
+}
+
+fn watches_free(list: u64) needs { Hw } {
+    let w = list
+    while w != 0 {
+        let next = Hw.r64(w + WT_NEXT)
+        node_drop(Hw.r64(w + WT_NODE))
+        object_free(K_NOTIFY, w)
+        w = next
+    }
+}
+
+/// Where the link to a watch is, in its node's list. The lock is held.
+fn watch_link(w: u64) -> u64 needs { Hw } {
+    let at = Hw.r64(w + WT_NODE) + N_WATCHED
+    while Hw.r64(at) != w { at = Hw.r64(at) + WT_NEXT }
+    at
+}
+
+/// A user of a watched node without a name went away. If only watches are left, the file is gone: they hear it, and let go.
+pub fn watched_node_left(n: u64) needs { Hw } {
+    // The list of what is to be written back has no more business with it either.
+    if node_unlist(n) { let _ = Hw.add64(n + N_COUNT, NONE) }
+    let gone: u64 = 0
+    let flags = lock(global(V_NOTIFY) + NW_LOCK)
+    let count: u64 = 0
+    let w = Hw.r64(n + N_WATCHED)
+    while w != 0 {
+        count += 1
+        w = Hw.r64(w + WT_NEXT)
+    }
+    if count != 0 && Hw.vr64(n + N_COUNT) == count {
+        while Hw.r64(n + N_WATCHED) != 0 {
+            w = Hw.r64(n + N_WATCHED)
+            if Hw.r64(w + WT_WANTS) & IN_DELETE_SELF != 0 { event_add(Hw.r64(w + WT_INSTANCE), Hw.r64(w + WT_NUMBER), IN_DELETE_SELF, NO_NAME, 0) }
+            watch_unlink(n + N_WATCHED, w)
+            Hw.w64(w + WT_NEXT, gone)
+            gone = w
+        }
+    }
+    unlock(global(V_NOTIFY) + NW_LOCK, flags)
+    watches_free(gone)
+}
+
+/// A file system goes, and so do the watches in it.
+pub fn watches_unmounted(fs: u64) needs { Hw } { if watching() { watches_end(fs, 0, IN_UNMOUNT) } }
+
+/// End all watches in a file system, or all of an instance, and tell why if `what` isn't 0.
+fn watches_end(fs: u64, i: u64, what: u64) needs { Hw } {
+    let gone: u64 = 0
+    let flags = lock(global(V_NOTIFY) + NW_LOCK)
+    let w = Hw.r64(global(V_NOTIFY) + NW_ALL)
+    while w != 0 {
+        let after = Hw.r64(w + WT_AFTER)
+        if fs != 0 && Hw.r64(Hw.r64(w + WT_NODE) + N_FS) == fs || i != 0 && Hw.r64(w + WT_INSTANCE) == i {
+            if what != 0 { event_add(Hw.r64(w + WT_INSTANCE), Hw.r64(w + WT_NUMBER), what | (if node_kind(Hw.r64(w + WT_NODE)) == S_IFDIR { IN_ISDIR } else { 0 }), NO_NAME, 0) }
+            watch_unlink(watch_link(w), w)
+            Hw.w64(w + WT_NEXT, gone)
+            gone = w
+        }
+        w = after
+    }
+    unlock(global(V_NOTIFY) + NW_LOCK, flags)
+    watches_free(gone)
+}
+
+// ---- as a file
+
+pub fn call_inotify(flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if flags & ((O_CLOEXEC | O_NONBLOCK) ^ NONE) != 0 { fail EINVAL }
+    let i = object_new(K_NOTIFY)?
+    Hw.w64(i + NF_NEXT, 1)
+    let f = file_new(KIND_NOTIFY, i, flags & O_NONBLOCK) catch { e => {
+        object_free(K_NOTIFY, i)
+        fail e
+    } }
+    fd_new(f, 0, flags & O_CLOEXEC != 0)?
+}
+
+pub fn notify_poll(i: u64) -> u64 needs { Hw } { if Hw.load_acq64(i + NF_COUNT) != 0 { IN } else { 0 } }
+
+/// Bytes a read would find.
+pub fn notify_waiting(i: u64) -> u64 needs { Hw } { Hw.vr64(i + NF_BYTES) }
+
+/// As many events as fit. Too little room for the first is an error.
+pub fn notify_read(i: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
+    let done: u64 = 0
+    let r: Result<u64, Errno> = try {
+        while true {
+            let flags = lock(global(V_NOTIFY) + NW_LOCK)
+            let e = Hw.r64(i + NF_FIRST)
+            let fits = e != 0 && event_size(e) <= b.left
+            if fits {
+                let next = Hw.r64(e + EV_NEXT)
+                Hw.w64(i + NF_FIRST, next)
+                if next == 0 { Hw.w64(i + NF_LAST, 0) }
+                Hw.w64(i + NF_BYTES, Hw.r64(i + NF_BYTES) - event_size(e))
+                Hw.w64(i + NF_COUNT, Hw.r64(i + NF_COUNT) - 1)
+                if Hw.r64(e + EV_WHAT) == IN_OVERFLOW { Hw.w64(i + NF_LOST, 0) }
+            }
+            unlock(global(V_NOTIFY) + NW_LOCK, flags)
+            if e == 0 { break }
+            if !fits { if done == 0 { fail EINVAL } else { break } }
+            // Put together in the event itself: its head goes right in front of the name.
+            let n = event_size(e)
+            let head = e + EV_NAME - 16
+            let number = Hw.r64(e + EV_NUMBER)
+            let what = Hw.r64(e + EV_WHAT)
+            let cookie = Hw.r64(e + EV_COOKIE)
+            put32(head, number)
+            put32(head + 4, what)
+            put32(head + 8, cookie)
+            put32(head + 12, n - 16)
+            let ok = try { buf_put(mut b, head, n)?; true } catch { Errno { .. } => false }
+            object_free(K_NOTIFY, e)
+            if !ok { if done == 0 { fail EFAULT } else { break } }
+            done += n
+        }
+        if done == 0 { fail EAGAIN }
+        done
+    }
+    unpack(r)?
+}
+
+pub fn notify_close(i: u64) needs { Hw } {
+    mutex_lock(global(V_NOTIFY) + NW_MUTEX)
+    watches_end(0, i, 0)
+    mutex_unlock(global(V_NOTIFY) + NW_MUTEX)
+    // No watch leads here any more.
+    let e = Hw.r64(i + NF_FIRST)
+    while e != 0 {
+        let next = Hw.r64(e + EV_NEXT)
+        object_free(K_NOTIFY, e)
+        e = next
+    }
+    object_free(K_NOTIFY, i)
+}
+
+/// The instance behind a descriptor, whose file the caller holds.
+fn notify_of(f: u64) -> u64 needs { Hw } fails { Errno } {
+    if file_kind(f) != KIND_NOTIFY { fail EINVAL }
+    file_data(f)
+}
+
+/// How a program names what to watch: which way to walk there.
+pub fn notify_walk(wants: u64) -> u64 fails { Errno } {
+    if wants & (IN_EVENTS) == 0 || wants & (IN_MASK_ADD | IN_MASK_CREATE) == IN_MASK_ADD | IN_MASK_CREATE { fail EINVAL }
+    (if wants & IN_DONT_FOLLOW != 0 { 0 } else { WALK_FOLLOW }) | (if wants & IN_ONLYDIR != 0 { WALK_DIRECTORY } else { 0 })
+}
+
+/// Watch `n`, or change what an old watch wants. Returns its number.
+pub fn watch_add(fd: u64, n: u64, wants: u64) -> u64 needs { Hw } fails { Errno } {
+    if !may(n, MAY_READ) { fail EACCES }
+    let f = fd_file(fd)?
+    let r: Result<u64, Errno> = try {
+        let i = notify_of(f)?
+        let keep = wants & (IN_EVENTS | IN_ONESHOT | IN_EXCL_UNLINK)
+        let new = object_new(K_NOTIFY)?
+        let page = global(V_NOTIFY)
+        mutex_lock(page + NW_MUTEX)
+        let flags = lock(page + NW_LOCK)
+        let w = Hw.r64(n + N_WATCHED)
+        while w != 0 && Hw.r64(w + WT_INSTANCE) != i { w = Hw.r64(w + WT_NEXT) }
+        let old = w != 0
+        if old {
+            if wants & IN_MASK_CREATE == 0 { Hw.w64(w + WT_WANTS, if wants & IN_MASK_ADD != 0 { Hw.r64(w + WT_WANTS) | keep } else { keep }) }
+        } else {
+            w = new
+            node_keep(n)
+            Hw.w64(w + WT_NODE, n)
+            Hw.w64(w + WT_INSTANCE, i)
+            Hw.w64(w + WT_NUMBER, Hw.r64(i + NF_NEXT))
+            Hw.w64(i + NF_NEXT, Hw.r64(i + NF_NEXT) + 1)
+            Hw.w64(w + WT_WANTS, keep)
+            let first = Hw.r64(page + NW_ALL)
+            Hw.w64(w + WT_AFTER, first)
+            if first != 0 { Hw.w64(first + WT_BEFORE, w) }
+            Hw.w64(page + NW_ALL, w)
+            Hw.w64(w + WT_NEXT, Hw.r64(n + N_WATCHED))
+            Hw.store_rel64(n + N_WATCHED, w)
+            Hw.vw64(page + NW_COUNT, Hw.r64(page + NW_COUNT) + 1)
+        }
+        let number = Hw.r64(w + WT_NUMBER)
+        unlock(page + NW_LOCK, flags)
+        mutex_unlock(page + NW_MUTEX)
+        if old { object_free(K_NOTIFY, new) }
+        if old && wants & IN_MASK_CREATE != 0 { fail EEXIST }
+        number
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+pub fn call_watch_remove(fd: u64, number: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let r: Result<u64, Errno> = try {
+        let i = notify_of(f)?
+        let flags = lock(global(V_NOTIFY) + NW_LOCK)
+        let w = Hw.r64(global(V_NOTIFY) + NW_ALL)
+        while w != 0 && !(Hw.r64(w + WT_INSTANCE) == i && Hw.r64(w + WT_NUMBER) == number & 0xffff_ffff) { w = Hw.r64(w + WT_AFTER) }
+        if w != 0 {
+            watch_unlink(watch_link(w), w)
+            Hw.w64(w + WT_NEXT, 0)
+        }
+        unlock(global(V_NOTIFY) + NW_LOCK, flags)
+        if w == 0 { fail EINVAL }
+        watches_free(w)
+        0
+    }
+    file_drop(f)
+    unpack(r)?
+}

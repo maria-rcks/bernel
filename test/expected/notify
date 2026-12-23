@@ -1,0 +1,79 @@
+init: 1 
+bad flags: -1 Invalid argument
+watch: 1 
+again: 1 
+only new: -1 File exists
+nothing wanted: -1 Invalid argument
+not there: -1 No such file or directory
+not one: -1 Invalid argument
+so far: nothing
+made: [1 create 'a' 16] [1 open 'a' 16] [1 modify 'a' 16] [1 close_write 'a' 16]
+cut and written: [1 open 'a' 16] [1 modify 'a' 16] [1 close_write 'a' 16]
+read: [1 open 'a' 16] [1 access 'a' 16]
+written: [1 modify 'a' 16]
+cut, rights: [1 modify 'a' 16] [1 attrib 'a' 16]
+a copy is left: nothing
+closed: [1 close_write 'a' 16]
+attributes: [1 attrib 'a' 16] [1 modify 'a' 16] [1 attrib 'a' 16]
+one time each: [1 access 'a' 16] [1 modify 'a' 16]
+linked: [1 create 'b' 16]
+a link: [1 create 's' 16]
+a pipe: [1 create 'p' 16]
+a directory: [1 create dir 'sub' 16]
+in it: nothing
+gone: [1 delete dir 'sub' 16]
+both gone: [1 delete 's' 16] [1 delete 'p' 16]
+failed: nothing
+renamed: [1 moved_from 'b' 16 tied 0] [1 moved_to 'c' 16 tied 0]
+moved out: [1 moved_from 'c' 16 tied 1]
+moved in: [1 moved_to 'in' 16 tied 2]
+another: [1 create 't' 16] [1 open 't' 16] [1 modify 't' 16] [1 close_write 't' 16]
+over it: [1 moved_from 't' 16 tied 3] [1 moved_to 'in' 16 tied 3]
+onto itself: nothing
+a directory moved: [1 create dir 'm' 16] [1 moved_from dir 'm' 16 tied 4] [1 moved_to dir 'n' 16 tied 4]
+gone: [1 delete dir 'n' 16]
+listed: [1 open dir] [1 access dir] [1 close_nowrite dir]
+its own rights: [1 attrib dir]
+only a place: nothing
+a file: 2 
+both hear: [1 open 'a' 16] [2 open] [1 modify 'a' 16] [2 modify] [1 modify 'a' 16] [2 modify] [1 close_write 'a' 16] [2 close_write]
+moved: [1 moved_from 'a' 16 tied 5] [1 moved_to 'z' 16 tied 5] [2 move_self]
+one name less: [2 attrib] [1 create 'y' 16] [2 attrib] [1 delete 'z' 16]
+no name, still open: [1 open 'y' 16] [2 open] [2 attrib] [1 delete 'y' 16]
+gone: [1 close_nowrite 'y' 16] [2 close_nowrite] [2 delete_self] [2 ignored]
+remove what is gone: -1 Invalid argument
+only making: 1 
+made: [1 create 'q' 16]
+and deleting: 1 
+both: [1 create 'r' 16] [1 delete 'r' 16]
+remove: 0 
+removed: [1 ignored]
+twice: -1 Invalid argument
+quiet: nothing
+a new number: 3 
+once: [3 open 'q' 16] [3 ignored]
+not a directory: -1 Not a directory
+the link itself: [4 attrib] [4 delete_self] [4 ignored]
+nothing: -1 Resource temporarily unavailable
+poll: 0 
+poll: 1 
+waiting: 96 
+too small: -1 Invalid argument
+one: 48 
+the other: [5 delete 'a name of some length' 32]
+write: -1 Bad file descriptor
+seek: 0 
+made once: [5 create 'same' 16]
+end: [5 ignored]
+the same is one: [6 modify 'same' 16]
+end: [6 ignored]
+the directory goes: [7 delete_self] [7 ignored]
+umount: 0 
+unmounted: [9 unmount] [9 ignored] [8 unmount dir] [8 ignored]
+waited: 32 late
+the other, too: 32 
+one is left: 32 
+all gone: -1 Directory not empty
+events 16385, said that some are lost: 1
+goes on: [1 create 'f' 16]
+made 4800, moved 1600, wrong 0

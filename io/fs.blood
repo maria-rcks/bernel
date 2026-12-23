@@ -45,6 +45,7 @@ pub const FS_SYS: u64 = 103
 
 /// A mount of this file system is gone, and all of it is written back. After the last one, let go of it.
 pub fn fs_end(fs: u64) needs { Hw } {
+    if Hw.vr64(fs + FS_MOUNTS) == 1 { watches_unmounted(fs) }
     if Hw.add64(fs + FS_MOUNTS, NONE) != 1 || fs == global(V_DEVICE_FILES) || fs == global(V_PTY_FILES) || Hw.r64(fs + FS_KIND) == FS_PROC { return }
     // Out of the list first, so nobody writes it back meanwhile.
     mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)

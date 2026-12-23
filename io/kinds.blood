@@ -30,6 +30,7 @@ pub fn kind_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno 
         KIND_NULL => 0,
         KIND_PIPE => pipe_read(file_data(f), mut b)?,
         KIND_FIFO => pipe_read(fifo_pipe(f), mut b)?,
+        KIND_NOTIFY => notify_read(file_data(f), mut b)?,
         KIND_SOCKET => socket_read(f, mut b)?,
         KIND_ARCHIVE => archive_read(f, mut b, at)?,
         KIND_FILE => open_read(f, mut b, at)?,
@@ -68,6 +69,7 @@ pub fn kind_queue(f: u64, write: bool) -> u64 needs { Hw } {
     match file_kind(f) {
         KIND_PIPE => pipe_queue(file_data(f), write),
         KIND_FIFO => pipe_queue(fifo_pipe(f), write),
+        KIND_NOTIFY => file_data(f),
         KIND_TERMINAL | KIND_PTY => terminal_queue(f, write),
         KIND_EPOLL => epoll_queue(file_data(f)),
         KIND_EVENT => event_queue(file_data(f), write),
@@ -87,7 +89,7 @@ pub fn kind_queue(f: u64, write: bool) -> u64 needs { Hw } {
 /// Whether [[kind_queue]] has an answer: false for files that are always ready.
 pub fn kind_waits(f: u64) -> bool needs { Hw } {
     match file_kind(f) {
-        KIND_PIPE | KIND_FIFO | KIND_TERMINAL | KIND_PTY | KIND_EPOLL | KIND_EVENT | KIND_TIMER | KIND_SIGNALS | KIND_SOCKET => true,
+        KIND_PIPE | KIND_FIFO | KIND_NOTIFY | KIND_TERMINAL | KIND_PTY | KIND_EPOLL | KIND_EVENT | KIND_TIMER | KIND_SIGNALS | KIND_SOCKET => true,
         KIND_PROC => proc_waits(f),
         KIND_PIDFD => true,
         _ => false,
@@ -118,6 +120,7 @@ pub fn kind_poll(f: u64) -> u64 needs { Hw } {
     match file_kind(f) {
         KIND_PIPE => pipe_poll(file_data(f), file_flags(f) & O_WRONLY != 0),
         KIND_FIFO => fifo_poll(f),
+        KIND_NOTIFY => notify_poll(file_data(f)),
         KIND_TERMINAL | KIND_PTY => terminal_poll(f),
         KIND_EPOLL => epoll_poll(file_data(f)),
         KIND_EVENT => event_poll(file_data(f)),
@@ -134,6 +137,7 @@ pub fn kind_poll(f: u64) -> u64 needs { Hw } {
 pub fn kind_close(f: u64) needs { Hw } {
     match file_kind(f) {
         KIND_PIPE => pipe_close(file_data(f), file_flags(f) & O_WRONLY != 0),
+        KIND_NOTIFY => notify_close(file_data(f)),
         KIND_FIFO => {
             fifo_close(f)
             open_close(f)
@@ -241,7 +245,7 @@ pub fn io_object_size(kind: u64) -> u64 {
         K_REQUEST => 2048,
         K_PAGE => 80,
         K_TREE => 544,
-        K_NODE => 640,
+        K_NODE => NODE_SIZE,
         K_NAME => 160,
         K_LONG_NAME => 256,
         K_MOUNT => 128,
@@ -262,6 +266,7 @@ pub fn io_object_size(kind: u64) -> u64 {
         K_PACKET => 256,
         K_TCP_OLD => OLD_SIZE,
         K_RECORD => RECORD_SIZE,
+        K_NOTIFY => NOTIFY_SIZE,
         _ => 64,
     }
 }
@@ -275,6 +280,7 @@ pub fn io_start() needs { Hw } {
     unix_start()
     inet_start()
     locks_start()
+    notify_start()
     links_start()
     tcp_start()
     looks_start()
