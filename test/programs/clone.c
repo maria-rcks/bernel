@@ -41,6 +41,20 @@ static void at_once(void) {
     p = c3((struct list){.flags = CLONE_CHILD_CLEARTID, .exit_signal = SIGCHLD, .child_tid = (long)n}, 88); if (!p) _exit(0); waitpid(p, &s, 0);
     p = c3((struct list){.flags = CLONE_CHILD_CLEARTID, .exit_signal = SIGCHLD, .child_tid = (long)(n + 1)}, 88); if (!p) execve(quick[0], quick + 1, 0); waitpid(p, &s, 0), printf("alone: %d after the end, %d after execve\n", n[0], n[1]);
 }
+// A group whose processes keep forking is killed as a whole: nobody may get away, also not a child that is just being made.
+// And a signal never makes a fork fail. The library blocks signals while it forks, all but SIGKILL, so SIGTERM is tried without it.
+static void ticks(int sig) {}
+static void killed_together(void) {
+    int x, away = 0; signal(SIGCHLD, SIG_DFL), srand(1);
+    for (int round = 0; round < 60; round++) {
+        int g = fork(); if (!g) { setpgid(0, 0); for (int i = 0; i < 3; i++) if (!fork()) for (;;) { int k = round % 2 ? fork() : syscall(SYS_fork); if (!k) pause(); if (k > 0 && rand() % 4 == 0) kill(k, 9), waitpid(k, &x, 0); usleep(50); } pause(); }
+        setpgid(g, g), usleep(500 + rand() % 3000), kill(-g, round % 2 ? SIGKILL : SIGTERM); int all = 0;
+        for (int t = 0; t < 400 && !all; t++) { int r; while ((r = waitpid(-1, &x, WNOHANG)) > 0); all = r < 0; if (!all) usleep(1000); }
+        if (!all) { away++, kill(-g, 9); while (waitpid(-1, &x, 0) > 0); }
+    }
+    printf("a group killed 60 times, somebody got away: %d\n", away);
+    struct sigaction a = {.sa_handler = ticks}; sigaction(SIGALRM, &a, 0); ualarm(200, 200); int failed = 0; for (int i = 0; i < 300; i++) { int k = fork(); if (!k) _exit(0); if (k < 0) failed++; while (k > 0 && waitpid(k, &x, 0) < 0); } ualarm(0, 0), printf("forks a signal made fail: %d\n", failed);
+}
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
     int s, p[2]; long pid; char b[16]; extern char **environ;
@@ -73,6 +87,7 @@ int main(int argc, char **argv) {
     refused("a flag nobody knows", (struct list){.flags = 1ul << 50, .exit_signal = SIGCHLD}, 88), refused("the signal among the flags", (struct list){.flags = SIGCHLD}, 88), refused("an old bit", (struct list){.flags = 0x400000}, 88), refused("a signal too high", (struct list){.exit_signal = 65}, 88);
     refused("a brother with a signal", (struct list){.flags = CLONE_PARENT, .exit_signal = SIGCHLD}, 88), refused("a stack without a size", (struct list){.exit_signal = SIGCHLD, .stack = (long)n}, 88), refused("a size without a stack", (struct list){.exit_signal = SIGCHLD, .stack_size = 99}, 88), refused("a thread alone", (struct list){.flags = CLONE_THREAD}, 88), refused("handlers both ways", (struct list){.flags = CLONE_CLEAR_SIGHAND | CLONE_SIGHAND | CLONE_VM}, 88);
     if (getpid() == 1) refused("a brother of the first", (struct list){.flags = CLONE_PARENT}, 88);
+    killed_together();
     say("none left", waitpid(-1, &s, __WALL));
     puts("done"), tcdrain(1);
     return 0;

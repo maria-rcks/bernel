@@ -1953,7 +1953,12 @@ fn tcp_listen_end(t: u64) needs { Hw } {
 
 /// The last user of the socket is gone. The connection may go on for a while without one.
 pub fn tcp_close(t: u64) needs { Hw } {
-    let linger = Hw.r64(t + TC_LINGER)
+    // Only a program that calls `close` waits. One that ends, or that was killed, has nobody to tell, and the kernel's own
+    // threads have better things to do. Then it goes on in the background.
+    let r = this_process()
+    let ends = r == 0 || Hw.vr64(r + R_ENDING) != 0
+    let set = Hw.r64(t + TC_LINGER)
+    let linger: u64 = if ends && set > 1 { 0 } else { set }
     if state(t) == ST_LISTENS { tcp_listen_end(t) }
     let _ = Hw.or64(t + S_SHUT, SHUT_READ | SHUT_WRITE)
     let unread = state(t) >= ST_OPEN && tcp_unread_in(t) != 0

@@ -42,6 +42,9 @@ pub const N_KIDS: u64 = 328
 pub const N_KIDS_LOCK: u64 = 336
 /// The one cached name of a directory. See [[name_claim]].
 pub const N_NAME: u64 = 352
+/// Records of who locked which part, see `io/locks.blood`, and for a named pipe that is open its pipe.
+pub const N_LOCKS: u64 = 360
+pub const N_PIPE: u64 = 368
 /// Blocks of 512 bytes, as `stat` shows them.
 pub const N_SECTORS: u64 = 320
 /// The file system's own, from here to 640.

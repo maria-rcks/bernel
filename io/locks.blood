@@ -1,0 +1,364 @@
+/// Locks on files, of three sorts. They only bind programs that ask for them.
+///
+/// - Records of a process (`F_SETLK`): a range of bytes. They go with the first descriptor for the file that the process
+///   closes, whichever that is, and a child doesn't get them. POSIX wants it so.
+/// - Records of an open file (`F_OFD_SETLK`): the same ranges, but they last as long as the open file.
+/// - `flock`: the whole file, for an open file. The other two sorts don't see it.
+///
+/// A node holds a list of its records. The list, and those who wait for one of them, are guarded by one of 63 locks, found
+/// by the node's address.
+namespace bernel
+
+const RC_NEXT: u64 = 0
+/// The process or the open file it belongs to.
+const RC_OWNER: u64 = 8
+/// The first byte and the last one.
+const RC_START: u64 = 16
+const RC_END: u64 = 24
+/// [[SHARED]] or [[ALONE]].
+const RC_WHAT: u64 = 32
+const RC_SORT: u64 = 40
+/// The process to name to who asks, or all ones when it isn't one's.
+const RC_PID: u64 = 48
+pub const RECORD_SIZE: u64 = 64
+
+const SHARED: u64 = 1
+const ALONE: u64 = 2
+const OF_PROCESS: u64 = 1
+const OF_FILE: u64 = 2
+const OF_FLOCK: u64 = 3
+/// Positions are signed.
+const LAST_BYTE: u64 = 0x7fff_ffff_ffff_ffff
+
+/// A frame of 64 places of 64 bytes: a spin lock, and at 16 the queue of who waits. The last one is for [[waits_note]].
+const V_LOCKS: u64 = V_IO + 120
+const LOCK_PLACES: u64 = 63
+
+pub fn locks_start() needs { Hw } { set_global(V_LOCKS, DIRECT + frame()) }
+
+fn locks_place(n: u64) -> u64 needs { Hw } { global(V_LOCKS) + mix(n) % LOCK_PLACES * 64 }
+
+@derive(Copy)
+struct Want { node: u64, owner: u64, sort: u64, what: u64, start: u64, end: u64, pid: u64 }
+
+/// A record in the way of what is wanted, or 0. The place's lock is held.
+fn locks_against(w: Want) -> u64 needs { Hw } {
+    let c = Hw.r64(w.node + N_LOCKS)
+    while c != 0 {
+        let sort = Hw.r64(c + RC_SORT)
+        let own = sort == w.sort && Hw.r64(c + RC_OWNER) == w.owner
+        if !own && (sort == OF_FLOCK) == (w.sort == OF_FLOCK) && Hw.r64(c + RC_START) <= w.end && w.start <= Hw.r64(c + RC_END) && (w.what == ALONE || Hw.r64(c + RC_WHAT) == ALONE) { return c }
+        c = Hw.r64(c + RC_NEXT)
+    }
+    0
+}
+
+/// Give the owner what is wanted, or take the range away when `what` is 0. Fails with `EAGAIN` when another has it, and
+/// then `other` is whose it is.
+fn locks_try(w: Want, mut other: u64) needs { Hw } fails { Errno } {
+    // One for the range, and one for the rest when it is cut out of the middle of another.
+    let new = object_new(K_RECORD)?
+    let rest = object_new(K_RECORD) ?? 0
+    if rest == 0 {
+        object_free(K_RECORD, new)
+        fail ENOMEM
+    }
+    let place = locks_place(w.node)
+    let gone: u64 = 0
+    let flags = lock(place)
+    let against: u64 = if w.what == 0 { 0 } else { locks_against(w) }
+    if against != 0 { other = if Hw.r64(against + RC_SORT) == OF_PROCESS { Hw.r64(against + RC_OWNER) } else { 0 } } else {
+        let start = w.start
+        let end = w.end
+        let at = w.node + N_LOCKS
+        while Hw.r64(at) != 0 {
+            let c = Hw.r64(at)
+            let a = Hw.r64(c + RC_START)
+            let b = Hw.r64(c + RC_END)
+            if Hw.r64(c + RC_OWNER) != w.owner || Hw.r64(c + RC_SORT) != w.sort {
+                at = c + RC_NEXT
+                continue
+            }
+            let drop = false
+            if w.what != 0 && Hw.r64(c + RC_WHAT) == w.what && (a <= end || a == end + 1) && (start <= b || start == b + 1) {
+                // It touches one of the same kind: they become one.
+                start = smaller(start, a)
+                end = larger(end, b)
+                drop = true
+            } else {
+                if a <= end && start <= b {
+                    // It gives way to the new one, as far as they overlap.
+                    if a < start && b > end {
+                        Hw.copy(rest, c, RECORD_SIZE)
+                        Hw.w64(rest + RC_START, end + 1)
+                        Hw.w64(c + RC_END, start - 1)
+                        Hw.w64(c + RC_NEXT, rest)
+                        rest = 0
+                    } else { if a < start { Hw.w64(c + RC_END, start - 1) } else { if b > end { Hw.w64(c + RC_START, end + 1) } else { drop = true } } }
+                }
+            }
+            if drop {
+                Hw.w64(at, Hw.r64(c + RC_NEXT))
+                Hw.w64(c + RC_NEXT, gone)
+                gone = c
+            } else { at = c + RC_NEXT }
+        }
+        if w.what != 0 {
+            Hw.w64(new + RC_OWNER, w.owner)
+            Hw.w64(new + RC_START, start)
+            Hw.w64(new + RC_END, end)
+            Hw.w64(new + RC_WHAT, w.what)
+            Hw.w64(new + RC_SORT, w.sort)
+            Hw.w64(new + RC_PID, w.pid)
+            Hw.w64(new + RC_NEXT, Hw.r64(w.node + N_LOCKS))
+            Hw.store_rel64(w.node + N_LOCKS, new)
+            new = 0
+        }
+    }
+    unlock(place, flags)
+    if new != 0 { object_free(K_RECORD, new) }
+    if rest != 0 { object_free(K_RECORD, rest) }
+    records_free(gone)
+    if against != 0 { fail EAGAIN }
+    // Something may be free now, also after a lock for oneself became a shared one.
+    if w.what != ALONE { wake(place + 16, IN, EVERYONE) }
+}
+
+fn records_free(list: u64) needs { Hw } {
+    let c = list
+    while c != 0 {
+        let next = Hw.r64(c + RC_NEXT)
+        object_free(K_RECORD, c)
+        c = next
+    }
+}
+
+/// Take it, waiting as long as it takes.
+fn locks_take(w: Want) needs { Hw } fails { Errno } {
+    let queue = locks_place(w.node) + 16
+    while true {
+        let other: u64 = 0
+        wait_add(queue, thread_waiter(), IN, this_thread())
+        sleep_prepare()
+        let r: Result<u64, Errno> = try { locks_try(w, mut other)?; 0 }
+        let again = r is .Err(e) && e.code == EAGAIN.code
+        let stopped = signal_waits()
+        let note: u64 = 0
+        let circle = false
+        if again && !stopped && other != 0 && w.sort == OF_PROCESS {
+            note = waits_note(w.owner, other)
+            circle = note == 0
+        }
+        if again && !stopped && !circle { wait_sleep(thread_waiter(), NEVER) } else { sleep_cancel() }
+        let _ = wait_remove(thread_waiter())
+        if note != 0 { waits_forget(note) }
+        if !again {
+            let _ = unpack(r)?
+            return
+        }
+        if circle { fail EDEADLK }
+        if stopped { fail RESTART }
+        give_way()
+    }
+}
+
+// ---- which process waits for a record of which other, to find circles. They are in a list of their own, in the records'
+// form: the owner waits for the one in `RC_START`
+
+fn waits() -> u64 needs { Hw } { global(V_LOCKS) + LOCK_PLACES * 64 }
+
+/// Note that `who` is about to wait for `other`, unless that one already waits for `who`, directly or through others.
+/// Then, and only then, 0.
+fn waits_note(who: u64, other: u64) -> u64 needs { Hw } {
+    // Without memory nobody looks for a circle. That one waits is still true.
+    let note = object_new(K_RECORD) ?? 0
+    let flags = lock(waits())
+    let circle = false
+    let at = other
+    // As long as a chain may get. Longer ones aren't looked through.
+    for _ in 0..64 {
+        if at == who { circle = true; break }
+        let c = Hw.r64(waits() + 16)
+        while c != 0 && Hw.r64(c + RC_OWNER) != at { c = Hw.r64(c + RC_NEXT) }
+        if c == 0 { break }
+        at = Hw.r64(c + RC_START)
+    }
+    if !circle && note != 0 {
+        Hw.w64(note + RC_OWNER, who)
+        Hw.w64(note + RC_START, other)
+        Hw.w64(note + RC_NEXT, Hw.r64(waits() + 16))
+        Hw.w64(waits() + 16, note)
+    }
+    unlock(waits(), flags)
+    if circle && note != 0 { object_free(K_RECORD, note) }
+    if circle { return 0 }
+    if note == 0 { 1 } else { note }
+}
+
+fn waits_forget(note: u64) needs { Hw } {
+    if note == 1 { return }
+    let flags = lock(waits())
+    let at = waits() + 16
+    while Hw.r64(at) != 0 && Hw.r64(at) != note { at = Hw.r64(at) + RC_NEXT }
+    if Hw.r64(at) == note { Hw.w64(at, Hw.r64(note + RC_NEXT)) }
+    unlock(waits(), flags)
+    object_free(K_RECORD, note)
+}
+
+// ---- letting go
+
+/// Take away everything an owner has on a node.
+fn locks_drop(n: u64, owner: u64) needs { Hw } {
+    let place = locks_place(n)
+    let gone: u64 = 0
+    let flags = lock(place)
+    let at = n + N_LOCKS
+    while Hw.r64(at) != 0 {
+        let c = Hw.r64(at)
+        if Hw.r64(c + RC_OWNER) == owner {
+            Hw.w64(at, Hw.r64(c + RC_NEXT))
+            Hw.w64(c + RC_NEXT, gone)
+            gone = c
+        } else { at = c + RC_NEXT }
+    }
+    unlock(place, flags)
+    if gone == 0 { return }
+    records_free(gone)
+    wake(place + 16, IN, EVERYONE)
+}
+
+/// Process `r` took a file out of its table of descriptors: its records on it are gone.
+@inline
+pub fn locks_closed(r: u64, f: u64) needs { Hw } {
+    if file_kind(f) != KIND_FILE { return }
+    let n = file_node(f)
+    if Hw.vr64(n + N_LOCKS) != 0 { locks_drop(n, r) }
+}
+
+/// The last user of an open file is gone.
+@inline
+pub fn locks_of_file(f: u64, n: u64) needs { Hw } { if Hw.vr64(n + N_LOCKS) != 0 { locks_drop(n, f) } }
+
+// ---- the calls. `struct flock` is the type in 16 bits, where the start counts from in 16, the start at 8, the length at 16
+// and a process at 24
+
+const FLOCK_SIZE: u64 = 32
+
+/// `F_GETLK` 5, `F_SETLK` 6, `F_SETLKW` 7, and the same for open files from 36 on.
+pub fn lock_control(fd: u64, what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let r: Result<u64, Errno> = try { lock_file(f, fd, what, at)? }
+    file_drop(f)
+    unpack(r)?
+}
+
+fn lock_file(f: u64, fd: u64, what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
+    let ofd = what >= 36
+    let op = if ofd { what - 31 } else { what }
+    if !user_range(at, FLOCK_SIZE) { fail EFAULT }
+    let head = get_user32(at)?.to_u64()
+    let from = get_user64(at + 8)?
+    let len = get_user64(at + 16)?
+    if ofd && get_user32(at + 24)? != 0 { fail EINVAL }
+    if file_kind(f) == KIND_PATH { fail EBADF }
+    let n = file_node(f)
+    if n == 0 { fail EINVAL }
+    let base = match head >> 16 {
+        0 => 0,
+        1 => Hw.vr64(f + O_POSITION),
+        2 => Hw.vr64(n + N_SIZE),
+        _ => fail EINVAL,
+    }
+    let (start, end) = lock_range(base, from, len)?
+    let sort = match head & 0xffff { 0 => SHARED, 1 => ALONE, 2 => 0, _ => fail EINVAL }
+    let me = this_process()
+    let w = Want { node: n, owner: if ofd { f } else { me }, sort: if ofd { OF_FILE } else { OF_PROCESS }, what: sort, start, end, pid: if ofd { 0xffff_ffff } else { Hw.r64(me + R_ID) } }
+    if op == 5 {
+        if sort == 0 { fail EINVAL }
+        return lock_ask(w, at)?
+    }
+    let access = file_flags(f) & 3
+    if sort == SHARED && access == O_WRONLY || sort == ALONE && access == 0 { fail EBADF }
+    let other: u64 = 0
+    if op == 6 || sort == 0 { locks_try(w, mut other)? } else { locks_take(w)? }
+    // Another thread may have closed the descriptor meanwhile, and found nothing to take away yet.
+    if !ofd && sort != 0 {
+        let now = try { fd_file(fd)? } catch { Errno { .. } => 0 }
+        if now != 0 { file_drop(now) }
+        if now != f { locks_drop(n, me) }
+    }
+    0
+}
+
+/// First and last byte of `len` bytes from `base + from` on. A length of 0 means up to the end, whatever that will be, and a
+/// negative one the bytes before.
+@overflow(wrap)
+fn lock_range(base: u64, from: u64, len: u64) -> (u64, u64) fails { Errno } {
+    let start = base + from
+    // Both are signed, so a sum may leave the range on either side.
+    if from <= LAST_BYTE && start > LAST_BYTE { fail EOVERFLOW }
+    if start > LAST_BYTE { fail EINVAL }
+    if len == 0 { return (start, LAST_BYTE) }
+    if len <= LAST_BYTE {
+        let end = start + len - 1
+        if end > LAST_BYTE { fail EOVERFLOW }
+        return (start, end)
+    }
+    let less = 0 - len
+    if less > start { fail EINVAL }
+    (start - less, start - 1)
+}
+
+/// Tell who is in the way, or that nobody is.
+fn lock_ask(w: Want, at: u64) -> u64 needs { Hw } fails { Errno } {
+    let place = locks_place(w.node)
+    let flags = lock(place)
+    let c = locks_against(w)
+    let found = c != 0
+    let what: u64 = if found { Hw.r64(c + RC_WHAT) } else { 0 }
+    let start: u64 = if found { Hw.r64(c + RC_START) } else { 0 }
+    let end: u64 = if found { Hw.r64(c + RC_END) } else { 0 }
+    let pid: u64 = if found { Hw.r64(c + RC_PID) } else { 0 }
+    unlock(place, flags)
+    if !found {
+        put_user32(at, ((get_user32(at)?.to_u64() & 0xffff_0000) | 2).to_u32())?
+        return 0
+    }
+    put_user32(at, if what == ALONE { 1 } else { 0 })?
+    put_user64(at + 8, start)?
+    put_user64(at + 16, if end == LAST_BYTE { 0 } else { end - start + 1 })?
+    put_user32(at + 24, pid.to_u32())?
+    0
+}
+
+pub fn call_flock(fd: u64, op: u64) -> u64 needs { Hw } fails { Errno } {
+    let now = op & 4 != 0
+    let what = match op & 0xffff_fffb { 1 => SHARED, 2 => ALONE, 8 => 0, _ => fail EINVAL }
+    let f = fd_file(fd)?
+    let r: Result<u64, Errno> = try {
+        if file_kind(f) == KIND_PATH { fail EBADF }
+        let n = file_node(f)
+        if n == 0 { fail EINVAL }
+        let w = Want { node: n, owner: f, sort: OF_FLOCK, what, start: 0, end: LAST_BYTE, pid: 0 }
+        if !flock_has(w) {
+            let other: u64 = 0
+            // Changing from one to the other lets go first, so others may come in between. flock(2) says so.
+            if what != 0 { locks_try(Want { what: 0, ..w }, mut other)? }
+            if now || what == 0 { locks_try(w, mut other)? } else { locks_take(w)? }
+        }
+        0
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+/// Whether it has exactly that already.
+fn flock_has(w: Want) -> bool needs { Hw } {
+    let place = locks_place(w.node)
+    let flags = lock(place)
+    let c = Hw.r64(w.node + N_LOCKS)
+    while c != 0 && !(Hw.r64(c + RC_OWNER) == w.owner && Hw.r64(c + RC_SORT) == OF_FLOCK) { c = Hw.r64(c + RC_NEXT) }
+    let has = c != 0 && Hw.r64(c + RC_WHAT) == w.what
+    unlock(place, flags)
+    has
+}

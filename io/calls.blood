@@ -41,6 +41,7 @@ pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         53 => call_socketpair(a, b, c, d)?,
         54 => call_setsockopt(a, b, c, d, e)?,
         55 => call_getsockopt(a, b, c, d, e)?,
+        73 => call_flock(a, b & 0xffff_ffff)?,
         74 => call_fsync(a, false)?,
         75 => call_fsync(a, true)?,
         76 => call_truncate(a, b)?,

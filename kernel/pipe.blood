@@ -15,6 +15,8 @@ const P_READ_QUEUE: u64 = 88
 const P_WRITE_QUEUE: u64 = 120
 const P_FRAMES: u64 = 152
 const P_FRAME_COUNT: u64 = 16
+/// How often it was opened for reading, and in the upper half for writing. Only for one with a name.
+const P_OPENED: u64 = 280
 const P_SIZE: u64 = 0x1_0000
 /// A write up to this long is never mixed with another.
 const PIPE_BUF: u64 = 4096
@@ -32,6 +34,34 @@ pub fn pipe_new(flags: u64) -> (u64, u64) needs { Hw } fails { Errno } {
     if w is .Ok(b) { file_drop(b) } else { pipe_close(p, true) }
     fail ENOMEM
 }
+
+// ---- for a pipe with a name, see `io/fifo.blood`: it has no ends at first, and they come and go
+
+pub fn pipe_bare() -> u64 needs { Hw } fails { Errno } { object_new(K_PIPE)? }
+
+/// Add an end, or both, and tell who waits for one.
+pub fn pipe_join(p: u64, read: bool, write: bool) needs { Hw } {
+    mutex_lock(p + P_MUTEX)
+    if read { Hw.store_rel64(p + P_READERS, Hw.r64(p + P_READERS) + 1) }
+    if write { Hw.store_rel64(p + P_WRITERS, Hw.r64(p + P_WRITERS) + 1) }
+    let _ = Hw.add64(p + P_ENDS, if read && write { 2 } else { 1 })
+    let _ = Hw.add64(p + P_OPENED, (if read { 1 } else { 0 }) + (if write { 1 << 32 } else { 0 }))
+    mutex_unlock(p + P_MUTEX)
+    if write { wake(p + P_READ_QUEUE, IN, EVERYONE) }
+    if read { wake(p + P_WRITE_QUEUE, OUT, EVERYONE) }
+}
+
+/// Whether anyone has a side open now.
+pub fn pipe_has(p: u64, write: bool) -> bool needs { Hw } { Hw.load_acq64(p + (if write { P_WRITERS } else { P_READERS })) != 0 }
+
+/// How often a side was opened, so one that came and went is noticed as well.
+pub fn pipe_opened(p: u64, write: bool) -> u64 needs { Hw } {
+    let n = Hw.load_acq64(p + P_OPENED)
+    if write { n >> 32 } else { n & 0xffff_ffff }
+}
+
+/// How many ends there are.
+pub fn pipe_ends(p: u64) -> u64 needs { Hw } { Hw.vr64(p + P_ENDS) }
 
 /// The place of byte `n` of the stream, made if `make`; 0 without memory.
 fn pipe_place(p: u64, n: u64, make: bool) -> u64 needs { Hw } {

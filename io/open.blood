@@ -11,6 +11,8 @@ pub const OP_NODE: u64 = 32
 const OP_AHEAD: u64 = 40
 /// For a directory in memory: the name a listing goes on with, held, or 0. See [[memory_names]].
 pub const OP_NEXT: u64 = 64
+/// For a named pipe opened without waiting: how often it had been opened for writing by then, or all ones.
+pub const OP_WRITERS: u64 = 88
 
 /// Open `at` as `flags` say. Takes over its references. `made` says this caller just created it, so its mode doesn't
 /// matter yet.
@@ -76,6 +78,7 @@ fn open_place(at: Place, flags: u64, made: bool) -> u64 needs { Hw } fails { Err
             node_drop(bytes)
             unpack(r)?
         }
+        S_IFIFO => fifo_open(at, n, flags)?,
         _ => fail ENXIO,
     }
 }
@@ -96,7 +99,7 @@ fn open_device(at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errno 
 }
 
 /// A file with an object of ours behind it. Takes over the references of `at` when it succeeds.
-fn open_file(kind: u64, at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+pub fn open_file(kind: u64, at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     let o = object_new(K_OPEN)?
     Hw.w64(o + OP_MOUNT, at.mount)
     Hw.w64(o + OP_NAME, at.name)
@@ -118,6 +121,7 @@ pub fn open_close(f: u64) needs { Hw } {
     let o = open_of(f)
     if o == 0 { return }
     let n = Hw.r64(o + OP_NODE)
+    locks_of_file(f, n)
     if writes_to_disk(file_kind(f), n, file_flags(f)) { mount_writer(Hw.r64(o + OP_MOUNT), NONE) }
     if Hw.r64(o + OP_NEXT) != 0 { name_drop(Hw.r64(o + OP_NEXT)) }
     node_drop(Hw.r64(o + OP_NODE))
@@ -128,7 +132,7 @@ pub fn open_close(f: u64) needs { Hw } {
 /// The kinds of file whose data is such an object. A console the kernel opened itself has none.
 pub fn open_of(f: u64) -> u64 needs { Hw } {
     let kind = file_kind(f)
-    if kind == KIND_TERMINAL || kind == KIND_PTY || kind == KIND_PROC || (kind >= KIND_FILE && kind <= KIND_RANDOM) { file_data(f) } else { 0 }
+    if kind == KIND_TERMINAL || kind == KIND_PTY || kind == KIND_PROC || kind == KIND_FIFO || (kind >= KIND_FILE && kind <= KIND_RANDOM) { file_data(f) } else { 0 }
 }
 
 /// The node an open file reads and writes, or 0.

@@ -37,12 +37,14 @@
 - Unix sockets: streams, datagrams and sequenced packets, names in the file system and abstract ones, passing descriptors and credentials, time limits. Sockets that only hold each other in messages are found and freed
 - UDP and TCP over IPv4 and IPv6 within the machine: ports, `SO_REUSEPORT`, lost packets sent again with selective acknowledgment, half-closed connections, keepalive, time limits
 - virtio network cards, with ARP, IPv4, answers to `ping`, UDP and TCP to other machines, and addresses and routes by the old calls (`ifconfig`, `route`)
+- locks on files: records of a process and of an open file, `flock`, waiting with a look for circles
+- pipes with names in the file system
 - `readv`, `writev` and their four relatives; up to 4 KiB is written in one go, so lines of two programs don't mix
 
 ## Not there yet
 
 - no `/sys`, no IPv6 over a card, no `ip` and no DHCP: [docs/network.md](docs/network.md) has the plan
-- of files: `fallocate`, extended attributes, file locks, `inotify`, and FIFOs; `nosuid`, `nodev` and `noexec` are accepted but do nothing yet
+- of files: `fallocate`, extended attributes and `inotify`; `nosuid`, `nodev` and `noexec` are accepted but do nothing yet
 - `timer_create`, real-time signals that queue, priorities, `waitid`, namespaces and control groups
 
 ## Checked
@@ -115,6 +117,7 @@ bernel does less per call than Linux: no security modules, no tracing, no cgroup
 ## Known gaps
 
 - ext4 refuses blocks of 1 and 2 KiB, encryption, inline data and the bitmap clusters of `bigalloc`. Files without extents (from ext2 and ext3) and disks with an unfinished orphan file can only be read.
+- A signal to a whole group that arrives while one of its processes forks with signals blocked, as C libraries do, doesn't reach the new child. `SIGKILL` can't be blocked and always reaches all.
 - An indexed directory that grows while a program lists it may show a name twice or not at all.
 - One lock covers all descriptors that wait in messages, and while the search for lost sockets runs, none can be sent or received. It gets at most one part in 32 of the time.
 - TCP has no timestamps, congestion control only as in RFC 5681, and no urgent data. A flood of half-open connections is only limited, without cookies.

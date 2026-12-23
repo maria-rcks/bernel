@@ -1,0 +1,123 @@
+== records
+write: 0 
+own: free
+all: write, 10 and 10 bytes, whence 0, by the first
+before: free
+after: free
+try: -1 Resource temporarily unavailable
+beside: 0 
+cut a hole: 0 
+first: write, 10 and 3 bytes, whence 0, by the first
+hole: free
+second: write, 16 and 4 bytes, whence 0, by the first
+fill it: 0 
+one again: write, 10 and 10 bytes, whence 0, by the first
+read in the middle: 0 
+middle, read: free
+middle, write: read, 14 and 2 bytes, whence 0, by the first
+end: write, 16 and 4 bytes, whence 0, by the first
+share: 0 
+from here: 0 
+from the end: 0 
+backwards: 0 
+here: write, 105 and 5 bytes, whence 0, by the first
+back: write, 250 and 50 bytes, whence 0, by the first
+end: write, 990 and 0 bytes, whence 0, by the first
+before the start: -1 Invalid argument
+too far back: -1 Invalid argument
+just: 0 
+past the last: -1 Value too large for data type
+the last: 0 
+sum too large: -1 Value too large for data type
+no such type: -1 Invalid argument
+no such start: -1 Invalid argument
+ask for none: -1 Invalid argument
+bad address: -1 Bad address
+bad file: -1 Bad file descriptor
+write on one to read: -1 Bad file descriptor
+read on one to write: -1 Bad file descriptor
+closed another: free
+closed a copy: free
+replaced one: free
+a child's: write, 0 and 0 bytes, whence 0, by another
+it ended: free
+wait: 0 
+long enough: 1 
+interrupted: -1 Interrupted system call
+started over: 0 
+circle: -1 Resource deadlock would occur
+the other: 0 
+== open files
+of a file: 0 
+by another: write, 0 and 10 bytes, whence 0, by a file
+try: -1 Resource temporarily unavailable
+of the process: -1 Resource temporarily unavailable
+a copy has it: write, 0 and 10 bytes, whence 0, by a file
+a child, too: 0 
+now to read: read, 0 and 10 bytes, whence 0, by a file
+closed: free
+with a process: -1 Invalid argument
+a process's: write, 0 and 0 bytes, whence 0, by the first
+whole: 0 
+another: -1 Resource temporarily unavailable
+records don't mind: 0 
+again: 0 
+to share: 0 
+another: 0 
+alone: -1 Resource temporarily unavailable
+lost it: 0 
+free: 0 
+free twice: 0 
+nonsense: -1 Invalid argument
+bad file: -1 Bad file descriptor
+a child took it: -1 Resource temporarily unavailable
+so we have it: 0 
+still: -1 Resource temporarily unavailable
+closed: 0 
+== crowd
+added up: 2400, wrong 0
+added up: 2400, wrong 0
+added up: 2400, wrong 0
+all gone: free
+== pipes
+make: 0 
+again: -1 File exists
+10640 0
+nobody reads: -1 No such device or address
+to read: 1 
+nobody wrote: ready 0
+read: 0 
+to write: 1 
+empty: ready 0
+room: ready 4
+read: -1 Resource temporarily unavailable
+write: 5 
+full: ready 1
+a part: 2 
+10640 1
+seek: -1 Invalid seek
+read on the wrong side: -1 Bad file descriptor
+write on the wrong side: -1 Bad file descriptor
+gone: ready 11
+the rest: 3 
+end: 0 
+another: ready 0
+nothing yet: -1 Resource temporarily unavailable
+nobody reads: -1 Broken pipe
+broken: ready c
+both: 1 
+to itself: 2 
+back: 2 
+both: ready 4
+nothing is kept: 0 
+waited to read: 1 
+read: 4 
+end: 0 
+waited to write: 1 
+it read: 7 
+one that only looked in: 0 
+interrupted: -1 Interrupted system call
+nobody is left: -1 No such device or address
+without a name: 1 
+still: 1 
+from many: 400000, wrong 0

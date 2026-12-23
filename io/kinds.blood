@@ -16,6 +16,8 @@ pub const KIND_ZERO: u64 = 20
 pub const KIND_FULL: u64 = 21
 pub const KIND_RANDOM: u64 = 22
 pub const KIND_SOCKET: u64 = 48
+/// A pipe with a name in the file system.
+pub const KIND_FIFO: u64 = 49
 
 /// Move bytes into `b` from `at` on. Returns how many, 0 at the end, or `EAGAIN` when there are none yet.
 pub fn kind_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {
@@ -27,6 +29,7 @@ pub fn kind_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno 
         KIND_SIGNALS => signals_read(file_data(f), mut b)?,
         KIND_NULL => 0,
         KIND_PIPE => pipe_read(file_data(f), mut b)?,
+        KIND_FIFO => pipe_read(fifo_pipe(f), mut b)?,
         KIND_SOCKET => socket_read(f, mut b)?,
         KIND_ARCHIVE => archive_read(f, mut b, at)?,
         KIND_FILE => open_read(f, mut b, at)?,
@@ -45,6 +48,7 @@ pub fn kind_write(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno
         KIND_PROC => proc_write(f, mut b)?,
         KIND_EVENT => event_write(file_data(f), mut b)?,
         KIND_PIPE => pipe_write(file_data(f), mut b)?,
+        KIND_FIFO => pipe_write(fifo_pipe(f), mut b)?,
         KIND_SOCKET => socket_write(f, mut b)?,
         KIND_FILE => open_write(f, mut b, at)?,
         KIND_NULL | KIND_ZERO | KIND_RANDOM => {
@@ -63,6 +67,7 @@ pub fn kind_write(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno
 pub fn kind_queue(f: u64, write: bool) -> u64 needs { Hw } {
     match file_kind(f) {
         KIND_PIPE => pipe_queue(file_data(f), write),
+        KIND_FIFO => pipe_queue(fifo_pipe(f), write),
         KIND_TERMINAL | KIND_PTY => terminal_queue(f, write),
         KIND_EPOLL => epoll_queue(file_data(f)),
         KIND_EVENT => event_queue(file_data(f), write),
@@ -80,7 +85,7 @@ pub fn kind_queue(f: u64, write: bool) -> u64 needs { Hw } {
 /// Whether [[kind_queue]] has an answer: false for files that are always ready.
 pub fn kind_waits(f: u64) -> bool needs { Hw } {
     match file_kind(f) {
-        KIND_PIPE | KIND_TERMINAL | KIND_PTY | KIND_EPOLL | KIND_EVENT | KIND_TIMER | KIND_SIGNALS | KIND_SOCKET => true,
+        KIND_PIPE | KIND_FIFO | KIND_TERMINAL | KIND_PTY | KIND_EPOLL | KIND_EVENT | KIND_TIMER | KIND_SIGNALS | KIND_SOCKET => true,
         _ => false,
     }
 }
@@ -108,6 +113,7 @@ pub fn kind_time(f: u64, write: bool) -> u64 needs { Hw } { if file_kind(f) == K
 pub fn kind_poll(f: u64) -> u64 needs { Hw } {
     match file_kind(f) {
         KIND_PIPE => pipe_poll(file_data(f), file_flags(f) & O_WRONLY != 0),
+        KIND_FIFO => fifo_poll(f),
         KIND_TERMINAL | KIND_PTY => terminal_poll(f),
         KIND_EPOLL => epoll_poll(file_data(f)),
         KIND_EVENT => event_poll(file_data(f)),
@@ -122,6 +128,10 @@ pub fn kind_poll(f: u64) -> u64 needs { Hw } {
 pub fn kind_close(f: u64) needs { Hw } {
     match file_kind(f) {
         KIND_PIPE => pipe_close(file_data(f), file_flags(f) & O_WRONLY != 0),
+        KIND_FIFO => {
+            fifo_close(f)
+            open_close(f)
+        }
         KIND_TERMINAL | KIND_PTY => {
             terminal_close(f)
             open_close(f)
@@ -243,6 +253,7 @@ pub fn io_object_size(kind: u64) -> u64 {
         K_CHUNK => 512,
         K_PACKET => 256,
         K_TCP_OLD => OLD_SIZE,
+        K_RECORD => RECORD_SIZE,
         _ => 64,
     }
 }
@@ -255,6 +266,7 @@ pub fn io_start() needs { Hw } {
     names_start()
     unix_start()
     inet_start()
+    locks_start()
     links_start()
     tcp_start()
     looks_start()

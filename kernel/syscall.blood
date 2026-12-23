@@ -58,6 +58,7 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         3 => {
             let f = fd_swap(a, 0, false)?
             if f == 0 { fail EBADF }
+            locks_closed(this_process(), f)
             file_drop(f)
             0
         }
@@ -580,6 +581,7 @@ fn fcntl(fd: u64, what: u64, value: u64) -> u64 needs { Hw } fails { Errno } {
             file_drop(f)
             0
         }
+        5 | 6 | 7 | 36 | 37 | 38 => lock_control(fd, what, value)?,
         _ => fail EINVAL,
     }
 }
@@ -650,7 +652,10 @@ fn dup_to(fd: u64, to: u64, cloexec: bool) -> u64 needs { Hw } fails { Errno } {
     }
     let was = try fd_swap(to, f, cloexec)
     match was {
-        .Ok(old) => if old != 0 { file_drop(old) }
+        .Ok(old) => if old != 0 {
+            locks_closed(this_process(), old)
+            file_drop(old)
+        }
         .Err(e) => {
             file_drop(f)
             fail e
@@ -823,7 +828,10 @@ fn close_range(first: u64, last: u64, how: u64) -> u64 needs { Hw } fails { Errn
     for fd in first..smaller(last, FILES_MAX - 1) + 1 {
         if how & 4 != 0 { let _ = try { fd_cloexec(fd, true, true)? } catch { Errno { .. } => false } } else {
             let f = try { fd_swap(fd, 0, false)? } catch { Errno { .. } => 0 }
-            if f != 0 { file_drop(f) }
+            if f != 0 {
+                locks_closed(this_process(), f)
+                file_drop(f)
+            }
         }
     }
     0

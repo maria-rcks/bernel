@@ -448,7 +448,7 @@ fn register_place(i: u64) -> u64 {
 /// Make the program go on in its handler, with what it needs to come back on its stack.
 fn signal_enter(frame: u64, h: Handler, what: News) needs { Hw } {
     if frame_is_restart(frame) {
-        if h.flags & SA_RESTART != 0 { restart(frame) } else { Hw.w64(frame + F_RAX, 0xffff_ffff_ffff_fffc) }
+        if h.flags & SA_RESTART != 0 || is_fork(Hw.r64(frame + F_ERROR)) { restart(frame) } else { Hw.w64(frame + F_RAX, 0xffff_ffff_ffff_fffc) }
     }
     let ok = try { signal_push(frame, h, what)?; true } catch { Errno { .. } => false }
     if !ok { process_exit(SIGSEGV) }
@@ -564,6 +564,9 @@ pub fn signal_set_mask(mask: u64) needs { Hw } {
 
 @inline
 pub fn frame_is_restart(frame: u64) -> bool needs { Hw } { Hw.r64(frame + F_VECTOR) == 256 && Hw.r64(frame + F_RAX) == 0xffff_ffff_ffff_fe00 }
+
+/// `clone`, `fork`, `vfork` and `clone3` start over whatever the handler asked for: they never fail with `EINTR`.
+fn is_fork(call: u64) -> bool { call == 56 || call == 57 || call == 58 || call == 435 }
 
 /// Go back to the `syscall` instruction, which is two bytes long, with the number in place again.
 pub fn restart(frame: u64) needs { Hw } {

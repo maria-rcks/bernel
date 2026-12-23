@@ -41,5 +41,7 @@ a size without a stack: -1 Invalid argument
 a thread alone: -1 Invalid argument
 handlers both ways: -1 Invalid argument
 a brother of the first: -1 Invalid argument
+a group killed 60 times, somebody got away: 0
+forks a signal made fail: 0
 none left: -1 No child process
 done

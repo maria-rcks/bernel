@@ -1,0 +1,86 @@
+/// Pipes with a name. The name is a file of its own kind; while anyone has it open, its node holds a pipe, the same as
+/// `pipe` makes. Opening one side waits for someone who opens the other.
+namespace bernel
+
+pub fn fifo_pipe(f: u64) -> u64 needs { Hw } { Hw.r64(file_node(f) + N_PIPE) }
+
+fn fifo_reads(f: u64) -> bool needs { Hw } { file_flags(f) & 3 != O_WRONLY }
+fn fifo_writes(f: u64) -> bool needs { Hw } { file_flags(f) & 3 != 0 }
+
+/// Open it. As with [[open_file]], the references of `at` are taken over when this succeeds, and only then.
+pub fn fifo_open(at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    let access = flags & 3
+    let read = access != O_WRONLY
+    let write = access != 0
+    let now = flags & O_NONBLOCK != 0
+    // The node's mutex keeps the pipe from going while an end is added, or from being made twice.
+    mutex_lock(n + N_LOCK)
+    let before: u64 = 0
+    let r: Result<u64, Errno> = try {
+        let p = Hw.r64(n + N_PIPE)
+        // Nobody would ever read it.
+        if now && !read && (p == 0 || !pipe_has(p, false)) { fail ENXIO }
+        let fresh = p == 0
+        if fresh { p = pipe_bare()? }
+        let f = try { open_file(KIND_FIFO, at, n, flags)? } catch { e => {
+            if fresh { object_free(K_PIPE, p) }
+            fail e
+        } }
+        Hw.w64(n + N_PIPE, p)
+        before = pipe_opened(p, !write)
+        Hw.w64(file_data(f) + OP_WRITERS, if now && read && !write && !pipe_has(p, true) { before } else { NONE })
+        pipe_join(p, read, write)
+        f
+    }
+    mutex_unlock(n + N_LOCK)
+    let f = unpack(r)?
+    if now || read && write { return f }
+    let p = Hw.r64(n + N_PIPE)
+    if !fifo_wait(p, write, before) {
+        // The caller still has its references to the place.
+        place_hold(at)
+        file_drop(f)
+        fail RESTART
+    }
+    f
+}
+
+/// Wait until someone opens the other side, or has it open. False when a signal came first.
+fn fifo_wait(p: u64, write: bool, before: u64) -> bool needs { Hw } {
+    while true {
+        wait_add(pipe_queue(p, write), thread_waiter(), if write { OUT } else { IN }, this_thread())
+        sleep_prepare()
+        let there = pipe_has(p, !write) || pipe_opened(p, !write) != before
+        let stopped = signal_waits()
+        if !there && !stopped { wait_sleep(thread_waiter(), NEVER) } else { sleep_cancel() }
+        let _ = wait_remove(thread_waiter())
+        if there { return true }
+        if stopped { return false }
+    }
+    true
+}
+
+/// An end goes. With the last one goes the pipe, and what nobody read.
+pub fn fifo_close(f: u64) needs { Hw } {
+    let n = file_node(f)
+    mutex_lock(n + N_LOCK)
+    let p = Hw.r64(n + N_PIPE)
+    let read = fifo_reads(f)
+    let write = fifo_writes(f)
+    if pipe_ends(p) == (if read && write { 2 } else { 1 }) { Hw.w64(n + N_PIPE, 0) }
+    if read { pipe_close(p, false) }
+    if write { pipe_close(p, true) }
+    mutex_unlock(n + N_LOCK)
+}
+
+pub fn fifo_poll(f: u64) -> u64 needs { Hw } {
+    let p = fifo_pipe(f)
+    let ready: u64 = 0
+    if fifo_reads(f) {
+        ready = pipe_poll(p, false)
+        // Before anyone ever wrote, nobody has hung up.
+        if ready & HUP != 0 && pipe_opened(p, true) == Hw.r64(file_data(f) + OP_WRITERS) { ready = ready ^ HUP }
+    }
+    if fifo_writes(f) { ready = ready | pipe_poll(p, true) }
+    ready
+}

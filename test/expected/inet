@@ -249,6 +249,8 @@ next: -1 Broken pipe
 read: 0 
 linger 1 2
 read: 4 
+ended 700, soon: 1
+ended 9, soon: 1
 refused: -1 Connection refused
 refused: here 0.0.0.0 some port, 16
 refused: ready 14

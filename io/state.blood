@@ -37,6 +37,8 @@ pub const K_TCP: u64 = 52
 pub const K_CHUNK: u64 = 53
 pub const K_PACKET: u64 = 54
 pub const K_TCP_OLD: u64 = 55
+/// 56 to 61 belong to others.
+pub const K_RECORD: u64 = 62
 
 /// Set up before any device.
 pub fn state_start() needs { Hw } {
