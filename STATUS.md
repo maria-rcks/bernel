@@ -14,6 +14,7 @@
 - up to 65,530 memory areas per program
 - locks that keep working when the host pauses processors (KVM)
 - terminals: the serial console one can type on, and pseudoterminals, with line editing, echo, job control and hang-up
+- `epoll`, `eventfd`, `timerfd`, `signalfd`, `rt_sigtimedwait`, `alarm` and `setitimer`, and `prctl` as far as service managers need it
 - the time of day, from the PC's clock
 - a script as the first program
 - a watchdog for stuck processors
@@ -130,7 +131,8 @@ Read these with care. bernel does less per call: no accounting, no memory or pro
 - One lock covers the whole family of processes: `fork`, exit, `wait4` and sending signals.
 - Shared anonymous memory is filled in whole at the first `fork`.
 - Small objects and thread stacks keep the memory they once took.
-- Timed sleep ends at the next tick, so up to 4 ms late.
+- Timed sleep and timers end at the next tick, so up to 4 ms late.
+- `timer_create` isn't there yet. Every change of what an `epoll` watches takes one lock for the whole system.
 - A frame freed to a list never becomes part of a larger block again.
 - The clock assumes a TSC that runs at one speed on all processors.
 - With 16 processors on a 16-processor host, a tick can come up to about 30 ms late. The host's own count of the time it took explains most of those, not all.

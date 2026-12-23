@@ -105,6 +105,8 @@ pub fn signal_post(r: u64, to: u64, sig: u64, code: u64, who: u64, value: u64) n
                 t = Hw.r64(t + T_SIBLING_NEXT)
             }
         }
+        // Who waits for signals to read them blocks them, so nothing above woke it.
+        wake(Hw.r64(r + R_SIGNAL_QUEUE), IN, EVERYONE)
     }
     unlock(r + R_LOCK, flags)
 }
@@ -151,6 +153,14 @@ pub fn signal_refused(sig: u64) -> bool needs { Hw } {
     let no = Hw.r64(this_thread() + T_MASK) & bit(sig) != 0 || Hw.r64(handler_at(r, sig)) == IGNORE
     unlock(r + R_LOCK, flags)
     no
+}
+
+/// Send `sig` from the kernel to a process, by number.
+pub fn process_signal(id: u64, sig: u64) needs { Hw } {
+    let flags = family_lock()
+    let r = process_find(id)
+    if r != 0 { signal_post(r, 0, sig, 0x80, 0, 0) }
+    family_unlock(flags)
 }
 
 fn post_to_group(group: u64, sig: u64, code: u64) -> u64 needs { Hw } {
@@ -258,7 +268,7 @@ struct Handler { at: u64, flags: u64, restorer: u64, mask: u64 }
 
 /// What came with a signal. For a fault, `value` is the address.
 @derive(Copy)
-struct News { sig: u64, code: u64, who: u64, value: u64 }
+pub struct News { sig: u64, code: u64, who: u64, value: u64 }
 
 /// The handler of a signal about to be served. With the process locked.
 fn handler_take(r: u64, sig: u64) -> Handler needs { Hw } {
@@ -304,6 +314,77 @@ pub fn signal_fault(frame: u64, sig: u64, code: u64, address: u64, what: str) ne
     if sig == SIGSEGV { put(" address "); put_hex(address) }
     log_end(log)
     process_exit(sig)
+}
+
+// ---- reading signals instead of handling them
+
+/// The queue is an object of its own with a count of users, because an epoll file may wait in it when the process is
+/// gone. This adds a user if `f` reads signals, and returns the queue, else 0.
+pub fn signals_hold(f: u64) -> u64 needs { Hw } {
+    if file_kind(f) != KIND_SIGNALS { return 0 }
+    let q = Hw.r64(this_process() + R_SIGNAL_QUEUE)
+    let _ = Hw.add64(q + 32, 1)
+    q
+}
+
+pub fn signals_let_go(q: u64) needs { Hw } { if Hw.add64(q + 32, 0xffff_ffff_ffff_ffff) == 1 { object_free(K_SIGNAL_QUEUE, q) } }
+
+pub fn signals_pending() -> u64 needs { Hw } { Hw.vr64(this_thread() + T_PENDING) | Hw.vr64(this_process() + R_PENDING) }
+
+/// Take one of the signals in `mask` away from the running thread or its process. `sig` is 0 when none is pending.
+pub fn signal_take(mask: u64) -> News needs { Hw } {
+    let t = this_thread()
+    let r = this_process()
+    let flags = lock(r + R_LOCK)
+    let ready = signals_pending() & mask
+    let n = News { sig: 0, code: 0, who: 0, value: 0 }
+    if ready != 0 {
+        let sig = lowest(ready) + 1
+        let from = if Hw.vr64(t + T_PENDING) & bit(sig) != 0 { t + T_PENDING } else { r + R_PENDING }
+        let _ = Hw.and64(from, bit(sig) ^ 0xffff_ffff_ffff_ffff)
+        let news = news_at(r, sig)
+        n = News { sig, code: Hw.r64(news + N_CODE), who: Hw.r64(news + N_WHO), value: Hw.r64(news + N_VALUE) }
+    }
+    unlock(r + R_LOCK, flags)
+    n
+}
+
+/// What a parent is told of how a child ended, from the status `wait4` reports: its own, or the signal.
+pub fn child_status(status: u64) -> u64 { if status & 0x7f == 0 { (status >> 8) & 0xff } else { status & 0x7f } }
+
+/// `rt_sigtimedwait`: wait until `time` for one of the signals at `set`, take it, and return its number.
+pub fn signal_wait(set: u64, info: u64, time: u64) -> u64 needs { Hw } fails { Errno } {
+    let mask = get_user64(set)? & (ALWAYS ^ 0xffff_ffff_ffff_ffff)
+    let queue = Hw.r64(this_process() + R_SIGNAL_QUEUE)
+    while true {
+        wait_add(queue, thread_waiter(), IN, this_thread())
+        sleep_prepare()
+        let n = signal_take(mask)
+        let over = nanos() >= time
+        let stopped = signal_waits()
+        if n.sig == 0 && !over && !stopped { wait_sleep(thread_waiter(), time) } else { sleep_cancel() }
+        let _ = wait_remove(thread_waiter())
+        if n.sig != 0 {
+            if info != 0 {
+                zero_out(info, 128)?
+                info_out(info, n)?
+            }
+            return n.sig
+        }
+        if stopped { fail EINTR }
+        if over { fail EAGAIN }
+    }
+    0
+}
+
+/// `siginfo_t`, in zeroed memory.
+fn info_out(at: u64, what: News) needs { Hw } fails { Errno } {
+    put_user64(at, what.sig)?
+    put_user64(at + 8, what.code)?
+    if what.who != 0 {
+        put_user64(at + 16, what.who)?
+        put_user64(at + 24, child_status(what.value))?
+    } else { put_user64(at + 16, what.value)? }
 }
 
 // ---- the frame a handler runs in, as the C library and debuggers know it
@@ -373,13 +454,7 @@ fn signal_push(frame: u64, h: Handler, what: News) needs { Hw } fails { Errno } 
     put_user64(at + UC_REGISTERS + 184, fpu)?
     let mask = Hw.r64(t + T_MASK)
     put_user64(at + UC_MASK, if Hw.r64(t + T_HAS_SAVED) != 0 { Hw.r64(t + T_SAVED_MASK) } else { mask })?
-    put_user64(at + INFO, what.sig)?
-    put_user64(at + INFO + 8, what.code)?
-    if what.who != 0 {
-        put_user64(at + INFO + 16, what.who)?
-        // A child's end: its status or the signal that ended it.
-        put_user64(at + INFO + 24, if what.value & 0x7f == 0 { (what.value >> 8) & 0xff } else { what.value & 0x7f })?
-    } else { put_user64(at + INFO + 16, what.value)? }
+    info_out(at + INFO, what)?
 
     Hw.w64(t + T_HAS_SAVED, 0)
     let more: u64 = h.mask | (if h.flags & SA_NODEFER != 0 { 0 } else { bit(what.sig) })

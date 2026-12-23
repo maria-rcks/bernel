@@ -102,6 +102,28 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             0
         }
         35 => sleep(a, b, false, false)?,
+        36 => {
+            if a > 2 { fail EINVAL }
+            let every: u64 = 0
+            let left = if a == 0 { alarm_ask(mut every) } else { 0 }
+            interval_out(b, every, left)?
+            0
+        }
+        37 => {
+            let every: u64 = 0
+            let left = alarm_set((a & 0xffff_ffff) * 1_000_000_000, 0, mut every)?
+            (left + 999_999_999) / 1_000_000_000
+        }
+        38 => {
+            // Only the one that counts real time.
+            if a != 0 { fail EINVAL }
+            let every = micros_in(b)?
+            let left = micros_in(b + 16)?
+            let was_every: u64 = 0
+            let was = alarm_set(left, every, mut was_every)?
+            if c != 0 { interval_out(c, was_every, was)? }
+            0
+        }
         39 => Hw.r64(this_process() + R_ID),
         56 => process_clone(frame, a & 0xffff_ffff_ffff_ff00, b, c, arg(frame, F_R10), arg(frame, F_R8))?,
         57 => process_clone(frame, 0, 0, 0, 0, 0)?,
@@ -156,6 +178,10 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             put_user64(a, (Hw.vr64(t + T_PENDING) | Hw.vr64(this_process() + R_PENDING)) & Hw.r64(t + T_MASK))?
             0
         }
+        128 => {
+            if arg(frame, F_R10) != 8 { fail EINVAL }
+            signal_wait(a, b, if c == 0 { NEVER } else { nanos() + time_in(c)? })?
+        }
         130 => {
             signal_suspend(get_user64(a)?)?
             0
@@ -164,7 +190,7 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             signal_stack(a, b, arg(frame, F_RSP))?
             0
         }
-        157 => 0,
+        157 => prctl(a, b)?,
         164 => {
             if a != 0 {
                 // The first word before the second, so an address at the very end is refused before it grows.
@@ -232,17 +258,39 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             0
         }
         271 => {
-            // The mask comes with the call and goes with it.
-            let t = this_thread()
             let time: u64 = if c == 0 { NEVER } else { nanos() + time_in(c)? }
-            let mask = arg(frame, F_R10)
-            if mask != 0 {
-                let new = get_user64(mask)?
-                Hw.w64(t + T_SAVED_MASK, Hw.r64(t + T_MASK))
-                Hw.w64(t + T_HAS_SAVED, 1)
-                signal_set_mask(new)
-            }
-            poll(a, b, time)?
+            mask_for_call(arg(frame, F_R10))?
+            mask_over(try poll(a, b, time))?
+        }
+        213 => {
+            if a & 0xffff_ffff == 0 || a & 0x8000_0000 != 0 { fail EINVAL }
+            epoll_new(0)?
+        }
+        232 | 281 => {
+            if nr == 281 { mask_for_call(arg(frame, F_R8))? }
+            let ms = arg(frame, F_R10) & 0xffff_ffff
+            mask_over(try epoll_wait(a, b, sign32(c), if ms >> 31 == 1 { NEVER } else { nanos() + ms * 1_000_000 }))?
+        }
+        441 => {
+            let at = arg(frame, F_R10)
+            let time: u64 = if at == 0 { NEVER } else { nanos() + time_in(at)? }
+            mask_for_call(arg(frame, F_R8))?
+            mask_over(try epoll_wait(a, b, sign32(c), time))?
+        }
+        233 => epoll_control(a, b & 0xffff_ffff, c, arg(frame, F_R10))?,
+        291 => epoll_new(a)?,
+        282 => signals_new(a, b, c, 0)?,
+        289 => signals_new(a, b, c, arg(frame, F_R10))?,
+        284 => event_new(a, 0)?,
+        290 => event_new(a, b)?,
+        283 => timer_new(a, b)?,
+        286 => {
+            timer_change(a, b, c, arg(frame, F_R10))?
+            0
+        }
+        287 => {
+            timer_ask(a, b)?
+            0
         }
         273 => 0,
         292 => {
@@ -254,6 +302,89 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         318 => getrandom(a, b)?,
         _ => io_call(frame, nr)?,
     }
+}
+
+/// The mask at `at` holds for this call only.
+fn mask_for_call(at: u64) needs { Hw } fails { Errno } {
+    if at == 0 { return }
+    let t = this_thread()
+    let new = get_user64(at)?
+    Hw.w64(t + T_SAVED_MASK, Hw.r64(t + T_MASK))
+    Hw.w64(t + T_HAS_SAVED, 1)
+    signal_set_mask(new)
+}
+
+/// The end of such a call. Only when a signal ended it does the mask stay until its handler runs. Otherwise a signal it
+/// let in waits on, as if it had come later.
+fn mask_over(r: Result<u64, Errno>) -> u64 needs { Hw } fails { Errno } {
+    let t = this_thread()
+    let ended = if r is .Err(e) { e.code == EINTR.code } else { false }
+    if Hw.r64(t + T_HAS_SAVED) != 0 && !ended {
+        Hw.w64(t + T_HAS_SAVED, 0)
+        signal_set_mask(Hw.r64(t + T_SAVED_MASK))
+    }
+    unpack(r)?
+}
+
+/// A `timeval` in nanoseconds.
+fn micros_in(at: u64) -> u64 needs { Hw } fails { Errno } {
+    if !user_range(at, 16) { fail EFAULT }
+    let seconds = get_user64(at)?
+    let part = get_user64(at + 8)?
+    if seconds >> 63 == 1 || part >= 1_000_000 { fail EINVAL }
+    smaller(seconds, 4_000_000_000) * 1_000_000_000 + part * 1000
+}
+
+fn interval_out(to: u64, every: u64, left: u64) needs { Hw } fails { Errno } {
+    if !user_range(to, 32) { fail EFAULT }
+    put_user64(to, every / 1_000_000_000)?
+    put_user64(to + 8, every % 1_000_000_000 / 1000)?
+    put_user64(to + 16, left / 1_000_000_000)?
+    put_user64(to + 24, left % 1_000_000_000 / 1000)?
+}
+
+fn prctl(what: u64, a: u64) -> u64 needs { Hw } fails { Errno } {
+    let r = this_process()
+    match what & 0xffff_ffff {
+        1 => {
+            if a > 64 { fail EINVAL }
+            Hw.vw64(r + R_DEATH_SIGNAL, a)
+        }
+        2 => put_user32(a, Hw.vr64(r + R_DEATH_SIGNAL).to_u32())?,
+        // Whether it can be looked into, and keeping rights over a change of user: kept as they are.
+        3 => return 1,
+        4 | 7 | 8 => {}
+        15 => {
+            let word = this_thread() + T_WORD
+            let i: u64 = 0
+            let over = false
+            while i < 15 && !over {
+                copy_in(word, a + i, 1)?
+                Hw.w8(r + R_NAME + i, Hw.r8(word))
+                over = Hw.r8(word) == 0
+                i += 1
+            }
+            while i < 16 {
+                Hw.w8(r + R_NAME + i, 0)
+                i += 1
+            }
+        }
+        16 => copy_out(a, r + R_NAME, 16)?,
+        // The set of rights a program can ever get. All of them stay, but taking one away is no mistake.
+        23 => return if a > 40 { fail EINVAL } else { 1 },
+        24 => if a > 40 { fail EINVAL },
+        27 => return 0,
+        28 => {}
+        36 => Hw.vw64(r + R_ADOPTS, if a == 0 { 0 } else { 1 }),
+        37 => put_user32(a, Hw.vr64(r + R_ADOPTS).to_u32())?,
+        38 => {
+            if a != 1 { fail EINVAL }
+            Hw.vw64(r + R_NO_NEW_RIGHTS, 1)
+        }
+        39 => return Hw.vr64(r + R_NO_NEW_RIGHTS),
+        _ => fail EINVAL,
+    }
+    0
 }
 
 fn sigreturn(frame: u64) -> u64 needs { Hw } {
@@ -314,7 +445,7 @@ fn futex(at: u64, op: u64, value: u64, time: u64, second: u64, third: u64) -> u6
 }
 
 /// A `timespec` in nanoseconds, at most a century.
-fn time_in(at: u64) -> u64 needs { Hw } fails { Errno } {
+pub fn time_in(at: u64) -> u64 needs { Hw } fails { Errno } {
     if !user_range(at, 16) { fail EFAULT }
     let seconds = get_user64(at)?
     let part = get_user64(at + 8)?

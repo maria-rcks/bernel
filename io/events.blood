@@ -1,0 +1,397 @@
+/// Small files that are only there to be waited for: `eventfd`, `timerfd` and `signalfd`.
+namespace bernel
+
+pub const KIND_EVENT: u64 = 35
+pub const KIND_TIMER: u64 = 36
+pub const KIND_SIGNALS: u64 = 37
+
+/// An `eventfd`: a queue for readers and one for writers, a lock, the count, and whether it counts down by one.
+pub const K_EVENT: u64 = 58
+const EV_LOCK: u64 = 0
+const EV_READERS: u64 = 16
+const EV_WRITERS: u64 = 48
+const EV_COUNT: u64 = 80
+const EV_ONE: u64 = 88
+pub const EVENT_SIZE: u64 = 96
+
+/// A `signalfd` has only the signals it reads. Whoever reads gets its own.
+pub const K_SIGNALS: u64 = 59
+const SG_MASK: u64 = 0
+pub const SIGNALS_SIZE: u64 = 16
+
+/// The word a read or write of these moves goes through the thread's own.
+fn word_out(mut b: Buf, v: u64) needs { Hw } fails { Errno } {
+    let at = this_thread() + T_WORD
+    Hw.w64(at, v)
+    buf_put(mut b, at, 8)?
+}
+
+/// Give a new file a descriptor. `free` gets rid of what is behind it when there is no room for the file itself.
+fn file_give(kind: u64, object_kind: u64, data: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = file_new(kind, data, O_RDWR | (flags & O_NONBLOCK)) catch { e => {
+        object_free(object_kind, data)
+        fail e
+    } }
+    fd_new(f, 0, flags & O_CLOEXEC != 0)?
+}
+
+// ---- eventfd
+
+pub fn event_new(count: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if flags & ((O_CLOEXEC | O_NONBLOCK | 1) ^ NONE) != 0 { fail EINVAL }
+    let v = object_new(K_EVENT)?
+    Hw.w64(v + EV_COUNT, count & 0xffff_ffff)
+    Hw.w64(v + EV_ONE, flags & 1)
+    file_give(KIND_EVENT, K_EVENT, v, flags)?
+}
+
+pub fn event_read(v: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
+    if b.left < 8 { fail EINVAL }
+    let flags = lock(v + EV_LOCK)
+    let n = Hw.r64(v + EV_COUNT)
+    let take: u64 = if n != 0 && Hw.r64(v + EV_ONE) != 0 { 1 } else { n }
+    Hw.vw64(v + EV_COUNT, n - take)
+    unlock(v + EV_LOCK, flags)
+    if n == 0 { fail EAGAIN }
+    wake(v + EV_WRITERS, OUT, EVERYONE)
+    word_out(mut b, take)?
+    8
+}
+
+pub fn event_write(v: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
+    if b.left < 8 { fail EINVAL }
+    let from = b
+    let at = this_thread() + T_WORD
+    buf_get(mut b, at, 8)?
+    let more = Hw.r64(at)
+    if more == NONE { fail EINVAL }
+    let flags = lock(v + EV_LOCK)
+    let n = Hw.r64(v + EV_COUNT)
+    // The highest number is never reached.
+    let fits = more < NONE - n
+    if fits { Hw.vw64(v + EV_COUNT, n + more) }
+    unlock(v + EV_LOCK, flags)
+    if !fits {
+        b = from
+        fail EAGAIN
+    }
+    // One write is one number, however long the buffer is.
+    b.left = 0
+    if more != 0 { wake(v + EV_READERS, IN, EVERYONE) }
+    8
+}
+
+pub fn event_poll(v: u64) -> u64 needs { Hw } {
+    let n = Hw.vr64(v + EV_COUNT)
+    (if n != 0 { IN } else { 0 }) | (if n < NONE - 1 { OUT } else { 0 })
+}
+
+pub fn event_queue(v: u64, write: bool) -> u64 { v + (if write { EV_WRITERS } else { EV_READERS }) }
+
+// ---- timers: `timerfd`, and those that send signals
+
+/// 128 bytes. In a list of all that are running, under one mutex.
+pub const K_TIMER: u64 = 60
+const TI_QUEUE: u64 = 0
+/// When it is over next, by [[nanos]], or 0. And after how long again, or 0.
+const TI_AT: u64 = 32
+const TI_EVERY: u64 = 40
+/// When its waiters are to be woken next. Later than [[TI_AT]] when nobody read it since.
+const TI_WAKE: u64 = 48
+const TI_NEXT: u64 = 56
+const TI_BEFORE: u64 = 64
+const TI_RUNS: u64 = 72
+/// The process to send a signal to, by number, or 0 for a file.
+const TI_WHO: u64 = 80
+/// 1: its time is the time of day. 1: tell when that is set. 1: it was set since.
+const TI_WALL: u64 = 88
+const TI_TELL: u64 = 96
+const TI_SET: u64 = 104
+const TI_CLOCK: u64 = 112
+pub const TIMER_SIZE: u64 = 128
+
+const V_TIMERS: u64 = V_IO + 952
+const V_TIMERS_MUTEX: u64 = V_IO + 960
+const V_TIMERS_WAITER: u64 = V_IO + 1008
+/// From [[RUN_IO]] on.
+pub const RUN_TIMERS: u64 = 19
+
+fn timers_lock() needs { Hw } { mutex_lock(Hw.at_k_vars() + V_TIMERS_MUTEX) }
+
+fn timers_unlock() needs { Hw } { mutex_unlock(Hw.at_k_vars() + V_TIMERS_MUTEX) }
+
+/// The thread that watches the timers. It sleeps until the first is over.
+pub fn timers_run() needs { Hw } {
+    // It never ends, so nobody may wait for that.
+    let _ = Hw.add64(Hw.at_k_vars() + V_THREADS, NONE)
+    Hw.store_rel64(Hw.at_k_vars() + V_TIMERS_WAITER, this_thread())
+    while true {
+        sleep_prepare()
+        let soonest = NEVER
+        timers_lock()
+        let now = nanos()
+        let t = global(V_TIMERS)
+        while t != 0 {
+            let next = Hw.r64(t + TI_NEXT)
+            if Hw.r64(t + TI_WAKE) <= now { timer_over(t, now) }
+            if Hw.r64(t + TI_RUNS) != 0 && Hw.r64(t + TI_WAKE) < soonest { soonest = Hw.r64(t + TI_WAKE) }
+            t = next
+        }
+        timers_unlock()
+        // Whoever added one since woke this thread, and then it doesn't sleep.
+        sleep_until(soonest)
+    }
+}
+
+fn timer_over(t: u64, now: u64) needs { Hw } {
+    let every = Hw.r64(t + TI_EVERY)
+    let who = Hw.r64(t + TI_WHO)
+    if every == 0 { timer_stop(t) } else {
+        let at = Hw.r64(t + TI_WAKE)
+        Hw.w64(t + TI_WAKE, at + ((now - at) / every + 1) * every)
+    }
+    if who == 0 { wake(t + TI_QUEUE, IN, EVERYONE) } else {
+        Hw.w64(t + TI_AT, if every == 0 { 0 } else { Hw.r64(t + TI_WAKE) })
+        process_signal(who, SIGALRM)
+    }
+}
+
+const SIGALRM: u64 = 14
+
+/// Off the list of running ones. With the mutex.
+fn timer_stop(t: u64) needs { Hw } {
+    if Hw.r64(t + TI_RUNS) == 0 { return }
+    let next = Hw.r64(t + TI_NEXT)
+    let before = Hw.r64(t + TI_BEFORE)
+    Hw.w64(if before == 0 { Hw.at_k_vars() + V_TIMERS } else { before + TI_NEXT }, next)
+    if next != 0 { Hw.w64(next + TI_BEFORE, before) }
+    Hw.w64(t + TI_RUNS, 0)
+}
+
+/// Set it to be over at `at`, by [[nanos]], and then every so often. 0 stops it. With the mutex.
+fn timer_set(t: u64, at: u64, every: u64) needs { Hw } {
+    timer_stop(t)
+    Hw.vw64(t + TI_AT, at)
+    Hw.w64(t + TI_EVERY, every)
+    Hw.w64(t + TI_WAKE, at)
+    if at == 0 { return }
+    let next = global(V_TIMERS)
+    Hw.w64(t + TI_NEXT, next)
+    Hw.w64(t + TI_BEFORE, 0)
+    if next != 0 { Hw.w64(next + TI_BEFORE, t) }
+    set_global(V_TIMERS, t)
+    Hw.w64(t + TI_RUNS, 1)
+    let watcher = Hw.load_acq64(Hw.at_k_vars() + V_TIMERS_WAITER)
+    if watcher != 0 { thread_wake(watcher) }
+}
+
+/// The time of day was moved: `by` is how much, added with wrapping.
+@overflow(wrap)
+pub fn timers_clock_set(by: u64) needs { Hw } {
+    timers_lock()
+    let t = global(V_TIMERS)
+    while t != 0 {
+        let next = Hw.r64(t + TI_NEXT)
+        if Hw.r64(t + TI_WALL) != 0 {
+            let at = Hw.r64(t + TI_AT) - by
+            // One that was passed by the jump is over now.
+            if at >> 63 == 1 || at == 0 { at = 1 }
+            Hw.vw64(t + TI_AT, at)
+            Hw.w64(t + TI_WAKE, at)
+            if Hw.r64(t + TI_TELL) != 0 {
+                Hw.vw64(t + TI_SET, 1)
+                wake(t + TI_QUEUE, IN, EVERYONE)
+            }
+        }
+        t = next
+    }
+    timers_unlock()
+    let watcher = Hw.load_acq64(Hw.at_k_vars() + V_TIMERS_WAITER)
+    if watcher != 0 { thread_wake(watcher) }
+}
+
+/// Two `timespec`: how often again, and when.
+fn times_in(at: u64, mut every: u64, mut when: u64) needs { Hw } fails { Errno } {
+    if !user_range(at, 32) { fail EFAULT }
+    every = time_in(at)?
+    when = time_in(at + 16)?
+}
+
+fn times_out(to: u64, every: u64, left: u64) needs { Hw } fails { Errno } {
+    if !user_range(to, 32) { fail EFAULT }
+    put_user64(to, every / 1_000_000_000)?
+    put_user64(to + 8, every % 1_000_000_000)?
+    put_user64(to + 16, left / 1_000_000_000)?
+    put_user64(to + 24, left % 1_000_000_000)?
+}
+
+/// How long a timer still has. One that is over has gone round again.
+fn timer_left(t: u64) -> u64 needs { Hw } {
+    let at = Hw.r64(t + TI_AT)
+    let now = nanos()
+    let every = Hw.r64(t + TI_EVERY)
+    if at == 0 { return 0 }
+    if at > now { return at - now }
+    if every == 0 { 0 } else { every - (now - at) % every }
+}
+
+pub fn timer_new(clock: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if flags & ((O_CLOEXEC | O_NONBLOCK) ^ NONE) != 0 { fail EINVAL }
+    if clock != 0 && clock != 1 && clock != 7 && clock != 8 && clock != 9 { fail EINVAL }
+    let t = object_new(K_TIMER)?
+    Hw.w64(t + TI_CLOCK, clock)
+    file_give(KIND_TIMER, K_TIMER, t, flags)?
+}
+
+fn timer_file(fd: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    if file_kind(f) != KIND_TIMER {
+        file_drop(f)
+        fail EINVAL
+    }
+    f
+}
+
+pub fn timer_change(fd: u64, flags: u64, new: u64, old: u64) needs { Hw } fails { Errno } {
+    if flags & (3 ^ NONE) != 0 { fail EINVAL }
+    let every: u64 = 0
+    let when: u64 = 0
+    times_in(new, mut every, mut when)?
+    let f = timer_file(fd)?
+    let t = file_data(f)
+    let clock = Hw.r64(t + TI_CLOCK)
+    let wall = flags & 1 != 0 && (clock == 0 || clock == 8)
+    // A moment that has passed already is over at once.
+    let at: u64 = if when == 0 { 0 } else { if flags & 1 == 0 { nanos() + when } else { larger(if wall { nanos_at_wall(when) } else { when }, 1) } }
+    timers_lock()
+    let was_every = Hw.r64(t + TI_EVERY)
+    let was_left = timer_left(t)
+    Hw.w64(t + TI_WALL, if wall { 1 } else { 0 })
+    Hw.w64(t + TI_TELL, if wall && flags & 2 != 0 { 1 } else { 0 })
+    Hw.w64(t + TI_SET, 0)
+    timer_set(t, at, every)
+    timers_unlock()
+    file_drop(f)
+    if old != 0 { times_out(old, was_every, was_left)? }
+}
+
+pub fn timer_ask(fd: u64, to: u64) needs { Hw } fails { Errno } {
+    let f = timer_file(fd)?
+    let t = file_data(f)
+    timers_lock()
+    let every = Hw.r64(t + TI_EVERY)
+    let left = timer_left(t)
+    timers_unlock()
+    file_drop(f)
+    times_out(to, every, left)?
+}
+
+/// How often it was over since it was read last.
+pub fn timer_read(t: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
+    if b.left < 8 { fail EINVAL }
+    timers_lock()
+    let at = Hw.r64(t + TI_AT)
+    let every = Hw.r64(t + TI_EVERY)
+    let now = nanos()
+    let n: u64 = if at == 0 || at > now { 0 } else { if every == 0 { 1 } else { (now - at) / every + 1 } }
+    let moved = Hw.r64(t + TI_SET) != 0
+    Hw.w64(t + TI_SET, 0)
+    if n != 0 && !moved { Hw.vw64(t + TI_AT, if every == 0 { 0 } else { at + n * every }) }
+    timers_unlock()
+    if moved { fail ECANCELED }
+    if n == 0 { fail EAGAIN }
+    word_out(mut b, n)?
+    8
+}
+
+pub fn timer_poll(t: u64) -> u64 needs { Hw } {
+    let at = Hw.vr64(t + TI_AT)
+    if (at != 0 && at <= nanos()) || Hw.vr64(t + TI_SET) != 0 { IN } else { 0 }
+}
+
+pub fn timer_close(t: u64) needs { Hw } {
+    timers_lock()
+    timer_stop(t)
+    timers_unlock()
+    object_free(K_TIMER, t)
+}
+
+/// The timer behind `alarm` and `setitimer`: over in `left`, then every so often. Returns what was left, and sets
+/// `was_every`.
+pub fn alarm_set(left: u64, every: u64, mut was_every: u64) -> u64 needs { Hw } fails { Errno } {
+    let at = this_process() + R_ALARM
+    if Hw.vr64(at) == 0 && left != 0 {
+        let new = object_new(K_TIMER)?
+        Hw.w64(new + TI_WHO, Hw.r64(this_process() + R_ID))
+        if Hw.cas64(at, 0, new) != 0 { object_free(K_TIMER, new) }
+    }
+    let t = Hw.vr64(at)
+    was_every = 0
+    if t == 0 { return 0 }
+    timers_lock()
+    was_every = Hw.r64(t + TI_EVERY)
+    let was = timer_left(t)
+    timer_set(t, if left == 0 { 0 } else { nanos() + left }, every)
+    timers_unlock()
+    was
+}
+
+pub fn alarm_ask(mut every: u64) -> u64 needs { Hw } {
+    let t = Hw.vr64(this_process() + R_ALARM)
+    every = 0
+    if t == 0 { return 0 }
+    timers_lock()
+    every = Hw.r64(t + TI_EVERY)
+    let left = timer_left(t)
+    timers_unlock()
+    left
+}
+
+// ---- signalfd
+
+/// Make one, or change the signals of `fd`.
+pub fn signals_new(fd: u64, at: u64, size: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if size != 8 || flags & ((O_CLOEXEC | O_NONBLOCK) ^ NONE) != 0 { fail EINVAL }
+    // KILL and STOP can't be read, and asking for them is no mistake.
+    let mask = get_user64(at)? & (0x4_0100 ^ NONE)
+    if fd & 0xffff_ffff != 0xffff_ffff {
+        let f = fd_file(fd)?
+        let ok = file_kind(f) == KIND_SIGNALS
+        if ok { Hw.vw64(file_data(f) + SG_MASK, mask) }
+        file_drop(f)
+        if !ok { fail EINVAL }
+        return fd
+    }
+    let s = object_new(K_SIGNALS)?
+    Hw.w64(s + SG_MASK, mask)
+    file_give(KIND_SIGNALS, K_SIGNALS, s, flags)?
+}
+
+/// Pending signals of whoever reads, 128 bytes each.
+pub fn signals_read(s: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
+    if b.left < 128 { fail EINVAL }
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let at = DIRECT + page
+    let done: u64 = 0
+    let r = try {
+        while b.left >= 128 {
+            let n = signal_take(Hw.vr64(s + SG_MASK))
+            if n.sig == 0 { break }
+            Hw.zero(at, 128)
+            Hw.w32(at, n.sig.to_u32())
+            Hw.w32(at + 8, (n.code & 0xffff_ffff).to_u32())
+            Hw.w32(at + 12, (n.who & 0xffff_ffff).to_u32())
+            if n.sig == SIGCHLD { Hw.w32(at + 40, child_status(n.value).to_u32()) }
+            buf_put(mut b, at, 128)?
+            done += 128
+        }
+        0u64
+    }
+    frame_free(page)
+    if done != 0 { return done }
+    let _ = unpack(r)?
+    fail EAGAIN
+}
+
+pub fn signals_poll(s: u64) -> u64 needs { Hw } { if signals_pending() & Hw.vr64(s + SG_MASK) != 0 { IN } else { 0 } }

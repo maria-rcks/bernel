@@ -1,0 +1,381 @@
+/// `epoll`: watch many files, and hear only of those with news.
+///
+/// Each watched file has an item, which waits in the queues of that file like a thread does. When a queue wakes it, the
+/// item goes on the list of its epoll file, and whoever waits there looks at just that list.
+///
+/// Locks, in this order: the mutex over who watches what, the epoll file's own mutex, a file's queue, the spin lock of
+/// the ready list, the epoll file's queue. Only the last three are ever taken by a wake-up, which may come from an
+/// interrupt.
+namespace bernel
+
+pub const KIND_EPOLL: u64 = 34
+
+pub const K_EPOLL: u64 = 56
+pub const K_WATCH: u64 = 57
+
+// An epoll file: 160 bytes.
+const EP_LOCK: u64 = 0
+const EP_READY: u64 = 16
+const EP_READY_LAST: u64 = 24
+const EP_QUEUE: u64 = 32
+const EP_MUTEX: u64 = 64
+const EP_ITEMS: u64 = 112
+/// The files that watch this one, as any file has.
+pub const EPOLL_SIZE: u64 = 128
+
+// A watched file: 256 bytes. The two waiters come first, so [[io_fired]] finds the item from either.
+const WA_READ: u64 = 0
+const WA_WRITE: u64 = 64
+const WA_EPOLL: u64 = 128
+const WA_FILE: u64 = 136
+const WA_FD: u64 = 144
+const WA_EVENTS: u64 = 152
+const WA_DATA: u64 = 160
+/// Whether it is on the ready list. Under the spin lock, with its neighbour there.
+const WA_ON: u64 = 168
+const WA_READY_NEXT: u64 = 176
+// Neighbours in the epoll file's list, and in that of the watched file.
+const WA_NEXT: u64 = 184
+const WA_BEFORE: u64 = 192
+const WA_SAME_NEXT: u64 = 200
+const WA_SAME_BEFORE: u64 = 208
+/// Which of the two waiters are in a queue: 1 and 2.
+const WA_JOINED: u64 = 216
+/// What must stay as long as the item waits there: see [[signals_hold]].
+const WA_HELD: u64 = 224
+pub const WATCH_SIZE: u64 = 256
+
+const EDGE: u64 = 1 << 31
+const ONCE: u64 = 1 << 30
+const NESTED_MOST: u64 = 5
+
+const V_WATCH_MUTEX: u64 = V_IO + 904
+
+fn watch_lock() needs { Hw } { mutex_lock(Hw.at_k_vars() + V_WATCH_MUTEX) }
+
+fn watch_unlock() needs { Hw } { mutex_unlock(Hw.at_k_vars() + V_WATCH_MUTEX) }
+
+pub fn epoll_new(flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if flags & (O_CLOEXEC ^ NONE) != 0 { fail EINVAL }
+    let e = object_new(K_EPOLL)?
+    let f = file_new(KIND_EPOLL, e, O_RDWR) catch { err => {
+        object_free(K_EPOLL, e)
+        fail err
+    } }
+    fd_new(f, 0, flags != 0)?
+}
+
+pub fn epoll_close(e: u64) needs { Hw } {
+    watch_lock()
+    mutex_lock(e + EP_MUTEX)
+    while Hw.r64(e + EP_ITEMS) != 0 { watch_end(Hw.r64(e + EP_ITEMS)) }
+    mutex_unlock(e + EP_MUTEX)
+    watch_unlock()
+    object_free(K_EPOLL, e)
+}
+
+/// The last reference to a file is gone, and somebody watched it. Before the file closes.
+pub fn watched_file_ends(f: u64) needs { Hw } {
+    watch_lock()
+    while Hw.r64(f + O_WATCHED) != 0 {
+        let w = Hw.r64(f + O_WATCHED)
+        let e = Hw.r64(w + WA_EPOLL)
+        // Whoever reads the ready list holds this, so nobody looks at the file any more afterwards.
+        mutex_lock(e + EP_MUTEX)
+        watch_end(w)
+        mutex_unlock(e + EP_MUTEX)
+    }
+    watch_unlock()
+}
+
+// ---- items. With both mutexes held
+
+fn watch_join(w: u64) needs { Hw } {
+    let f = Hw.r64(w + WA_FILE)
+    let want = Hw.r64(w + WA_EVENTS)
+    let sides: u64 = 0
+    for side in 0..2 {
+        let write = side == 1
+        if (write && want & OUT == 0) || (!write && want & OUT != 0 && want & IN == 0) { continue }
+        let waiter = w + (if write { WA_WRITE } else { WA_READ })
+        wait_add(kind_queue(f, write), waiter, if write { OUT } else { IN | RDHUP }, waiter | 1)
+        sides = sides | (1 << side)
+    }
+    Hw.w64(w + WA_JOINED, sides)
+}
+
+fn watch_leave(w: u64) needs { Hw } {
+    let sides = Hw.r64(w + WA_JOINED)
+    if sides & 1 != 0 { let _ = wait_remove(w + WA_READ) }
+    if sides & 2 != 0 { let _ = wait_remove(w + WA_WRITE) }
+    Hw.w64(w + WA_JOINED, 0)
+}
+
+fn watch_end(w: u64) needs { Hw } {
+    let e = Hw.r64(w + WA_EPOLL)
+    let f = Hw.r64(w + WA_FILE)
+    watch_leave(w)
+    ready_cut(e, w)
+    let next = Hw.r64(w + WA_NEXT)
+    let before = Hw.r64(w + WA_BEFORE)
+    Hw.w64(if before == 0 { e + EP_ITEMS } else { before + WA_NEXT }, next)
+    if next != 0 { Hw.w64(next + WA_BEFORE, before) }
+    let same = Hw.r64(w + WA_SAME_NEXT)
+    let same_before = Hw.r64(w + WA_SAME_BEFORE)
+    Hw.w64(if same_before == 0 { f + O_WATCHED } else { same_before + WA_SAME_NEXT }, same)
+    if same != 0 { Hw.w64(same + WA_SAME_BEFORE, same_before) }
+    if Hw.r64(w + WA_HELD) != 0 { signals_let_go(Hw.r64(w + WA_HELD)) }
+    object_free(K_WATCH, w)
+}
+
+fn watch_find(e: u64, f: u64, fd: u64) -> u64 needs { Hw } {
+    let w = Hw.r64(e + EP_ITEMS)
+    while w != 0 && (Hw.r64(w + WA_FILE) != f || Hw.r64(w + WA_FD) != fd) { w = Hw.r64(w + WA_NEXT) }
+    w
+}
+
+/// Whether `e` can be reached from epoll file `from`, or that is nested too deep.
+fn epoll_reaches(from: u64, e: u64, depth: u64) -> bool needs { Hw } {
+    if from == e || depth >= NESTED_MOST { return true }
+    let w = Hw.r64(from + EP_ITEMS)
+    while w != 0 {
+        let f = Hw.r64(w + WA_FILE)
+        if file_kind(f) == KIND_EPOLL && epoll_reaches(file_data(f), e, depth + 1) { return true }
+        w = Hw.r64(w + WA_NEXT)
+    }
+    false
+}
+
+// ---- the ready list
+
+/// Put an item on it. True when it wasn't there.
+fn ready_put_watch(e: u64, w: u64) -> bool needs { Hw } {
+    let flags = lock_irq(e + EP_LOCK)
+    let new = Hw.r64(w + WA_ON) == 0
+    if new {
+        let last = Hw.r64(e + EP_READY_LAST)
+        Hw.w64(w + WA_ON, 1)
+        Hw.w64(w + WA_READY_NEXT, 0)
+        Hw.w64(if last == 0 { e + EP_READY } else { last + WA_READY_NEXT }, w)
+        Hw.w64(e + EP_READY_LAST, w)
+    }
+    unlock(e + EP_LOCK, flags)
+    new
+}
+
+/// Put one that was just taken off back at the front.
+fn ready_put_back(e: u64, w: u64) needs { Hw } {
+    let flags = lock_irq(e + EP_LOCK)
+    // News may have put it at the end meanwhile.
+    if Hw.r64(w + WA_ON) == 0 {
+        let next = Hw.r64(e + EP_READY)
+        Hw.w64(w + WA_ON, 1)
+        Hw.w64(w + WA_READY_NEXT, next)
+        Hw.w64(e + EP_READY, w)
+        if next == 0 { Hw.w64(e + EP_READY_LAST, w) }
+    }
+    unlock(e + EP_LOCK, flags)
+}
+
+/// Take the first item off, or 0.
+fn ready_take_watch(e: u64) -> u64 needs { Hw } {
+    let flags = lock_irq(e + EP_LOCK)
+    let w = Hw.r64(e + EP_READY)
+    if w != 0 {
+        let next = Hw.r64(w + WA_READY_NEXT)
+        Hw.w64(e + EP_READY, next)
+        if next == 0 { Hw.w64(e + EP_READY_LAST, 0) }
+        Hw.w64(w + WA_ON, 0)
+    }
+    unlock(e + EP_LOCK, flags)
+    w
+}
+
+fn ready_cut(e: u64, w: u64) needs { Hw } {
+    let flags = lock_irq(e + EP_LOCK)
+    if Hw.r64(w + WA_ON) != 0 {
+        let before: u64 = 0
+        let x = Hw.r64(e + EP_READY)
+        while x != w {
+            before = x
+            x = Hw.r64(x + WA_READY_NEXT)
+        }
+        let next = Hw.r64(w + WA_READY_NEXT)
+        Hw.w64(if before == 0 { e + EP_READY } else { before + WA_READY_NEXT }, next)
+        if next == 0 { Hw.w64(e + EP_READY_LAST, before) }
+        Hw.w64(w + WA_ON, 0)
+    }
+    unlock(e + EP_LOCK, flags)
+}
+
+/// A queue woke the waiter at `who`, which has bit 0 set. The queue is locked, and interrupts are off.
+pub fn epoll_fired(who: u64) needs { Hw } {
+    let waiter = who ^ 1
+    // Items are 256 bytes and lie on a multiple of that, so the waiter's place says which one it belongs to.
+    let w = round_down(waiter, WATCH_SIZE)
+    let e = Hw.r64(w + WA_EPOLL)
+    if ready_put_watch(e, w) { wake(e + EP_QUEUE, IN, 1) }
+}
+
+// ---- calls
+
+pub fn epoll_control(fd: u64, what: u64, target: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
+    let events: u64 = 0
+    let data: u64 = 0
+    if what != 2 {
+        if !user_range(at, 12) { fail EFAULT }
+        events = get_user32(at)?.to_u64()
+        data = get_user64(at + 4)?
+    }
+    let ef = fd_file(fd)?
+    let r = try {
+        let f = fd_file(target)?
+        let r = try { control_with(ef, what, f, target, events, data)?; 0u64 }
+        file_drop(f)
+        unpack(r)?
+    }
+    file_drop(ef)
+    unpack(r)?
+}
+
+fn control_with(ef: u64, what: u64, f: u64, fd: u64, events: u64, data: u64) needs { Hw } fails { Errno } {
+    if !kind_waits(f) { fail EPERM }
+    if ef == f || file_kind(ef) != KIND_EPOLL { fail EINVAL }
+    let e = file_data(ef)
+    watch_lock()
+    mutex_lock(e + EP_MUTEX)
+    let r = try {
+        let w = watch_find(e, f, fd)
+        match what {
+            1 => {
+                if w != 0 { fail EEXIST }
+                if file_kind(f) == KIND_EPOLL && epoll_reaches(file_data(f), e, 1) { fail ELOOP }
+                w = object_new(K_WATCH)?
+                Hw.w64(w + WA_EPOLL, e)
+                Hw.w64(w + WA_FILE, f)
+                Hw.w64(w + WA_FD, fd)
+                Hw.w64(w + WA_HELD, signals_hold(f))
+                let next = Hw.r64(e + EP_ITEMS)
+                Hw.w64(w + WA_NEXT, next)
+                if next != 0 { Hw.w64(next + WA_BEFORE, w) }
+                Hw.w64(e + EP_ITEMS, w)
+                let same = Hw.r64(f + O_WATCHED)
+                Hw.w64(w + WA_SAME_NEXT, same)
+                if same != 0 { Hw.w64(same + WA_SAME_BEFORE, w) }
+                Hw.vw64(f + O_WATCHED, w)
+            }
+            2 => {
+                if w == 0 { fail ENOENT }
+                watch_end(w)
+            }
+            3 => {
+                if w == 0 { fail ENOENT }
+                watch_leave(w)
+                // Signals are those of whoever asks last.
+                if Hw.r64(w + WA_HELD) != 0 { signals_let_go(Hw.r64(w + WA_HELD)) }
+                Hw.w64(w + WA_HELD, signals_hold(f))
+            }
+            _ => fail EINVAL,
+        }
+        if what != 2 {
+            Hw.w64(w + WA_EVENTS, events | ERR | HUP)
+            Hw.w64(w + WA_DATA, data)
+            // In the queues first, then look, so nothing that happens in between is lost.
+            watch_join(w)
+            if kind_poll(f) & events_wanted(w) != 0 { if ready_put_watch(e, w) { wake(e + EP_QUEUE, IN, 1) } }
+        }
+        0u64
+    }
+    mutex_unlock(e + EP_MUTEX)
+    watch_unlock()
+    let _ = unpack(r)?
+}
+
+/// What an item asks for, without the bits that say how. None after its one time is over.
+@inline
+fn events_wanted(w: u64) -> u64 needs { Hw } { Hw.r64(w + WA_EVENTS) & 0x3fff }
+
+/// `epoll_wait`: up to `most` events at `to`, 12 bytes each, until `time`.
+pub fn epoll_wait(fd: u64, to: u64, most: u64, time: u64) -> u64 needs { Hw } fails { Errno } {
+    if most == 0 || most > 0x7fff_ffff / 12 { fail EINVAL }
+    if !user_range(to, most * 12) { fail EFAULT }
+    let ef = fd_file(fd)?
+    let r = try {
+        if file_kind(ef) != KIND_EPOLL { fail EINVAL }
+        epoll_wait_on(file_data(ef), to, most, time)?
+    }
+    file_drop(ef)
+    // A handler always ends it, whatever the handler's flags.
+    if r is .Err(e) && e.code == RESTART.code { fail EINTR }
+    unpack(r)?
+}
+
+fn epoll_wait_on(e: u64, to: u64, most: u64, time: u64) -> u64 needs { Hw } fails { Errno } {
+    while true {
+        let n = epoll_collect(e, to, most)?
+        if n != 0 || nanos() >= time { return n }
+        wait_add(e + EP_QUEUE, thread_waiter(), IN | EXCLUSIVE, this_thread())
+        sleep_prepare()
+        let stopped = signal_waits()
+        if Hw.vr64(e + EP_READY) == 0 && !stopped { wait_sleep(thread_waiter(), time) } else { sleep_cancel() }
+        let fired = wait_remove(thread_waiter())
+        if stopped && Hw.vr64(e + EP_READY) == 0 {
+            if fired != 0 { wake(e + EP_QUEUE, IN, 1) }
+            fail RESTART
+        }
+    }
+    0
+}
+
+/// Look at the items on the ready list, and report those with something to say. `to` is 0 to only look.
+fn epoll_collect(e: u64, to: u64, most: u64) -> u64 needs { Hw } fails { Errno } {
+    if Hw.vr64(e + EP_READY) == 0 { return 0 }
+    let n: u64 = 0
+    // Those that stay ready go back at the end. Meeting the first of them again means all were seen.
+    let first_kept: u64 = 0
+    mutex_lock(e + EP_MUTEX)
+    let r = try {
+        while n < most {
+            let w = ready_take_watch(e)
+            if w == 0 { break }
+            if w == first_kept {
+                ready_put_back(e, w)
+                break
+            }
+            let want = events_wanted(w)
+            // The mark is off before the look, so news from now on puts it back.
+            let now: u64 = if want == 0 { 0 } else { kind_poll(Hw.r64(w + WA_FILE)) & want }
+            if now == 0 { continue }
+            if to != 0 {
+                let told = try { put_user32(to + n * 12, now.to_u32())?; put_user64(to + n * 12 + 4, Hw.r64(w + WA_DATA))?; 0u64 }
+                if told is .Err(why) {
+                    let _ = ready_put_watch(e, w)
+                    if n == 0 { fail why }
+                    break
+                }
+            }
+            n += 1
+            let how = Hw.r64(w + WA_EVENTS)
+            if to != 0 && how & ONCE != 0 { Hw.w64(w + WA_EVENTS, 0) } else {
+                if to == 0 || how & EDGE == 0 {
+                    let _ = ready_put_watch(e, w)
+                    if first_kept == 0 { first_kept = w }
+                }
+            }
+        }
+        0u64
+    }
+    mutex_unlock(e + EP_MUTEX)
+    let _ = unpack(r)?
+    // There is more than this caller took. Another may want it.
+    if to != 0 && n == most && Hw.vr64(e + EP_READY) != 0 { wake(e + EP_QUEUE, IN, 1) }
+    n
+}
+
+pub fn epoll_queue(e: u64) -> u64 { e + EP_QUEUE }
+
+/// For who polls an epoll file.
+pub fn epoll_poll(e: u64) -> u64 needs { Hw } {
+    let n = try { epoll_collect(e, 0, 1)? } catch { Errno { .. } => 0 }
+    if n != 0 { IN } else { 0 }
+}

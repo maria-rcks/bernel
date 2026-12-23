@@ -5,8 +5,9 @@ cd "$(dirname "$0")/.."
 mkdir -p out
 # Outside the tree: Blood lists every folder of the package, and fails if one goes away meanwhile.
 to=$(mktemp -d); trap 'rm -rf "$to"' EXIT
-cc() { musl-gcc -static -O2 -w "$@"; }
-for p in hello memory files paths names mounts terminal disk fsbench process threads maps fuzz bench gs; do cc -o "$to"/$p test/programs/$p.c & done
+# These run in the background, where a failure would go unnoticed.
+cc() { musl-gcc -static -O2 -w "$@" || touch "$to.failed"; }
+for p in hello memory files paths names mounts terminal events disk fsbench process threads maps fuzz bench gs; do cc -o "$to"/$p test/programs/$p.c & done
 cc -DSTEP -o "$to"/step test/programs/gs.c &
 cc -static-pie -fPIE -o "$to"/pie test/programs/hello.c &
 clang -static -O2 -o "$to"/glibc test/programs/hello.c &
@@ -17,6 +18,7 @@ if [ -r out/blibc/lib/libc.a ]; then
   clang -static -nostdlib -fuse-ld=lld -Wl,--gc-sections out/blibc/lib/crt1.o out/blibc/hello.o out/blibc/lib/libc.a -o "$to"/blibc
 fi
 wait
+if [ -e "$to.failed" ]; then rm -f "$to.failed" out/programs.cpio; echo "a test program did not build" >&2; exit 1; fi
 # Dynamic ones, with the loader and libraries of the machine that builds them. glibc loads libgcc_s by itself when a
 # thread ends early.
 clang -O2 -o "$to"/dynamic test/programs/hello.c

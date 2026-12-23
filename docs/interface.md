@@ -74,7 +74,7 @@ Two agents share `io/`:
 - `path_open(name, flags, mode)`, yours, for `execve`.
 - `io/place.blood`, yours: one word per process for its root, working directory and `umask`. User ids are `R_UID`, `R_EUID`, `R_GID`, `R_EGID` in the process.
 - `signal_waits()` is true when a wait should end; fail with `RESTART`, and the call starts again or becomes `EINTR`, as the handler wants. `group_signal(group, sig)` is for terminals. Call it from a thread.
-- `kind_waits(f)` says whether a file has queues. `poll` uses it with `kind_queue` and `kind_poll`.
+- `kind_waits(f)` says whether a file has queues. `poll` and `epoll` use it with `kind_queue` and `kind_poll`, and need nothing more. `epoll` keeps its places in the queues until the file closes, so a queue must live as long as `kind_close` hasn't been called. It may call `kind_poll` from any process.
 - `C_GAVE_WAY` is set only in `schedule` and by ticks from user mode or an idle processor.
 
 `test/programs.sh` must pass, and `threads=SECONDS` on the command line stresses all of this.

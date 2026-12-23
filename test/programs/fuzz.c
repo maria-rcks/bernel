@@ -1,6 +1,8 @@
 // Random system calls with arguments chosen to hurt. The kernel must survive; this program may well not.
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -40,10 +42,23 @@ static const unsigned long asks[] = {
     0x5401, 0x5402, 0x5403, 0x5404, 0x802c542a, 0x402c542b, 0x402c542c, 0x402c542d, 0x5409, 0x540a, 0x540b, 0x540c, 0x540d, 0x540e, 0x540f,
     0x5410, 0x5411, 0x5413, 0x5414, 0x541b, 0x5422, 0x5425, 0x5429, 0x80045430, 0x40045431, 0x80045439,
 };
-int main(void) {
+int main(int argc, char **argv) {
+    // Its own name is on the stack, where random addresses may find it. As root it could cut or remove its own file.
+    for (char *p = argv[0]; p < (char *)0x7fffffffeff8; p++) *p = 0;
     unsigned lo, hi;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     s = (unsigned long)hi << 32 | lo;
+    // Many a call may rightly wait forever. So the calls are made in a child, which gets a second.
+    sigset_t child;
+    sigemptyset(&child), sigaddset(&child, SIGCHLD), sigprocmask(SIG_BLOCK, &child, 0);
+    int pid = fork(), status;
+    if (pid) {
+        struct timespec most = {1, 0};
+        sigtimedwait(&child, 0, &most), kill(pid, SIGKILL);
+        while (waitpid(pid, &status, 0) != pid) {}
+        return WIFSIGNALED(status) && WTERMSIG(status) != SIGKILL ? 1 : 0;
+    }
+    sigprocmask(SIG_UNBLOCK, &child, 0);
     // A pseudoterminal to break, with both its sides, instead of the console: nobody types there, and the log is on it.
     if (access("/dev/ptmx", F_OK)) mkdir("/dev", 0755), mount("dev", "/dev", "devtmpfs", 0, 0);
     if (access("/dev/pts/ptmx", F_OK)) mount("pts", "/dev/pts", "devpts", 0, 0);
@@ -54,6 +69,10 @@ int main(void) {
     ioctl(master, TIOCSPTLCK, &zero), ioctl(master, TIOCGPTN, &n);
     if (n < 10) name[9] = '0' + n, name[10] = 0; else if (n < 100) name[9] = '0' + n / 10, name[10] = '0' + n % 10, name[11] = 0; else name[9] = '0' + n / 100, name[10] = '0' + n / 10 % 10, name[11] = '0' + n % 10;
     if (draw() & 1) setsid();
+    // Some of each kind of file that is only there to wait for. None of them blocks.
+    unsigned long set = 0xffff;
+    int ep = syscall(SYS_epoll_create1, 0), other = syscall(SYS_epoll_create1, 0), event = syscall(SYS_eventfd2, 1, O_NONBLOCK), timer = syscall(SYS_timerfd_create, 1, O_NONBLOCK), sig = syscall(SYS_signalfd4, -1, &set, 8, O_NONBLOCK);
+    int waits[] = {ep, other, event, timer, sig, master, 0};
     open(name, O_RDWR | O_NONBLOCK);
     int i;
     for (i = 0; i < 20000; i++) {
@@ -68,6 +87,8 @@ int main(void) {
         unsigned long a = pick(), b = pick(), c = pick();
         // Mostly leave this program's own memory alone, or it dies on the first few calls.
         if ((n == SYS_munmap || n == SYS_mprotect || n == SYS_mmap) && a - 0x20000000 > 0x1000000 && draw() & 63) a = 0x20000000 + (a & 0xfffff);
+        // A terminal takes gigabytes, but not in the time there is.
+        if (n == SYS_write && draw() & 255) c &= 0xffff;
         if (n == SYS_write || n == SYS_writev) a = master < 0 || draw() & 1 ? 77 : master + (draw() & 1);
         if (n == SYS_ioctl) { a = master >= 0 && draw() & 3 ? master + (draw() & 1) : a; if (draw() & 7) b = asks[draw() % (sizeof asks / sizeof *asks)]; }
         if (n == SYS_pipe2) b |= 04000;
@@ -76,6 +97,12 @@ int main(void) {
         if (n == SYS_fcntl && (b & 0xffffffff) == 4) continue;
         // A random handler for a signal that comes, or a random stack for it, ends this program: rarely.
         if ((n == SYS_rt_sigaction || n == SYS_sigaltstack || n == SYS_arch_prctl || n == SYS_rt_sigreturn) && draw() & 1023) b = 0, a = n == SYS_sigaltstack ? 0 : a & 63, n = n == SYS_rt_sigreturn ? SYS_getpid : n;
+        if (n == SYS_epoll_ctl && draw() & 3) { static struct { unsigned e; unsigned long d; } __attribute__((packed)) ev; ev.e = draw(), a = draw() & 1 ? ep : other, b = 1 + draw() % 3, c = waits[draw() % 7]; syscall(n, a, b, c, &ev); continue; }
+        if (n == SYS_epoll_wait || n == SYS_epoll_pwait) { syscall(n, draw() & 3 ? (draw() & 1 ? ep : other) : a, b, draw() & 1 ? c & 63 : c, draw() & 1, n == SYS_epoll_pwait && !(draw() & 7) ? pick() : 0, 8); continue; }
+        if (n == SYS_timerfd_settime || n == SYS_timerfd_gettime) a = draw() & 3 ? timer : a;
+        if (n == SYS_rt_sigtimedwait) { syscall(n, a, b, &soon, 8); continue; }
+        // Its own alarm would end it.
+        if (n == SYS_alarm || n == SYS_setitimer) { if (draw() & 63) continue; }
         if (n == SYS_poll) c &= 1;
         if (n == SYS_ppoll) c = (unsigned long)&soon;
         // Signals that do nothing, or don't exist.

@@ -13,6 +13,8 @@ const O_POSITION: u64 = 40
 /// The kind's own object or number.
 pub const O_DATA: u64 = 48
 const O_LOCK: u64 = 64
+/// The first of its places in epoll files, see [[io/epoll.blood]], or 0.
+pub const O_WATCHED: u64 = 112
 
 pub const O_WRONLY: u64 = 1
 pub const O_RDWR: u64 = 2
@@ -69,6 +71,7 @@ pub fn file_keep(f: u64) needs { Hw } { let _ = Hw.add64(f + O_COUNT, 1) }
 /// Give up a reference. The last one closes the file.
 pub fn file_drop(f: u64) needs { Hw } {
     if Hw.add64(f + O_COUNT, 0xffff_ffff_ffff_ffff) != 1 { return }
+    if Hw.vr64(f + O_WATCHED) != 0 { watched_file_ends(f) }
     kind_close(f)
     object_free(K_FILE, f)
 }

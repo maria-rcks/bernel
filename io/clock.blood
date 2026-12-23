@@ -47,10 +47,12 @@ fn clock_number(v: u64, format: u64) -> u64 { if format & 4 != 0 { v } else { (v
 
 /// Set the time of day, in nanoseconds since 1970. It can't be earlier than the boot would allow: the kernel started
 /// after 1970.
+@overflow(wrap)
 pub fn wall_set(t: u64) needs { Hw } fails { Errno } {
     let now = nanos()
     if t < now { fail EINVAL }
-    set_global(V_WALL, t - now)
+    let was = Hw.swap64(Hw.at_k_vars() + V_WALL, t - now)
+    timers_clock_set(t - now - was)
 }
 
 /// The value of [[nanos]] when the time of day is `t`.

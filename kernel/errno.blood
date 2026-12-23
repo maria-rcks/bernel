@@ -44,6 +44,7 @@ pub const ELOOP: Errno = Errno { code: 40 }
 pub const EOVERFLOW: Errno = Errno { code: 75 }
 /// A checksum on the disk is wrong.
 pub const EBADMSG: Errno = Errno { code: 74 }
+pub const ECANCELED: Errno = Errno { code: 125 }
 pub const ENOTSUP: Errno = Errno { code: 95 }
 /// The file system on the disk contradicts itself.
 pub const EUCLEAN: Errno = Errno { code: 117 }

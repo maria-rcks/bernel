@@ -20,6 +20,9 @@ pub const KIND_RANDOM: u64 = 22
 pub fn kind_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {
     match file_kind(f) {
         KIND_TERMINAL | KIND_PTY => terminal_read(f, mut b)?,
+        KIND_EVENT => event_read(file_data(f), mut b)?,
+        KIND_TIMER => timer_read(file_data(f), mut b)?,
+        KIND_SIGNALS => signals_read(file_data(f), mut b)?,
         KIND_NULL => 0,
         KIND_PIPE => pipe_read(file_data(f), mut b)?,
         KIND_ARCHIVE => archive_read(f, mut b, at)?,
@@ -36,6 +39,7 @@ pub fn kind_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno 
 pub fn kind_write(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {
     match file_kind(f) {
         KIND_TERMINAL | KIND_PTY => terminal_write(f, mut b)?,
+        KIND_EVENT => event_write(file_data(f), mut b)?,
         KIND_PIPE => pipe_write(file_data(f), mut b)?,
         KIND_FILE => open_write(f, mut b, at)?,
         KIND_NULL | KIND_ZERO | KIND_RANDOM => {
@@ -55,6 +59,11 @@ pub fn kind_queue(f: u64, write: bool) -> u64 needs { Hw } {
     match file_kind(f) {
         KIND_PIPE => pipe_queue(file_data(f), write),
         KIND_TERMINAL | KIND_PTY => terminal_queue(f, write),
+        KIND_EPOLL => epoll_queue(file_data(f)),
+        KIND_EVENT => event_queue(file_data(f), write),
+        KIND_TIMER => file_data(f),
+        // Of the process that asks, because it reads its own signals.
+        KIND_SIGNALS => Hw.r64(this_process() + R_SIGNAL_QUEUE),
         _ => {
             panic("a file without a queue said EAGAIN")
             0
@@ -65,7 +74,7 @@ pub fn kind_queue(f: u64, write: bool) -> u64 needs { Hw } {
 /// Whether [[kind_queue]] has an answer: false for files that are always ready.
 pub fn kind_waits(f: u64) -> bool needs { Hw } {
     match file_kind(f) {
-        KIND_PIPE | KIND_TERMINAL | KIND_PTY => true,
+        KIND_PIPE | KIND_TERMINAL | KIND_PTY | KIND_EPOLL | KIND_EVENT | KIND_TIMER | KIND_SIGNALS => true,
         _ => false,
     }
 }
@@ -91,6 +100,10 @@ pub fn kind_poll(f: u64) -> u64 needs { Hw } {
     match file_kind(f) {
         KIND_PIPE => pipe_poll(file_data(f), file_flags(f) & O_WRONLY != 0),
         KIND_TERMINAL | KIND_PTY => terminal_poll(f),
+        KIND_EPOLL => epoll_poll(file_data(f)),
+        KIND_EVENT => event_poll(file_data(f)),
+        KIND_TIMER => timer_poll(file_data(f)),
+        KIND_SIGNALS => signals_poll(file_data(f)),
         _ => IN | OUT,
     }
 }
@@ -103,6 +116,10 @@ pub fn kind_close(f: u64) needs { Hw } {
             terminal_close(f)
             open_close(f)
         }
+        KIND_EPOLL => epoll_close(file_data(f)),
+        KIND_EVENT => object_free(K_EVENT, file_data(f)),
+        KIND_TIMER => timer_close(file_data(f)),
+        KIND_SIGNALS => object_free(K_SIGNALS, file_data(f)),
         _ => open_close(f),
     }
 }
@@ -198,6 +215,11 @@ pub fn io_object_size(kind: u64) -> u64 {
         K_OPEN => 128,
         K_PLACE => 112,
         K_FS => 1024,
+        K_EPOLL => EPOLL_SIZE,
+        K_WATCH => WATCH_SIZE,
+        K_EVENT => EVENT_SIZE,
+        K_SIGNALS => SIGNALS_SIZE,
+        K_TIMER => TIMER_SIZE,
         _ => 64,
     }
 }
@@ -211,6 +233,8 @@ pub fn io_start() needs { Hw } {
     let ok = try { files_start()?; true } catch { Errno { .. } => false }
     if !ok { panic("no memory for the first files") }
     terminals_start()
+    let timers = try { thread_start(thread_new(RUN_TIMERS, 0)?); true } catch { Errno { .. } => false }
+    if !timers { panic("no memory for the thread of the timers") }
     pci_scan(0)
     devices_enter()
     let root = try { root_start()?; true } catch { Errno { code } => {
@@ -239,6 +263,7 @@ pub fn io_thread(what: u64, arg: u64) needs { Hw } {
         RUN_WRITER => writer_run(),
         RUN_TERMINAL => terminal_run(),
         RUN_USB => usb_run(),
+        RUN_TIMERS => timers_run(),
         _ => panic("an unknown kind of thread"),
     }
 }
@@ -255,4 +280,4 @@ pub fn io_interrupt(vector: u64) needs { Hw } {
 }
 
 /// A waiter that isn't a thread was woken. The queue is locked, so only note it and wake someone else.
-pub fn io_fired(who: u64, events: u64) needs { Hw } {}
+pub fn io_fired(who: u64, events: u64) needs { Hw } { epoll_fired(who) }

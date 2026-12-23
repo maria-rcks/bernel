@@ -42,6 +42,14 @@ const R_ALL_BEFORE: u64 = 248
 const R_PLACE: u64 = 256
 /// The program's file, open, for `/proc/self/exe`.
 pub const R_PROGRAM: u64 = 328
+/// The timer of `alarm`, or 0. And where [[signal_post]] wakes who reads signals instead of handling them.
+pub const R_ALARM: u64 = 336
+pub const R_SIGNAL_QUEUE: u64 = 344
+/// 1 for a process that takes in the orphans below it. The signal its children get when it ends is theirs to choose.
+pub const R_ADOPTS: u64 = 352
+pub const R_DEATH_SIGNAL: u64 = 360
+/// 1 once it gave up getting new rights through `execve`.
+pub const R_NO_NEW_RIGHTS: u64 = 368
 /// 1 for a process the kernel started. An orphan has no parent either, but doesn't count as a program.
 const R_FIRST: u64 = 264
 /// The parent's number, or 0: the same as asking the parent, without a lock.
@@ -170,21 +178,26 @@ fn process_new(from: u64, space: u64) -> u64 needs { Hw } fails { Errno } {
     let r = object_new(K_PROCESS)?
     let files = frame_try()
     let signals = frame_try()
-    if files == 0 || signals == 0 {
+    let queue = object_new(K_SIGNAL_QUEUE) ?? 0
+    if files == 0 || signals == 0 || queue == 0 {
         if files != 0 { frame_free(files) }
         if signals != 0 { frame_free(signals) }
+        if queue != 0 { object_free(K_SIGNAL_QUEUE, queue) }
         object_free(K_PROCESS, r)
         fail ENOMEM
     }
     Hw.w64(r + R_FILES, DIRECT + files)
     Hw.w64(r + R_SIGNALS, DIRECT + signals)
     Hw.w64(r + R_SPACE, space)
+    Hw.w64(queue + 32, 1)
+    Hw.w64(r + R_SIGNAL_QUEUE, queue)
     let place = if from == 0 { try place_first() } else { try place_copy(Hw.r64(from + R_PLACE)) }
     match place {
         .Ok(at) => Hw.w64(r + R_PLACE, at),
         .Err(e) => {
             frame_free(files)
             frame_free(signals)
+            object_free(K_SIGNAL_QUEUE, queue)
             object_free(K_PROCESS, r)
             fail e
         }
@@ -206,6 +219,7 @@ fn process_new(from: u64, space: u64) -> u64 needs { Hw } fails { Errno } {
     Hw.copy(r + R_UID, from + R_UID, 32)
     Hw.w64(r + R_PROGRAM, Hw.r64(from + R_PROGRAM))
     if Hw.r64(r + R_PROGRAM) != 0 { file_keep(Hw.r64(r + R_PROGRAM)) }
+    Hw.w64(r + R_NO_NEW_RIGHTS, Hw.r64(from + R_NO_NEW_RIGHTS))
     r
 }
 
@@ -219,6 +233,7 @@ fn process_empty(r: u64) needs { Hw } {
     frame_free(table - DIRECT)
     place_drop(Hw.r64(r + R_PLACE))
     if Hw.r64(r + R_PROGRAM) != 0 { file_drop(Hw.r64(r + R_PROGRAM)) }
+    if Hw.r64(r + R_ALARM) != 0 { timer_close(Hw.r64(r + R_ALARM)) }
 }
 
 /// Put a thread, and a new process, into the family. Fails when there is no number left.
@@ -446,9 +461,11 @@ fn process_end(r: u64) needs { Hw } {
     let counts = Hw.r64(r + R_FIRST) == 1
     if id == Hw.r64(r + R_SESSION) { terminal_session_ends(id) }
     let flags = family_lock()
-    // Children go to the first process, as long as there is one.
+    // Children go to the nearest process above that asked for orphans, or to the first, as long as it is there.
+    let heir = Hw.r64(r + R_PARENT)
+    while heir != 0 && (Hw.r64(heir + R_ADOPTS) == 0 || Hw.r64(heir + R_ENDING) != 0) { heir = Hw.r64(heir + R_PARENT) }
     let first = process_find(1)
-    let heir: u64 = if first == r || first == 0 || Hw.r64(first + R_ZOMBIE) == 1 || Hw.r64(first + R_THREAD_COUNT) == 0 { 0 } else { first }
+    if heir == 0 && first != r && first != 0 && Hw.r64(first + R_ZOMBIE) == 0 && Hw.r64(first + R_THREAD_COUNT) != 0 { heir = first }
     let c = Hw.r64(r + R_CHILD)
     Hw.w64(r + R_CHILD, 0)
     let news = false
@@ -457,6 +474,7 @@ fn process_end(r: u64) needs { Hw } {
         Hw.w64(c + R_PARENT, heir)
         Hw.vw64(c + R_PARENT_ID, if heir == 0 { 0 } else { Hw.r64(heir + R_ID) })
         let over = Hw.r64(c + R_ZOMBIE) == 1
+        if !over && Hw.r64(c + R_DEATH_SIGNAL) != 0 { signal_post(c, 0, Hw.r64(c + R_DEATH_SIGNAL), 0, id, 0) }
         if heir != 0 {
             child_add(heir, c)
             if over { news = true }
@@ -494,6 +512,7 @@ fn process_forget(r: u64) needs { Hw } {
     if all_before != 0 { Hw.w64(all_before + R_ALL_NEXT, all_next) } else { set_global(V_PROCESSES, all_next) }
     if all_next != 0 { Hw.w64(all_next + R_ALL_BEFORE, all_before) }
     Hw.w64(global(V_IDS) + Hw.r64(r + R_ID) * 16 + 8, 0)
+    signals_let_go(Hw.r64(r + R_SIGNAL_QUEUE))
     object_free(K_PROCESS, r)
 }
 
