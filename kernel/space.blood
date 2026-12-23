@@ -743,6 +743,61 @@ pub fn space_cut(space: u64, node: u64, size: u64) needs { Hw } {
     space_unlock(space)
 }
 
+// ---- looking at a space from outside, for `/proc`
+
+/// Pages it has now.
+pub fn space_pages(space: u64) -> u64 needs { Hw } { Hw.vr64(space + S_PAGES) }
+
+/// Where `brk` memory begins and ends.
+pub fn space_brk_from(space: u64) -> u64 needs { Hw } { Hw.vr64(space + S_BRK_START) }
+
+pub fn space_brk_to(space: u64) -> u64 needs { Hw } { Hw.vr64(space + S_BRK) }
+
+/// Bytes of all its areas together.
+pub fn space_size(space: u64) -> u64 needs { Hw } {
+    space_lock(space)
+    let n: u64 = 0
+    let x = Hw.r64(space + S_FIRST)
+    while x != 0 {
+        n += area_to(x) - area_from(x)
+        x = area_next(x)
+    }
+    space_unlock(space)
+    n
+}
+
+/// The first area that ends above `at`. Its file is held for the caller. False when there is none.
+pub fn space_area_after(space: u64, at: u64, mut a: Area) -> bool needs { Hw } {
+    space_lock(space)
+    let x = area_find(space, at)
+    if x != 0 {
+        a = area_read(x)
+        if a.file != 0 { file_keep(a.file) }
+    }
+    space_unlock(space)
+    x != 0
+}
+
+/// Copy up to `n` bytes at `va` in that space to the kernel's `to`. Returns how many could be.
+pub fn space_peek(space: u64, va: u64, to: u64, n: u64) -> u64 needs { Hw } {
+    let done: u64 = 0
+    while done < n && va + done < USER_END {
+        let at = va + done
+        let k = smaller(PAGE - at % PAGE, n - done)
+        space_lock(space)
+        let x = area_at(space, at)
+        let allowed = x != 0 && area_read(x).prot & PROT_READ != 0
+        let slot: u64 = if allowed { page_slot(space, at, false) } else { 0 }
+        let e: u64 = if slot != 0 { Hw.r64(slot) } else { 0 }
+        // Copied with the mutex held, so the page can't go away under it.
+        if e & PTE_P != 0 { Hw.copy(to + done, DIRECT + (e & PTE_ADDR) + at % PAGE, k) }
+        space_unlock(space)
+        if !allowed { return done }
+        if e & PTE_P != 0 { done += k } else { if space_fault(space, at, false, false) != .Served { return done } }
+    }
+    done
+}
+
 /// Write the files behind `from..from + len` back, one after another and without the mutex.
 pub fn space_sync(space: u64, from: u64, len: u64) needs { Hw } fails { Errno } {
     let to = from + round_up(len, PAGE)

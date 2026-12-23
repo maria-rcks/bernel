@@ -61,6 +61,8 @@ pub const NODE_CHANGED: u64 = 16
 pub const NODE_LOST: u64 = 32
 /// A directory whose last name is gone: nothing may be made in it.
 pub const NODE_GONE: u64 = 64
+/// A directory whose names come and go by themselves: see [[NAME_LIVE]].
+pub const NODE_LIVE: u64 = 128
 
 pub const S_IFMT: u64 = 0xf000
 pub const S_IFIFO: u64 = 0x1000

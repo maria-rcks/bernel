@@ -120,12 +120,20 @@ fn elf_load(space: u64, f: u64, room: u64, second: bool) -> Image needs { Hw } f
 
 /// Fill the stack of a program just mapped into the running space, as the ABI describes: the count and pointers of the
 /// arguments, the environment, and the auxiliary values. Returns the stack pointer.
-pub fn elf_stack(p: Program, words: u64) -> u64 needs { Hw } fails { Errno } {
+pub fn elf_stack(p: Program, words: u64, note_at: u64, gained: bool) -> u64 needs { Hw } fails { Errno } {
     let text = p.stack - 16 - words_len(words)
     let random_at = round_down(text, 16) - 16
     put_user64(random_at, random64())?
     put_user64(random_at + 8, random64())?
     let args = words_args(words)
+    if note_at != 0 {
+        // For `/proc`: the arguments are the first texts, and the environment is the rest.
+        let between = text + words_args_len(words)
+        Hw.vw64(note_at, text)
+        Hw.vw64(note_at + 8, between)
+        Hw.vw64(note_at + 16, between)
+        Hw.vw64(note_at + 24, text + words_len(words))
+    }
     // The count, both lists with a zero each, and the pairs.
     let sp = round_down(random_at - (1 + args + 1 + words_env(words) + 1 + AUX_PAIRS * 2) * 8, 16)
     if p.stack - sp > STACK_BYTES / 4 { fail E2BIG }
@@ -140,13 +148,15 @@ pub fn elf_stack(p: Program, words: u64) -> u64 needs { Hw } fails { Errno } {
     at = put_pair(at, 7, p.base)?
     at = put_pair(at, 8, 0)?
     at = put_pair(at, 9, p.entry)?
-    at = put_pair(at, 11, 0)?
-    at = put_pair(at, 12, 0)?
-    at = put_pair(at, 13, 0)?
-    at = put_pair(at, 14, 0)?
+    // Whose it is, and further down whether it has more rights than who started it.
+    let r = this_process()
+    at = put_pair(at, 11, if r == 0 { 0 } else { Hw.r64(r + R_UID) })?
+    at = put_pair(at, 12, if r == 0 { 0 } else { Hw.r64(r + R_EUID) })?
+    at = put_pair(at, 13, if r == 0 { 0 } else { Hw.r64(r + R_GID) })?
+    at = put_pair(at, 14, if r == 0 { 0 } else { Hw.r64(r + R_EGID) })?
     at = put_pair(at, 16, features)?
     at = put_pair(at, 17, 100)?
-    at = put_pair(at, 23, 0)?
+    at = put_pair(at, 23, if gained { 1 } else { 0 })?
     at = put_pair(at, 25, random_at)?
     // Bit 1 says a program may set its %fs and %gs bases itself, which is true only where that is turned on.
     at = put_pair(at, 26, if Hw.cr4() & 0x1_0000 != 0 { 2 } else { 0 })?

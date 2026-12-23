@@ -1,0 +1,1593 @@
+/// `/proc`: processes and the kernel's own figures as files.
+///
+/// Nothing here is stored. A node's number says what it is: the process, which entry, and a descriptor or thread. The
+/// text of a file is made when it is read from its start, and kept with the open file, so a reader that comes back for
+/// the rest gets one consistent answer.
+///
+/// Processes come and go. A name below one is marked [[NAME_LIVE]], and a walk that finds it in the cache asks
+/// [[proc_name_good]] first. A process is known by its serial number, which is never used twice.
+namespace bernel
+
+pub const FS_PROC: u64 = 4
+pub const KIND_PROC: u64 = 38
+/// The one file system of all mounts of it.
+pub const V_PROC_FILES: u64 = V_IO + 1016
+/// The text of an open file, in the object of [[io/open.blood]].
+pub const OP_TEXT: u64 = 80
+
+// What a node keeps besides its number: the process, by number and serial.
+const N_PID: u64 = N_OWN
+const N_SERIAL: u64 = N_OWN + 8
+
+// Directories.
+const E_ROOT: u64 = 1
+const E_PROCESS: u64 = 2
+const E_FDS: u64 = 3
+const E_FD_INFOS: u64 = 4
+const E_TASKS: u64 = 5
+const E_THREAD: u64 = 6
+const E_SYS: u64 = 7
+const E_SYS_KERNEL: u64 = 8
+const E_SYS_RANDOM: u64 = 9
+const E_SYS_FS: u64 = 10
+const E_SYS_VM: u64 = 11
+// Links.
+const E_SELF: u64 = 20
+const E_THREAD_SELF: u64 = 21
+const E_MOUNTS_LINK: u64 = 22
+const E_EXE: u64 = 23
+const E_CWD: u64 = 24
+const E_PROCESS_ROOT: u64 = 25
+const E_FD: u64 = 26
+// Files about the machine.
+const E_CMDLINE: u64 = 40
+const E_CPUINFO: u64 = 41
+const E_DEVICES: u64 = 42
+const E_FILESYSTEMS: u64 = 43
+const E_LOADAVG: u64 = 44
+const E_MEMINFO: u64 = 45
+const E_STAT: u64 = 46
+const E_SWAPS: u64 = 47
+const E_UPTIME: u64 = 48
+const E_VERSION: u64 = 49
+const E_PARTITIONS: u64 = 50
+const E_CGROUPS: u64 = 51
+// Files about a process.
+const E_P_CGROUP: u64 = 60
+const E_P_CMDLINE: u64 = 61
+const E_P_COMM: u64 = 62
+const E_P_ENVIRON: u64 = 63
+const E_P_LIMITS: u64 = 64
+const E_P_LOGINUID: u64 = 65
+const E_P_MAPS: u64 = 66
+const E_P_MOUNTINFO: u64 = 67
+const E_P_MOUNTS: u64 = 68
+const E_P_OOM_ADJ: u64 = 69
+const E_P_OOM_SCORE: u64 = 70
+const E_P_SESSIONID: u64 = 71
+const E_P_STAT: u64 = 72
+const E_P_STATM: u64 = 73
+const E_P_STATUS: u64 = 74
+const E_P_UID_MAP: u64 = 75
+const E_P_GID_MAP: u64 = 76
+const E_P_SETGROUPS: u64 = 77
+const E_FD_INFO: u64 = 78
+// Settings.
+const E_S_HOSTNAME: u64 = 90
+const E_S_DOMAINNAME: u64 = 91
+const E_S_OSRELEASE: u64 = 92
+const E_S_OSTYPE: u64 = 93
+const E_S_VERSION: u64 = 94
+const E_S_PID_MAX: u64 = 95
+const E_S_CAP_LAST: u64 = 96
+const E_S_NGROUPS: u64 = 97
+const E_S_OVERFLOW: u64 = 98
+const E_S_BOOT_ID: u64 = 99
+const E_S_UUID: u64 = 100
+const E_S_ENTROPY: u64 = 101
+const E_S_POOL: u64 = 102
+const E_S_FILE_MAX: u64 = 103
+const E_S_NR_OPEN: u64 = 104
+const E_S_FILE_NR: u64 = 105
+const E_S_ONE: u64 = 106
+const E_S_ZERO: u64 = 107
+const E_S_MAP_COUNT: u64 = 108
+const E_S_THREADS_MAX: u64 = 109
+const E_S_OVERFLOW_GID: u64 = 110
+
+/// One entry of a directory: what it is in the low byte, and above it its mode with the type. 0 ends the list.
+@inline
+fn proc_entry(what: u64, mode: u64) -> u64 { (mode << 8) | what }
+
+@inline
+fn proc_entry_mode(e: u64) -> u64 { e >> 8 }
+
+const DIR: u64 = 0x4000 | 0x16d
+const LINK: u64 = 0xa000 | 0x1ff
+const FILE: u64 = 0x8000 | 0x124
+/// Its owner can change it, or alone can read it.
+const FILE_SET: u64 = 0x8000 | 0x1a4
+const FILE_OWN: u64 = 0x8000 | 0x100
+
+/// The name of an entry.
+fn proc_entry_name(what: u64) -> str {
+    match what {
+        E_SELF => "self",
+        E_THREAD_SELF => "thread-self",
+        E_CGROUPS => "cgroups",
+        E_CMDLINE => "cmdline",
+        E_CPUINFO => "cpuinfo",
+        E_DEVICES => "devices",
+        E_FILESYSTEMS => "filesystems",
+        E_LOADAVG => "loadavg",
+        E_MEMINFO => "meminfo",
+        E_MOUNTS_LINK => "mounts",
+        E_PARTITIONS => "partitions",
+        E_STAT => "stat",
+        E_SWAPS => "swaps",
+        E_SYS => "sys",
+        E_UPTIME => "uptime",
+        E_VERSION => "version",
+        E_P_CGROUP => "cgroup",
+        E_P_CMDLINE => "cmdline",
+        E_P_COMM => "comm",
+        E_CWD => "cwd",
+        E_P_ENVIRON => "environ",
+        E_EXE => "exe",
+        E_FDS => "fd",
+        E_FD_INFOS => "fdinfo",
+        E_P_GID_MAP => "gid_map",
+        E_P_LIMITS => "limits",
+        E_P_LOGINUID => "loginuid",
+        E_P_MAPS => "maps",
+        E_P_MOUNTINFO => "mountinfo",
+        E_P_MOUNTS => "mounts",
+        E_P_OOM_SCORE => "oom_score",
+        E_P_OOM_ADJ => "oom_score_adj",
+        E_PROCESS_ROOT => "root",
+        E_P_SESSIONID => "sessionid",
+        E_P_SETGROUPS => "setgroups",
+        E_P_STAT => "stat",
+        E_P_STATM => "statm",
+        E_P_STATUS => "status",
+        E_P_UID_MAP => "uid_map",
+        E_TASKS => "task",
+        E_SYS_FS => "fs",
+        E_SYS_KERNEL => "kernel",
+        E_SYS_VM => "vm",
+        E_S_CAP_LAST => "cap_last_cap",
+        E_S_DOMAINNAME => "domainname",
+        E_S_HOSTNAME => "hostname",
+        E_S_NGROUPS => "ngroups_max",
+        E_S_OSRELEASE => "osrelease",
+        E_S_OSTYPE => "ostype",
+        E_S_OVERFLOW_GID => "overflowgid",
+        E_S_OVERFLOW => "overflowuid",
+        E_S_PID_MAX => "pid_max",
+        E_SYS_RANDOM => "random",
+        E_S_THREADS_MAX => "threads-max",
+        E_S_VERSION => "version",
+        E_S_BOOT_ID => "boot_id",
+        E_S_ENTROPY => "entropy_avail",
+        E_S_POOL => "poolsize",
+        E_S_UUID => "uuid",
+        E_S_FILE_MAX => "file-max",
+        E_S_FILE_NR => "file-nr",
+        E_S_NR_OPEN => "nr_open",
+        E_S_MAP_COUNT => "max_map_count",
+        E_S_ONE => "overcommit_memory",
+        E_S_ZERO => "swappiness",
+        _ => "",
+    }
+}
+
+fn root_entry(i: u64) -> u64 {
+    match i {
+        0 => proc_entry(E_SELF, LINK),
+        1 => proc_entry(E_THREAD_SELF, LINK),
+        2 => proc_entry(E_CGROUPS, FILE),
+        3 => proc_entry(E_CMDLINE, FILE),
+        4 => proc_entry(E_CPUINFO, FILE),
+        5 => proc_entry(E_DEVICES, FILE),
+        6 => proc_entry(E_FILESYSTEMS, FILE),
+        7 => proc_entry(E_LOADAVG, FILE),
+        8 => proc_entry(E_MEMINFO, FILE),
+        9 => proc_entry(E_MOUNTS_LINK, LINK),
+        10 => proc_entry(E_PARTITIONS, FILE),
+        11 => proc_entry(E_STAT, FILE),
+        12 => proc_entry(E_SWAPS, FILE),
+        13 => proc_entry(E_SYS, DIR),
+        14 => proc_entry(E_UPTIME, FILE),
+        15 => proc_entry(E_VERSION, FILE),
+        _ => 0,
+    }
+}
+
+/// The first ones exist for every thread too.
+fn process_entry(i: u64) -> u64 {
+    match i {
+        0 => proc_entry(E_P_CGROUP, FILE),
+        1 => proc_entry(E_P_CMDLINE, FILE),
+        2 => proc_entry(E_P_COMM, FILE_SET),
+        3 => proc_entry(E_CWD, LINK),
+        4 => proc_entry(E_P_ENVIRON, FILE_OWN),
+        5 => proc_entry(E_EXE, LINK),
+        6 => proc_entry(E_FDS, 0x4000 | 0x140),
+        7 => proc_entry(E_FD_INFOS, DIR),
+        8 => proc_entry(E_P_GID_MAP, FILE),
+        9 => proc_entry(E_P_LIMITS, FILE),
+        10 => proc_entry(E_P_LOGINUID, FILE_SET),
+        11 => proc_entry(E_P_MAPS, FILE),
+        12 => proc_entry(E_P_MOUNTINFO, FILE),
+        13 => proc_entry(E_P_MOUNTS, FILE),
+        14 => proc_entry(E_P_OOM_SCORE, FILE),
+        15 => proc_entry(E_P_OOM_ADJ, FILE_SET),
+        16 => proc_entry(E_PROCESS_ROOT, LINK),
+        17 => proc_entry(E_P_SESSIONID, FILE),
+        18 => proc_entry(E_P_SETGROUPS, FILE),
+        19 => proc_entry(E_P_STAT, FILE),
+        20 => proc_entry(E_P_STATM, FILE),
+        21 => proc_entry(E_P_STATUS, FILE),
+        22 => proc_entry(E_P_UID_MAP, FILE),
+        23 => proc_entry(E_TASKS, DIR),
+        _ => 0,
+    }
+}
+
+fn sys_entry(what: u64, i: u64) -> u64 {
+    match what * 32 + i {
+        224 => proc_entry(E_SYS_FS, DIR),
+        225 => proc_entry(E_SYS_KERNEL, DIR),
+        226 => proc_entry(E_SYS_VM, DIR),
+        256 => proc_entry(E_S_CAP_LAST, FILE),
+        257 => proc_entry(E_S_DOMAINNAME, FILE_SET),
+        258 => proc_entry(E_S_HOSTNAME, FILE_SET),
+        259 => proc_entry(E_S_NGROUPS, FILE),
+        260 => proc_entry(E_S_OSRELEASE, FILE),
+        261 => proc_entry(E_S_OSTYPE, FILE),
+        262 => proc_entry(E_S_OVERFLOW_GID, FILE),
+        263 => proc_entry(E_S_OVERFLOW, FILE),
+        264 => proc_entry(E_S_PID_MAX, FILE),
+        265 => proc_entry(E_SYS_RANDOM, DIR),
+        266 => proc_entry(E_S_THREADS_MAX, FILE),
+        267 => proc_entry(E_S_VERSION, FILE),
+        288 => proc_entry(E_S_BOOT_ID, FILE),
+        289 => proc_entry(E_S_ENTROPY, FILE),
+        290 => proc_entry(E_S_POOL, FILE),
+        291 => proc_entry(E_S_UUID, FILE),
+        320 => proc_entry(E_S_FILE_MAX, FILE),
+        321 => proc_entry(E_S_FILE_NR, FILE),
+        322 => proc_entry(E_S_NR_OPEN, FILE),
+        352 => proc_entry(E_S_MAP_COUNT, FILE),
+        353 => proc_entry(E_S_ONE, FILE),
+        354 => proc_entry(E_S_ZERO, FILE),
+        _ => 0,
+    }
+}
+
+/// u64 `i` of a directory, without those that depend on what is running.
+fn entry_of(dir: u64, i: u64) -> u64 {
+    match dir {
+        E_ROOT => root_entry(i),
+        E_PROCESS => process_entry(i),
+        // A thread has no threads of its own.
+        E_THREAD => if i == 23 { 0 } else { process_entry(i) },
+        E_SYS | E_SYS_KERNEL | E_SYS_RANDOM | E_SYS_FS | E_SYS_VM => sys_entry(dir, i),
+        _ => 0,
+    }
+}
+
+// ---- nodes
+
+@inline
+fn proc_what(n: u64) -> u64 needs { Hw } { Hw.r64(n + N_NUMBER) & 0xff }
+
+/// The descriptor or thread it is about.
+@inline
+fn proc_extra(n: u64) -> u64 needs { Hw } { (Hw.r64(n + N_NUMBER) >> 8) & 0xff_ffff }
+
+pub fn proc_start() needs { Hw } fails { Errno } {
+    let fs = fs_new(FS_PROC)?
+    let root = proc_node(fs, E_ROOT, DIR, 0, 0, 0)?
+    let nm = name_new(0, Bytes { at: fs, len: 0 }, root)?
+    Hw.w64(fs + FS_ROOT, nm)
+    set_global(V_PROC_FILES, fs)
+}
+
+fn proc_node(fs: u64, what: u64, mode: u64, pid: u64, serial: u64, extra: u64) -> u64 needs { Hw } fails { Errno } {
+    let fresh = false
+    let n = node_get(fs, (serial << 32) | (extra << 8) | what, mut fresh)?
+    if fresh {
+        let now = wall_nanos()
+        Hw.w64(n + N_MODE, mode)
+        Hw.w64(n + N_LINKS, if mode & S_IFMT == S_IFDIR { 2 } else { 1 })
+        Hw.w64(n + N_PID, pid)
+        Hw.w64(n + N_SERIAL, serial)
+        for at in [N_ACCESSED, N_MODIFIED, N_CHANGED, N_BORN] { Hw.w64(n + at, now) }
+        if pid != 0 {
+            let flags = family_lock()
+            let r = process_known(pid, serial)
+            if r != 0 {
+                Hw.w64(n + N_UID, Hw.r64(r + R_EUID))
+                Hw.w64(n + N_GID, Hw.r64(r + R_EGID))
+            }
+            family_unlock(flags)
+        }
+        if mode & S_IFMT == S_IFDIR { let _ = node_set(n, NODE_LIVE) }
+        node_loaded(n, true)
+    }
+    n
+}
+
+/// The process with that number, if it is still the same one. With the family locked.
+fn process_known(pid: u64, serial: u64) -> u64 needs { Hw } {
+    let r = process_find(pid)
+    if r != 0 && Hw.r64(r + R_SERIAL) & 0xffff_ffff == serial { r } else { 0 }
+}
+
+/// Whether a cached name still stands for the same thing. Without a lock: what it reads may be gone, but then it is
+/// memory that held a process or a table of files, and a wrong yes is found out by whoever uses the node.
+pub fn proc_name_good(nm: u64) -> bool needs { Hw } {
+    let n = Hw.vr64(nm + NM_NODE)
+    // Something may have begun to exist since.
+    if n == 0 { return false }
+    let pid = Hw.r64(n + N_PID)
+    if pid == 0 { return true }
+    let r = process_find(pid)
+    if r == 0 || Hw.vr64(r + R_SERIAL) & 0xffff_ffff != Hw.r64(n + N_SERIAL) { return false }
+    let extra = proc_extra(n)
+    match proc_what(n) {
+        E_FD | E_FD_INFO => {
+            let table = Hw.vr64(r + R_FILES)
+            table != 0 && extra < FILES_MAX && Hw.vr64(table + extra * 8) != 0
+        }
+        E_THREAD => {
+            let t = thread_find(extra)
+            t != 0 && Hw.vr64(t + T_PROCESS) == r
+        }
+        _ => true,
+    }
+}
+
+/// A decimal number, or a value no process, thread or descriptor has.
+fn number_in(t: Bytes) -> u64 needs { Hw } {
+    if t.len == 0 || t.len > 7 || (t.len > 1 && Hw.r8(t.at) == '0') { return NONE }
+    let v: u64 = 0
+    for i in 0..t.len {
+        let b = Hw.r8(t.at + i)
+        if b < 48 || b > 57 { return NONE }
+        v = v * 10 + (b - 48).to_u64()
+    }
+    v
+}
+
+pub fn proc_lookup(dir: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
+    let fs = Hw.r64(dir + N_FS)
+    let what = proc_what(dir)
+    let pid = Hw.r64(dir + N_PID)
+    let serial = Hw.r64(dir + N_SERIAL)
+    if pid != 0 {
+        let flags = family_lock()
+        let there = process_known(pid, serial) != 0
+        family_unlock(flags)
+        if !there { return 0 }
+    }
+    let i: u64 = 0
+    while true {
+        let e = entry_of(what, i)
+        if e == 0 { break }
+        if bytes_are(t, proc_entry_name(e & 0xff)) { return proc_node(fs, e & 0xff, proc_entry_mode(e), pid, serial, proc_extra(dir))? }
+        i += 1
+    }
+    let v = number_in(t)
+    if v == NONE { return 0 }
+    match what {
+        E_ROOT => {
+            let flags = family_lock()
+            let r = process_find(v)
+            // A thread's number works as well, but isn't listed.
+            if r == 0 { r = thread_process(v) }
+            let found = r != 0
+            let id: u64 = if found { Hw.r64(r + R_ID) } else { 0 }
+            let number: u64 = if found { Hw.r64(r + R_SERIAL) & 0xffff_ffff } else { 0 }
+            family_unlock(flags)
+            // The other way to a thread is under its process.
+            if !found || id != v { 0 } else { proc_node(fs, E_PROCESS, DIR, id, number, 0)? }
+        }
+        E_FDS | E_FD_INFOS => {
+            let f = file_of(pid, serial, v)
+            if f == 0 { return 0 }
+            let flags = file_flags(f)
+            file_drop(f)
+            if what == E_FD_INFOS { return proc_node(fs, E_FD_INFO, FILE, pid, serial, v)? }
+            // The rights say how the file is open.
+            let rights: u64 = 0x40 | (match flags & 3 { 0 => 0x100, 1 => 0x80, _ => 0x180 })
+            let n = proc_node(fs, E_FD, S_IFLNK | rights, pid, serial, v)?
+            Hw.vw64(n + N_MODE, S_IFLNK | rights)
+            n
+        }
+        E_TASKS => {
+            let flags = family_lock()
+            let r = process_known(pid, serial)
+            let ok = r != 0 && thread_process(v) == r
+            family_unlock(flags)
+            if ok { proc_node(fs, E_THREAD, DIR, pid, serial, v)? } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
+/// The process of thread `id`, or 0. With the family locked.
+fn thread_process(id: u64) -> u64 needs { Hw } {
+    let t = thread_find(id)
+    if t == 0 { 0 } else { Hw.r64(t + T_PROCESS) }
+}
+
+/// Descriptor `fd` of a process, held, or 0.
+fn file_of(pid: u64, serial: u64, fd: u64) -> u64 needs { Hw } {
+    if fd >= FILES_MAX { return 0 }
+    let f: u64 = 0
+    let flags = family_lock()
+    let r = process_known(pid, serial)
+    if r != 0 {
+        let own = lock(r + R_LOCK)
+        let table = Hw.r64(r + R_FILES)
+        if table != 0 { f = Hw.r64(table + fd * 8) & (NONE - 1) }
+        if f != 0 { file_keep(f) }
+        unlock(r + R_LOCK, own)
+    }
+    family_unlock(flags)
+    f
+}
+
+/// Names of a directory from place `at` on. The fixed ones come first, then numbers.
+pub fn proc_names(dir: u64, mut at: u64, mut l: Listing) needs { Hw } fails { Errno } {
+    let what = proc_what(dir)
+    let base = Hw.r64(dir + N_NUMBER) & (0xff ^ NONE)
+    let word = this_thread() + T_WORD
+    let count: u64 = 0
+    while entry_of(what, count) != 0 { count += 1 }
+    // Places 0 and 1 are "." and "..".
+    while at < 2 + count {
+        let e = entry_of(what, at - 2)
+        let page = frame_try()
+        if page == 0 { fail ENOMEM }
+        let t = text_add(Bytes { at: DIRECT + page, len: 0 }, proc_entry_name(e & 0xff))
+        let fits = listing_add(mut l, base | (e & 0xff), proc_entry_mode(e) & S_IFMT, at + 1, t)
+        frame_free(page)
+        if !fits { return }
+        at += 1
+    }
+    if what != E_ROOT && what != E_FDS && what != E_FD_INFOS && what != E_TASKS { return }
+    let pid = Hw.r64(dir + N_PID)
+    let serial = Hw.r64(dir + N_SERIAL)
+    while true {
+        let next = number_after(what, pid, serial, at - 2 - count)
+        if next == NONE { return }
+        let kind: u64 = if what == E_FDS { S_IFLNK } else { if what == E_FD_INFOS { S_IFREG } else { S_IFDIR } }
+        let number = if what == E_ROOT { next << 32 } else { base | (next << 8) }
+        if !listing_add(mut l, number | what, kind, at + (next - (at - 2 - count)) + 1, number_text(word, next)) { return }
+        at = 2 + count + next + 1
+    }
+}
+
+/// The first number from `from` on that such a directory has, or [[NONE]].
+fn number_after(what: u64, pid: u64, serial: u64, from: u64) -> u64 needs { Hw } {
+    let most: u64 = if what == E_ROOT || what == E_TASKS { IDS_MAX } else { FILES_MAX }
+    let i = from
+    while i < most {
+        // In pieces, because interrupts are off meanwhile.
+        let end = smaller(most, i + 256)
+        let flags = family_lock()
+        let r: u64 = if what == E_ROOT { 0 } else { process_known(pid, serial) }
+        let found = NONE
+        if what == E_ROOT || r != 0 {
+            let table: u64 = if r == 0 { 0 } else { Hw.vr64(r + R_FILES) }
+            while i < end && found == NONE {
+                let here = match what {
+                    E_ROOT => process_find(i) != 0,
+                    E_TASKS => thread_process(i) == r,
+                    _ => table != 0 && Hw.vr64(table + i * 8) != 0,
+                }
+                if here { found = i }
+                i += 1
+            }
+        } else { i = most }
+        family_unlock(flags)
+        if found != NONE { return found }
+    }
+    NONE
+}
+
+// ---- links
+
+/// Whether the running program may look into process `r`: it is root's, or its own.
+fn may_look(r: u64) -> bool needs { Hw } { my_uid() == 0 || my_uid() == Hw.r64(r + R_EUID) }
+
+/// What a link leads to: a file held in `f`, a place held in `place`, or neither, and then [[proc_link]] has its text.
+@derive(Copy)
+struct Target { f: u64, place: Place, is_place: bool }
+
+fn target_of(n: u64) -> Target needs { Hw } fails { Errno } {
+    let none = Place { mount: 0, name: 0 }
+    let what = proc_what(n)
+    let pid = Hw.r64(n + N_PID)
+    let serial = Hw.r64(n + N_SERIAL)
+    if what != E_FD && what != E_EXE && what != E_CWD && what != E_PROCESS_ROOT { return Target { f: 0, place: none, is_place: false } }
+    let f: u64 = 0
+    let where: u64 = 0
+    let allowed = false
+    let flags = family_lock()
+    let r = process_known(pid, serial)
+    if r != 0 {
+        allowed = may_look(r)
+        let own = lock(r + R_LOCK)
+        if allowed && what == E_EXE {
+            f = Hw.r64(r + R_PROGRAM)
+            if f != 0 { file_keep(f) }
+        }
+        if allowed && (what == E_CWD || what == E_PROCESS_ROOT) {
+            where = Hw.r64(r + R_PLACE)
+            if where != 0 { place_keep(where) }
+        }
+        unlock(r + R_LOCK, own)
+    }
+    family_unlock(flags)
+    if r == 0 { fail ENOENT }
+    if !allowed { fail EACCES }
+    if where != 0 {
+        let p = place_of_other(where, what == E_PROCESS_ROOT)
+        place_drop(where)
+        return Target { f: 0, place: p, is_place: true }
+    }
+    if what == E_FD { f = file_of(pid, serial, proc_extra(n)) }
+    if f == 0 { fail ENOENT }
+    let o = open_of(f)
+    if o == 0 { return Target { f, place: none, is_place: false } }
+    let p = Place { mount: Hw.r64(o + OP_MOUNT), name: Hw.r64(o + OP_NAME) }
+    place_hold(p)
+    file_drop(f)
+    Target { f: 0, place: p, is_place: true }
+}
+
+/// Follow a link of this file system: true, with a place held in `to`, when it leads straight to an open file or a
+/// directory. False when its text says where to go. A file without a place can't be walked to: [[proc_reopen]].
+pub fn proc_jump(n: u64, mut to: Place, mut ends: bool) -> bool needs { Hw } fails { Errno } {
+    let t = target_of(n)?
+    if t.is_place {
+        to = t.place
+        return true
+    }
+    ends = t.f != 0
+    if t.f != 0 { file_drop(t.f) }
+    false
+}
+
+/// The text of a link, in the frame at `page`.
+pub fn proc_link(n: u64, page: u64) -> Bytes needs { Hw } fails { Errno } {
+    match proc_what(n) {
+        E_SELF => return number_text(page, my_id_or(0)),
+        E_THREAD_SELF => {
+            let a = number_text(page, my_id_or(0))
+            let b = text_add(a, "/task/")
+            let c = number_text(b.at + b.len, Hw.r64(this_thread() + T_ID))
+            return Bytes { at: page, len: b.len + c.len }
+        }
+        E_MOUNTS_LINK => return text_add(Bytes { at: page, len: 0 }, "self/mounts"),
+        _ => {}
+    }
+    let t = target_of(n)?
+    if t.is_place {
+        let r = try place_named(t.place, page)
+        place_let_go(t.place)
+        return match r { .Ok(b) => b, .Err(e) => fail e }
+    }
+    let b = file_text(t.f, page)
+    file_drop(t.f)
+    b
+}
+
+fn my_id_or(other: u64) -> u64 needs { Hw } { if this_process() == 0 { other } else { Hw.r64(this_process() + R_ID) } }
+
+fn text_add(b: Bytes, s: str) -> Bytes needs { Hw } {
+    for i in 0..s.len() { Hw.w8(b.at + b.len + i, s.byte(i)) }
+    Bytes { at: b.at, len: b.len + s.len() }
+}
+
+/// The path of a place at the end of a frame, or with a mark when its name was taken away.
+fn place_named(p: Place, page: u64) -> Bytes needs { Hw } fails { Errno } {
+    let gone = Hw.vr64(p.name + NM_FLAGS) & NAME_GONE != 0
+    if !gone { return place_text(p, page)? }
+    // The directory it was in, and then its own name.
+    let dir = place_text(Place { mount: p.mount, name: Hw.r64(p.name + NM_PARENT) }, page)?
+    let t = name_text(p.name)
+    if dir.len + t.len + 12 > PAGE { fail ENAMETOOLONG }
+    // It moves to the front, which it can reach over its own old place.
+    for i in 0..dir.len { Hw.w8(page + i, Hw.r8(dir.at + i)) }
+    let len = dir.len
+    if len > 1 {
+        Hw.w8(page + len, '/')
+        len += 1
+    }
+    Hw.copy(page + len, t.at, t.len)
+    text_add(Bytes { at: page, len: len + t.len }, " (deleted)")
+}
+
+/// What stands for a file that has no path.
+fn file_text(f: u64, page: u64) -> Bytes needs { Hw } {
+    let empty = Bytes { at: page, len: 0 }
+    match file_kind(f) {
+        KIND_PIPE => {
+            let a = text_add(empty, "pipe:[")
+            let b = number_text(page + a.len, file_data(f) & 0xffff_ffff)
+            text_add(Bytes { at: page, len: a.len + b.len }, "]")
+        }
+        KIND_TERMINAL => text_add(empty, "/dev/console"),
+        KIND_EPOLL => text_add(empty, "anon_inode:[eventpoll]"),
+        KIND_EVENT => text_add(empty, "anon_inode:[eventfd]"),
+        KIND_TIMER => text_add(empty, "anon_inode:[timerfd]"),
+        KIND_SIGNALS => text_add(empty, "anon_inode:[signalfd]"),
+        _ => {
+            let a = text_add(empty, "socket:[")
+            let b = number_text(page + a.len, file_data(f) & 0xffff_ffff)
+            text_add(Bytes { at: page, len: a.len + b.len }, "]")
+        }
+    }
+}
+
+/// Open what a link to a file without a path stands for. A pipe gets one more reader or writer.
+pub fn proc_reopen(n: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    let t = target_of(n)?
+    if t.is_place {
+        place_let_go(t.place)
+        fail ELOOP
+    }
+    if t.f == 0 { fail ELOOP }
+    let r = try {
+        if file_kind(t.f) != KIND_PIPE { fail ENXIO }
+        pipe_again(file_data(t.f), flags)?
+    }
+    file_drop(t.f)
+    unpack(r)?
+}
+
+// ---- texts: a mutex, a frame of frames, how long, and whether it was made
+
+pub const K_TEXT: u64 = 61
+const TX_TABLE: u64 = 48
+const TX_LEN: u64 = 56
+const TX_FULL: u64 = 64
+const TX_MADE: u64 = 72
+pub const TEXT_SIZE: u64 = 96
+
+/// Open a file here. Takes over the references of `at` when it succeeds.
+pub fn proc_open(at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    if (proc_what(n) == E_P_ENVIRON || proc_what(n) == E_P_MAPS) && Hw.r64(n + N_PID) != 0 {
+        let family = family_lock()
+        let r = process_known(Hw.r64(n + N_PID), Hw.r64(n + N_SERIAL))
+        let ok = r != 0 && may_look(r)
+        family_unlock(family)
+        if !ok { fail EACCES }
+    }
+    let x = object_new(K_TEXT)?
+    let f = open_file(KIND_PROC, at, n, flags) catch { e => {
+        object_free(K_TEXT, x)
+        fail e
+    } }
+    Hw.w64(file_data(f) + OP_TEXT, x)
+    f
+}
+
+pub fn proc_close(f: u64) needs { Hw } {
+    let x = Hw.r64(file_data(f) + OP_TEXT)
+    if x == 0 { return }
+    text_clear(x)
+    object_free(K_TEXT, x)
+}
+
+fn text_clear(x: u64) needs { Hw } {
+    let table = Hw.r64(x + TX_TABLE)
+    if table != 0 {
+        for i in 0..PAGE / 8 {
+            let f = Hw.r64(table + i * 8)
+            if f == 0 { break }
+            io_frame_free(f)
+        }
+        io_frame_free(table - DIRECT)
+    }
+    Hw.w64(x + TX_TABLE, 0)
+    Hw.w64(x + TX_LEN, 0)
+    Hw.w64(x + TX_FULL, 0)
+}
+
+pub fn proc_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {
+    let n = file_node(f)
+    let x = Hw.r64(file_data(f) + OP_TEXT)
+    mutex_lock(x)
+    let r = try {
+        if at == 0 || Hw.r64(x + TX_MADE) == 0 {
+            text_clear(x)
+            proc_text(x, n)?
+            Hw.w64(x + TX_MADE, 1)
+            if Hw.r64(x + TX_FULL) != 0 { fail ENOMEM }
+        }
+        let len = Hw.r64(x + TX_LEN)
+        let done: u64 = 0
+        while b.left != 0 && at + done < len {
+            let place = at + done
+            let k = smaller(smaller(b.left, PAGE - place % PAGE), len - place)
+            let put = try { buf_put(mut b, DIRECT + Hw.r64(Hw.r64(x + TX_TABLE) + place / PAGE * 8) + place % PAGE, k)?; 0u64 }
+            if put is .Err(e) {
+                if done == 0 { fail e }
+                break
+            }
+            done += k
+        }
+        done
+    }
+    mutex_unlock(x)
+    unpack(r)?
+}
+
+fn out(x: u64, c: u8) needs { Hw } {
+    let len = Hw.r64(x + TX_LEN)
+    if len % PAGE == 0 {
+        if Hw.r64(x + TX_FULL) != 0 { return }
+        if Hw.r64(x + TX_TABLE) == 0 {
+            let t = io_frame_new()
+            if t != 0 { Hw.w64(x + TX_TABLE, DIRECT + t) }
+        }
+        let f: u64 = if Hw.r64(x + TX_TABLE) == 0 || len / PAGE >= PAGE / 8 { 0 } else { io_frame_new() }
+        if f == 0 {
+            Hw.w64(x + TX_FULL, 1)
+            return
+        }
+        Hw.w64(Hw.r64(x + TX_TABLE) + len / PAGE * 8, f)
+    }
+    Hw.w8(DIRECT + Hw.r64(Hw.r64(x + TX_TABLE) + len / PAGE * 8) + len % PAGE, c)
+    Hw.w64(x + TX_LEN, len + 1)
+}
+
+fn say(x: u64, s: str) needs { Hw } { for i in 0..s.len() { out(x, s.byte(i)) } }
+
+/// A space and a word, or nothing for an empty one.
+fn say_word(x: u64, s: str) needs { Hw } {
+    if s.len() == 0 { return }
+    out(x, 32)
+    say(x, s)
+}
+
+fn say_bytes(x: u64, b: Bytes) needs { Hw } { for i in 0..b.len { out(x, Hw.r8(b.at + i)) } }
+
+/// The zero-ended text at `at`, at most `most` bytes.
+fn say_at(x: u64, at: u64, most: u64) needs { Hw } {
+    for i in 0..most {
+        let c = Hw.r8(at + i)
+        if c == 0 { return }
+        out(x, c)
+    }
+}
+
+fn say_dec(x: u64, n: u64) needs { Hw } { say_wide(x, n, 1) }
+
+/// In decimal, with spaces in front up to `wide` places.
+fn say_right(x: u64, n: u64, wide: u64) needs { Hw } {
+    let places: u64 = 1
+    let v = n
+    while v >= 10 {
+        v = v / 10
+        places += 1
+    }
+    while places < wide {
+        out(x, 32)
+        places += 1
+    }
+    say_dec(x, n)
+}
+
+/// In decimal with at least `least` digits.
+fn say_wide(x: u64, n: u64, least: u64) needs { Hw } {
+    let unit: u64 = 1
+    let places: u64 = 1
+    while n / unit >= 10 || places < least {
+        unit = unit * 10
+        places += 1
+    }
+    while unit > 0 {
+        out(x, (n / unit % 10).to_u8() + 48)
+        unit = unit / 10
+    }
+}
+
+fn say_hex(x: u64, n: u64, least: u64) needs { Hw } {
+    let places: u64 = 1
+    while places < 16 && n >> (places * 4) != 0 { places += 1 }
+    if places < least { places = least }
+    for i in 0..places {
+        let d = ((n >> ((places - 1 - i) * 4)) & 15).to_u8()
+        out(x, if d < 10 { d + 48 } else { d + 87 })
+    }
+}
+
+/// `name: value` with a tab, as `status` has it.
+fn say_field(x: u64, name: str, v: u64) needs { Hw } {
+    say(x, name)
+    say(x, ":\t")
+    say_dec(x, v)
+    out(x, 10)
+}
+
+fn say_line(x: u64, v: u64) needs { Hw } {
+    say_dec(x, v)
+    out(x, 10)
+}
+
+// ---- what is in each
+
+fn proc_text(x: u64, n: u64) needs { Hw } fails { Errno } {
+    if Hw.r64(n + N_PID) != 0 {
+        process_text(x, n)?
+        return
+    }
+    match proc_what(n) {
+        E_CMDLINE => {
+            say_bytes(x, Bytes { at: Hw.at_k_vars() + V_CMDLINE, len: global(V_CMDLINE_LEN) })
+            out(x, 10)
+        }
+        E_CPUINFO => cpuinfo_text(x),
+        E_DEVICES => say(x, "Character devices:\n  1 mem\n  4 ttyS\n  5 /dev/tty\n  5 /dev/console\n  5 /dev/ptmx\n136 pts\n\nBlock devices:\n254 virtblk\n"),
+        E_FILESYSTEMS => say(x, "nodev\ttmpfs\nnodev\tproc\nnodev\tdevtmpfs\nnodev\tdevpts\n\text4\n"),
+        E_LOADAVG => {
+            for i in 0..3 {
+                say_dec(x, load_of(i) / 100)
+                out(x, '.')
+                say_wide(x, load_of(i) % 100, 2)
+                out(x, 32)
+            }
+            say_dec(x, threads_wanting())
+            out(x, '/')
+            say_dec(x, objects_live(K_THREAD) - global(V_CPUS))
+            out(x, 32)
+            say_line(x, global(V_NEXT_ID))
+        }
+        E_MEMINFO => meminfo_text(x),
+        E_STAT => stat_text(x),
+        E_SWAPS => say(x, "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"),
+        E_UPTIME => {
+            let idle: u64 = 0
+            for i in 0..global(V_CPUS) { idle += Hw.vr64(cpu_at(i) + C_IDLE_TICKS) }
+            let up = nanos() / 10_000_000
+            for v in [up, hundredths(idle)] {
+                say_dec(x, v / 100)
+                out(x, '.')
+                say_wide(x, v % 100, 2)
+                out(x, 32)
+            }
+            // The last space becomes the end of the line.
+            Hw.w64(x + TX_LEN, Hw.r64(x + TX_LEN) - 1)
+            out(x, 10)
+        }
+        E_VERSION => say(x, "Linux version 6.8.0-bernel (bernel) #1 bernel\n"),
+        E_PARTITIONS => {
+            say(x, "major minor  #blocks  name\n\n")
+            for i in 0..global(V_DISKS) {
+                say_right(x, DISK_MAJOR, 4)
+                say_right(x, i * 16, 9)
+                say_right(x, Hw.r64(disk_at(i) + DISK_BLOCKS) * 4, 11)
+                say(x, " vd")
+                out(x, i.to_u8() + 97)
+                out(x, 10)
+            }
+        }
+        E_CGROUPS => say(x, "#subsys_name\thierarchy\tnum_cgroups\tenabled\n"),
+        E_S_HOSTNAME => host_text(x, 0),
+        E_S_DOMAINNAME => host_text(x, 1),
+        E_S_OSRELEASE => say(x, "6.8.0-bernel\n"),
+        E_S_OSTYPE => say(x, "Linux\n"),
+        E_S_VERSION => say(x, "#1 bernel\n"),
+        E_S_PID_MAX => say_line(x, IDS_MAX),
+        E_S_THREADS_MAX => say_line(x, IDS_MAX - 1),
+        E_S_CAP_LAST => say_line(x, 40),
+        E_S_NGROUPS => say_line(x, 65536),
+        E_S_OVERFLOW | E_S_OVERFLOW_GID => say_line(x, 65534),
+        E_S_BOOT_ID => uuid_text(x, Hw.r64(global(V_FIGURES) + FG_BOOT_ID), Hw.r64(global(V_FIGURES) + FG_BOOT_ID + 8)),
+        E_S_UUID => uuid_text(x, random64(), random64()),
+        E_S_ENTROPY | E_S_POOL => say_line(x, 256),
+        E_S_FILE_MAX => say_line(x, 0x7fff_ffff_ffff_ffff),
+        E_S_NR_OPEN => say_line(x, FILES_MAX),
+        E_S_FILE_NR => {
+            say_dec(x, objects_live(K_FILE))
+            say(x, "\t0\t9223372036854775807\n")
+        }
+        E_S_ONE => say(x, "1\n"),
+        E_S_ZERO => say(x, "0\n"),
+        E_S_MAP_COUNT => say_line(x, AREAS_MAX),
+        _ => fail EIO,
+    }
+}
+
+fn host_text(x: u64, which: u64) needs { Hw } {
+    let at = global(V_HOST_NAMES) + which * 64
+    if Hw.r8(at) == 0 { say(x, "(none)") } else { say_at(x, at, 64) }
+    out(x, 10)
+}
+
+/// A random UUID: version 4, the usual variant.
+fn uuid_text(x: u64, a: u64, b: u64) needs { Hw } {
+    let high = (a & (0xf000 ^ NONE)) | 0x4000
+    let low = (b & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000
+    say_hex(x, high >> 32, 8)
+    out(x, '-')
+    say_hex(x, (high >> 16) & 0xffff, 4)
+    out(x, '-')
+    say_hex(x, high & 0xffff, 4)
+    out(x, '-')
+    say_hex(x, low >> 48, 4)
+    out(x, '-')
+    say_hex(x, low & 0xffff_ffff_ffff, 12)
+    out(x, 10)
+}
+
+fn memory_line(x: u64, name: str, pages: u64) needs { Hw } {
+    say(x, name)
+    out(x, ':')
+    let kib = pages * PAGE / 1024
+    say_right(x, kib, 23 - name.len())
+    say(x, " kB\n")
+}
+
+fn meminfo_text(x: u64) needs { Hw } {
+    let free = frames_free_now()
+    let files = smaller(io_frames(), global(V_FRAMES_ALL) - free)
+    let kept = smaller(tally_about(TALLY_MEMORY), files)
+    memory_line(x, "MemTotal", global(V_FRAMES_ALL))
+    memory_line(x, "MemFree", free)
+    // Pages of files on a disk can be dropped.
+    memory_line(x, "MemAvailable", free + files - kept)
+    memory_line(x, "Buffers", 0)
+    memory_line(x, "Cached", files)
+    memory_line(x, "SwapCached", 0)
+    memory_line(x, "SwapTotal", 0)
+    memory_line(x, "SwapFree", 0)
+    memory_line(x, "Dirty", tally_about(TALLY_DIRTY))
+    memory_line(x, "Shmem", kept)
+    memory_line(x, "Slab", global(V_OBJECT_FRAMES))
+    memory_line(x, "SReclaimable", 0)
+    memory_line(x, "SUnreclaim", global(V_OBJECT_FRAMES))
+    memory_line(x, "PageTables", global(V_TABLE_FRAMES))
+}
+
+fn stat_text(x: u64) needs { Hw } {
+    let n = global(V_CPUS)
+    for line in 0..n + 1 {
+        let user: u64 = 0
+        let kernel: u64 = 0
+        let idle: u64 = 0
+        let stolen: u64 = 0
+        for i in 0..n {
+            if line != 0 && i != line - 1 { continue }
+            let cpu = cpu_at(i)
+            user += Hw.vr64(cpu + C_USER_TICKS)
+            kernel += Hw.vr64(cpu + C_KERNEL_TICKS)
+            idle += Hw.vr64(cpu + C_IDLE_TICKS)
+            if Hw.vr64(cpu + C_STEAL) != 0 { stolen += Hw.vr64(Hw.vr64(cpu + C_STEAL)) / 10_000_000 }
+        }
+        say(x, "cpu")
+        if line == 0 { out(x, 32) } else { say_dec(x, line - 1) }
+        for v in [hundredths(user), 0, hundredths(kernel), hundredths(idle), 0, 0, 0, stolen, 0, 0] {
+            out(x, 32)
+            say_dec(x, v)
+        }
+        out(x, 10)
+    }
+    say(x, "intr 0\nctxt 0\nbtime ")
+    say_line(x, (wall_nanos() - nanos()) / 1_000_000_000)
+    say(x, "processes ")
+    say_line(x, Hw.vr64(global(V_FIGURES) + FG_MADE))
+    say(x, "procs_running ")
+    say_line(x, threads_wanting())
+    say(x, "procs_blocked 0\nsoftirq 0\n")
+}
+
+/// The name of a feature: bits 0 to 31 from leaf 1 edx, then its ecx, leaf 7 ebx, and leaf 0x80000001 edx and ecx.
+fn feature_name(i: u64) -> str {
+    match i {
+        0 => "fpu", 1 => "vme", 2 => "de", 3 => "pse", 4 => "tsc", 5 => "msr", 6 => "pae", 7 => "mce", 8 => "cx8", 9 => "apic", 11 => "sep",
+        12 => "mtrr", 13 => "pge", 14 => "mca", 15 => "cmov", 16 => "pat", 17 => "pse36", 19 => "clflush", 23 => "mmx", 24 => "fxsr", 25 => "sse",
+        26 => "sse2", 28 => "ht",
+        32 => "pni", 33 => "pclmulqdq", 41 => "ssse3", 44 => "fma", 45 => "cx16", 49 => "pcid", 51 => "sse4_1", 52 => "sse4_2", 53 => "x2apic",
+        54 => "movbe", 55 => "popcnt", 56 => "tsc_deadline_timer", 57 => "aes", 58 => "xsave", 60 => "avx", 61 => "f16c", 62 => "rdrand",
+        63 => "hypervisor",
+        64 => "fsgsbase", 67 => "bmi1", 69 => "avx2", 71 => "smep", 72 => "bmi2", 73 => "erms", 74 => "invpcid", 80 => "avx512f", 81 => "avx512dq",
+        82 => "rdseed", 83 => "adx", 84 => "smap", 85 => "avx512ifma", 87 => "clflushopt", 88 => "clwb", 92 => "avx512cd", 93 => "sha_ni",
+        94 => "avx512bw", 95 => "avx512vl",
+        107 => "syscall", 116 => "nx", 118 => "mmxext", 121 => "fxsr_opt", 122 => "pdpe1gb", 123 => "rdtscp", 125 => "lm",
+        128 => "lahf_lm", 129 => "cmp_legacy", 133 => "abm", 134 => "sse4a", 135 => "misalignsse", 136 => "3dnowprefetch",
+        _ => "",
+    }
+}
+
+fn cpuinfo_text(x: u64) needs { Hw } {
+    let vendor_a = Hw.cpuid_ab(0, 0) >> 32
+    let vendor_b = Hw.cpuid_cd(0, 0)
+    let sign = Hw.cpuid_ab(1, 0) & 0xffff_ffff
+    let family = (sign >> 8) & 15
+    let model = (sign >> 4) & 15
+    if family == 6 || family == 15 { model = model | ((sign >> 12) & 0xf0) }
+    if family == 15 { family += (sign >> 20) & 0xff }
+    let one = Hw.cpuid_cd(1, 0)
+    let words: (u64, u64, u64, u64, u64) = (one >> 32, one & 0xffff_ffff, Hw.cpuid_ab(7, 0) >> 32, Hw.cpuid_cd(0x8000_0001, 0) >> 32, Hw.cpuid_cd(0x8000_0001, 0) & 0xffff_ffff)
+    let khz = global(V_TSC_KHZ)
+    for i in 0..global(V_CPUS) {
+        say(x, "processor\t: ")
+        say_line(x, i)
+        say(x, "vendor_id\t: ")
+        for part in [vendor_a, vendor_b >> 32, vendor_b & 0xffff_ffff] { for k in 0..4 { out(x, ((part >> (k * 8)) & 0xff).to_u8()) } }
+        say(x, "\ncpu family\t: ")
+        say_line(x, family)
+        say(x, "model\t\t: ")
+        say_line(x, model)
+        say(x, "model name\t: ")
+        let done = false
+        for l in 0x8000_0002u32..0x8000_0005u32 {
+            let ab = Hw.cpuid_ab(l, 0)
+            let cd = Hw.cpuid_cd(l, 0)
+            for part in [ab & 0xffff_ffff, ab >> 32, cd & 0xffff_ffff, cd >> 32] {
+                for k in 0..4 {
+                    let c = ((part >> (k * 8)) & 0xff).to_u8()
+                    if c == 0 { done = true }
+                    if !done { out(x, c) }
+                }
+            }
+        }
+        say(x, "\nstepping\t: ")
+        say_line(x, sign & 15)
+        say(x, "cpu MHz\t\t: ")
+        say_dec(x, khz / 1000)
+        out(x, '.')
+        say_wide(x, khz % 1000, 3)
+        say(x, "\nphysical id\t: 0\nsiblings\t: ")
+        say_line(x, global(V_CPUS))
+        say(x, "core id\t\t: ")
+        say_line(x, i)
+        say(x, "cpu cores\t: ")
+        say_line(x, global(V_CPUS))
+        say(x, "apicid\t\t: ")
+        say_line(x, Hw.r64(cpu_at(i) + C_APIC))
+        say(x, "flags\t\t:")
+        for bit in 0..160 {
+            let word = match bit / 32 { 0 => words.0, 1 => words.1, 2 => words.2, 3 => words.3, _ => words.4 }
+            if (word >> (bit % 32)) & 1 == 1 { say_word(x, feature_name(bit)) }
+        }
+        say(x, " constant_tsc\nbogomips\t: ")
+        say_dec(x, khz / 500)
+        out(x, '.')
+        say_wide(x, khz % 500 / 5, 2)
+        say(x, "\nclflush size\t: 64\ncache_alignment\t: 64\n\n")
+    }
+}
+
+// ---- processes
+
+// A copy of a process, taken with the family locked, in the first part of a frame. Behind it what was found out about
+// its threads and signals.
+const L_USER: u64 = 512
+const L_KERNEL: u64 = 520
+const L_STATE: u64 = 528
+const L_THREADS: u64 = 536
+const L_PENDING: u64 = 544
+const L_BLOCKED: u64 = 552
+const L_IGNORED: u64 = 560
+const L_CAUGHT: u64 = 568
+const L_NAME: u64 = 576
+/// How many groups, and the first of them, 32 bits each.
+const L_GROUPS: u64 = 600
+const L_GROUPS_MOST: u64 = 800
+
+/// Copy process `pid` to `to`, and hold its memory, whose address is then [[R_SPACE]] of the copy. With `thread`, state
+/// and name are that thread's.
+fn look_at(pid: u64, serial: u64, thread: u64, to: u64) -> bool needs { Hw } {
+    let flags = family_lock()
+    let r = process_known(pid, serial)
+    if r != 0 {
+        Hw.copy(to, r, 512)
+        if Hw.r64(to + R_SPACE) != 0 { space_keep(Hw.r64(to + R_SPACE)) }
+        let u = process_used(r)
+        Hw.w64(to + L_USER, u.user)
+        Hw.w64(to + L_KERNEL, u.kernel)
+        let t = thread_find(if thread != 0 { thread } else { pid })
+        if t != 0 && Hw.r64(t + T_PROCESS) != r { t = 0 }
+        let count: u64 = 0
+        let any = Hw.r64(r + R_THREAD)
+        while any != 0 {
+            count += 1
+            any = Hw.r64(any + T_SIBLING_NEXT)
+        }
+        Hw.w64(to + L_THREADS, count)
+        // Running or ready, asleep, stopped, or ended and not waited for.
+        let state: u8 = if Hw.r64(r + R_STOPPED) != 0 { 'T' } else { if t == 0 { 'Z' } else { if Hw.vr32(t) == 2 { 'S' } else { 'R' } } }
+        Hw.w8(to + L_STATE, state)
+        if t != 0 {
+            Hw.w64(to + L_PENDING, Hw.r64(t + T_PENDING))
+            Hw.w64(to + L_BLOCKED, Hw.r64(t + T_MASK))
+        }
+        Hw.copy(to + L_NAME, if t == 0 { r + R_NAME } else { thread_name(t, false) }, 16)
+        let (ignored, caught) = signals_kept(r)
+        let own = lock(r + R_LOCK)
+        let groups = Hw.r64(r + R_GROUPS)
+        let n: u64 = if groups == 0 { 0 } else { smaller(Hw.r64(groups), L_GROUPS_MOST) }
+        Hw.w64(to + L_GROUPS, n)
+        if n != 0 { Hw.copy(to + L_GROUPS + 8, groups + 8, n * 4) }
+        unlock(r + R_LOCK, own)
+        Hw.w64(to + L_IGNORED, ignored)
+        Hw.w64(to + L_CAUGHT, caught)
+    }
+    family_unlock(flags)
+    r != 0
+}
+
+fn process_text(x: u64, n: u64) needs { Hw } fails { Errno } {
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let r = DIRECT + page
+    let what = proc_what(n)
+    let extra = proc_extra(n)
+    let ok = look_at(Hw.r64(n + N_PID), Hw.r64(n + N_SERIAL), if what == E_FD_INFO { 0 } else { extra }, r)
+    if !ok {
+        frame_free(page)
+        fail ESRCH
+    }
+    let space = Hw.r64(r + R_SPACE)
+    let done = try {
+        match what {
+            E_P_CGROUP => say(x, "0::/\n"),
+            E_P_CMDLINE => memory_text(x, space, Hw.r64(r + R_WORDS), Hw.r64(r + R_WORDS + 8)),
+            E_P_ENVIRON => memory_text(x, space, Hw.r64(r + R_WORDS + 16), Hw.r64(r + R_WORDS + 24)),
+            E_P_COMM => {
+                say_at(x, r + L_NAME, 16)
+                out(x, 10)
+            }
+            E_P_LIMITS => limits_text(x),
+            E_P_LOGINUID | E_P_SESSIONID => say(x, "4294967295"),
+            E_P_MAPS => maps_text(x, space)?,
+            E_P_MOUNTINFO => mounts_text(x, true)?,
+            E_P_MOUNTS => mounts_text(x, false)?,
+            E_P_OOM_ADJ => {
+                let v = Hw.r64(r + R_OOM)
+                if v < 1000 { out(x, '-') }
+                say_line(x, if v < 1000 { 1000 - v } else { v - 1000 })
+            }
+            E_P_OOM_SCORE => say_line(x, if space == 0 { 0 } else { space_pages(space) * 1000 / larger(global(V_FRAMES_ALL), 1) }),
+            E_P_STAT => process_stat(x, r, space, if extra == 0 { Hw.r64(r + R_ID) } else { extra }),
+            E_P_STATM => {
+                let size: u64 = if space == 0 { 0 } else { space_size(space) / PAGE }
+                let now: u64 = if space == 0 { 0 } else { space_pages(space) }
+                say_dec(x, size)
+                out(x, 32)
+                say_dec(x, now)
+                say(x, " 0 0 0 ")
+                say_dec(x, size)
+                say(x, " 0\n")
+            }
+            E_P_STATUS => process_status(x, r, space, if extra == 0 { Hw.r64(r + R_ID) } else { extra }),
+            E_P_UID_MAP | E_P_GID_MAP => say(x, "         0          0 4294967295\n"),
+            E_P_SETGROUPS => say(x, "allow\n"),
+            E_FD_INFO => fd_info(x, n)?,
+            _ => fail EIO,
+        }
+        0u64
+    }
+    if space != 0 { space_drop(space) }
+    frame_free(page)
+    let _ = unpack(done)?
+}
+
+/// Bytes of the process's own memory, as they are now.
+fn memory_text(x: u64, space: u64, from: u64, to: u64) needs { Hw } {
+    if space == 0 || to <= from { return }
+    let page = frame_try()
+    if page == 0 { return }
+    let at = from
+    while at < to {
+        let got = space_peek(space, at, DIRECT + page, smaller(PAGE, to - at))
+        if got == 0 { break }
+        say_bytes(x, Bytes { at: DIRECT + page, len: got })
+        at += got
+    }
+    frame_free(page)
+}
+
+fn limits_text(x: u64) needs { Hw } {
+    say(x, "Limit                     Soft Limit           Hard Limit           Units     \n")
+    say(x, "Max cpu time              unlimited            unlimited            seconds   \n")
+    say(x, "Max file size             unlimited            unlimited            bytes     \n")
+    say(x, "Max data size             unlimited            unlimited            bytes     \n")
+    say(x, "Max stack size            8388608              unlimited            bytes     \n")
+    say(x, "Max core file size        0                    unlimited            bytes     \n")
+    say(x, "Max resident set          unlimited            unlimited            bytes     \n")
+    say(x, "Max processes             unlimited            unlimited            processes \n")
+    say(x, "Max open files            512                  512                  files     \n")
+    say(x, "Max locked memory         unlimited            unlimited            bytes     \n")
+    say(x, "Max address space         unlimited            unlimited            bytes     \n")
+    say(x, "Max file locks            unlimited            unlimited            locks     \n")
+    say(x, "Max pending signals       unlimited            unlimited            signals   \n")
+    say(x, "Max msgqueue size         0                    0                    bytes     \n")
+    say(x, "Max nice priority         0                    0                    \n")
+    say(x, "Max realtime priority     0                    0                    \n")
+    say(x, "Max realtime timeout      unlimited            unlimited            us        \n")
+}
+
+/// 52 numbers. Those this kernel doesn't count are 0.
+fn process_stat(x: u64, r: u64, space: u64, id: u64) needs { Hw } {
+    let (tty, front) = terminal_seen(Hw.r64(r + R_SESSION))
+    say_dec(x, id)
+    say(x, " (")
+    say_at(x, r + L_NAME, 16)
+    say(x, ") ")
+    out(x, Hw.r8(r + L_STATE))
+    for v in [Hw.r64(r + R_PARENT_ID), Hw.r64(r + R_GROUP), Hw.r64(r + R_SESSION), tty] {
+        out(x, 32)
+        say_dec(x, v)
+    }
+    if front == 0 { say(x, " -1") } else {
+        out(x, 32)
+        say_dec(x, front)
+    }
+    // Flags and four counts of page faults.
+    say(x, " 0 0 0 0 0")
+    for v in [Hw.r64(r + L_USER), Hw.r64(r + L_KERNEL), Hw.r64(r + R_KIDS_USER), Hw.r64(r + R_KIDS_KERNEL)] {
+        out(x, 32)
+        say_dec(x, hundredths(v))
+    }
+    say(x, " 20 0 ")
+    say_dec(x, larger(Hw.r64(r + L_THREADS), 1))
+    say(x, " 0 ")
+    say_dec(x, Hw.r64(r + R_STARTED) / 10_000_000)
+    let mapped: u64 = if space == 0 { 0 } else { space_size(space) }
+    let now: u64 = if space == 0 { 0 } else { space_pages(space) }
+    for v in [mapped, now] {
+        out(x, 32)
+        say_dec(x, v)
+    }
+    say(x, " 18446744073709551615 0 0 0 0 0")
+    for v in [Hw.r64(r + L_PENDING), Hw.r64(r + L_BLOCKED), Hw.r64(r + L_IGNORED), Hw.r64(r + L_CAUGHT)] {
+        out(x, 32)
+        say_dec(x, v & 0x7fff_ffff)
+    }
+    say(x, " 0 0 0 17 0 0 0 0 0 0 0 0 ")
+    say_dec(x, if space == 0 { 0 } else { space_brk_from(space) })
+    for i in 0..4 {
+        out(x, 32)
+        say_dec(x, Hw.r64(r + R_WORDS + i * 8))
+    }
+    out(x, 32)
+    say_line(x, Hw.r64(r + R_STATUS))
+}
+
+fn kib_field(x: u64, name: str, pages: u64) needs { Hw } {
+    say(x, name)
+    say(x, ":\t")
+    say_right(x, pages * PAGE / 1024, 8)
+    say(x, " kB\n")
+}
+
+fn mask_field(x: u64, name: str, v: u64) needs { Hw } {
+    say(x, name)
+    say(x, ":\t")
+    say_hex(x, v, 16)
+    out(x, 10)
+}
+
+fn process_status(x: u64, r: u64, space: u64, id: u64) needs { Hw } {
+    say(x, "Name:\t")
+    say_at(x, r + L_NAME, 16)
+    say(x, "\nState:\t")
+    let state = Hw.r8(r + L_STATE)
+    out(x, state)
+    say(x, match state { 'R' => " (running)\n", 'S' => " (sleeping)\n", 'T' => " (stopped)\n", _ => " (zombie)\n" })
+    say_field(x, "Tgid", Hw.r64(r + R_ID))
+    say_field(x, "Ngid", 0)
+    say_field(x, "Pid", id)
+    say_field(x, "PPid", Hw.r64(r + R_PARENT_ID))
+    say_field(x, "TracerPid", 0)
+    for group in 0..2 {
+        say(x, if group == 0 { "Uid:" } else { "Gid:" })
+        // Real, effective, saved, and for files.
+        let real = Hw.r64(r + (if group == 0 { R_UID } else { R_GID }))
+        let now = Hw.r64(r + (if group == 0 { R_EUID } else { R_EGID }))
+        let saved = Hw.r64(r + (if group == 0 { R_SUID } else { R_SGID }))
+        for v in [real, now, saved, now] {
+            out(x, 9)
+            say_dec(x, v)
+        }
+        out(x, 10)
+    }
+    say_field(x, "FDSize", FILES_MAX)
+    say(x, "Groups:\t")
+    for i in 0..Hw.r64(r + L_GROUPS) {
+        say_dec(x, Hw.r32(r + L_GROUPS + 8 + i * 4).to_u64())
+        out(x, 32)
+    }
+    if Hw.r64(r + L_GROUPS) == 0 { out(x, 32) }
+    out(x, 10)
+    if space != 0 {
+        let size = space_size(space) / PAGE
+        let now = space_pages(space)
+        kib_field(x, "VmPeak", size)
+        kib_field(x, "VmSize", size)
+        kib_field(x, "VmLck", 0)
+        kib_field(x, "VmPin", 0)
+        kib_field(x, "VmHWM", now)
+        kib_field(x, "VmRSS", now)
+        kib_field(x, "VmData", size)
+        kib_field(x, "VmStk", 0)
+        kib_field(x, "VmExe", 0)
+        kib_field(x, "VmLib", 0)
+        kib_field(x, "VmPTE", 0)
+        kib_field(x, "VmSwap", 0)
+    }
+    say_field(x, "Threads", Hw.r64(r + L_THREADS))
+    say(x, "SigQ:\t0/0\n")
+    mask_field(x, "SigPnd", Hw.r64(r + L_PENDING))
+    mask_field(x, "ShdPnd", Hw.r64(r + R_PENDING))
+    mask_field(x, "SigBlk", Hw.r64(r + L_BLOCKED))
+    mask_field(x, "SigIgn", Hw.r64(r + L_IGNORED))
+    mask_field(x, "SigCgt", Hw.r64(r + L_CAUGHT))
+    // Root may do everything, and others nothing special.
+    let all: u64 = if Hw.r64(r + R_EUID) == 0 { 0x1ff_ffff_ffff } else { 0 }
+    mask_field(x, "CapInh", 0)
+    mask_field(x, "CapPrm", all)
+    mask_field(x, "CapEff", all)
+    mask_field(x, "CapBnd", 0x1ff_ffff_ffff)
+    mask_field(x, "CapAmb", 0)
+    say_field(x, "NoNewPrivs", Hw.r64(r + R_NO_NEW_RIGHTS))
+    say_field(x, "Seccomp", 0)
+    let n = global(V_CPUS)
+    say(x, "Cpus_allowed:\t")
+    say_hex(x, if n >= 64 { NONE } else { (1 << n) - 1 }, 1)
+    say(x, "\nCpus_allowed_list:\t0")
+    if n > 1 {
+        out(x, '-')
+        say_dec(x, n - 1)
+    }
+    say(x, "\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n")
+}
+
+fn maps_text(x: u64, space: u64) needs { Hw } fails { Errno } {
+    if space == 0 { return }
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let at: u64 = 0
+    let a = Area { from: 0, to: 0, prot: 0, shared: 0, file: 0, offset: 0, len: 0 }
+    let heap = space_brk_from(space)
+    let heap_end = space_brk_to(space)
+    while space_area_after(space, at, mut a) {
+        let start = Hw.r64(x + TX_LEN)
+        say_hex(x, a.from, 8)
+        out(x, '-')
+        say_hex(x, a.to, 8)
+        out(x, 32)
+        out(x, if a.prot & PROT_READ != 0 { 'r' } else { '-' })
+        out(x, if a.prot & PROT_WRITE != 0 { 'w' } else { '-' })
+        out(x, if a.prot & PROT_EXEC != 0 { 'x' } else { '-' })
+        out(x, if a.shared == 1 { 's' } else { 'p' })
+        out(x, 32)
+        say_hex(x, a.offset, 8)
+        out(x, 32)
+        let n: u64 = if a.file == 0 { 0 } else { file_node(a.file) }
+        let device: u64 = if n == 0 { 0 } else { Hw.r64(Hw.r64(n + N_FS) + FS_DEVICE) }
+        say_hex(x, device >> 8, 2)
+        out(x, ':')
+        say_hex(x, device & 0xff, 2)
+        out(x, 32)
+        say_dec(x, if n == 0 { 0 } else { Hw.r64(n + N_NUMBER) })
+        out(x, 32)
+        let is_heap = a.file == 0 && a.from < heap_end && a.to > heap
+        let is_stack = a.to == USER_END
+        if a.file != 0 || is_heap || is_stack { while Hw.r64(x + TX_LEN) - start < 73 && Hw.r64(x + TX_FULL) == 0 { out(x, 32) } }
+        if a.file != 0 {
+            let o = open_of(a.file)
+            if o != 0 {
+                let t = try place_named(Place { mount: Hw.r64(o + OP_MOUNT), name: Hw.r64(o + OP_NAME) }, DIRECT + page)
+                if t is .Ok(b) { say_bytes(x, b) }
+            }
+            file_drop(a.file)
+        } else { if is_heap { say(x, "[heap]") } else { if is_stack { say(x, "[stack]") } } }
+        out(x, 10)
+        at = a.to
+        give_way()
+        if Hw.r64(x + TX_FULL) != 0 { break }
+    }
+    frame_free(page)
+}
+
+fn fd_info(x: u64, n: u64) needs { Hw } fails { Errno } {
+    let f = file_of(Hw.r64(n + N_PID), Hw.r64(n + N_SERIAL), proc_extra(n))
+    if f == 0 { fail ENOENT }
+    say(x, "pos:\t")
+    say_line(x, Hw.vr64(f + O_POSITION))
+    say(x, "flags:\t0")
+    let flags = file_flags(f)
+    let places: u64 = 1
+    while flags >> (places * 3) != 0 { places += 1 }
+    for i in 0..places { out(x, ((flags >> ((places - 1 - i) * 3)) & 7).to_u8() + 48) }
+    let o = open_of(f)
+    say(x, "\nmnt_id:\t")
+    say_line(x, if o == 0 { 0 } else { mount_number(Hw.r64(o + OP_MOUNT)) })
+    let node = file_node(f)
+    say(x, "ino:\t")
+    say_line(x, if node == 0 { file_data(f) & 0xffff_ffff } else { Hw.r64(node + N_NUMBER) })
+    file_drop(f)
+}
+
+// ---- mounts
+
+/// A number for a mount that stays the same as long as it is there.
+pub fn mount_number(m: u64) -> u64 { (m >> 7) & 0xff_ffff }
+
+/// Says the kind of a file system. The text goes straight to its use: one that is kept in a name first would count as
+/// owned, and Blood would free it through a heap the kernel doesn't have.
+fn say_kind(x: u64, fs: u64) needs { Hw } {
+    let kind: u64 = if fs == global(V_DEVICE_FILES) { FS_DEVICES } else { if fs == global(V_PTY_FILES) { FS_PTYS } else { Hw.r64(fs + FS_KIND) } }
+    say(x, match kind { FS_DEVICES => "devtmpfs", FS_PTYS => "devpts", FS_EXT4 => "ext4", FS_PROC => "proc", _ => "tmpfs" })
+}
+
+fn fs_source(x: u64, fs: u64) needs { Hw } {
+    if Hw.r64(fs + FS_KIND) != FS_EXT4 {
+        say_kind(x, fs)
+        return
+    }
+    say(x, "/dev/vd")
+    out(x, (Hw.r64(Hw.r64(fs + X4_DISK) + DISK_NUMBER) & 15).to_u8() + 97)
+}
+
+/// A path, with the bytes that would end a field written as `\\040`.
+fn say_path(x: u64, b: Bytes) needs { Hw } {
+    for i in 0..b.len {
+        let c = Hw.r8(b.at + i)
+        if c == 32 || c == 9 || c == 10 || c == 92 {
+            out(x, 92)
+            out(x, (c >> 6) + 48)
+            out(x, ((c >> 3) & 7) + 48)
+            out(x, (c & 7) + 48)
+        } else { out(x, c) }
+    }
+}
+
+/// The mounts below the reader's root: `mountinfo`, or the older `mounts`.
+fn mounts_text(x: u64, info: bool) needs { Hw } fails { Errno } {
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    tree_lock()
+    // The list has the newest first, and readers want the order they came in.
+    let count: u64 = 0
+    let m = mounts_first()
+    while m != 0 {
+        count += 1
+        m = mount_next(m)
+    }
+    for i in 0..count {
+        m = mounts_first()
+        for _ in 0..count - 1 - i { m = mount_next(m) }
+        if mount_is_off(m) { continue }
+        // Where its own top is seen.
+        let r = try place_text_held(Place { mount: m, name: Hw.r64(m + MT_ROOT) }, DIRECT + page)
+        if r is .Ok(b) {
+            if Hw.r8(b.at) != '/' { continue }
+            mount_line(x, m, b, info)
+        }
+    }
+    tree_unlock()
+    frame_free(page)
+}
+
+fn mount_line(x: u64, m: u64, seen: Bytes, info: bool) needs { Hw } {
+    let fs = Hw.r64(m + MT_FS)
+    let flags = Hw.vr64(m + MT_FLAGS)
+    if info {
+        let device = Hw.r64(fs + FS_DEVICE)
+        say_dec(x, mount_number(m))
+        out(x, 32)
+        say_dec(x, if Hw.r64(m + MT_PARENT) == 0 { mount_number(m) } else { mount_number(Hw.r64(m + MT_PARENT)) })
+        out(x, 32)
+        say_dec(x, device >> 8)
+        out(x, ':')
+        say_dec(x, device & 0xff)
+        out(x, 32)
+        part_text(x, Hw.r64(m + MT_ROOT), Hw.r64(fs + FS_ROOT))
+        out(x, 32)
+        say_path(x, seen)
+    } else {
+        fs_source(x, fs)
+        out(x, 32)
+        say_path(x, seen)
+        out(x, 32)
+        say_kind(x, fs)
+    }
+    say(x, if flags & MOUNT_READ_ONLY != 0 { " ro" } else { " rw" })
+    if flags & MOUNT_NO_TIMES != 0 { say(x, ",noatime") } else { say(x, ",relatime") }
+    if info {
+        say(x, " - ")
+        say_kind(x, fs)
+        out(x, 32)
+        fs_source(x, fs)
+        say(x, if Hw.r64(fs + FS_READ_ONLY) != 0 { " ro\n" } else { " rw\n" })
+    } else { say(x, " 0 0\n") }
+}
+
+/// The path of name `nm` within its file system, whose top is `top`.
+fn part_text(x: u64, nm: u64, top: u64) needs { Hw } {
+    if nm == top {
+        out(x, '/')
+        return
+    }
+    // The way up, a few steps at a time, so the text comes out from the top down.
+    let depth: u64 = 0
+    let at = nm
+    while at != top && at != 0 {
+        depth += 1
+        at = Hw.r64(at + NM_PARENT)
+    }
+    for i in 0..depth {
+        at = nm
+        for _ in 0..depth - 1 - i { at = Hw.r64(at + NM_PARENT) }
+        out(x, '/')
+        say_path(x, name_text(at))
+    }
+}
+
+// ---- writing
+
+/// Few of these files can be changed. A write is one whole value.
+pub fn proc_write(f: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
+    let n = file_node(f)
+    let len = b.left
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let at = DIRECT + page
+    let r = try {
+        let k = smaller(len, 128)
+        buf_get(mut b, at, k)?
+        let t = Bytes { at, len: k }
+        while t.len != 0 && (Hw.r8(at + t.len - 1) == 10 || Hw.r8(at + t.len - 1) == 32) { t = Bytes { at, len: t.len - 1 } }
+        proc_set(n, t)?
+        0u64
+    }
+    frame_free(page)
+    let _ = unpack(r)?
+    b.left = 0
+    len
+}
+
+fn proc_set(n: u64, t: Bytes) needs { Hw } fails { Errno } {
+    let what = proc_what(n)
+    if what == E_S_HOSTNAME || what == E_S_DOMAINNAME {
+        if t.len > 64 { fail EINVAL }
+        let to = global(V_HOST_NAMES) + (if what == E_S_HOSTNAME { 0 } else { 64 })
+        Hw.zero(to, 64)
+        Hw.copy(to, t.at, t.len)
+        return
+    }
+    if what != E_P_COMM && what != E_P_OOM_ADJ && what != E_P_LOGINUID { fail EINVAL }
+    let v: u64 = 1000
+    if what == E_P_OOM_ADJ {
+        let less = t.len != 0 && Hw.r8(t.at) == '-'
+        let size = number_in(if less { Bytes { at: t.at + 1, len: t.len - 1 } } else { t })
+        if size == NONE || size > 1000 { fail EINVAL }
+        v = if less { 1000 - size } else { 1000 + size }
+    }
+    let flags = family_lock()
+    let r = process_known(Hw.r64(n + N_PID), Hw.r64(n + N_SERIAL))
+    if r != 0 {
+        if what == E_P_OOM_ADJ { Hw.vw64(r + R_OOM, v) }
+        if what == E_P_COMM {
+            let extra = proc_extra(n)
+            let t2 = thread_find(if extra == 0 { Hw.r64(r + R_ID) } else { extra })
+            let to: u64 = if t2 != 0 && Hw.r64(t2 + T_PROCESS) == r { thread_name(t2, true) } else { r + R_NAME }
+            Hw.zero(to, 16)
+            Hw.copy(to, t.at, smaller(t.len, 15))
+        }
+    }
+    family_unlock(flags)
+    if r == 0 { fail ESRCH }
+}

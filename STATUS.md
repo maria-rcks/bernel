@@ -16,6 +16,10 @@
 - locks that keep working when the host pauses processors (KVM)
 - terminals: the serial console one can type on, and pseudoterminals, with line editing, echo, job control and hang-up
 - `epoll`, `eventfd`, `timerfd`, `signalfd`, `rt_sigtimedwait`, `alarm` and `setitimer`, and `prctl` as far as service managers need it
+- `/proc`: processes with their threads, descriptors, memory and mounts, and the figures `ps`, `top` and `free` read
+- users and groups, set-user-id programs, and who may signal whom
+- processor time, counted at every tick, and load averages
+- robust futexes
 - the time of day, from the PC's clock
 - a script as the first program
 - a watchdog for stuck processors
@@ -131,6 +135,8 @@ Read these with care. bernel does less per call: no accounting, no memory or pro
 - Renames of folders, and from one folder to another, happen one at a time in the whole system.
 - Files in `tmpfs` share half of the memory. `size=` is ignored, and names and empty files don't count.
 
+- Root may do everything and nobody else anything special: there are no single capabilities, and calls that would give one up fail.
+- `/proc` has no counts of page faults, switches or input and output, and network files are missing.
 - No mitigations for processor bugs such as Spectre and Meltdown.
 - Forgetting page tables waits for every processor of a program, also one the host has paused.
 - A program's memory has one mutex for all its areas. A process has 512 descriptors.

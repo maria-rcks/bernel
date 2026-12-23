@@ -108,6 +108,8 @@ pub const MARKS_MAX: u64 = 18
 /// Bytes the serial port takes before the next look, and 1 for a quiet boot.
 pub const V_SERIAL_ROOM: u64 = 5104
 pub const V_QUIET: u64 = 5112
+/// A frame of figures, see [[kernel/account.blood]].
+pub const V_FIGURES: u64 = 8056
 /// A frame with the names of the machine and its domain, 64 bytes each.
 pub const V_HOST_NAMES: u64 = 8064
 /// 1 when every system call is logged.
@@ -182,6 +184,10 @@ pub const C_FORGET: u64 = 1752
 pub const C_FORGOTTEN: u64 = 1760
 /// Threads ready to run: a lock, first, last and count.
 pub const C_READY: u64 = 1792
+/// Ticks that found it with a program, in the kernel, or with nothing to do.
+pub const C_USER_TICKS: u64 = 1992
+pub const C_KERNEL_TICKS: u64 = 2000
+pub const C_IDLE_TICKS: u64 = 2008
 /// Threads that sleep until some time: a lock, first, and the soonest time.
 pub const C_SLEEPERS: u64 = 1856
 /// 1984 to 2047 and, among the globals, 7168 to 8191 belong to `io/`.

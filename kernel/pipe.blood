@@ -131,10 +131,29 @@ pub fn pipe_poll(p: u64, write: bool) -> u64 needs { Hw } {
     gone | (if inside != 0 { IN } else { 0 })
 }
 
+/// Open one side of a pipe once more, for who opens `/proc/self/fd/N`. The caller holds a file of it.
+pub fn pipe_again(p: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    // Both sides in one file would need two queues to wait in.
+    if flags & 3 == O_RDWR { fail EINVAL }
+    let write = flags & 3 == O_WRONLY
+    mutex_lock(p + P_MUTEX)
+    let side = if write { p + P_WRITERS } else { p + P_READERS }
+    Hw.store_rel64(side, Hw.r64(side) + 1)
+    let _ = Hw.add64(p + P_ENDS, 1)
+    mutex_unlock(p + P_MUTEX)
+    let f = try file_new(KIND_PIPE, p, flags & (O_NONBLOCK | O_WRONLY))
+    if f is .Err(e) {
+        pipe_close(p, write)
+        fail e
+    }
+    unpack(f)?
+}
+
 /// One end closed. The other side learns it, and the last one frees the pipe.
 pub fn pipe_close(p: u64, write: bool) needs { Hw } {
     mutex_lock(p + P_MUTEX)
-    Hw.store_rel64(if write { p + P_WRITERS } else { p + P_READERS }, 0)
+    let side = if write { p + P_WRITERS } else { p + P_READERS }
+    Hw.store_rel64(side, Hw.r64(side) - 1)
     mutex_unlock(p + P_MUTEX)
     wake(p + P_READ_QUEUE, IN | HUP, EVERYONE)
     wake(p + P_WRITE_QUEUE, OUT | ERR, EVERYONE)

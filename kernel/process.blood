@@ -7,7 +7,7 @@ pub const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102
 /// Descriptors, and what [[kernel/signal.blood]] keeps.
 pub const R_LOCK: u64 = 0
 pub const R_ID: u64 = 24
-const R_FILES: u64 = 32
+pub const R_FILES: u64 = 32
 pub const R_SPACE: u64 = 56
 // The family: under the family lock, as is the list of threads.
 pub const R_PARENT: u64 = 64
@@ -39,7 +39,7 @@ pub const R_NAME: u64 = 224
 const R_ALL_NEXT: u64 = 240
 const R_ALL_BEFORE: u64 = 248
 /// What `io/` keeps for it: the root, the working directory and `umask`. 0 until there is one.
-const R_PLACE: u64 = 256
+pub const R_PLACE: u64 = 256
 /// The program's file, open, for `/proc/self/exe`.
 pub const R_PROGRAM: u64 = 328
 /// The timer of `alarm`, or 0. And where [[signal_post]] wakes who reads signals instead of handling them.
@@ -50,6 +50,22 @@ pub const R_ADOPTS: u64 = 352
 pub const R_DEATH_SIGNAL: u64 = 360
 /// 1 once it gave up getting new rights through `execve`.
 pub const R_NO_NEW_RIGHTS: u64 = 368
+/// Ticks of its ended threads, and of the children it asked for.
+pub const R_USER: u64 = 376
+pub const R_KERNEL: u64 = 384
+pub const R_KIDS_USER: u64 = 392
+pub const R_KIDS_KERNEL: u64 = 400
+/// Counts all processes there ever were, so nobody mistakes this one for a later one with the same number.
+pub const R_SERIAL: u64 = 408
+pub const R_STARTED: u64 = 416
+/// Where the program's arguments and environment are in its memory: from, to, from, to.
+pub const R_WORDS: u64 = 424
+/// How gladly it is ended when memory is short, plus 1000.
+pub const R_OOM: u64 = 456
+/// Saved user and group, and a frame of further groups or 0: see [[kernel/rights.blood]].
+pub const R_SUID: u64 = 464
+pub const R_SGID: u64 = 472
+pub const R_GROUPS: u64 = 480
 /// 1 for a process the kernel started. An orphan has no parent either, but doesn't count as a program.
 const R_FIRST: u64 = 264
 /// The parent's number, or 0: the same as asking the parent, without a lock.
@@ -61,7 +77,7 @@ pub const R_GID: u64 = 296
 pub const R_EGID: u64 = 304
 /// Descriptors are a frame of file addresses; bit 0 closes one on `execve`.
 pub const FILES_MAX: u64 = 512
-const IDS_MAX: u64 = 32768
+pub const IDS_MAX: u64 = 32768
 
 const ALL_ONES: u64 = 0xffff_ffff_ffff_ffff
 
@@ -143,6 +159,7 @@ pub fn processes_start() needs { Hw } {
     set_global(V_FUTEXES, DIRECT + futexes)
     set_global(V_MAPS, DIRECT + frame())
     set_global(V_HOST_NAMES, DIRECT + frame())
+    figures_start()
 }
 
 /// Give a thread, and its process if it is the first one, a number. With the family locked; 0 when all are taken.
@@ -202,7 +219,10 @@ fn process_new(from: u64, space: u64) -> u64 needs { Hw } fails { Errno } {
             fail e
         }
     }
-    if from == 0 { return r }
+    if from == 0 {
+        Hw.w64(r + R_OOM, 1000)
+        return r
+    }
     let flags = lock(from + R_LOCK)
     let table = Hw.r64(from + R_FILES)
     for fd in 0..FILES_MAX {
@@ -212,6 +232,8 @@ fn process_new(from: u64, space: u64) -> u64 needs { Hw } fails { Errno } {
             Hw.w64(DIRECT + files + fd * 8, f)
         }
     }
+    let grouped = groups_copy(r, from)
+    Hw.copy(r + R_SUID, from + R_SUID, 16)
     // The handlers, not what is pending.
     Hw.copy(DIRECT + signals, Hw.r64(from + R_SIGNALS), PAGE / 2)
     unlock(from + R_LOCK, flags)
@@ -220,20 +242,37 @@ fn process_new(from: u64, space: u64) -> u64 needs { Hw } fails { Errno } {
     Hw.w64(r + R_PROGRAM, Hw.r64(from + R_PROGRAM))
     if Hw.r64(r + R_PROGRAM) != 0 { file_keep(Hw.r64(r + R_PROGRAM)) }
     Hw.w64(r + R_NO_NEW_RIGHTS, Hw.r64(from + R_NO_NEW_RIGHTS))
+    Hw.copy(r + R_WORDS, from + R_WORDS, 40)
+    if !grouped {
+        process_empty(r)
+        signals_let_go(queue)
+        frame_free(signals)
+        object_free(K_PROCESS, r)
+        fail ENOMEM
+    }
     r
 }
 
 /// Close what a process has open.
 fn process_empty(r: u64) needs { Hw } {
+    // Taken away under the lock first, for who looks at this process from outside.
+    let flags = lock(r + R_LOCK)
     let table = Hw.r64(r + R_FILES)
+    let place = Hw.r64(r + R_PLACE)
+    let program = Hw.r64(r + R_PROGRAM)
+    Hw.w64(r + R_FILES, 0)
+    Hw.w64(r + R_PLACE, 0)
+    Hw.w64(r + R_PROGRAM, 0)
+    unlock(r + R_LOCK, flags)
     for fd in 0..FILES_MAX {
         let f = Hw.r64(table + fd * 8) & (ALL_ONES - 1)
         if f != 0 { file_drop(f) }
     }
     frame_free(table - DIRECT)
-    place_drop(Hw.r64(r + R_PLACE))
-    if Hw.r64(r + R_PROGRAM) != 0 { file_drop(Hw.r64(r + R_PROGRAM)) }
+    place_drop(place)
+    if program != 0 { file_drop(program) }
     if Hw.r64(r + R_ALARM) != 0 { timer_close(Hw.r64(r + R_ALARM)) }
+    if Hw.r64(r + R_GROUPS) != 0 { frame_free(Hw.r64(r + R_GROUPS) - DIRECT) }
 }
 
 /// Put a thread, and a new process, into the family. Fails when there is no number left.
@@ -258,6 +297,10 @@ fn family_join(t: u64, r: u64, parent: u64) needs { Hw } fails { Errno } {
     Hw.w64(r + R_THREAD_COUNT, Hw.r64(r + R_THREAD_COUNT) + 1)
     if first {
         Hw.w64(r + R_ID, id)
+        let made = global(V_FIGURES) + FG_MADE
+        Hw.w64(made, Hw.r64(made) + 1)
+        Hw.w64(r + R_SERIAL, Hw.r64(made))
+        Hw.w64(r + R_STARTED, nanos())
         Hw.w64(r + R_PARENT, parent)
         Hw.w64(r + R_PARENT_ID, if parent == 0 { 0 } else { Hw.r64(parent + R_ID) })
         if parent == 0 {
@@ -441,6 +484,8 @@ pub fn thread_exit(status: u64) needs { Hw } {
     Hw.w64(if before == 0 { r + R_THREAD } else { before + T_SIBLING_NEXT }, next)
     if next != 0 { Hw.w64(next + T_SIBLING_BEFORE, before) }
     Hw.w64(global(V_IDS) + Hw.r64(t + T_ID) * 16, 0)
+    Hw.w64(r + R_USER, Hw.r64(r + R_USER) + Hw.r64(t + T_USER))
+    Hw.w64(r + R_KERNEL, Hw.r64(r + R_KERNEL) + Hw.r64(t + T_KERNEL))
     let left = Hw.r64(r + R_THREAD_COUNT) - 1
     Hw.w64(r + R_THREAD_COUNT, left)
     if left == 0 && Hw.r64(r + R_ENDING) == 0 {
@@ -456,7 +501,11 @@ pub fn thread_exit(status: u64) needs { Hw } {
 fn process_end(r: u64) needs { Hw } {
     vfork_done(r)
     process_empty(r)
-    space_drop(Hw.r64(r + R_SPACE))
+    let family = family_lock()
+    let space = Hw.r64(r + R_SPACE)
+    Hw.w64(r + R_SPACE, 0)
+    family_unlock(family)
+    space_drop(space)
     let status = Hw.r64(r + R_STATUS)
     let id = Hw.r64(r + R_ID)
     let counts = Hw.r64(r + R_FIRST) == 1
@@ -525,7 +574,7 @@ const WCONTINUED: u64 = 8
 
 /// `wait4`. `who` is a number, 0 for the own group, -1 for any child, or the negative of a group.
 @overflow(wrap)
-pub fn process_wait(who: u64, status_at: u64, options: u64) -> u64 needs { Hw } fails { Errno } {
+pub fn process_wait(who: u64, status_at: u64, options: u64, usage_at: u64) -> u64 needs { Hw } fails { Errno } {
     if options & ((WNOHANG | WUNTRACED | WCONTINUED) ^ ALL_ONES) & 0x1fff_ffff != 0 { fail EINVAL }
     let r = this_process()
     let group: u64 = if who == 0 { Hw.r64(r + R_GROUP) } else { if who >> 63 == 1 && who != ALL_ONES { 0 - who } else { 0 } }
@@ -535,6 +584,7 @@ pub fn process_wait(who: u64, status_at: u64, options: u64) -> u64 needs { Hw } 
         let any = false
         let found: u64 = 0
         let status: u64 = 0
+        let used = Used { user: 0, kernel: 0 }
         let flags = family_lock()
         let c = Hw.r64(r + R_CHILD)
         while c != 0 && found == 0 {
@@ -545,6 +595,10 @@ pub fn process_wait(who: u64, status_at: u64, options: u64) -> u64 needs { Hw } 
                 if Hw.r64(c + R_ZOMBIE) == 1 {
                     found = Hw.r64(c + R_ID)
                     status = Hw.r64(c + R_STATUS)
+                    // With what its own children used, as far as it asked for them.
+                    used = Used { user: Hw.r64(c + R_USER) + Hw.r64(c + R_KIDS_USER), kernel: Hw.r64(c + R_KERNEL) + Hw.r64(c + R_KIDS_KERNEL) }
+                    Hw.vw64(r + R_KIDS_USER, Hw.r64(r + R_KIDS_USER) + used.user)
+                    Hw.vw64(r + R_KIDS_KERNEL, Hw.r64(r + R_KIDS_KERNEL) + used.kernel)
                     process_forget(c)
                 } else {
                     let stopped = Hw.r64(c + R_STOPPED)
@@ -564,6 +618,7 @@ pub fn process_wait(who: u64, status_at: u64, options: u64) -> u64 needs { Hw } 
         let _ = wait_remove(thread_waiter())
         if found != 0 {
             if status_at != 0 { put_user32(status_at, status.to_u32())? }
+            if usage_at != 0 { usage_out(usage_at, used, 0)? }
             return found
         }
         if !any { fail ECHILD }
@@ -571,6 +626,14 @@ pub fn process_wait(who: u64, status_at: u64, options: u64) -> u64 needs { Hw } 
         if stopped { fail RESTART }
     }
     0
+}
+
+/// Where the 16 bytes of a thread's name are. The first thread's is its process's, and others share it until they are
+/// given their own, which `change` says is about to happen.
+pub fn thread_name(t: u64, change: bool) -> u64 needs { Hw } {
+    let r = Hw.r64(t + T_PROCESS)
+    if r == 0 || Hw.r64(t + T_ID) == Hw.r64(r + R_ID) || (!change && Hw.r8(t + T_NAME) == 0) { return r + R_NAME }
+    t + T_NAME
 }
 
 /// `setpgid`.
@@ -674,13 +737,16 @@ fn process_become(file: u64, name: Bytes, words: u64) needs { Hw } fails { Errno
     robust_end(t)
     // Past this point the old program is gone, so a failure ends the process.
     let old = Hw.r64(t + T_SPACE)
+    let family = family_lock()
     Hw.w64(r + R_SPACE, space)
+    family_unlock(family)
     Hw.w64(t + T_SPACE, space)
     space_enter(space)
     if old != 0 { space_drop(old) }
     vfork_done(r)
+    let gained = rights_of_file(r, file)
     let sp = match mapped {
-        .Ok(p) => try { elf_stack(p, words)? } catch { Errno { .. } => 0 },
+        .Ok(p) => try { elf_stack(p, words, r + R_WORDS, gained)? } catch { Errno { .. } => 0 },
         .Err(_) => 0,
     }
     if sp == 0 { process_exit(SIGKILL) }
@@ -698,8 +764,10 @@ fn process_become(file: u64, name: Bytes, words: u64) needs { Hw } fails { Errno
     Hw.w64(t + T_SET_TID, 0)
     command_name(r, name)
     file_keep(file)
+    let own = lock(r + R_LOCK)
     let last = Hw.r64(r + R_PROGRAM)
     Hw.w64(r + R_PROGRAM, file)
+    unlock(r + R_LOCK, own)
     if last != 0 { file_drop(last) }
     let frame = thread_frame(t)
     Hw.zero(frame, FRAME_SIZE)

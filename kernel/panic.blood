@@ -25,6 +25,7 @@ pub fn trap(frame: u64) needs { Hw } {
     if vector >= 32 {
         if vector == VECTOR_TIMER {
             timer_tick()
+            account(frame)
             watchdog(frame)
         } else {
             if vector >= VECTOR_IO && vector < VECTOR_IGNORED { io_interrupt(vector) }

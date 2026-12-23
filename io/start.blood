@@ -17,6 +17,7 @@ pub fn files_start() needs { Hw } fails { Errno } {
     device_enter(top, "pts", S_IFDIR | 0x1ed, 0)?
     let pts = memory_new(0x1ed)?
     set_global(V_PTY_FILES, pts)
+    proc_start()?
     device_enter(Hw.r64(pts + FS_ROOT), "ptmx", S_IFCHR | 0x1b6, 0x502)?
     device_enter(top, "console", S_IFCHR | 0x180, 0x501)?
     device_enter(top, "ttyS0", S_IFCHR | 0x180, 0x440)?

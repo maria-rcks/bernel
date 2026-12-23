@@ -1,0 +1,201 @@
+/// Whose a process is: real, effective and saved user and group, and further groups.
+///
+/// Root, user 0, may do everything. There are no single capabilities yet, and calls that would give some up say so.
+namespace bernel
+
+/// In a call: leave this one as it is.
+const SAME_ID: u64 = 0xffff_ffff
+/// Further groups are a frame: how many, then 32 bits each.
+const GROUPS_MOST: u64 = 1000
+
+/// The three ids of a kind, users or groups, in the order real, effective, saved.
+@derive(Copy)
+struct Ids { real: u64, now: u64, saved: u64 }
+
+fn ids_of(r: u64, groups: bool) -> Ids needs { Hw } {
+    if groups { Ids { real: Hw.r64(r + R_GID), now: Hw.r64(r + R_EGID), saved: Hw.r64(r + R_SGID) } } else { Ids { real: Hw.r64(r + R_UID), now: Hw.r64(r + R_EUID), saved: Hw.r64(r + R_SUID) } }
+}
+
+fn ids_set(r: u64, groups: bool, i: Ids) needs { Hw } {
+    let flags = lock(r + R_LOCK)
+    Hw.vw64(r + (if groups { R_GID } else { R_UID }), i.real)
+    Hw.vw64(r + (if groups { R_EGID } else { R_EUID }), i.now)
+    Hw.vw64(r + (if groups { R_SGID } else { R_SUID }), i.saved)
+    unlock(r + R_LOCK, flags)
+}
+
+pub fn is_root() -> bool needs { Hw } { Hw.vr64(this_process() + R_EUID) == 0 }
+
+/// `setuid` and `setgid`: root changes all three, others only the effective one, to one they have.
+pub fn id_set(groups: bool, to: u64) needs { Hw } fails { Errno } {
+    let id = to & 0xffff_ffff
+    if id == SAME_ID { fail EINVAL }
+    let r = this_process()
+    let i = ids_of(r, groups)
+    if is_root() { ids_set(r, groups, Ids { real: id, now: id, saved: id }) } else {
+        if id != i.real && id != i.saved { fail EPERM }
+        ids_set(r, groups, Ids { now: id, ..i })
+    }
+}
+
+/// `setresuid` and `setresgid`.
+pub fn ids_change(groups: bool, real: u64, now: u64, saved: u64) needs { Hw } fails { Errno } {
+    let r = this_process()
+    let i = ids_of(r, groups)
+    let new = Ids { real: chosen(real, i.real), now: chosen(now, i.now), saved: chosen(saved, i.saved) }
+    if !is_root() && !(is_one_of(new.real, i) && is_one_of(new.now, i) && is_one_of(new.saved, i)) { fail EPERM }
+    ids_set(r, groups, new)
+}
+
+/// `setreuid` and `setregid`: the saved one follows when the real one is set, or the effective one gets a new value.
+pub fn ids_change_two(groups: bool, real: u64, now: u64) needs { Hw } fails { Errno } {
+    let r = this_process()
+    let i = ids_of(r, groups)
+    let new = Ids { real: chosen(real, i.real), now: chosen(now, i.now), saved: i.saved }
+    if !is_root() && ((new.real != i.real && new.real != i.now) || !is_one_of(new.now, i)) { fail EPERM }
+    let follows = real & 0xffff_ffff != SAME_ID || (now & 0xffff_ffff != SAME_ID && new.now != i.real)
+    ids_set(r, groups, if follows { Ids { saved: new.now, ..new } } else { new })
+}
+
+fn chosen(asked: u64, has: u64) -> u64 { if asked & 0xffff_ffff == SAME_ID { has } else { asked & 0xffff_ffff } }
+
+fn is_one_of(id: u64, i: Ids) -> bool { id == i.real || id == i.now || id == i.saved }
+
+pub fn ids_out(groups: bool, a: u64, b: u64, c: u64) needs { Hw } fails { Errno } {
+    let i = ids_of(this_process(), groups)
+    put_user32(a, i.real.to_u32())?
+    put_user32(b, i.now.to_u32())?
+    put_user32(c, i.saved.to_u32())?
+}
+
+// ---- further groups
+
+pub fn groups_get(size: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
+    let g = Hw.r64(this_process() + R_GROUPS)
+    let n: u64 = if g == 0 { 0 } else { Hw.r64(g) }
+    if size & 0x8000_0000 != 0 || (size != 0 && size < n) { fail EINVAL }
+    if size != 0 && n != 0 { copy_out(to, g + 8, n * 4)? }
+    n
+}
+
+pub fn groups_set(size: u64, from: u64) needs { Hw } fails { Errno } {
+    if !is_root() { fail EPERM }
+    if size > GROUPS_MOST { fail EINVAL }
+    let page: u64 = if size == 0 { 0 } else { frame_try() }
+    if size != 0 && page == 0 { fail ENOMEM }
+    if size != 0 {
+        Hw.w64(DIRECT + page, size)
+        let r = try { copy_in(DIRECT + page + 8, from, size * 4)?; 0u64 }
+        if r is .Err(e) {
+            frame_free(page)
+            fail e
+        }
+    }
+    let r = this_process()
+    let flags = lock(r + R_LOCK)
+    let old = Hw.r64(r + R_GROUPS)
+    Hw.w64(r + R_GROUPS, if size == 0 { 0 } else { DIRECT + page })
+    unlock(r + R_LOCK, flags)
+    if old != 0 { frame_free(old - DIRECT) }
+}
+
+/// A forked child has the same. With the parent locked. False without memory.
+pub fn groups_copy(r: u64, from: u64) -> bool needs { Hw } {
+    let g = Hw.r64(from + R_GROUPS)
+    if g == 0 { return true }
+    let page = frame_unclean()
+    if page == 0 { return false }
+    Hw.copy(DIRECT + page, g, PAGE)
+    Hw.w64(r + R_GROUPS, DIRECT + page)
+    true
+}
+
+/// Whether the running program is in a group, by its effective one or a further one.
+pub fn in_group(id: u64) -> bool needs { Hw } {
+    let r = this_process()
+    if r == 0 || Hw.vr64(r + R_EGID) == id { return true }
+    if Hw.vr64(r + R_GROUPS) == 0 { return false }
+    // Another thread may be changing the list.
+    let flags = lock(r + R_LOCK)
+    let g = Hw.r64(r + R_GROUPS)
+    let found = false
+    if g != 0 { for i in 0..Hw.r64(g) { if Hw.r32(g + 8 + i * 4).to_u64() == id { found = true } } }
+    unlock(r + R_LOCK, flags)
+    found
+}
+
+// ---- programs and signals
+
+/// A program that runs with its owner's rights, as its mode says, unless the process gave that up. Then the saved ids
+/// follow the effective ones. Returns whether anything was gained, for [[elf_stack]] to tell the C library.
+pub fn rights_of_file(r: u64, f: u64) -> bool needs { Hw } {
+    let n = file_node(f)
+    let i = ids_of(r, false)
+    let g = ids_of(r, true)
+    let user = i.now
+    let group = g.now
+    if n != 0 && Hw.vr64(r + R_NO_NEW_RIGHTS) == 0 {
+        let mode = Hw.vr64(n + N_MODE)
+        if mode & 0x800 != 0 { user = Hw.vr64(n + N_UID) }
+        // Without the right for the group to run it, that bit means something else.
+        if mode & 0x408 == 0x408 { group = Hw.vr64(n + N_GID) }
+    }
+    ids_set(r, false, Ids { real: i.real, now: user, saved: user })
+    ids_set(r, true, Ids { real: g.real, now: group, saved: group })
+    user != i.real || group != g.real
+}
+
+/// Whether the running program may send `sig` to process `r`. A session's own may always be told to go on.
+pub fn may_signal(r: u64, sig: u64) -> bool needs { Hw } {
+    let me = this_process()
+    if me == 0 || me == r || Hw.vr64(me + R_EUID) == 0 { return true }
+    if sig == SIGCONT && Hw.r64(me + R_SESSION) == Hw.r64(r + R_SESSION) { return true }
+    let real = Hw.vr64(me + R_UID)
+    let now = Hw.vr64(me + R_EUID)
+    let its = Hw.vr64(r + R_UID)
+    let its_saved = Hw.vr64(r + R_SUID)
+    real == its || real == its_saved || now == its || now == its_saved
+}
+
+// ---- capabilities, as far as there are any: root has all 41
+
+const ALL_CAPS: u64 = 0x1ff_ffff_ffff
+const CAPS_NOW: u32 = 0x2008_0522
+
+fn caps_version(at: u64) needs { Hw } fails { Errno } {
+    let v = get_user32(at)?
+    if v == CAPS_NOW || v == 0x2007_1026 { return }
+    put_user32(at, CAPS_NOW)?
+    fail EINVAL
+}
+
+pub fn caps_get(head: u64, to: u64) needs { Hw } fails { Errno } {
+    let r = try { caps_version(head)?; 0u64 }
+    // Asking with nowhere to put it is how programs learn the version.
+    if to == 0 { return }
+    let _ = unpack(r)?
+    let id = get_user32(head + 4)?.to_u64()
+    let flags = family_lock()
+    let p = if id == 0 { this_process() } else { process_find(id) }
+    let root = p != 0 && Hw.r64(p + R_EUID) == 0
+    family_unlock(flags)
+    if p == 0 { fail ESRCH }
+    let has: u64 = if root { ALL_CAPS } else { 0 }
+    for half in 0..2 {
+        let v = ((has >> (half * 32)) & 0xffff_ffff).to_u32()
+        put_user32(to + half * 12, v)?
+        put_user32(to + half * 12 + 4, v)?
+        put_user32(to + half * 12 + 8, 0)?
+    }
+}
+
+/// Only what is so already can be asked for. Saying yes to anything else would be a promise nobody keeps.
+pub fn caps_set(head: u64, from: u64) needs { Hw } fails { Errno } {
+    caps_version(head)?
+    let has: u64 = if is_root() { ALL_CAPS } else { 0 }
+    let asked: u64 = 0
+    let first = get_user64(from)?
+    asked = first & 0xffff_ffff
+    asked = asked | (get_user32(from + 12)?.to_u64() << 32)
+    if asked != has { fail EPERM }
+}

@@ -140,6 +140,16 @@ pub fn place_root() -> Place needs { Hw } { pair_read(my_place() + PL_ROOT) }
 
 pub fn place_here() -> Place needs { Hw } { pair_read(my_place() + PL_HERE) }
 
+/// The root or working directory of another process, held. The caller holds `p`.
+pub fn place_of_other(p: u64, root: bool) -> Place needs { Hw } {
+    // Whoever changes it frees the old one only after letting go of this.
+    mutex_lock(p + PL_LOCK)
+    let at = pair_read(p + (if root { PL_ROOT } else { PL_HERE }))
+    place_hold(at)
+    mutex_unlock(p + PL_LOCK)
+    at
+}
+
 pub fn my_umask() -> u64 needs { Hw } { Hw.vr64(my_place() + PL_UMASK) }
 
 pub fn my_umask_set(mask: u64) -> u64 needs { Hw } { Hw.swap64(my_place() + PL_UMASK, mask & 0x1ff) }

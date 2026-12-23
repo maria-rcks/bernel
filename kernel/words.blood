@@ -102,6 +102,17 @@ fn words_add_user(w: u64, from: u64) needs { Hw } fails { Errno } {
     }
 }
 
+/// Bytes of the arguments alone, with their zeros.
+pub fn words_args_len(w: u64) -> u64 needs { Hw } {
+    let left = Hw.r64(w + A_COUNT)
+    let i: u64 = 0
+    while left > 0 && i < Hw.r64(w + A_LEN) {
+        if Hw.r8(DIRECT + Hw.r64(w + A_FRAMES + i / PAGE * 8) + i % PAGE) == 0 { left -= 1 }
+        i += 1
+    }
+    i
+}
+
 pub fn words_len(w: u64) -> u64 needs { Hw } { Hw.r64(w + A_LEN) }
 
 pub fn words_args(w: u64) -> u64 needs { Hw } { Hw.r64(w + A_COUNT) }

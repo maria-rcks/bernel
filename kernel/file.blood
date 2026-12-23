@@ -9,7 +9,7 @@ const O_COUNT: u64 = 0
 pub const O_KIND: u64 = 24
 /// `O_NONBLOCK` and the rest, as `open` takes them.
 pub const O_FLAGS: u64 = 32
-const O_POSITION: u64 = 40
+pub const O_POSITION: u64 = 40
 /// The kind's own object or number.
 pub const O_DATA: u64 = 48
 const O_LOCK: u64 = 64

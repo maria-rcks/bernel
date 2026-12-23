@@ -101,7 +101,7 @@ fn fuzz_load(seed: u64, f: u64) -> bool needs { Hw } fails { Errno } {
     let ok = try {
         let p = elf_map(space, f)?
         let words = words_new()?
-        let r = try { words_add(words, program_name())?; words_next(words); elf_stack(p, words)? }
+        let r = try { words_add(words, program_name())?; words_next(words); elf_stack(p, words, 0, false)? }
         words_free(words)
         let _ = unpack(r)?
         true

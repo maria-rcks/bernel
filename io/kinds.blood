@@ -21,6 +21,7 @@ pub const KIND_SOCKET: u64 = 48
 pub fn kind_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {
     match file_kind(f) {
         KIND_TERMINAL | KIND_PTY => terminal_read(f, mut b)?,
+        KIND_PROC => proc_read(f, mut b, at)?,
         KIND_EVENT => event_read(file_data(f), mut b)?,
         KIND_TIMER => timer_read(file_data(f), mut b)?,
         KIND_SIGNALS => signals_read(file_data(f), mut b)?,
@@ -41,6 +42,7 @@ pub fn kind_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno 
 pub fn kind_write(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {
     match file_kind(f) {
         KIND_TERMINAL | KIND_PTY => terminal_write(f, mut b)?,
+        KIND_PROC => proc_write(f, mut b)?,
         KIND_EVENT => event_write(file_data(f), mut b)?,
         KIND_PIPE => pipe_write(file_data(f), mut b)?,
         KIND_SOCKET => socket_write(f, mut b)?,
@@ -124,6 +126,10 @@ pub fn kind_close(f: u64) needs { Hw } {
             terminal_close(f)
             open_close(f)
         }
+        KIND_PROC => {
+            proc_close(f)
+            open_close(f)
+        }
         KIND_EPOLL => epoll_close(file_data(f)),
         KIND_EVENT => object_free(K_EVENT, file_data(f)),
         KIND_TIMER => timer_close(file_data(f)),
@@ -134,7 +140,7 @@ pub fn kind_close(f: u64) needs { Hw } {
 }
 
 /// Whether reading and writing move a position, and `lseek` works.
-pub fn kind_has_position(f: u64) -> bool needs { Hw } { file_kind(f) == KIND_ARCHIVE || file_kind(f) == KIND_FILE }
+pub fn kind_has_position(f: u64) -> bool needs { Hw } { file_kind(f) == KIND_ARCHIVE || file_kind(f) == KIND_FILE || file_kind(f) == KIND_PROC }
 
 pub fn kind_size(f: u64) -> u64 needs { Hw } {
     match file_kind(f) {
@@ -231,6 +237,7 @@ pub fn io_object_size(kind: u64) -> u64 {
         K_TIMER => TIMER_SIZE,
         K_UNIX => 704,
         K_MESSAGE => 512,
+        K_TEXT => TEXT_SIZE,
         _ => 64,
     }
 }

@@ -35,6 +35,8 @@ const NAME_GONE: u64 = 1
 /// Something is mounted here.
 const NAME_MOUNTED: u64 = 2
 const NAME_USED: u64 = 4
+/// What it stands for may end without anybody taking the name away: ask [[proc_name_good]] before believing it.
+const NAME_LIVE: u64 = 8
 
 const V_NAME_TABLE: u64 = V_IO + 184
 const NAME_CHAINS: u64 = 16384
@@ -345,7 +347,14 @@ pub fn name_look(parent: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
         let nm = name_find(parent, t, hash)
         let kept = nm != 0 && name_try_keep(nm)
         unlock(chain, flags)
-        if kept { return nm }
+        if kept {
+            if Hw.vr64(nm + NM_FLAGS) & NAME_LIVE == 0 || proc_name_good(nm) { return nm }
+            // It stands for something that is over. Out with it, and with the names below it.
+            name_leave(nm)
+            if Hw.r64(nm + NM_NODE) != 0 { kids_forget(nm) }
+            name_drop(nm)
+            break
+        }
         if nm == 0 { break }
         thread_yield()
     }
@@ -353,6 +362,7 @@ pub fn name_look(parent: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
     if node_flags(dir) & NODE_GONE != 0 { fail ENOENT }
     let node = fs_lookup(dir, t)?
     let nm = name_new(parent, t, node)?
+    if node_flags(dir) & NODE_LIVE != 0 { Hw.w64(nm + NM_FLAGS, NAME_LIVE) }
     chain_add(nm, hash)
     nm
 }
@@ -611,6 +621,29 @@ fn walk_part(mut w: Walk, part: Bytes, is_last: bool, must_be_directory: bool, f
                     }
                 }
                 links += 1
+                if kind_of(n) == FS_PROC {
+                    // Some lead straight to an open file, whatever its path is by now, if it has one.
+                    let to = Place { mount: 0, name: 0 }
+                    let ends = false
+                    let r = try { if links > LINKS_MOST { fail ELOOP }; proc_jump(n, mut to, mut ends)? }
+                    if r is .Err(e) {
+                        name_drop(child)
+                        fail e
+                    }
+                    if r is .Ok(jumped) && jumped {
+                        name_drop(child)
+                        place_let_go(w.at)
+                        w.at = to
+                        return PART_DONE
+                    }
+                    if ends {
+                        // Only `open` can do something with the rest: see [[proc_reopen]].
+                        name_drop(w.at.name)
+                        w.at = Place { mount: w.at.mount, name: child }
+                        if !is_last { fail ENOTDIR }
+                        return PART_END
+                    }
+                }
                 let r: Result<u64, Errno> = try {
                     if links > LINKS_MOST { fail ELOOP }
                     walk_link(n, mut left)?
@@ -651,8 +684,10 @@ fn walk_child(mut w: Walk, part: Bytes) -> u64 needs { Hw } fails { Errno } {
     let hash = text_hash(parent, part)
     let child = name_find(parent, part, hash)
     if child != 0 {
-        if Hw.vr64(child + NM_FLAGS) & NAME_USED == 0 { let _ = Hw.or64(child + NM_FLAGS, NAME_USED) }
-        if !w.held || name_try_keep(child) { return child }
+        let marks = Hw.vr64(child + NM_FLAGS)
+        let good = marks & NAME_LIVE == 0 || proc_name_good(child)
+        if marks & NAME_USED == 0 { let _ = Hw.or64(child + NM_FLAGS, NAME_USED) }
+        if good && (!w.held || name_try_keep(child)) { return child }
     }
     // Not cached. A rename may also have hidden it from this look; asking the directory settles it.
     if !walk_hold(mut w) { return 0 }
@@ -680,6 +715,22 @@ fn walk_up(mut w: Walk) -> bool needs { Hw } {
 
 /// Put the target of link `n` in front of what is left of the path.
 fn walk_link(n: u64, mut left: Bytes) needs { Hw } fails { Errno } {
+    if kind_of(n) == FS_PROC {
+        let page = frame_try()
+        if page == 0 { fail ENOMEM }
+        let r = try {
+            let t = proc_link(n, DIRECT + page)?
+            if t.len + left.len >= PAGE { fail ENAMETOOLONG }
+            let start = round_down(left.at, PAGE)
+            Hw.copy(start + t.len, left.at, left.len)
+            Hw.copy(start, t.at, t.len)
+            left = Bytes { at: start, len: t.len + left.len }
+            0u64
+        }
+        frame_free(page)
+        let _ = unpack(r)?
+        return
+    }
     let len = Hw.vr64(n + N_SIZE)
     if len == 0 { fail ENOENT }
     if len + left.len >= PAGE { fail ENAMETOOLONG }

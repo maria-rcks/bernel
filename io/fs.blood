@@ -43,7 +43,7 @@ pub const FS_PTYS: u64 = 101
 
 /// A mount of this file system is gone, and all of it is written back. After the last one, let go of it.
 pub fn fs_end(fs: u64) needs { Hw } {
-    if Hw.add64(fs + FS_MOUNTS, NONE) != 1 || fs == global(V_DEVICE_FILES) || fs == global(V_PTY_FILES) { return }
+    if Hw.add64(fs + FS_MOUNTS, NONE) != 1 || fs == global(V_DEVICE_FILES) || fs == global(V_PTY_FILES) || fs == global(V_PROC_FILES) { return }
     // Out of the list first, so nobody writes it back meanwhile.
     mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
     fs_list_remove(fs)
@@ -101,6 +101,7 @@ fn kind_of(n: u64) -> u64 needs { Hw } { Hw.r64(Hw.r64(n + N_FS) + FS_KIND) }
 pub fn fs_lookup(dir: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
     match kind_of(dir) {
         FS_EXT4 => ext4_lookup(dir, t)?,
+        FS_PROC => proc_lookup(dir, t)?,
         // All its names are in the cache, so one that isn't doesn't exist.
         _ => 0,
     }
@@ -111,6 +112,7 @@ pub fn fs_make(dir: u64, t: Bytes, mode: u64, device: u64, target: Bytes) -> u64
     match kind_of(dir) {
         FS_MEMORY => memory_make(dir, mode, device, target)?,
         FS_EXT4 => ext4_make(dir, t, mode, device, target)?,
+        FS_PROC => fail ENOENT,
         _ => fail EPERM,
     }
 }
@@ -148,6 +150,7 @@ pub fn fs_names(dir: u64, mut at: u64, mut l: Listing, next: u64) needs { Hw } f
     match kind_of(dir) {
         FS_MEMORY => memory_names(dir, mut at, mut l, next),
         FS_EXT4 => ext4_names(dir, mut at, mut l)?,
+        FS_PROC => proc_names(dir, mut at, mut l)?,
         _ => fail ENOTDIR,
     }
 }
@@ -238,6 +241,7 @@ pub struct Room { magic: u64, blocks: u64, free: u64, usable: u64, files: u64, f
 pub fn fs_room(fs: u64) -> Room needs { Hw } {
     match Hw.r64(fs + FS_KIND) {
         FS_EXT4 => ext4_room(fs),
+        FS_PROC => Room { magic: 0x9fa0, blocks: 0, free: 0, usable: 0, files: 0, free_files: 0 },
         _ => {
             let most = global(V_MEMORY_MOST)
             let free = most - smaller(tally_about(TALLY_MEMORY), most)

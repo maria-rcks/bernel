@@ -148,7 +148,9 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             0
         }
         98 => {
-            zero_out(b, 144)?
+            // The children, the process, or this thread.
+            let who: u64 = match a & 0xffff_ffff { 0 => 0, 1 => 1, 0xffff_ffff => 2, _ => fail EINVAL }
+            usage_out(b, my_used(who), if who == 2 { 0 } else { space_pages(this_space()) })?
             0
         }
         99 => {
@@ -156,11 +158,40 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             0
         }
         100 => {
-            if a != 0 { zero_out(a, 32)? }
+            if a != 0 { times_out_ticks(a)? }
             nanos() / 10_000_000
         }
         102 => Hw.r64(this_process() + R_UID),
         104 => Hw.r64(this_process() + R_GID),
+        105 | 106 => {
+            id_set(nr == 106, a)?
+            0
+        }
+        113 | 114 => {
+            ids_change_two(nr == 114, a, b)?
+            0
+        }
+        115 => groups_get(a & 0xffff_ffff, b)?,
+        116 => {
+            groups_set(a & 0xffff_ffff, b)?
+            0
+        }
+        117 | 119 => {
+            ids_change(nr == 119, a, b, c)?
+            0
+        }
+        118 | 120 => {
+            ids_out(nr == 120, a, b, c)?
+            0
+        }
+        125 => {
+            caps_get(a, b)?
+            0
+        }
+        126 => {
+            caps_set(a, b)?
+            0
+        }
         107 => Hw.r64(this_process() + R_EUID),
         108 => Hw.r64(this_process() + R_EGID),
         109 => {
@@ -367,26 +398,28 @@ fn prctl(what: u64, a: u64) -> u64 needs { Hw } fails { Errno } {
         3 => return 1,
         4 | 7 | 8 => {}
         15 => {
+            let name = thread_name(this_thread(), true)
             let word = this_thread() + T_WORD
             let i: u64 = 0
             let over = false
             while i < 15 && !over {
                 copy_in(word, a + i, 1)?
-                Hw.w8(r + R_NAME + i, Hw.r8(word))
+                Hw.w8(name + i, Hw.r8(word))
                 over = Hw.r8(word) == 0
                 i += 1
             }
             while i < 16 {
-                Hw.w8(r + R_NAME + i, 0)
+                Hw.w8(name + i, 0)
                 i += 1
             }
         }
-        16 => copy_out(a, r + R_NAME, 16)?,
-        // The set of rights a program can ever get. All of them stay, but taking one away is no mistake.
+        16 => copy_out(a, thread_name(this_thread(), false), 16)?,
+        // The set of rights a program can ever get: all of them.
         23 => return if a > 40 { fail EINVAL } else { 1 },
-        24 => if a > 40 { fail EINVAL },
+        // There are no single rights to take away yet, and a yes would be a promise nobody keeps.
+        24 => if a > 40 { fail EINVAL } else { fail EPERM },
         27 => return 0,
-        28 => {}
+        28 => if a != 0 { fail EPERM },
         36 => Hw.vw64(r + R_ADOPTS, if a == 0 { 0 } else { 1 }),
         37 => put_user32(a, Hw.vr64(r + R_ADOPTS).to_u32())?,
         38 => {
@@ -410,13 +443,16 @@ fn sigreturn(frame: u64) -> u64 needs { Hw } {
     }
 }
 
-/// Time since boot, and memory in bytes. No load averages yet.
+/// Time since boot, loads, and memory in bytes.
 fn sysinfo(to: u64) needs { Hw } fails { Errno } {
     zero_out(to, 112)?
     put_user64(to, nanos() / 1_000_000_000)?
     put_user64(to + 32, global(V_FRAMES_ALL) * PAGE)?
     put_user64(to + 40, frames_free_now() * PAGE)?
-    put_user64(to + 80, objects_live(K_PROCESS) & 0xffff)?
+    // Loads in parts of 65536, as they are kept.
+    for i in 0..3 { put_user64(to + 8 + i * 8, Hw.vr64(global(V_FIGURES) + FG_LOADS + i * 8))? }
+    // Threads are what is counted here, in 16 bits.
+    put_user32(to + 80, (objects_live(K_PROCESS) & 0xffff).to_u32())?
     put_user64(to + 104, 1)?
 }
 
@@ -426,9 +462,7 @@ fn sysinfo(to: u64) needs { Hw } fails { Errno } {
 fn sign32(v: u64) -> u64 { ((v & 0xffff_ffff) ^ 0x8000_0000) - 0x8000_0000 }
 
 fn wait(who: u64, status: u64, options: u64, usage: u64) -> u64 needs { Hw } fails { Errno } {
-    let id = process_wait(sign32(who), status, options & 0xffff_ffff)?
-    if id != 0 && usage != 0 { zero_out(usage, 144)? }
-    id
+    process_wait(sign32(who), status, options & 0xffff_ffff, usage)?
 }
 
 const FUTEX_PRIVATE: u64 = 128
@@ -634,7 +668,7 @@ fn mmap(at: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> u64 n
         let mode = file_flags(f) & 3
         if mode == O_WRONLY || (shared == 1 && prot & PROT_WRITE != 0 && mode != O_RDWR) { fail EACCES }
         let n = file_node(f)
-        if n == 0 || (node_kind(n) != S_IFREG && node_kind(n) != S_IFBLK) { fail ENODEV }
+        if n == 0 || file_kind(f) != KIND_FILE || (node_kind(n) != S_IFREG && node_kind(n) != S_IFBLK) { fail ENODEV }
         space_mmap(this_space(), Area { file: f, offset, ..a }, fixed, keep)?
     }
     file_drop(f)
@@ -717,7 +751,14 @@ fn clock_set(clock: u64, seconds: u64, part: u64) needs { Hw } fails { Errno } {
 
 fn clock_gettime(clock: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
     if clock > 11 { fail EINVAL }
-    let t = if is_wall(clock) { wall_nanos() } else { nanos() }
+    let t = match clock {
+        // Processor time, of the process and of the thread.
+        2 | 3 => {
+            let u = my_used(clock - 2)
+            (u.user + u.kernel) * TICK_NANOS
+        }
+        _ => if is_wall(clock) { wall_nanos() } else { nanos() },
+    }
     put_user64(to, t / 1_000_000_000)?
     if !user_range(to, 16) { fail EFAULT }
     put_user64(to + 8, t % 1_000_000_000)?

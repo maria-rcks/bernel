@@ -1,0 +1,124 @@
+/// Who used the processors, and how busy they were.
+///
+/// Every tick counts for the thread it interrupts, as a program's or as the kernel's time, and for its processor. That
+/// is exact to a tick of 4 ms and costs nothing in between. A thread's counts go to its process when it ends, and a
+/// process's to its parent when that asks for it.
+namespace bernel
+
+/// A frame of system-wide figures.
+pub const FG_LOADS: u64 = 0
+/// How many processes were ever made.
+pub const FG_MADE: u64 = 24
+/// 16 random bytes that stay the same until the next boot.
+pub const FG_BOOT_ID: u64 = 32
+
+/// Loads are kept in parts of 65536.
+const ONE: u64 = 65536
+const LOAD_EVERY: u64 = 5 * HZ
+/// What is left of a load after five seconds, for averages over 1, 5 and 15 minutes: e to the power of -5/60, and so on.
+const KEEP_1: u64 = 60296
+const KEEP_5: u64 = 64453
+const KEEP_15: u64 = 65173
+
+pub fn figures_start() needs { Hw } {
+    let f = DIRECT + frame()
+    Hw.w64(f + FG_BOOT_ID, random64())
+    Hw.w64(f + FG_BOOT_ID + 8, random64())
+    set_global(V_FIGURES, f)
+}
+
+/// Called from every tick, with the registers it interrupted.
+pub fn account(frame: u64) needs { Hw } {
+    let t = this_cpu(C_THREAD)
+    if t == 0 { return }
+    if t == this_cpu(C_IDLE) { set_this_cpu(C_IDLE_TICKS, this_cpu(C_IDLE_TICKS) + 1) } else {
+        if Hw.r64(frame + F_CS) & 3 != 0 {
+            set_this_cpu(C_USER_TICKS, this_cpu(C_USER_TICKS) + 1)
+            Hw.vw64(t + T_USER, Hw.r64(t + T_USER) + 1)
+        } else {
+            set_this_cpu(C_KERNEL_TICKS, this_cpu(C_KERNEL_TICKS) + 1)
+            Hw.vw64(t + T_KERNEL, Hw.r64(t + T_KERNEL) + 1)
+        }
+    }
+    if this_cpu(C_INDEX) == 0 && this_cpu(C_TICKS) % LOAD_EVERY == 0 && global(V_FIGURES) != 0 { loads_update() }
+}
+
+/// How many threads run or want to.
+pub fn threads_wanting() -> u64 needs { Hw } {
+    let n: u64 = 0
+    for i in 0..global(V_CPUS) {
+        let cpu = cpu_at(i)
+        n += Hw.vr64(cpu + C_READY + 32)
+        let t = Hw.vr64(cpu + C_THREAD)
+        if t != 0 && t != Hw.vr64(cpu + C_IDLE) { n += 1 }
+    }
+    n
+}
+
+fn loads_update() needs { Hw } {
+    let now = threads_wanting()
+    for i in 0..3 {
+        let keep: u64 = match i { 0 => KEEP_1, 1 => KEEP_5, _ => KEEP_15 }
+        let at = global(V_FIGURES) + FG_LOADS + i * 8
+        Hw.vw64(at, (Hw.r64(at) * keep + now * ONE * (ONE - keep)) / ONE)
+    }
+}
+
+/// A load in hundredths.
+pub fn load_of(i: u64) -> u64 needs { Hw } { (Hw.vr64(global(V_FIGURES) + FG_LOADS + i * 8) * 100 + ONE / 2) / ONE }
+
+/// Processor time in ticks: the program's own, and the kernel's for it.
+@derive(Copy)
+pub struct Used { user: u64, kernel: u64 }
+
+/// What a process used so far. With the family locked.
+pub fn process_used(r: u64) -> Used needs { Hw } {
+    let u = Used { user: Hw.r64(r + R_USER), kernel: Hw.r64(r + R_KERNEL) }
+    let t = Hw.r64(r + R_THREAD)
+    while t != 0 {
+        u = Used { user: u.user + Hw.vr64(t + T_USER), kernel: u.kernel + Hw.vr64(t + T_KERNEL) }
+        t = Hw.r64(t + T_SIBLING_NEXT)
+    }
+    u
+}
+
+pub const TICK_NANOS: u64 = 1_000_000_000 / HZ
+
+/// The running process, the running thread, or what the children used that the process has asked for.
+pub fn my_used(who: u64) -> Used needs { Hw } {
+    let r = this_process()
+    match who {
+        0 => {
+            let flags = family_lock()
+            let u = process_used(r)
+            family_unlock(flags)
+            u
+        }
+        1 => Used { user: Hw.r64(this_thread() + T_USER), kernel: Hw.r64(this_thread() + T_KERNEL) },
+        _ => Used { user: Hw.vr64(r + R_KIDS_USER), kernel: Hw.vr64(r + R_KIDS_KERNEL) },
+    }
+}
+
+/// `struct rusage`. Only the times are known, and for the process itself the memory it has now.
+pub fn usage_out(to: u64, u: Used, pages: u64) needs { Hw } fails { Errno } {
+    zero_out(to, 144)?
+    put_user64(to, u.user * TICK_NANOS / 1_000_000_000)?
+    put_user64(to + 8, u.user * TICK_NANOS % 1_000_000_000 / 1000)?
+    put_user64(to + 16, u.kernel * TICK_NANOS / 1_000_000_000)?
+    put_user64(to + 24, u.kernel * TICK_NANOS % 1_000_000_000 / 1000)?
+    put_user64(to + 32, pages * PAGE / 1024)?
+}
+
+/// `times`, in hundredths of a second.
+pub fn times_out_ticks(to: u64) needs { Hw } fails { Errno } {
+    let own = my_used(0)
+    let kids = my_used(2)
+    if !user_range(to, 32) { fail EFAULT }
+    put_user64(to, hundredths(own.user))?
+    put_user64(to + 8, hundredths(own.kernel))?
+    put_user64(to + 16, hundredths(kids.user))?
+    put_user64(to + 24, hundredths(kids.kernel))?
+}
+
+/// Ticks as programs count them, 100 to the second.
+pub fn hundredths(ticks: u64) -> u64 { ticks * 100 / HZ }

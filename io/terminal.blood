@@ -257,6 +257,17 @@ fn tty_of_session(session: u64) -> u64 needs { Hw } {
     0
 }
 
+/// The device number of a session's terminal, and the group in front of it. For `/proc`.
+pub fn terminal_seen(session: u64) -> (u64, u64) needs { Hw } {
+    tty_table_lock()
+    let ty = tty_of_session(session)
+    let group: u64 = if ty == 0 { 0 } else { Hw.vr64(ty + TY_GROUP) }
+    let index: u64 = if ty == 0 { 0 } else { Hw.r64(ty + TY_INDEX) }
+    tty_table_unlock()
+    if ty == 0 { return (0, 0) }
+    (if index == 0 { 0x440 } else { 0x8800 | (index - 1) }, group)
+}
+
 /// An open file of a terminal is closed.
 pub fn terminal_close(f: u64) needs { Hw } {
     // The console the kernel opened itself was never counted.

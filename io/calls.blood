@@ -625,9 +625,24 @@ fn call_readlink(fd: u64, at: u64, to: u64, room: u64) -> u64 needs { Hw } fails
     let r: Result<u64, Errno> = try {
         let n = node_of(p)
         if node_kind(n) != S_IFLNK { fail EINVAL }
-        node_read(n, mut buf_user(to, smaller(room, PAGE))?, 0, 0)?
+        if kind_of(n) == FS_PROC { return_link(n, buf_user(to, smaller(room, PAGE))?)? } else { node_read(n, mut buf_user(to, smaller(room, PAGE))?, 0, 0)? }
     }
     place_let_go(p)
+    unpack(r)?
+}
+
+/// The text of a link in `/proc`, as much as there is room for.
+fn return_link(n: u64, whole: Buf) -> u64 needs { Hw } fails { Errno } {
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let b = whole
+    let r = try {
+        let t = proc_link(n, DIRECT + page)?
+        let k = smaller(t.len, b.left)
+        buf_put(mut b, t.at, k)?
+        k
+    }
+    frame_free(page)
     unpack(r)?
 }
 
@@ -648,10 +663,17 @@ fn call_getcwd(to: u64, room: u64) -> u64 needs { Hw } fails { Errno } {
 
 /// The path of a place, written to the end of the frame at `page`, with a zero after it.
 pub fn place_text(p: Place, page: u64) -> Bytes needs { Hw } fails { Errno } {
-    let start = page + PAGE - 1
-    Hw.w8(start, 0)
     // The rename mutex keeps names and their parents as they are.
     mutex_lock(Hw.at_k_vars() + V_RENAME_MUTEX)
+    let r = try place_text_held(p, page)
+    mutex_unlock(Hw.at_k_vars() + V_RENAME_MUTEX)
+    match r { .Ok(b) => b, .Err(e) => fail e }
+}
+
+/// The same for who has the rename mutex already.
+pub fn place_text_held(p: Place, page: u64) -> Bytes needs { Hw } fails { Errno } {
+    let start = page + PAGE - 1
+    Hw.w8(start, 0)
     let root = place_root()
     let at = p
     let ok = true
@@ -675,7 +697,6 @@ pub fn place_text(p: Place, page: u64) -> Bytes needs { Hw } fails { Errno } {
             at = Place { mount: at.mount, name: Hw.r64(at.name + NM_PARENT) }
         }
     }
-    mutex_unlock(Hw.at_k_vars() + V_RENAME_MUTEX)
     if !ok { fail ENOENT }
     if start == page + PAGE - 1 {
         start -= 1
@@ -947,6 +968,8 @@ fn call_utimens(fd: u64, at: u64, times: u64, flags: u64) -> u64 needs { Hw } fa
 }
 
 fn resize(n: u64, size: u64) -> u64 needs { Hw } fails { Errno } {
+    // `echo x > file` cuts first, and there is nothing to cut.
+    if kind_of(n) == FS_PROC { return 0 }
     if node_kind(n) == S_IFDIR { fail EISDIR }
     if node_kind(n) != S_IFREG { fail EINVAL }
     mutex_lock(n + N_LOCK)

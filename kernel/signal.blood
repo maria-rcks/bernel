@@ -133,7 +133,8 @@ pub fn signal_unwanted_child(r: u64) -> bool needs { Hw } {
 /// Send `sig` to every process of a group. For terminals. Returns how many there were.
 pub fn group_signal(group: u64, sig: u64) -> u64 needs { Hw } {
     let flags = family_lock()
-    let n = post_to_group(group, sig, 0x80)
+    let refused = false
+    let n = post_to_group(group, sig, 0x80, false, mut refused)
     family_unlock(flags)
     n
 }
@@ -163,16 +164,22 @@ pub fn process_signal(id: u64, sig: u64) needs { Hw } {
     family_unlock(flags)
 }
 
-fn post_to_group(group: u64, sig: u64, code: u64) -> u64 needs { Hw } {
+/// `asks` is true for a program, which needs the right to. `refused` tells whether it had none for any of them.
+fn post_to_group(group: u64, sig: u64, code: u64, asks: bool, mut refused: bool) -> u64 needs { Hw } {
     let n: u64 = 0
+    let sent = false
     let r = process_first()
     while r != 0 {
         if Hw.r64(r + R_GROUP) == group {
-            if sig != 0 { signal_post(r, 0, sig, code, 0, 0) }
+            if !asks || may_signal(r, sig) {
+                if sig != 0 { signal_post(r, 0, sig, code, if asks { Hw.r64(this_process() + R_ID) } else { 0 }, 0) }
+                sent = true
+            }
             n += 1
         }
         r = process_after(r)
     }
+    refused = n != 0 && !sent
     n
 }
 
@@ -184,25 +191,28 @@ pub fn signal_kill(who: u64, sig: u64) needs { Hw } fails { Errno } {
     let my_id = Hw.r64(me + R_ID)
     let flags = family_lock()
     let n: u64 = 0
+    let refused = false
     if who >> 63 == 0 && who != 0 {
         let r = process_find(who)
         if r != 0 {
-            if sig != 0 { signal_post(r, 0, sig, 0, my_id, 0) }
+            refused = !may_signal(r, sig)
+            if sig != 0 && !refused { signal_post(r, 0, sig, 0, my_id, 0) }
             n = 1
         }
     } else {
         if who == 0xffff_ffff_ffff_ffff {
             let r = process_first()
             while r != 0 {
-                if r != me && Hw.r64(r + R_ID) != 1 {
+                if r != me && Hw.r64(r + R_ID) != 1 && may_signal(r, sig) {
                     if sig != 0 { signal_post(r, 0, sig, 0, my_id, 0) }
                     n += 1
                 }
                 r = process_after(r)
             }
-        } else { n = post_to_group(if who == 0 { Hw.r64(me + R_GROUP) } else { 0 - who }, sig, 0) }
+        } else { n = post_to_group(if who == 0 { Hw.r64(me + R_GROUP) } else { 0 - who }, sig, 0, true, mut refused) }
     }
     family_unlock(flags)
+    if refused { fail EPERM }
     if n == 0 { fail ESRCH }
 }
 
@@ -213,9 +223,11 @@ pub fn signal_thread(group: u64, id: u64, sig: u64) needs { Hw } fails { Errno }
     let flags = family_lock()
     let t = thread_find(id)
     let ok = t != 0 && (group == 0 || Hw.r64(Hw.r64(t + T_PROCESS) + R_ID) == group)
-    if ok && sig != 0 { signal_post(Hw.r64(t + T_PROCESS), t, sig, 0xffff_fffa, my_id, 0) }
+    let refused = ok && !may_signal(Hw.r64(t + T_PROCESS), sig)
+    if ok && !refused && sig != 0 { signal_post(Hw.r64(t + T_PROCESS), t, sig, 0xffff_fffa, my_id, 0) }
     family_unlock(flags)
     if !ok { fail ESRCH }
+    if refused { fail EPERM }
 }
 
 // ---- serving
@@ -330,6 +342,22 @@ pub fn signals_hold(f: u64) -> u64 needs { Hw } {
 pub fn signals_let_go(q: u64) needs { Hw } { if Hw.add64(q + 32, 0xffff_ffff_ffff_ffff) == 1 { object_free(K_SIGNAL_QUEUE, q) } }
 
 pub fn signals_pending() -> u64 needs { Hw } { Hw.vr64(this_thread() + T_PENDING) | Hw.vr64(this_process() + R_PENDING) }
+
+/// The signals a process ignores and those it has handlers for. With the family locked.
+pub fn signals_kept(r: u64) -> (u64, u64) needs { Hw } {
+    let ignored: u64 = 0
+    let caught: u64 = 0
+    let flags = lock(r + R_LOCK)
+    if Hw.r64(r + R_SIGNALS) != 0 {
+        for sig in 1..65 {
+            let h = Hw.r64(handler_at(r, sig))
+            if h == IGNORE { ignored = ignored | bit(sig) }
+            if h > IGNORE { caught = caught | bit(sig) }
+        }
+    }
+    unlock(r + R_LOCK, flags)
+    (ignored, caught)
+}
 
 /// Take one of the signals in `mask` away from the running thread or its process. `sig` is 0 when none is pending.
 pub fn signal_take(mask: u64) -> News needs { Hw } {

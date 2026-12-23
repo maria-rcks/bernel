@@ -33,7 +33,13 @@ fn open_place(at: Place, flags: u64, made: bool) -> u64 needs { Hw } fails { Err
     let what = node_kind(n)
     let access = flags & O_ACCESS
     if flags & O_PATH != 0 { return open_file(KIND_PATH, at, n, flags)? }
-    if what == S_IFLNK { fail ELOOP }
+    let proc = kind_of(n) == FS_PROC
+    if what == S_IFLNK {
+        if !proc || flags & O_NOFOLLOW != 0 { fail ELOOP }
+        let f = proc_reopen(n, flags)?
+        place_let_go(at)
+        return f
+    }
     if what == S_IFDIR && access != 0 { fail EISDIR }
     if flags & O_DIRECTORY != 0 && what != S_IFDIR { fail ENOTDIR }
     if !made {
@@ -42,6 +48,7 @@ fn open_place(at: Place, flags: u64, made: bool) -> u64 needs { Hw } fails { Err
     }
     if access != 0 && (what == S_IFREG || what == S_IFDIR) && mount_reads_only(at.mount) { fail EROFS }
     match what {
+        S_IFREG if proc => proc_open(at, n, flags)?,
         S_IFREG => {
             let f = open_file(KIND_FILE, at, n, flags)?
             if flags & O_TRUNC != 0 && Hw.vr64(n + N_SIZE) != 0 {
@@ -121,7 +128,7 @@ pub fn open_close(f: u64) needs { Hw } {
 /// The kinds of file whose data is such an object. A console the kernel opened itself has none.
 pub fn open_of(f: u64) -> u64 needs { Hw } {
     let kind = file_kind(f)
-    if kind == KIND_TERMINAL || kind == KIND_PTY || (kind >= KIND_FILE && kind <= KIND_RANDOM) { file_data(f) } else { 0 }
+    if kind == KIND_TERMINAL || kind == KIND_PTY || kind == KIND_PROC || (kind >= KIND_FILE && kind <= KIND_RANDOM) { file_data(f) } else { 0 }
 }
 
 /// The node an open file reads and writes, or 0.
@@ -193,7 +200,7 @@ fn my_id(at: u64) -> u64 needs { Hw } {
 pub fn may(n: u64, want: u64) -> bool needs { Hw } {
     let mode = Hw.vr64(n + N_MODE)
     if my_uid() == 0 { return want & MAY_SEARCH == 0 || mode & S_IFMT == S_IFDIR || mode & 0x49 != 0 }
-    let bits = if my_uid() == Hw.vr64(n + N_UID) { mode >> 6 } else { if my_gid() == Hw.vr64(n + N_GID) { mode >> 3 } else { mode } }
+    let bits = if my_uid() == Hw.vr64(n + N_UID) { mode >> 6 } else { if in_group(Hw.vr64(n + N_GID)) { mode >> 3 } else { mode } }
     bits & want == want
 }
 
