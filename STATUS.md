@@ -38,6 +38,8 @@
 
 Every run counts frames, files, pipes and processes before and after, so a leak fails it. Long runs report how much time the host took from each processor.
 
+The longest run so far, on 16 processors with 8 GiB: 150 seconds of contended locks and frames, 150 seconds of 144 kernel threads (1 TiB through pipes and 247 million mutex handovers, every byte and count right), then 192 programs with threads, with everything given back.
+
 Not checked: real hardware, other loaders (Firecracker, Cloud Hypervisor), more than 16 processors.
 
 ## Against Linux
@@ -76,7 +78,7 @@ Read these with care. bernel does less per call: no accounting, no memory or pro
 - Timed sleep ends at the next tick, so up to 4 ms late.
 - A frame freed to a list never becomes part of a larger block again.
 - The clock assumes a TSC that runs at one speed on all processors.
-- In the five-minute run one processor of 16 went 424 ms without a tick, once. The cause isn't known; the host pausing it is the likely one.
+- With 16 processors on a 16-processor host, a tick can come up to about 30 ms late. The host's own count of the time it took explains most of those, not all.
 - Console output waits for the serial port with the log locked and interrupts off.
 - An NMI only stops a processor for a panic. Any other is a panic itself.
 
