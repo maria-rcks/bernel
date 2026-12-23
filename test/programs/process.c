@@ -7,6 +7,18 @@
 #include <sys/auxv.h>
 #include <sys/personality.h>
 #include <sys/uio.h>
+#include <sys/un.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/file.h>
+#include <sys/eventfd.h>
+#include <sys/timerfd.h>
+#include <sys/inotify.h>
+#include <sys/resource.h>
+#include <sys/prctl.h>
+#define FUTEX_WAIT 0
+#define FUTEX_WAKE 1
+#include <time.h>
 #include <sys/mman.h>
 #include <sys/epoll.h>
 #include <sys/select.h>
@@ -44,6 +56,29 @@ static void stopped(void) {
         int pid = fork(); if (!pid) { signal(SIGUSR1, beep), signal(SIGALRM, beep); struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a); if (!hit && (how == 0 || how == 5)) ualarm(300000, 0); long r = waits(how); int e = errno; clock_gettime(CLOCK_MONOTONIC, &b); long ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000; printf("%s, %s: %ld %s, %s\n", name[how], hit ? "a handler" : "stopped", r, r < 0 ? strerror(e) : "", ms < 290 ? "early" : ms < 400 ? "in time" : "late"); fflush(stdout), _exit(0); }
         usleep(60000); if (hit) kill(pid, SIGUSR1); else { kill(pid, SIGSTOP), waitpid(pid, &st, WUNTRACED), usleep(50000), kill(pid, SIGCONT); } waitpid(pid, &st, 0);
     }
+}
+// Linux takes 32 bits of an argument that is an int, and programs leave anything above them. The same calls twice, once with rubbish there: every answer must be the same.
+static long answers[2][160]; static const char *asked[160]; static int count;
+static void wide(int round, unsigned long h) {
+    #define I(x) ((unsigned long)(unsigned)(x) | h)
+    #define ASK(name, ...) (asked[count] = #name, answers[round][count++] = (r = syscall(SYS_##name, __VA_ARGS__)) < 0 ? -errno : r)
+    count = 0; long r, p[2]; int q[2], f, g, t, e, n, s; char b[256]; struct stat st; struct timespec z = {0, 0}; struct pollfd pf; struct sockaddr_un u = {AF_UNIX, "\0wide"}; socklen_t len; struct itimerspec it = {{0}}; sigset_t set; sigemptyset(&set);
+    f = ASK(open, "/wide", I(O_RDWR | O_CREAT | O_TRUNC), I(0644)), ASK(write, I(f), "hello world", 11), ASK(pwrite64, I(f), "J", 1, 0), ASK(lseek, I(f), 0, I(SEEK_SET)), ASK(read, I(f), b, 5), ASK(pread64, I(f), b, 5, 2), ASK(fstat, I(f), &st), ASK(ftruncate, I(f), 9), ASK(fsync, I(f)), ASK(fdatasync, I(f)), ASK(fchmod, I(f), I(0600)), ASK(fchown, I(f), I(-1), I(-1)), ASK(flock, I(f), I(LOCK_EX | LOCK_NB)), ASK(flock, I(f), I(LOCK_UN));
+    struct iovec v = {b, 3}; ASK(readv, I(f), &v, 1), ASK(writev, I(f), &v, 1), ASK(preadv, I(f), &v, 1, 0, 0), ASK(pwritev2, I(f), &v, 1, 0, 0, I(0));
+    g = ASK(dup, I(f)), ASK(dup2, I(f), I(30)), ASK(dup2, I(30), I(30)), ASK(dup3, I(f), I(31), I(O_CLOEXEC)), ASK(fcntl, I(30), I(F_GETFD), 0), ASK(fcntl, I(31), I(F_GETFD), 0), ASK(fcntl, I(30), I(F_SETFD), I(1)), ASK(fcntl, I(30), I(F_DUPFD), I(40)), ASK(fcntl, I(40), I(F_GETFL), 0), ASK(close_range, I(30), I(45), I(0)), ASK(close, I(g)), ASK(ioctl, I(f), I(0x5401), b);
+    ASK(openat, I(AT_FDCWD), "/wide", I(O_RDONLY), I(0)), ASK(close, I(answers[round][count - 1])), g = ASK(openat, I(AT_FDCWD), "/", I(O_RDONLY | O_DIRECTORY), 0), ASK(newfstatat, I(g), "wide", &st, I(AT_SYMLINK_NOFOLLOW)), ASK(faccessat, I(g), "wide", I(R_OK)), ASK(access, "/wide", I(R_OK)), ASK(chmod, "/wide", I(0644)), ASK(chown, "/wide", I(-1), I(0)), ASK(fchmodat, I(g), "wide", I(0600)), ASK(fchownat, I(g), "wide", I(0), I(-1), I(0)), ASK(linkat, I(g), "wide", I(g), "wide2", I(0)), ASK(renameat, I(g), "wide2", I(g), "wide3"), ASK(renameat2, I(g), "wide3", I(g), "wide4", I(1)), ASK(unlinkat, I(g), "wide4", I(0)), ASK(symlinkat, "wide", I(g), "wide5"), ASK(readlinkat, I(g), "wide5", b, I(100)), ASK(readlink, "/wide5", b, I(100)), ASK(unlinkat, I(g), "wide5", I(0)), ASK(mkdirat, I(g), "wided", I(0755)), ASK(unlinkat, I(g), "wided", I(AT_REMOVEDIR)), ASK(utimensat, I(g), "wide", 0, I(0)), ASK(statx, I(g), "wide", I(0), I(0x7ff), malloc(256)), ASK(fchdir, I(g)), ASK(close, I(g));
+    ASK(pipe2, q, I(O_NONBLOCK)), ASK(read, I(q[0]), b, 1), ASK(fcntl, I(q[0]), I(1031), I(8192)), ASK(close, I(q[0])), ASK(close, I(q[1])); pf = (struct pollfd){f, POLLIN}; ASK(poll, &pf, I(1), I(0)), ASK(ppoll, &pf, I(1), &z, 0, 8);
+    e = ASK(epoll_create1, I(EPOLL_CLOEXEC)), t = ASK(eventfd2, I(3), I(EFD_NONBLOCK)); struct epoll_event ev = {EPOLLIN}, out[2]; ASK(epoll_ctl, I(e), I(EPOLL_CTL_ADD), I(t), &ev), ASK(epoll_wait, I(e), out, I(2), I(0)), ASK(epoll_ctl, I(e), I(EPOLL_CTL_DEL), I(t), &ev), ASK(close, I(t)), ASK(close, I(e));
+    t = ASK(timerfd_create, I(CLOCK_MONOTONIC), I(TFD_NONBLOCK)), ASK(timerfd_settime, I(t), I(0), &it, 0), ASK(timerfd_gettime, I(t), &it), ASK(close, I(t)), t = ASK(signalfd4, I(-1), &set, 8, I(0)), ASK(signalfd4, I(t), &set, 8, I(0)), ASK(close, I(t)), t = ASK(inotify_init1, I(IN_NONBLOCK)), n = ASK(inotify_add_watch, I(t), "/", I(IN_CREATE)), ASK(inotify_rm_watch, I(t), I(n)), ASK(close, I(t)); int id; struct sigevent se = {.sigev_notify = SIGEV_NONE}; ASK(timer_create, I(CLOCK_MONOTONIC), &se, &id), ASK(timer_delete, I(id));
+    t = ASK(socket, I(AF_UNIX), I(SOCK_STREAM), I(0)), ASK(bind, I(t), &u, I(7)), ASK(listen, I(t), I(5)), e = ASK(socket, I(AF_UNIX), I(SOCK_STREAM | SOCK_NONBLOCK), I(0)), ASK(connect, I(e), &u, I(7)), n = ASK(accept4, I(t), 0, 0, I(SOCK_CLOEXEC)), ASK(sendto, I(e), "abc", 3, I(MSG_NOSIGNAL), 0, I(0)), ASK(recvfrom, I(n), b, 9, I(MSG_DONTWAIT), 0, 0); struct iovec w = {"xy", 2}; struct msghdr m = {.msg_iov = &w, .msg_iovlen = 1}; ASK(sendmsg, I(e), &m, I(0)), w.iov_base = b, ASK(recvmsg, I(n), &m, I(MSG_DONTWAIT)); s = 4096, len = 4;
+    ASK(setsockopt, I(e), I(SOL_SOCKET), I(SO_SNDBUF), &s, I(4)), ASK(getsockopt, I(e), I(SOL_SOCKET), I(SO_TYPE), &s, &len), len = sizeof u, ASK(getsockname, I(t), &u, &len), ASK(shutdown, I(e), I(SHUT_WR)), ASK(read, I(n), b, 1), ASK(close, I(n)), ASK(close, I(e)), ASK(close, I(t)), ASK(socketpair, I(AF_UNIX), I(SOCK_DGRAM), I(0), q), ASK(close, I(q[0])), ASK(close, I(q[1]));
+    char *a = (char *)syscall(SYS_mmap, 0, 4096, 1, MAP_PRIVATE, I(f), 0); answers[round][count] = a != MAP_FAILED && a[0] == 'J', asked[count++] = "mmap"; ASK(madvise, a, 4096, I(MADV_DONTNEED)), munmap(a, 4096);
+    struct sigaction sa; ASK(rt_sigaction, I(SIGUSR2), 0, b, 8), ASK(rt_sigprocmask, I(SIG_BLOCK), 0, b, 8), ASK(kill, I(getpid()), I(0)), ASK(tgkill, I(getpid()), I(getpid()), I(0)), ASK(tkill, I(getpid()), I(0)), ASK(kill, I(-99999), I(0)), ASK(getpriority, I(PRIO_PROCESS), I(0)), ASK(setpriority, I(PRIO_PROCESS), I(0), I(0)), ASK(sched_getscheduler, I(0)), ASK(getrlimit, I(RLIMIT_NOFILE), b), ASK(getrusage, I(-1), b), ASK(prctl, I(PR_GET_NAME), b, 0, 0, 0), ASK(umask, I(022)), ASK(setresuid, I(-1), I(-1), I(-1)), ASK(setreuid, I(-1), I(-1)), ASK(setregid, I(-1), I(-1)), ASK(setgid, I(0)), ASK(setuid, I(0));
+    ASK(clock_gettime, I(CLOCK_MONOTONIC), &z), ASK(clock_getres, I(CLOCK_REALTIME), &z), z = (struct timespec){0, 1}, ASK(clock_nanosleep, I(CLOCK_MONOTONIC), I(0), &z, 0); int word = 5; ASK(futex, &word, I(FUTEX_WAKE), I(1), 0, 0, I(0)), ASK(futex, &word, I(FUTEX_WAIT), I(4), 0, 0, I(0)), ASK(getrandom, b, 8, I(0)); fflush(stdout); int k = fork(); if (!k) _exit(syscall(SYS_setpgid, I(0), I(0)) || syscall(SYS_getpgid, I(getpid())) != getpid() || syscall(SYS_getsid, I(0)) != syscall(SYS_getsid, I(getpid())) ? 8 : 7); ASK(wait4, I(k), &s, I(0), 0), answers[round][count - 1] = s; ASK(wait4, I(-1), &s, I(WNOHANG), 0), ASK(close, I(f)), ASK(close, I(f)), ASK(getdents64, I(-1), b, I(100));
+}
+static void wides(void) {
+    wide(0, 0), wide(1, 0xfffe000100000000ul); int wrong = 0, bad = 0; for (int i = 0; i < count; i++) { if (answers[0][i] != answers[1][i] && strcmp(asked[i], "setsid")) wrong++, printf("%s: %ld, and with rubbish above %ld\n", asked[i], answers[0][i], answers[1][i]); if (answers[0][i] < 0) printf("%s: %s\n", asked[i], strerror(-answers[0][i])), bad++; }
+    printf("%d calls, answered otherwise with rubbish above bit 31: %d\n", count, wrong);
 }
 static int heard, its_code; static long word; static void hears(int s, siginfo_t *i, void *u) { heard++, its_code = i->si_code, word = (long)i->si_value.sival_ptr; }
 static void others(void) { // Another process's memory, signals with a word along, and what a personality is.
@@ -171,7 +206,7 @@ int main(int argc, char **argv) {
     chdir("/"), symlink("/process", "/a-link"); int script = open("/a-script", O_CREAT | O_WRONLY, 0755); write(script, "#!/process path\n", 16), close(script);
     const char *paths[] = {"/process", "process", "./process", "//process", "/a-link", "/a-script", "a-script"}; for (int i = 0; i < 7; i++) { fflush(stdout); if (!(pid = fork())) { execl(paths[i], "other", "path", "x", (char *)0), _exit(1); } printf("ended with %d\n", WEXITSTATUS(reap(pid))); }
     fflush(stdout); if (!(pid = fork())) { putenv("PATH=/nowhere:/"), execlp("process", "by name", "path", (char *)0), _exit(1); } reap(pid), unlink("/a-link"), unlink("/a-script");
-    others(), fflush(stdout), stopped();
+    others(), wides(), fflush(stdout), stopped();
     signal(SIGHUP, SIG_IGN), set(SIGUSR1, on, 0);
     dup2(1, 20), dup3(1, 21, O_CLOEXEC);
     if (!(pid = fork())) { char *env[] = {"X=yes", 0}; execle(argv[0], "me", "again", "", "last one", (char *)0, env); _exit(1); }

@@ -48,15 +48,19 @@ fn negative(n: u64) -> u64 { 0 - n }
 @inline
 fn arg(frame: u64, at: u64) -> u64 needs { Hw } { Hw.r64(frame + at) }
 
+/// An argument that is 32 bits wide for Linux. Programs leave anything in the upper half: only who takes all 64 may look.
+@inline
+pub fn low(v: u64) -> u64 { v & 0xffff_ffff }
+
 fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
     let a = arg(frame, F_RDI)
     let b = arg(frame, F_RSI)
     let c = arg(frame, F_RDX)
     match nr {
-        0 => read(a, b, c, HERE)?,
-        1 => write(a, b, c, HERE)?,
+        0 => read(low(a), b, c, HERE)?,
+        1 => write(low(a), b, c, HERE)?,
         3 => {
-            let f = fd_swap(a, 0, false)?
+            let f = fd_swap(low(a), 0, false)?
             if f == 0 { fail EBADF }
             locks_closed(this_process(), f)
             file_drop(f)
@@ -64,9 +68,9 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         }
         7 => {
             let ms = c & 0xffff_ffff
-            poll(a, b, if ms >> 31 == 1 { NEVER } else { nanos() + ms * 1_000_000 })?
+            poll(a, low(b), if ms >> 31 == 1 { NEVER } else { nanos() + ms * 1_000_000 })?
         }
-        9 => mmap(a, b, c, arg(frame, F_R10), arg(frame, F_R8), arg(frame, F_R9))?,
+        9 => mmap(a, b, c, arg(frame, F_R10), low(arg(frame, F_R8)), arg(frame, F_R9))?,
         10 => {
             space_protect(this_space(), a, b, c)?
             0
@@ -77,16 +81,16 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         }
         12 => space_brk(this_space(), a),
         13 => {
-            signal_action(a, b, c, arg(frame, F_R10))?
+            signal_action(low(a), b, c, arg(frame, F_R10))?
             0
         }
         14 => {
-            signal_mask(a, b, c, arg(frame, F_R10))?
+            signal_mask(low(a), b, c, arg(frame, F_R10))?
             0
         }
         15 => sigreturn(frame),
-        17 => read(a, b, c, arg(frame, F_R10))?,
-        18 => write(a, b, c, arg(frame, F_R10))?,
+        17 => read(low(a), b, c, arg(frame, F_R10))?,
+        18 => write(low(a), b, c, arg(frame, F_R10))?,
         22 => pipe(a, 0)?,
         24 => {
             thread_yield()
@@ -98,18 +102,18 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             memory_look(a, b, c)?
             0
         }
-        28 => madvise(a, b, c)?,
-        32 => dup(a, 0, false)?,
-        33 => dup_to(a, b, false)?,
+        28 => madvise(a, b, low(c))?,
+        32 => dup(low(a), 0, false)?,
+        33 => dup_to(low(a), low(b), false)?,
         34 => {
             signal_suspend(Hw.r64(this_thread() + T_MASK))?
             0
         }
         35 => sleep(a, b, false, false)?,
         36 => {
-            if a > 2 { fail EINVAL }
+            if low(a) > 2 { fail EINVAL }
             let every: u64 = 0
-            let left = if a == 0 { alarm_ask(mut every) } else { 0 }
+            let left = if low(a) == 0 { alarm_ask(mut every) } else { 0 }
             interval_out(b, every, left)?
             0
         }
@@ -120,7 +124,7 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         }
         38 => {
             // Only the one that counts real time.
-            if a != 0 { fail EINVAL }
+            if low(a) != 0 { fail EINVAL }
             let every = micros_in(b)?
             let left = micros_in(b + 16)?
             let was_every: u64 = 0
@@ -140,26 +144,26 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             thread_exit((a & 0xff) << 8)
             0
         }
-        61 => wait(a, b, c, arg(frame, F_R10))?,
+        61 => wait(low(a), b, low(c), arg(frame, F_R10))?,
         62 => {
             signal_kill(sign32(a), b & 0xffff_ffff)?
             0
         }
         63 => uname(a)?,
-        72 => fcntl(a, b, c)?,
+        72 => fcntl(low(a), low(b), c)?,
         96 => {
             if a != 0 { let _ = clock_gettime(0, a)?; put_user64(a + 8, get_user64(a + 8)? / 1000)? }
             if b != 0 { zero_out(b, 8)? }
             0
         }
         97 => {
-            limit_change(0, a, 0, b)?
+            limit_change(0, low(a), 0, b)?
             0
         }
         160 => {
             // The new one comes from the program's memory, so 0 is no way to leave it out here.
             if b == 0 { fail EFAULT }
-            limit_change(0, a, b, 0)?
+            limit_change(0, low(a), b, 0)?
             0
         }
         98 => {
@@ -179,11 +183,11 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         102 => Hw.r64(this_process() + R_UID),
         104 => Hw.r64(this_process() + R_GID),
         105 | 106 => {
-            id_set(nr == 106, a)?
+            id_set(nr == 106, low(a))?
             0
         }
         113 | 114 => {
-            ids_change_two(nr == 114, a, b)?
+            ids_change_two(nr == 114, low(a), low(b))?
             0
         }
         115 => groups_get(a & 0xffff_ffff, b)?,
@@ -192,7 +196,7 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             0
         }
         117 | 119 => {
-            ids_change(nr == 119, a, b, c)?
+            ids_change(nr == 119, low(a), low(b), low(c))?
             0
         }
         118 | 120 => {
@@ -216,8 +220,8 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         110 => Hw.vr64(this_process() + R_PARENT_ID),
         111 => Hw.r64(this_process() + R_GROUP),
         112 => process_new_session()?,
-        121 => process_field(a, R_GROUP)?,
-        124 => process_field(a, R_SESSION)?,
+        121 => process_field(low(a), R_GROUP)?,
+        124 => process_field(low(a), R_SESSION)?,
         127 => {
             let t = this_thread()
             put_user64(a, (Hw.vr64(t + T_PENDING) | Hw.vr64(this_process() + R_PENDING)) & Hw.r64(t + T_MASK))?
@@ -235,7 +239,7 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             signal_stack(a, b, arg(frame, F_RSP))?
             0
         }
-        157 => prctl(a, b)?,
+        157 => prctl(low(a), b)?,
         164 => {
             if a != 0 {
                 // The first word before the second, so an address at the very end is refused before it grows.
@@ -247,21 +251,21 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             0
         }
         170 => {
-            host_name_set(0, a, b)?
+            host_name_set(0, a, low(b))?
             0
         }
         171 => {
-            host_name_set(1, a, b)?
+            host_name_set(1, a, low(b))?
             0
         }
-        158 => arch_prctl(a, b)?,
+        158 => arch_prctl(low(a), b)?,
         169 => {
-            stop_machine(a, b, c)?
+            stop_machine(low(a), low(b), low(c))?
             0
         }
         186 => Hw.r64(this_thread() + T_ID),
         200 => {
-            signal_thread(0, a, b)?
+            signal_thread(0, low(a), low(b))?
             0
         }
         201 => {
@@ -269,7 +273,7 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             if a != 0 { put_user64(a, now)? }
             now
         }
-        202 => futex(a, b, c, arg(frame, F_R10), arg(frame, F_R8), arg(frame, F_R9))?,
+        202 => futex(a, low(b), low(c), arg(frame, F_R10), arg(frame, F_R8), low(arg(frame, F_R9)))?,
         129 => {
             signal_told(a & 0xffff_ffff, 0, b & 0xffff_ffff, c)?
             0
@@ -292,8 +296,8 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             0
         }
         149 | 150 | 325 => {
-            if nr == 325 && c > 1 { fail EINVAL }
-            memory_keep(a, b, nr == 149 || (nr == 325 && c == 0))?
+            if nr == 325 && low(c) > 1 { fail EINVAL }
+            memory_keep(a, b, nr == 149 || (nr == 325 && low(c) == 0))?
             0
         }
         151 => {
@@ -304,10 +308,10 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         310 | 311 => memory_of(a, b, c, arg(frame, F_R10), arg(frame, F_R8), arg(frame, F_R9), nr == 311)?,
         324 => barrier(a & 0xffff_ffff, b & 0xffff_ffff)?,
         203 => {
-            affinity_set(a, b, c)?
+            affinity_set(low(a), low(b), c)?
             0
         }
-        204 => affinity_get(a, b, c)?,
+        204 => affinity_get(low(a), low(b), c)?,
         309 => {
             // The program may be elsewhere by the time it looks. There is one node of memory.
             if a != 0 { put_user32(a, this_cpu(C_INDEX).to_u32())? }
@@ -321,31 +325,31 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         }
         227 => {
             let seconds = get_user64(b)?
-            clock_set(a, seconds, get_user64(b + 8)?)?
+            clock_set(low(a), seconds, get_user64(b + 8)?)?
             0
         }
-        228 => clock_gettime(a, b)?,
+        228 => clock_gettime(low(a), b)?,
         229 => {
-            if a > 11 { fail EINVAL }
+            if low(a) > 11 { fail EINVAL }
             if b != 0 { put_user64(b, 0)?; put_user64(b + 8, 1)? }
             0
         }
         230 => {
-            if a > 11 { fail EINVAL }
-            sleep(c, arg(frame, F_R10), b & 1 == 1, is_wall(a))?
+            if low(a) > 11 { fail EINVAL }
+            sleep(c, arg(frame, F_R10), low(b) & 1 == 1, is_wall(low(a)))?
         }
         231 => {
             process_exit((a & 0xff) << 8)
             0
         }
         234 => {
-            signal_thread(a, b, c)?
+            signal_thread(low(a), low(b), low(c))?
             0
         }
         23 => {
             let at = arg(frame, F_R8)
             let time: u64 = if at == 0 { NEVER } else { nanos() + micros_in(at)? }
-            let r = try select(a, b, c, arg(frame, F_R10), time)
+            let r = try select(low(a), b, c, arg(frame, F_R10), time)
             // What is left of the time goes back to the program, whatever came of the call.
             if at != 0 {
                 let left = time_left(time)
@@ -363,7 +367,7 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
                 if mask != 0 && get_user64(pair + 8)? != 8 { fail EINVAL }
                 mask_for_call(mask)?
             }
-            let r = try mask_over(try select(a, b, c, arg(frame, F_R10), time))
+            let r = try mask_over(try select(low(a), b, c, arg(frame, F_R10), time))
             if at != 0 {
                 let left = time_left(time)
                 let _ = try { put_user64(at, left / 1_000_000_000)?; put_user64(at + 8, left % 1_000_000_000)?; true } catch { Errno { .. } => false }
@@ -373,7 +377,7 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         271 => {
             let time: u64 = if c == 0 { NEVER } else { nanos() + time_in(c)? }
             mask_for_call(arg(frame, F_R10))?
-            mask_over(try poll(a, b, time))?
+            mask_over(try poll(a, low(b), time))?
         }
         213 => {
             if a & 0xffff_ffff == 0 || a & 0x8000_0000 != 0 { fail EINVAL }
@@ -382,21 +386,21 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         232 | 281 => {
             if nr == 281 { mask_for_call(arg(frame, F_R8))? }
             let ms = arg(frame, F_R10) & 0xffff_ffff
-            mask_over(try epoll_wait(a, b, sign32(c), if ms >> 31 == 1 { NEVER } else { nanos() + ms * 1_000_000 }))?
+            mask_over(try epoll_wait(low(a), b, sign32(c), if ms >> 31 == 1 { NEVER } else { nanos() + ms * 1_000_000 }))?
         }
         441 => {
             let at = arg(frame, F_R10)
             let time: u64 = if at == 0 { NEVER } else { nanos() + time_in(at)? }
             mask_for_call(arg(frame, F_R8))?
-            mask_over(try epoll_wait(a, b, sign32(c), time))?
+            mask_over(try epoll_wait(low(a), b, sign32(c), time))?
         }
-        233 => epoll_control(a, b & 0xffff_ffff, c, arg(frame, F_R10))?,
-        291 => epoll_new(a)?,
-        282 => signals_new(a, b, c, 0)?,
-        289 => signals_new(a, b, c, arg(frame, F_R10))?,
-        284 => event_new(a, 0)?,
-        290 => event_new(a, b)?,
-        283 => timer_new(a, b)?,
+        233 => epoll_control(low(a), low(b), low(c), arg(frame, F_R10))?,
+        291 => epoll_new(low(a))?,
+        282 => signals_new(low(a), b, c, 0)?,
+        289 => signals_new(low(a), b, c, low(arg(frame, F_R10)))?,
+        284 => event_new(low(a), 0)?,
+        290 => event_new(low(a), low(b))?,
+        283 => timer_new(low(a), low(b))?,
         222 => {
             call_timer_create(a & 0xffff_ffff, b, c)?
             0
@@ -415,11 +419,11 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             0
         }
         286 => {
-            timer_change(a, b, c, arg(frame, F_R10))?
+            timer_change(low(a), low(b), c, arg(frame, F_R10))?
             0
         }
         287 => {
-            timer_ask(a, b)?
+            timer_ask(low(a), b)?
             0
         }
         273 => {
@@ -441,10 +445,10 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             0
         }
         292 => {
-            if a == b || c & (O_CLOEXEC ^ 0xffff_ffff_ffff_ffff) != 0 { fail EINVAL }
-            dup_to(a, b, c != 0)?
+            if low(a) == low(b) || low(c) & (O_CLOEXEC ^ 0xffff_ffff_ffff_ffff) != 0 { fail EINVAL }
+            dup_to(low(a), low(b), low(c) != 0)?
         }
-        293 => pipe(a, b)?,
+        293 => pipe(a, low(b))?,
         302 => {
             limit_change(a & 0xffff_ffff, b, c, arg(frame, F_R10))?
             0
@@ -456,8 +460,8 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             pidfd_signal(a & 0xffff_ffff, b & 0xffff_ffff, c, arg(frame, F_R10) & 0xffff_ffff)?
             0
         }
-        436 => close_range(a & 0xffff_ffff, b & 0xffff_ffff, c)?,
-        318 => getrandom(a, b, c)?,
+        436 => close_range(a & 0xffff_ffff, b & 0xffff_ffff, low(c))?,
+        318 => getrandom(a, b, low(c))?,
         _ => io_call(frame, nr)?,
     }
 }
@@ -673,8 +677,8 @@ fn nice_rank(nice: u64) -> u64 { 20 - nice }
 
 fn fcntl(fd: u64, what: u64, value: u64) -> u64 needs { Hw } fails { Errno } {
     match what {
-        0 => dup(fd, value, false)?,
-        1030 => dup(fd, value, true)?,
+        0 => dup(fd, low(value), false)?,
+        1030 => dup(fd, low(value), true)?,
         1 => if fd_cloexec(fd, false, false)? { 1 } else { 0 },
         2 => {
             let _ = fd_cloexec(fd, true, value & 1 == 1)?
