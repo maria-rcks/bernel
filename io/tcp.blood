@@ -107,6 +107,8 @@ const TC_MSS_ASKED: u64 = 1160
 const TC_LONGEST: u64 = 1168
 const TC_OWN_SHIFT: u64 = 1176
 const TC_RANGES: u64 = 1184
+/// Packets sent once more.
+const TC_RESENT: u64 = 1192
 /// Our windows are told in steps of 256 bytes, so 65,535 of them reach further than any room.
 const OWN_SHIFT: u64 = 8
 pub const TC_SIZE: u64 = 1216
@@ -198,7 +200,8 @@ fn tcp_enter_with(t: u64, p: u64) -> bool needs { Hw } {
     false
 }
 
-/// Let go, after looking at every packet that came meanwhile. The object must outlive this.
+/// Let go, after looking at every packet that came meanwhile. The object must outlive this. Those may have been answered,
+/// so [[net_run]] has to follow.
 fn tcp_leave(t: u64) needs { Hw } {
     while Hw.cas64(t + TC_LOCK, 1, 0) != 1 {
         let list = Hw.swap64(t + TC_LOCK, 1) - 1
@@ -837,6 +840,7 @@ fn tcp_send_at(t: u64, at: u64, n: u64, flags: u64) -> bool needs { Hw } {
         // Its time would say nothing: the answer may be to the first one.
         Hw.w64(t + TC_TIMED_AT, 0)
         Hw.w64(t + TC_AGAIN, after)
+        Hw.w64(t + TC_RESENT, Hw.r64(t + TC_RESENT) + 1)
     }
     if Hw.r64(t + TC_AGAIN_AT) == 0 { time_set(t, TC_AGAIN_AT, now + tcp_patience(t)) }
     packet_send(p)
@@ -1201,7 +1205,9 @@ fn tcp_confirmed(t: u64, p: u64, ack: u64, len: u64) needs { Hw } {
         tcp_let_go(t, ack)
         let most = Hw.r64(t + TC_UNDERWAY_MOST)
         if ack >= Hw.r64(t + TC_RECOVER) {
-            if most < Hw.r64(t + TC_SLOW_FROM) { most += smaller(n, 2 * mss) } else { most += larger(mss * smaller(n, mss) / most, 1) }
+            // By what was confirmed and not by how often: a card joins packets, so one confirmation may cover dozens. Twice
+            // as much per round at first, later about a segment more.
+            if most < Hw.r64(t + TC_SLOW_FROM) { most += n } else { most += larger(mss * smaller(n, most) / most, 1) }
             Hw.w64(t + TC_UNDERWAY_MOST, smaller(most, 1 << 30))
         } else {
             // A part of what was lost: the next hole begins here.
@@ -1219,7 +1225,10 @@ fn tcp_confirmed(t: u64, p: u64, ack: u64, len: u64) needs { Hw } {
     }
     // It is there, even if it has no room.
     if ack == open && (wider || open == next && !has(t, O_ALONE)) { Hw.w64(t + TC_TRIES, 0) }
-    if ack == open && len == 0 && !wider && open != next && Hw.r64(p + P_FLAGS) & FIN == 0 {
+    // The same confirmation again means that something else arrived. When both sides know about ranges, it says what. Without
+    // one it only tells of another window, and that is no sign of a loss (RFC 6675).
+    let tells = Hw.r64(t + TC_RANGES) == 0 || Hw.r64(p + P_SACKS) != 0
+    if tells && ack == open && len == 0 && !wider && open != next && Hw.r64(p + P_FLAGS) & FIN == 0 {
         let same = Hw.r64(t + TC_SAME) + 1
         Hw.w64(t + TC_SAME, same)
         if (same == 3 || tcp_sacked(t, open, next) >= 3 * mss) && open >= Hw.r64(t + TC_RECOVER) { tcp_lost(t, open, next, mss) }
@@ -1703,12 +1712,14 @@ fn tcp_renew(t: u64) needs { Hw } {
         Hw.w64(t + TC_READ, 0)
         Hw.w64(t + TC_NEXT_IN, 0)
         Hw.w64(t + TC_VARIES, 0)
+        Hw.w64(t + TC_RESENT, 0)
         Hw.w64(t + TC_TIMED_AT, 0)
         Hw.w64(t + S_SHUT, 0)
         option_on(t, O_CONNECTS, false)
         Hw.store_rel64(t + TC_STATE, ST_NEW)
     }
     tcp_leave(t)
+    net_run()
     mutex_unlock(t + I_MUTEX)
 }
 
@@ -1755,6 +1766,7 @@ pub fn tcp_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
     s = state(t)
     if s != ST_OPEN && s != ST_LEFT || Hw.r64(t + TC_ENDS) != 0 {
         tcp_leave(t)
+        net_run()
         chunk_drop(c)
         socket_error(t)?
         fail EPIPE
@@ -1970,6 +1982,7 @@ pub fn tcp_close(t: u64) needs { Hw } {
         tcp_enter(t)
         tcp_alone(t)
         tcp_leave(t)
+        net_run()
     }
     mutex_lock(t + I_MUTEX)
     port_leave(t)
@@ -2026,6 +2039,7 @@ pub fn tcp_alive_begin(t: u64) needs { Hw } {
     tcp_enter(t)
     if state(t) != ST_CLOSED { time_set(t, TC_ALIVE_AT, Hw.r64(t + TC_HEARD) + Hw.r64(t + TC_ALIVE_IDLE) * 1_000 * MILLISECOND) }
     tcp_leave(t)
+    net_run()
 }
 
 pub fn tcp_option(t: u64, what: u64) -> u64 needs { Hw } fails { Errno } {
@@ -2063,7 +2077,9 @@ pub fn tcp_info(t: u64, w: u64) -> u64 needs { Hw } {
     put32(w + 76, smaller(Hw.r64(t + TC_SLOW_FROM) / mss, 0x7fff_ffff))
     put32(w + 80, Hw.r64(t + TC_UNDERWAY_MOST) / mss)
     put32(w + 84, mss)
+    put32(w + 100, Hw.r64(t + TC_RESENT))
     tcp_leave(t)
+    net_run()
     104
 }
 

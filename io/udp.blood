@@ -73,6 +73,7 @@ fn udp_out(mut a: Ask, to: Peer, from: Peer) -> u64 needs { Hw } fails { Errno }
         Hw.w64(p + P_TTL, Hw.r64(a.s + I_TTL) | (Hw.r64(a.s + I_TOS) << 8))
         packet_load(p, c, 0, n)
         ip_out(p)
+        net_run()
     }
     chunk_drop(c)
     if p == 0 { fail ENOMEM }

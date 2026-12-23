@@ -224,7 +224,9 @@ const L_WORK: u64 = 256
 pub fn packet_send(p: u64) needs { Hw } {
     if p == 0 { return }
     if global(V_NET_ROUGH) != 0 && rough(p) { return }
-    packet_line(p)
+    // For another machine it goes to the card at once, while the connection is held. Two processors may send for one
+    // connection, and later their packets could overtake each other, which looks like a loss at the other end.
+    if addr_ours(addr_at(p + P_TO)) { packet_line(p) } else { ip_out(p) }
 }
 
 fn packet_line(p: u64) needs { Hw } {
@@ -235,10 +237,30 @@ fn packet_line(p: u64) needs { Hw } {
     Hw.w64(w + 8, p)
 }
 
-/// Deliver what is waiting, and what comes of it. No lock may be held.
+/// Byte 416 of what a processor keeps: a bit for each link whose card wasn't told yet of packets it got from here. Kernel
+/// code doesn't change processors between sending and [[net_run]].
+const L_BELLS: u64 = 416
+
+pub fn bell_owed(n: u64) needs { Hw } { Hw.w64(mine() + L_BELLS, Hw.r64(mine() + L_BELLS) | (1 << n)) }
+
+/// Deliver what is waiting, and what comes of it, and tell the cards. No lock may be held. Whoever sends calls this in the
+/// end.
 pub fn net_run() needs { Hw } {
+    // Someone further up is at it, and will see to this as well.
+    if Hw.r64(mine() + L_WORK + 16) != 0 { return }
+    packets_run()
+    let bells = Hw.r64(mine() + L_BELLS)
+    if bells == 0 { return }
+    Hw.w64(mine() + L_BELLS, 0)
+    while bells != 0 {
+        netcard_bell(lowest(bells))
+        bells = bells & (bells - 1)
+    }
+}
+
+fn packets_run() needs { Hw } {
     let w = mine() + L_WORK
-    if Hw.r64(w) == 0 || Hw.r64(w + 16) != 0 { return }
+    if Hw.r64(w) == 0 { return }
     Hw.w64(w + 16, 1)
     while true {
         let p = Hw.r64(w)

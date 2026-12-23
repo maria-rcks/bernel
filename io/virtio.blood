@@ -168,7 +168,22 @@ pub fn ring_offer(g: u64, table: u64, count: u64, word: u64) needs { Hw } fails 
     }
 }
 
-fn ring_try(g: u64, table: u64, count: u64, word: u64) -> bool needs { Hw } fails { Errno } {
+pub fn ring_try(g: u64, table: u64, count: u64, word: u64) -> bool needs { Hw } fails { Errno } {
+    if !ring_put(g, table, count, word)? { return false }
+    ring_bell(g)
+    true
+}
+
+/// Tell the device that something was offered, if it wants to know. In a virtual machine that costs an exit, so who has
+/// several messages offers them all with [[ring_put]] first.
+pub fn ring_bell(g: u64) needs { Hw } {
+    // The count must be there before the look at whether to ring.
+    Hw.fence()
+    if Hw.vr16(Hw.r64(g + G_DONE)) & 1 == 0 { Hw.vw16(Hw.r64(g + G_BELL), Hw.r64(g + G_INDEX).to_u16()) }
+}
+
+/// Offer a message without telling the device. False when the ring is full.
+pub fn ring_put(g: u64, table: u64, count: u64, word: u64) -> bool needs { Hw } fails { Errno } {
     let flags = lock_irq(g + G_LOCK)
     let free = Hw.r64(g + G_FREE_COUNT)
     let broken = Hw.r64(g + G_BROKEN) != 0
@@ -189,13 +204,10 @@ fn ring_try(g: u64, table: u64, count: u64, word: u64) -> bool needs { Hw } fail
     let n = Hw.r64(g + G_OFFERED_COUNT)
     Hw.w16(offered + 4 + n % Hw.r64(g + G_SIZE) * 2, id.to_u16())
     Hw.w64(g + G_OFFERED_COUNT, n + 1)
-    // The message must be there before the count that shows it, and the count before the look at whether to ring.
+    // The message must be there before the count that shows it.
     Hw.fence()
     Hw.vw16(offered + 2, ((n + 1) & 0xffff).to_u16())
-    Hw.fence()
-    let ring = Hw.vr16(Hw.r64(g + G_DONE)) & 1 == 0
     unlock(g + G_LOCK, flags)
-    if ring { Hw.vw16(Hw.r64(g + G_BELL), Hw.r64(g + G_INDEX).to_u16()) }
     true
 }
 

@@ -178,7 +178,7 @@ fn tcp_head_put(at: u64, p: u64) -> u64 needs { Hw } {
 }
 
 /// Send a packet to another machine: find the way and the card there, or ask who has that address first. It takes the
-/// packet. No lock may be held.
+/// packet. The connection it belongs to may be held: nothing here goes back to one.
 pub fn ip_out(p: u64) needs { Hw } {
     let to = addr_at(p + P_TO)
     if Hw.r64(p + P_TTL) == 0 { Hw.w64(p + P_TTL, 64) }

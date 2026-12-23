@@ -194,7 +194,7 @@ const SENT_HEAD: u64 = 320
 const SENT_PACKET: u64 = 464
 const SENT_FRAME: u64 = 472
 
-/// Send a packet, or lose it when the ring is full. It takes the packet.
+/// Send a packet, or lose it when the ring is full. It takes the packet. The card hears of it at the end of [[net_run]].
 pub fn netcard_send(l: u64, mac: u64, p: u64) needs { Hw } {
     let c = Hw.r64(l + LK_CARD)
     netcard_sent(c)
@@ -233,8 +233,8 @@ pub fn netcard_send(l: u64, mac: u64, p: u64) needs { Hw } {
             count += 1
         }
         Hw.w64(r + SENT_PACKET, p)
-        ok = try { ring_try(Hw.r64(c + NC_RING_OUT), r, count, r)? } catch { Errno { .. } => false }
-        if !ok { object_free(K_CHUNK, r) }
+        ok = try { ring_put(Hw.r64(c + NC_RING_OUT), r, count, r)? } catch { Errno { .. } => false }
+        if ok { bell_owed(link_number(l) - 1) } else { object_free(K_CHUNK, r) }
     }
     if !ok {
         let _ = Hw.add64(l + LK_OUT_LOST, 1)
@@ -283,3 +283,6 @@ fn netcard_sent(c: u64) needs { Hw } {
         object_free(K_CHUNK, r)
     }
 }
+
+/// Tell the card of link `n` that there is something to send.
+pub fn netcard_bell(n: u64) needs { Hw } { ring_bell(Hw.r64(Hw.r64(link_at(n) + LK_CARD) + NC_RING_OUT)) }

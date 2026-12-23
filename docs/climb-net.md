@@ -34,17 +34,17 @@ How fast sockets are within one machine, and what was tried. `test/netbench.sh` 
 - **There and back with 16 pairs has two speeds.** In some boots both sides of a pair share a processor, in others each byte wakes another one, which costs an exit from the virtual machine. Linux mostly finds the first.
 - **Bulk with 16 pairs** spends its time copying. The next thing to try is to give a socket's frames back to who sends on it while they are still in a cache.
 
-## Over a card: first numbers
+## Over a card
 
-The same day, one guest with 4 processors and a Linux process on its host, over a virtio card with `vhost`, which computes checksums and cuts and joins packets. Four boots each in turn, a second a row, the middle of them and the range. `test/programs/wire.c` makes the rows; the setup needs root on the host and isn't in the repository.
+One guest with 4 processors and a Linux process on its host, over a virtio card with `vhost`, which computes checksums and cuts and joins packets. Seven boots each in turn, half a second a row, the middle of them and the range, December 23, 2026. `test/programs/wire.c` makes the rows; the setup needs root on the host and isn't in the repository.
 
 | | bernel | Linux |
 |---|---|---|
-| TCP, a byte there and back | **49 µs** (46 to 54) | 38 µs (33 to 40) |
-| TCP out of the guest, 128 KiB a call | **2.1 GB/s** (1.9 to 2.5) | 6.0 GB/s (4.8 to 6.8) |
-| TCP into the guest | **5.7 GB/s** (5.5 to 6.0) | 6.6 GB/s (6.4 to 11.5) |
+| TCP, a byte there and back | **47 µs** (41 to 51) | 37 µs (29 to 45) |
+| TCP out of the guest, 128 KiB a call | **4.7 GB/s** (3.5 to 5.5) | 6.8 GB/s (5.0 to 7.8) |
+| TCP into the guest | **5.6 GB/s** (5.4 to 6.6) | 6.9 GB/s (6.7 to 8.3) |
 
-All three are lost. What the design asks for isn't there yet: packets are taken in by a thread and not on the way out of the kernel, and there is one pair of queues for all processors.
+All three are still lost. There is one pair of queues for all processors, and its interrupt always goes to the same one.
 
 ## What changed the numbers
 
@@ -58,5 +58,15 @@ All three are lost. What the design asks for isn't there yet: packets are taken 
 | No interrupts for packets that were sent. They are let go of at the next send | a byte there and back, over a card | 65 µs | 49 µs |
 | | out of the guest | 1.1 GB/s | 2.1 GB/s |
 | | into the guest | 3.9 GB/s | 5.7 GB/s |
+| Packets of a connection go to the card in order, and only a confirmation with news about ranges counts as the sign of a loss | out of the guest | 2.1 GB/s | 4.5 GB/s |
 
 The first two were read off single runs under `tools/profile.py`, which slows everything a little, the third off `test/netbench.sh`.
+
+**Losses that never happened.** Out of the guest, bernel sent 400 to 700 packets again in half a second, and Linux none. Two mistakes of ours: two processors that sent for one connection could overtake each other between the connection and the card, and a confirmation that only told of another window was taken for the sign of a hole. Each time the window was cut. Now nothing is sent again there. The window also grows by the bytes that were confirmed, not by the number of confirmations.
+
+## Tried and undone
+
+| Idea | What came of it |
+|---|---|
+| Taking packets in from `schedule` instead of a thread | after the kernel's faster wake-ups no difference beyond the noise: 45.5 and 44.6 µs. To be tried again with a pair of queues for each processor |
+| Chunks as long as the longest packet, so none leaves a small rest | 4.6 against 4.7 GB/s without |
