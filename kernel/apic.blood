@@ -95,6 +95,24 @@ fn measure() -> (u64, u64) needs { Hw } {
     (Hw.rdtsc() - t, a - b)
 }
 
+/// The TSC rate in kHz as KVM publishes it, or 0. KVM fills a page with the factor that turns ticks into nanoseconds:
+/// a 32-bit fraction at byte 24 and a signed shift at byte 28.
+fn clock_told() -> u64 needs { Hw } {
+    if (Hw.cpuid_cd(1, 0) >> 31) & 1 == 0 { return 0 }
+    // "KVMK" in the second register of the hypervisor's name.
+    if Hw.cpuid_ab(0x4000_0000, 0) >> 32 != 0x4b4d_564b { return 0 }
+    if (Hw.cpuid_ab(0x4000_0001, 0) >> 3) & 1 == 0 { return 0 }
+    let page = frame()
+    Hw.wrmsr(0x4b56_4d01, page | 1)
+    let factor = Hw.vr32(DIRECT + page + 24).to_u64()
+    let shift = Hw.r8(DIRECT + page + 28).to_u64()
+    Hw.wrmsr(0x4b56_4d01, 0)
+    frame_free(page)
+    if factor == 0 { return 0 }
+    let khz = (1_000_000 << 32) / factor
+    if shift >= 128 { khz << (256 - shift) } else { khz >> shift }
+}
+
 /// Find the rate of the TSC and of the APIC timer. The shortest of three tries lost the least time to the host.
 pub fn clock_measure() needs { Hw } {
     apic_write(R_DIVIDE, 3)
@@ -107,7 +125,8 @@ pub fn clock_measure() needs { Hw } {
         if t < tsc { tsc = t; apic = a }
     }
     apic_write(R_INITIAL, 0)
-    set_global(V_TSC_KHZ, tsc / 10)
+    let told = clock_told()
+    set_global(V_TSC_KHZ, if told != 0 { told } else { tsc / 10 })
     set_global(V_APIC_PER_TICK, apic * 100 / HZ)
 }
 
@@ -131,8 +150,13 @@ pub fn timer_start() needs { Hw } {
 fn timer_next() needs { Hw } {
     let period = global(V_TSC_KHZ) * 1000 / HZ
     let now = Hw.rdtsc()
-    let next = this_cpu(C_NEXT_TICK) + period
-    if next <= now { next = now + period }
+    let due = this_cpu(C_NEXT_TICK)
+    if now > due && now - due > this_cpu(C_LATEST) { set_this_cpu(C_LATEST, now - due) }
+    let next = due + period
+    if next <= now {
+        set_this_cpu(C_LOST, this_cpu(C_LOST) + (now - due) / period)
+        next = now + period
+    }
     set_this_cpu(C_NEXT_TICK, next)
     Hw.wrmsr(MSR_DEADLINE, next)
 }

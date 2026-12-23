@@ -19,6 +19,8 @@ one pie 2 512M 33 'hello from pie' init=pie &
 [ -r out/vmlinuz ] && for p in hello memory; do
   CPUS=2 timeout 50 tools/linux.sh $p > "$dir/linux-$p" 2>&1 < /dev/null &
 done
+one gs 4 512M 33 'gs program done, 0 bad' 'init=gs everywhere runs=3' &
+one step 4 512M 35 'program killed: debug trap' 'init=step everywhere runs=3' &
 one missing 1 256M 35 'error 2' init=nothing &
 wait
 n=0; for why in 'page fault' 'page fault' 'page fault' 'page fault' 'page fault' 'page fault' 'protection fault' 'unexpected trap|page fault'; do

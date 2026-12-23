@@ -85,10 +85,15 @@ pub const C_HAS_DEADLINE: u64 = 80
 pub const C_WORD: u64 = 88
 /// When the timer fires next, in TSC ticks.
 pub const C_NEXT_TICK: u64 = 96
+/// Ticks that came so late that the next was already due, and the latest one ever, in TSC ticks.
+pub const C_LOST: u64 = 112
+pub const C_LATEST: u64 = 120
 /// How often this processor has run the program.
 pub const C_RUNS: u64 = 104
-/// This processor's place in a lock's queue: the next in line, and whether to wait.
+/// This processor's places in lock queues, each the next in line and whether to wait, and how many it uses now.
 pub const C_WAIT: u64 = 128
+pub const WAITS_MAX: u64 = 4
+pub const C_WAITS: u64 = 192
 pub const C_GDT: u64 = 256
 pub const C_TSS: u64 = 512
 pub const C_POINTER: u64 = 1024

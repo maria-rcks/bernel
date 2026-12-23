@@ -162,8 +162,11 @@ pub fn soak_work(seconds: u64) needs { Hw } {
     let end = nanos() + seconds * 1_000_000_000
     let first_tick = this_cpu(C_TICKS)
     let start = nanos()
+    // `alone` leaves out the lock everyone wants, to tell its effect from the machine's.
+    let alone = has_word("alone")
     while nanos() < end {
-        for _ in 0..2000 {
+        let times: u64 = if alone { 0 } else { 2000 }
+        for _ in 0..times {
             let flags = lock(vars + V_TEST_LOCK)
             let now = Hw.rdtsc()
             if now < Hw.r64(vars + V_TEST_TSC) { let _ = Hw.add64(vars + V_TEST_BACK, 1) }
@@ -183,7 +186,11 @@ pub fn soak_work(seconds: u64) needs { Hw } {
     put_dec(ticks)
     put(" of ")
     put_dec(want)
+    put(", lost ")
+    put_dec(this_cpu(C_LOST))
+    put(", latest by us ")
+    put_dec(this_cpu(C_LATEST) * 1000 / global(V_TSC_KHZ))
     log_end(flags)
-    // A busy host may take a processor away for a while, so allow one tick in fifty to be late.
-    if ticks * 50 < want * 49 { let _ = Hw.add64(vars + V_FAILED, 1) }
+    // A busy host may take a processor away for a while, so allow one tick in two hundred to be lost.
+    if ticks * 200 < want * 199 { let _ = Hw.add64(vars + V_FAILED, 1) }
 }

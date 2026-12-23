@@ -4,7 +4,7 @@ What Blood 0.0.19 needs before it runs as a kernel, found while booting this one
 
 ## What works as it is
 
-Structs, enums, `Option`, `match`, generics, traits, `fails`, `?` and `catch`, constants, arrays, string literals, and all runtime checks. None of it needs Blood's runtime. The whole kernel, with the parts of `std` it uses, compiles in about a second.
+Structs, enums, `Option`, `match`, generics, traits, `fails`, `?` and `catch`, constants, arrays, string literals, and all runtime checks. None of it needs Blood's runtime. An error type of one word, `fails` on every system call and `catch` at the entry cost no allocation and no thread-local storage. The whole kernel, with the parts of `std` it uses, compiles in about a second.
 
 ## What is missing, and the way around it
 
@@ -17,6 +17,13 @@ Structs, enums, `Option`, `match`, generics, traits, `fails`, `?` and `catch`, c
 | Entry points kept by the build | A `@c_fn` that nothing names is dropped. `bn_library`, never called, takes their addresses |
 | Mutable globals | A page reserved in assembly, at fixed offsets |
 | A trap handler | The compiler calls `__blood_trap_*` with the source place. `arch/boot.S` defines those and hands them to the panic code |
+
+## Easy to get wrong
+
+- Without `lld` installed, `--lto full` writes machine code and says nothing. `tools/build.sh` checks for it.
+- A value from a program can be any number, and Blood's checks turn an overflow into a stop of the whole kernel. Check the range before the first addition.
+- An inline assembly read that isn't marked as reading memory can move above the write it depends on. Reading through `%gs` as a load from address space 256 avoids it.
+- `match` arms that call a function which never returns still need a value of the right type.
 
 ## What must stay out for now
 

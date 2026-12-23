@@ -2,7 +2,12 @@
 ///
 /// A lock is a word that says whether it is held, and the end of a queue. Who finds it held joins the queue and
 /// spins on a word of its own, so a release disturbs one waiter and not all. Only the first in line watches the
-/// lock. A processor waits with interrupts off, so it is in one queue at a time and one place per processor is enough.
+/// lock.
+///
+/// Holding a lock keeps interrupts off; waiting for one doesn't. A host may pause the processor that is next, and
+/// all behind it would miss their timers. So an interrupt handler must never take a lock that is also taken with
+/// interrupts on: it could wait behind the code it interrupted. A handler may wait for another lock, which is why a
+/// processor has a few places to queue with.
 namespace bernel
 
 const L_TAIL: u64 = 8
@@ -13,25 +18,32 @@ const W_WAIT: u64 = 8
 @inline
 pub fn lock(at: u64) -> u64 needs { Hw } {
     let flags = Hw.irq_save()
-    if Hw.vr64(at + L_TAIL) != 0 || Hw.cas32(at, 0, 1) != 0 { lock_queue(at) }
+    if Hw.vr64(at + L_TAIL) != 0 || Hw.cas32(at, 0, 1) != 0 { lock_queue(at, flags) }
     flags
 }
 
 @inline(never)
-fn lock_queue(at: u64) needs { Hw } {
-    let me = Hw.cpu() + C_WAIT
+fn lock_queue(at: u64, flags: u64) needs { Hw } {
+    let depth = this_cpu(C_WAITS)
+    if depth >= WAITS_MAX { panic("too many locks waited for at once") }
+    set_this_cpu(C_WAITS, depth + 1)
+    let me = Hw.cpu() + C_WAIT + depth * 16
     Hw.w64(me + W_NEXT, 0)
     Hw.w64(me + W_WAIT, 1)
     let before = Hw.swap64(at + L_TAIL, me)
+    if before != 0 { Hw.store_rel64(before + W_NEXT, me) }
+    Hw.irq_restore(flags)
     if before != 0 {
-        Hw.store_rel64(before + W_NEXT, me)
         while Hw.load_acq64(me + W_WAIT) != 0 { Hw.pause() }
     }
     while Hw.vr32(at) != 0 || Hw.cas32(at, 0, 1) != 0 { Hw.pause() }
-    if Hw.vr64(me + W_NEXT) == 0 && Hw.cas64(at + L_TAIL, me, 0) == me { return }
-    // Someone joined: wait until they are linked, then make them the first in line.
-    while Hw.vr64(me + W_NEXT) == 0 { Hw.pause() }
-    Hw.store_rel64(Hw.vr64(me + W_NEXT) + W_WAIT, 0)
+    Hw.cli()
+    if Hw.vr64(me + W_NEXT) != 0 || Hw.cas64(at + L_TAIL, me, 0) != me {
+        // Someone joined: wait until they are linked, then make them the first in line.
+        while Hw.vr64(me + W_NEXT) == 0 { Hw.pause() }
+        Hw.store_rel64(Hw.load_acq64(me + W_NEXT) + W_WAIT, 0)
+    }
+    set_this_cpu(C_WAITS, depth)
 }
 
 @inline

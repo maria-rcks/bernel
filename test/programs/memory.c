@@ -6,6 +6,7 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <termios.h>
 #include <unistd.h>
 static void say(const char *what, long r) { printf("%s: %ld %s\n", what, r < 0 ? -1 : r, r < 0 ? strerror(errno) : ""); }
 static long same(void *p, void *want) { return p == want ? 1 : p == MAP_FAILED ? -1 : 0; }
@@ -71,5 +72,7 @@ int main(void) {
     say("unmap it", munmap(big, 64 << 20));
     say("no such call", syscall(999));
     say("arch_prctl", syscall(SYS_arch_prctl, 0x7777, 0));
+    // Linux drops what the serial port still holds when its first program ends.
+    tcdrain(1);
     return 0;
 }
