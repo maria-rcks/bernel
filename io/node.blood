@@ -436,27 +436,33 @@ fn write_locked(n: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno }
     let size = Hw.r64(n + N_SIZE)
     if at > size { node_zero_tail(n, size)? }
     let done: u64 = 0
+    // Pages from here on are dirty, `fresh` of them newly, but writing back doesn't find them yet.
+    let first = at / PAGE
+    let fresh: u64 = 0
     while done < left {
         let place = at + done
         let k = smaller(PAGE - place % PAGE, left - done)
-        let ok = try {
-            write_page(n, mut b, place, k)?
-            true
-        } catch { e => {
+        let r: Result<u64, Errno> = try { write_page(n, mut b, place, k, mut fresh)?; 0 }
+        if r is .Ok(_) { done += k }
+        if r is .Err(_) || done == left || place / PAGE - first == 255 {
+            // One that failed may have changed its page, too.
+            pages_dirtied(n, first, place / PAGE, fresh)
+            // The bytes are there before the size says so, and dirty: writing back trusts that.
+            if at + done > Hw.r64(n + N_SIZE) && done != 0 { Hw.store_rel64(n + N_SIZE, at + done) }
+            first = place / PAGE + 1
+            fresh = 0
+        }
+        if r is .Err(e) {
             if done == 0 { fail e }
-            false
-        } }
-        if !ok { return done }
-        done += k
-        // The bytes are there before the size says so.
-        if place + k > Hw.r64(n + N_SIZE) { Hw.store_rel64(n + N_SIZE, place + k) }
+            return done
+        }
         give_way()
     }
     done
 }
 
-/// Write `k` bytes that lie in one page.
-fn write_page(n: u64, mut b: Buf, place: u64, k: u64) needs { Hw } fails { Errno } {
+/// Write `k` bytes that lie in one page. `fresh` counts pages that weren't dirty, see [[pages_dirtied]].
+fn write_page(n: u64, mut b: Buf, place: u64, k: u64, mut fresh: u64) needs { Hw } fails { Errno } {
     let index = place / PAGE
     let off = place % PAGE
     let size = Hw.r64(n + N_SIZE)
@@ -484,7 +490,7 @@ fn write_page(n: u64, mut b: Buf, place: u64, k: u64) needs { Hw } fails { Errno
                     fail e
                 } }
                 if put {
-                    page_dirty(new)
+                    fresh += page_dirty_later(new)
                     page_drop(new)
                     return
                 }
@@ -505,7 +511,7 @@ fn write_page(n: u64, mut b: Buf, place: u64, k: u64) needs { Hw } fails { Errno
             page_place(n, index, p)?
             // Even a copy that stops half way changed something.
             let copied = try { buf_get(mut b, page_data(p) + off, k)?; true } catch { Errno { .. } => false }
-            page_dirty(p)
+            fresh += page_dirty_later(p)
             if !copied { fail EFAULT }
             true
         } catch { e => {
