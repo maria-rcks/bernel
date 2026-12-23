@@ -124,6 +124,7 @@ int main(int argc, char **argv) {
         if (n == SYS_rt_sigtimedwait) { syscall(n, a, b, &soon, 8); continue; }
         // Its own alarm would end it.
         if (n == SYS_alarm || n == SYS_setitimer) { if (draw() & 63) continue; }
+        if (n == SYS_select || n == SYS_pselect6) { static struct { long a, b; } t; t.a = 0, t.b = draw() % 1000; syscall(n, a, b, c, pick(), draw() & 15 ? (unsigned long)&t : pick(), n == SYS_pselect6 && !(draw() & 3) ? pick() : 0); continue; }
         if (n == SYS_poll) c &= 1;
         if (n == SYS_ppoll) c = (unsigned long)&soon;
         // Signals that do nothing, or don't exist.

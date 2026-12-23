@@ -1,0 +1,175 @@
+/// Limits of a process: how much of something it may have, and how far it may raise that itself.
+///
+/// Those that limit something this kernel has are kept where it is given out: open files, stack, memory, file size,
+/// processes and processor time. The others, such as for locked memory or message queues, limit what doesn't exist.
+namespace bernel
+
+pub const LIMIT_CPU: u64 = 0
+pub const LIMIT_FILE: u64 = 1
+pub const LIMIT_DATA: u64 = 2
+pub const LIMIT_STACK: u64 = 3
+pub const LIMIT_PROCESSES: u64 = 6
+pub const LIMIT_FILES: u64 = 7
+pub const LIMIT_SPACE: u64 = 9
+const LIMITS: u64 = 16
+pub const LIMITS_SIZE: u64 = 256
+/// No limit.
+pub const NO_LIMIT: u64 = 0xffff_ffff_ffff_ffff
+
+/// What the first process begins with: the soft limit, and with `hard` the other.
+fn limit_first(what: u64, hard: bool) -> u64 {
+    match what {
+        LIMIT_STACK => if hard { NO_LIMIT } else { 0x80_0000 },
+        LIMIT_FILES => FILES_MAX,
+        // Nothing dumps its memory when it dies.
+        4 => if hard { NO_LIMIT } else { 0 },
+        // There are no message queues, and no priorities.
+        12 | 13 | 14 => 0,
+        _ => NO_LIMIT,
+    }
+}
+
+pub fn limits_first(r: u64) needs { Hw } {
+    let l = Hw.r64(r + R_LIMITS)
+    for i in 0..LIMITS {
+        Hw.w64(l + i * 16, limit_first(i, false))
+        Hw.w64(l + i * 16 + 8, limit_first(i, true))
+    }
+}
+
+/// The soft limit of the running process. A thread of the kernel has none, and before the first thread nobody has.
+@inline
+pub fn my_limit(what: u64) -> u64 needs { Hw } {
+    if this_thread() == 0 { return NO_LIMIT }
+    let r = this_process()
+    if r == 0 { NO_LIMIT } else { Hw.vr64(Hw.r64(r + R_LIMITS) + what * 16) }
+}
+
+/// `prlimit`, `getrlimit` and `setrlimit`: 0 for `new` or `old` leaves that part out.
+pub fn limit_change(id: u64, what: u64, new: u64, old: u64) needs { Hw } fails { Errno } {
+    if what >= LIMITS { fail EINVAL }
+    let soft: u64 = 0
+    let hard: u64 = 0
+    if new != 0 {
+        if !user_range(new, 16) { fail EFAULT }
+        soft = get_user64(new)?
+        hard = get_user64(new + 8)?
+        if soft > hard { fail EINVAL }
+        // A process can't have more open files than there is room for in its table.
+        if what == LIMIT_FILES && hard > FILES_MAX { fail EPERM }
+    }
+    let flags = family_lock()
+    let r = if id == 0 { this_process() } else { process_find(id) }
+    let e: u64 = if r == 0 { ESRCH.code } else { if !may_limit(r) { EPERM.code } else { 0 } }
+    let was: (u64, u64) = (0, 0)
+    if e == 0 {
+        let at = Hw.r64(r + R_LIMITS) + what * 16
+        was = (Hw.r64(at), Hw.r64(at + 8))
+        if new != 0 {
+            if hard > was.1 && !is_root() { e = EPERM.code } else {
+                Hw.vw64(at, soft)
+                Hw.vw64(at + 8, hard)
+                if what == LIMIT_CPU { cpu_limit_set(r, soft) }
+            }
+        }
+    }
+    family_unlock(flags)
+    if e != 0 { fail Errno { code: e } }
+    if old != 0 {
+        if !user_range(old, 16) { fail EFAULT }
+        put_user64(old, was.0)?
+        put_user64(old + 8, was.1)?
+    }
+}
+
+/// Its own, or one of the same user in every way.
+fn may_limit(r: u64) -> bool needs { Hw } {
+    let me = this_process()
+    if r == me || is_root() { return true }
+    let uid = Hw.r64(me + R_UID)
+    let gid = Hw.r64(me + R_GID)
+    uid == Hw.r64(r + R_UID) && uid == Hw.r64(r + R_EUID) && uid == Hw.r64(r + R_SUID) && gid == Hw.r64(r + R_GID) && gid == Hw.r64(r + R_EGID) && gid == Hw.r64(r + R_SGID)
+}
+
+// ---- processor time: a count that only runs for processes with a limit, from both sides of the kernel
+
+/// With the family locked.
+fn cpu_limit_set(r: u64, seconds: u64) needs { Hw } {
+    let u = process_used(r)
+    Hw.vw64(r + R_CPU_LEFT, if seconds >= NO_LIMIT / HZ { 0 } else { larger(larger(seconds, 1) * HZ, u.user + u.kernel + 1) - (u.user + u.kernel) })
+}
+
+/// A tick of a thread whose process has such a limit. An interrupt can't send signals, so the thread does that itself
+/// on its way back to the program: see [[cpu_limit_serve]].
+pub fn cpu_limit_tick(t: u64) needs { Hw } {
+    let r = Hw.r64(t + T_PROCESS)
+    if r == 0 || Hw.vr64(r + R_CPU_LEFT) == 0 { return }
+    if Hw.add64(r + R_CPU_LEFT, NONE) == 1 {
+        Hw.vw64(r + R_CPU_OVER, 1)
+        let _ = Hw.swap32(t + T_ALERT, 1)
+    }
+}
+
+/// At the soft limit a signal every second, and at the hard one the end.
+pub fn cpu_limit_serve(r: u64) needs { Hw } {
+    if Hw.vr64(r + R_CPU_OVER) == 0 || Hw.swap64(r + R_CPU_OVER, 0) == 0 { return }
+    let flags = family_lock()
+    let u = process_used(r)
+    let hard = Hw.r64(Hw.r64(r + R_LIMITS) + LIMIT_CPU * 16 + 8)
+    let over = hard < NO_LIMIT / HZ && (u.user + u.kernel) / HZ >= hard
+    if !over { Hw.vw64(r + R_CPU_LEFT, HZ) }
+    signal_post(r, 0, if over { SIGKILL } else { SIGXCPU }, 0x80, 0, 0)
+    family_unlock(flags)
+}
+
+const SIGXCPU: u64 = 24
+const SIGXFSZ: u64 = 25
+
+// ---- where the others are asked
+
+/// How many bytes may be written at `at` of a file, at most `len`. None at all is an error, with a signal.
+pub fn limit_file(at: u64, len: u64) -> u64 needs { Hw } fails { Errno } {
+    let most = my_limit(LIMIT_FILE)
+    if most == NO_LIMIT || len == 0 { return len }
+    if at >= most {
+        let flags = family_lock()
+        signal_post(this_process(), this_thread(), SIGXFSZ, 0, Hw.r64(this_process() + R_ID), 0)
+        family_unlock(flags)
+        fail EFBIG
+    }
+    smaller(len, most - at)
+}
+
+/// Whether the user of the running process may have one more. Root may always.
+pub fn limit_processes() -> bool needs { Hw } {
+    let most = my_limit(LIMIT_PROCESSES)
+    if most == NO_LIMIT || is_root() { return true }
+    let uid = Hw.r64(this_process() + R_UID)
+    let n: u64 = 0
+    let flags = family_lock()
+    let r = process_first()
+    while r != 0 {
+        // Threads count like processes.
+        if Hw.r64(r + R_UID) == uid { n += larger(Hw.r64(r + R_THREAD_COUNT), 1) }
+        r = process_after(r)
+    }
+    family_unlock(flags)
+    n < most
+}
+
+/// Whether `more` bytes of memory fit, `own` of them private and writable. The caller has the space alone.
+pub fn limit_space(space: u64, more: u64, own: u64) -> bool needs { Hw } {
+    let most = my_limit(LIMIT_SPACE)
+    let data = my_limit(LIMIT_DATA)
+    if most == NO_LIMIT && data == NO_LIMIT { return true }
+    // An `execve` maps the new program before it is one. That isn't counted against the old one.
+    if space != this_space() { return true }
+    let (all, mine) = space_sums(space)
+    (most == NO_LIMIT || (all <= most && more <= most - all)) && (data == NO_LIMIT || own == 0 || (mine <= data && own <= data - mine))
+}
+
+/// How large a stack a new program gets.
+pub fn limit_stack() -> u64 needs { Hw } {
+    let most = my_limit(LIMIT_STACK)
+    if most > 0x4000_0000 { 0x80_0000 } else { larger(round_down(most, PAGE), 0x2_0000) }
+}

@@ -35,6 +35,8 @@ static void show(const char *path) { long n = slurp(path); if (n < 0) say(path, 
 static void links(const char *path) { char b[4096]; long n = readlink(path, b, sizeof b - 1); if (n < 0) { say(path, n); return; } b[n] = 0; char *p = strchr(b, '['); if (p && (p[1] >= '0' && p[1] <= '9')) strcpy(p, "[a number]"); printf("%s -> %s\n", path, b); }
 static char *line(const char *key) { char *p = text; for (;;) { if (!strncmp(p, key, strlen(key))) { static char l[512]; snprintf(l, sizeof l, "%.*s", (int)strcspn(p, "\n"), p); return l; } p = strchr(p, '\n'); if (!p) return "missing"; p++; } }
 static int has(const char *dir, const char *name) { DIR *d = opendir(dir); struct dirent *e; int n = 0; if (!d) return -1; while ((e = readdir(d))) n += !strcmp(e->d_name, name); closedir(d); return n; }
+// Until the processor time itself has gone by, or much too long.
+static void work(int ms) { struct timespec a, b; int n = 0; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &a); do { for (volatile int i = 0; i < 1000000; i++) {} clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &b); } while ((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000 < ms && n++ < 20000); }
 static void spin(int ms) { clock_t end = clock(); struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a); do clock_gettime(CLOCK_MONOTONIC, &b); while ((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000 < ms); (void)end; }
 static int tell[2];
 static void *named(void *a) { prctl(PR_SET_NAME, "second"); *(int *)a = syscall(SYS_gettid); write(tell[1], "x", 1); pause(); return 0; }
@@ -126,10 +128,10 @@ int main(int argc, char **argv) {
     slurp("/proc/self/mountinfo"); { char *q = strstr(text, " /here/a\\040b "); while (q > text && q[-1] != '\n') q--; int id, up2, ma, mi; char root[99], at[99], opt[99]; printf("mountinfo: %d ", sscanf(q, "%d %d %d:%d %98s %98s %98s", &id, &up2, &ma, &mi, root, at, opt)), printf("%s %s %.2s, a dash %d\n", root, at, opt, strstr(q, " - tmpfs ") != 0); }
 
     // Processor time.
-    struct tms t0, t1; times(&t0), spin(120), times(&t1); printf("used: %d\n", t1.tms_utime + t1.tms_stime - t0.tms_utime - t0.tms_stime >= 8);
+    struct tms t0, t1; times(&t0), work(120), times(&t1); printf("used: %d\n", t1.tms_utime + t1.tms_stime - t0.tms_utime - t0.tms_stime >= 8);
     struct rusage u; getrusage(RUSAGE_SELF, &u), printf("usage: %d\n", u.ru_utime.tv_sec * 1000000 + u.ru_utime.tv_usec + u.ru_stime.tv_sec * 1000000 + u.ru_stime.tv_usec >= 80000);
     struct timespec c; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &c), printf("clock: %d\n", c.tv_sec * 1000 + c.tv_nsec / 1000000 >= 80);
-    pid = fork(); if (!pid) { spin(120), _exit(0); } wait4(pid, 0, 0, &u), printf("the child: %d\n", u.ru_utime.tv_sec * 1000000 + u.ru_utime.tv_usec + u.ru_stime.tv_sec * 1000000 + u.ru_stime.tv_usec >= 80000), times(&t1), printf("counted for the parent: %d\n", t1.tms_cutime + t1.tms_cstime >= 8);
+    pid = fork(); if (!pid) { work(120), _exit(0); } wait4(pid, 0, 0, &u), printf("the child: %d\n", u.ru_utime.tv_sec * 1000000 + u.ru_utime.tv_usec + u.ru_stime.tv_sec * 1000000 + u.ru_stime.tv_usec >= 80000), times(&t1), printf("counted for the parent: %d\n", t1.tms_cutime + t1.tms_cstime >= 8);
     say("leave", umount2("/proc", MNT_DETACH));
     puts("done"), tcdrain(1);
     return 0;

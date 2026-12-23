@@ -24,9 +24,10 @@ pub fn trap(frame: u64) needs { Hw } {
     let vector = Hw.r64(frame + F_VECTOR)
     if vector >= 32 {
         if vector == VECTOR_TIMER {
-            timer_tick()
-            account(frame)
-            watchdog(frame)
+            if timer_tick() {
+                account(frame)
+                watchdog(frame)
+            }
         } else {
             if vector >= VECTOR_IO && vector < VECTOR_IGNORED { io_interrupt(vector) }
             if vector == VECTOR_FORGET { forget_now() }

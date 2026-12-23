@@ -1,0 +1,40 @@
+a child of 1
+ended 3, told 1
+the short list 4
+a longer list 5
+numbers 1 0
+handlers 11
+not mine to wait for: -1 No child process
+my parent is 1
+but my parent's: 1 
+ended 7
+told USR1 1, CHLD 0
+not seen: -1 No child process
+seen with: 1 
+ended 8
+told nothing 1 0
+any at all: 1 
+ended 9
+a new program: USR1 as at first
+told as usual after execve: 1 
+ended 5
+only others: -1 No child process
+spawned: USR1 as at first
+spawn 0
+ended 5
+too short: -1 Invalid argument
+too long: -1 Argument list too long
+unknown wishes: -1 Argument list too long
+no list: -1 Bad address
+a flag nobody knows: -1 Invalid argument
+the signal among the flags: -1 Invalid argument
+an old bit: -1 Invalid argument
+a signal too high: -1 Invalid argument
+a brother with a signal: -1 Invalid argument
+a stack without a size: -1 Invalid argument
+a size without a stack: -1 Invalid argument
+a thread alone: -1 Invalid argument
+handlers both ways: -1 Invalid argument
+a brother of the first: -1 Invalid argument
+none left: -1 No child process
+done

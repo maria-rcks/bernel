@@ -89,3 +89,96 @@ fn poll_leave(mut first: u64) needs { Hw } {
         object_free(K_POLL, y)
     }
 }
+
+// ---- `select`: the same question with a bit for each descriptor, in a set for each kind of answer
+
+/// Three sets of words in the first part of a frame: to read, to write, and what is out of the ordinary, which nothing
+/// here ever has. The answers go behind them.
+const SETS: u64 = 3
+const SET_BYTES: u64 = FILES_MAX / 8
+const ANSWERS: u64 = SETS * SET_BYTES
+
+/// Wait until one of the first `count` descriptors that has its bit in a set is ready for that, or until `time`. The
+/// sets are at user addresses, or 0, and become the answers. Returns how many bits those have.
+pub fn select(count: u64, read_at: u64, write_at: u64, other_at: u64, time: u64) -> u64 needs { Hw } fails { Errno } {
+    if count >> 31 != 0 { fail EINVAL }
+    // Higher ones can't be open.
+    let n = smaller(count, FILES_MAX)
+    let bytes = (n + 63) / 64 * 8
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let s = DIRECT + page
+    let first: u64 = 0
+    let r: Result<u64, Errno> = .Ok(0)
+    let asked = try {
+        for i in 0..SETS {
+            let at = match i { 0 => read_at, 1 => write_at, _ => other_at }
+            if at != 0 { copy_in(s + i * SET_BYTES, at, bytes)? }
+        }
+        0u64
+    }
+    if asked is .Err(e) {
+        frame_free(page)
+        fail e
+    }
+    while true {
+        sleep_prepare()
+        r = try select_look(s, n, mut first)
+        let again = false
+        if r is .Ok(ready) && ready == 0 && nanos() < time {
+            if signal_waits() { r = .Err(EINTR) } else { again = true }
+        }
+        if !again {
+            sleep_cancel()
+            break
+        }
+        sleep_until(time)
+        poll_leave(mut first)
+    }
+    poll_leave(mut first)
+    if r is .Ok(_) {
+        let told = try {
+            for i in 0..SETS {
+                let at = match i { 0 => read_at, 1 => write_at, _ => other_at }
+                if at != 0 { copy_out(at, s + ANSWERS + i * SET_BYTES, bytes)? }
+            }
+            0u64
+        }
+        if told is .Err(e) { r = .Err(e) }
+    }
+    frame_free(page)
+    unpack(r)?
+}
+
+/// Join the queues of what isn't ready, and note what is. Returns how many bits that is.
+fn select_look(s: u64, n: u64, mut first: u64) -> u64 needs { Hw } fails { Errno } {
+    Hw.zero(s + ANSWERS, ANSWERS)
+    let ready: u64 = 0
+    for fd in 0..n {
+        let word = fd / 64 * 8
+        let bit: u64 = 1 << (fd % 64)
+        let reads = Hw.r64(s + word) & bit != 0
+        let writes = Hw.r64(s + SET_BYTES + word) & bit != 0
+        if !reads && !writes && Hw.r64(s + SET_BYTES * 2 + word) & bit == 0 { continue }
+        // One that isn't open is an error here, not an answer.
+        let f = fd_file(fd)?
+        let want = (if reads { IN } else { 0 }) | (if writes { OUT } else { 0 })
+        let joined = try poll_join(f, want, mut first)
+        if joined is .Err(e) {
+            file_drop(f)
+            fail e
+        }
+        let now = kind_poll(f)
+        file_drop(f)
+        // The end of a file can be read, and an error is found by trying either.
+        if reads && now & (IN | HUP | ERR) != 0 {
+            Hw.w64(s + ANSWERS + word, Hw.r64(s + ANSWERS + word) | bit)
+            ready += 1
+        }
+        if writes && now & (OUT | ERR) != 0 {
+            Hw.w64(s + ANSWERS + SET_BYTES + word, Hw.r64(s + ANSWERS + SET_BYTES + word) | bit)
+            ready += 1
+        }
+    }
+    ready
+}

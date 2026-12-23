@@ -20,6 +20,6 @@ for p in "$@"; do
   # A run that didn't end well says nothing about Linux.
   if [ "$(cat "$dir/$p".[123].exit | tr -d "\n")" != 000 ] || grep -qa "^qemu\|^WRONG" "$dir/$p".[123]; then echo "$p: Linux didn't run it well"; tail -3 "$dir/$p.1"; bad=1; continue; fi
   if [ -s "$dir/$p.1.clean" ] && cmp -s "$dir/$p.1.clean" "$dir/$p.2.clean" && cmp -s "$dir/$p.1.clean" "$dir/$p.3.clean"; then cp "$dir/$p.1.clean" "test/expected/$p"; echo "$p: $(wc -l < "test/expected/$p") lines"
-  else echo "$p doesn't always print the same on Linux"; diff "$dir/$p.1.clean" "$dir/$p.2.clean" || diff "$dir/$p.1.clean" "$dir/$p.3.clean" || true; bad=1; fi
+  else echo "$p doesn't always print the same on Linux"; for i in 2 3; do diff "$dir/$p.1.clean" "$dir/$p.$i.clean" || true; done; bad=1; fi
 done
 exit $bad

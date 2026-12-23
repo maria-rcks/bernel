@@ -1,0 +1,43 @@
+stack 8388608 -1
+core 0
+no such limit: -1 Invalid argument
+core 5 10
+the child's 5
+soft over hard: -1 Invalid argument
+set: -1 Operation not permitted
+of another user: -1 Operation not permitted
+of a child: 0 
+was 5
+is 7
+of nobody: -1 No such process
+the last is 9, then No file descriptors available
+copy past it: -1 Invalid argument
+two more: 10 
+beyond: -1 Bad file descriptor
+close some: 0 
+1001
+mark the rest: 0 
+0 1
+backwards: -1 Invalid argument
+strangely: -1 Invalid argument
+fits: 4096 
+the rest: 1904 
+nothing: -1 File too large
+told 1
+before it: 10 
+cut across: 50 
+ended by 25
+fits: 1 
+too much 1 No such process
+small: stack 1048576
+1
+too small: stack 262144
+ended by 11
+2 children, then Resource temporarily unavailable
+told: 1, after a second: 1
+ended by 9
+Limit                     Soft Limit           Hard Limit           Units     
+Max stack size            8388608              unlimited            bytes     
+Max core file size        5                    10                   bytes     
+Max nice priority         0                    0                    
+done

@@ -5,7 +5,6 @@ const PT_LOAD: u32 = 1
 const PT_INTERP: u32 = 3
 /// Where a position-independent program goes.
 const PIE_BASE: u64 = 0x5555_5555_0000
-const STACK_BYTES: u64 = 0x80_0000
 const HEADERS_MAX: u64 = 72
 
 /// Where to start, and what to tell the program about itself. With an interpreter, `start` is in that and `base` is
@@ -30,7 +29,7 @@ pub fn elf_map(space: u64, f: u64) -> Program needs { Hw } fails { Errno } {
 fn elf_map_with(space: u64, f: u64, room: u64) -> Program needs { Hw } fails { Errno } {
     let main = elf_load(space, f, room, false)?
     space_set_brk(space, main.to)
-    space_map(space, Area { from: USER_END - STACK_BYTES, to: USER_END, prot: PROT_READ | PROT_WRITE, shared: 0, file: 0, offset: 0, len: 0 })?
+    space_map(space, Area { from: USER_END - limit_stack(), to: USER_END, prot: PROT_READ | PROT_WRITE, shared: 0, file: 0, offset: 0, len: 0 })?
     let p = Program { start: main.entry, entry: main.entry, headers: main.headers, header_count: main.header_count, base: 0, stack: USER_END }
     if main.interpreter_len == 0 { return p }
     // The name is a text in the file that ends in a zero.
@@ -136,7 +135,7 @@ pub fn elf_stack(p: Program, words: u64, note_at: u64, gained: bool) -> u64 need
     }
     // The count, both lists with a zero each, and the pairs.
     let sp = round_down(random_at - (1 + args + 1 + words_env(words) + 1 + AUX_PAIRS * 2) * 8, 16)
-    if p.stack - sp > STACK_BYTES / 4 { fail E2BIG }
+    if p.stack - sp > limit_stack() / 4 { fail E2BIG }
     put_user64(sp, args)?
     words_put(words, text, sp + 8)?
     let at = sp + 8 + (args + 1 + words_env(words) + 1) * 8

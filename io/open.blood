@@ -163,6 +163,8 @@ pub fn open_write(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno
     let n = Hw.r64(o + OP_NODE)
     let place: u64 = 0
     let want: u64 = if file_flags(f) & O_APPEND != 0 { HERE } else { at }
+    // A limit for the size of files cuts the write, and the call ends there.
+    b.left = limit_file(if want == HERE { Hw.vr64(n + N_SIZE) } else { at }, b.left)?
     let done = node_write(n, mut b, want, mut place)?
     // `O_SYNC` has two bits, of which `O_DSYNC` is one.
     if file_flags(f) & 0x1000 != 0 { fs_sync_node(n, file_flags(f) & 0x10_0000 == 0)? }

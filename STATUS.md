@@ -1,6 +1,6 @@
 # Status
 
-**A static busybox shell runs scripts**, with pipes, background jobs and traps. Next: the same from a real disk, with a terminal.
+**A shell runs from a real disk, with a terminal to type on**, and programs with shared libraries run beside static ones. Next: what a service manager needs as the first process, then the network.
 
 ## Works
 
@@ -20,6 +20,9 @@
 - users and groups, set-user-id programs, and who may signal whom
 - processor time, counted at every tick, and load averages
 - robust futexes
+- limits (`setrlimit`) for open files, stack, memory, file size, processes and processor time, kept where these are given out
+- `clone3`, brothers instead of children, and other exit signals; `select` and `pselect6`
+- sleep to within some 15 microseconds, and page faults of many threads at once
 - the time of day, from the PC's clock
 - a script as the first program
 - a watchdog for stuck processors
@@ -27,7 +30,7 @@
 - `fork` with copy-on-write, `vfork`, `execve` with scripts, threads, `wait4`, process groups and sessions
 - signals with handlers, masks, stops, alternate stacks and restarted calls; futexes; `poll`
 - areas, demand paging, `mmap`, `munmap`, `mprotect` and `brk` for anonymous memory, private or shared with children
-- about 125 system calls
+- about 190 system calls
 - ext4 on virtio disks, read and written, with its journal: what `mke2fs` makes today, 4 KiB blocks only. Either system can recover the other's disk
 - a page cache for all files, `tmpfs`, `/dev` with the simple devices, hard and symbolic links, and paths walked without a lock
 - a root on a disk (`root=/dev/vda`, writable with `rw`), `chroot`, `pivot_root`, bind mounts, moving, remounting and lazy unmounting, as Linux 7 does them
@@ -36,10 +39,9 @@
 
 ## Not there yet
 
-- no `/proc` or `/sys`, and no network: [docs/network.md](docs/network.md) has the plan
+- no `/sys`, and no network: [docs/network.md](docs/network.md) has the plan
 - of files: `fallocate`, extended attributes, file locks, `inotify`, and FIFOs; `nosuid`, `nodev` and `noexec` are accepted but do nothing yet
-- `timer_create`, real-time signals that queue, robust futexes, priorities
-- user and group ids are always 0
+- `timer_create`, real-time signals that queue, priorities, `waitid`, namespaces and control groups
 
 ## Checked
 
@@ -139,11 +141,11 @@ Read these with care. bernel does less per call: no accounting, no memory or pro
 - `/proc` has no counts of page faults, switches or input and output, and network files are missing.
 - Few mitigations for processor bugs, and none for Meltdown: on Intel processors up to about 2018 a program can read the kernel's memory. `DESIGN.md` says what exists.
 - Forgetting page tables waits for every processor of a program, also one the host has paused.
-- A program's memory has one mutex for all its areas. A process has 512 descriptors.
+- Changing a program's memory map takes the whole map alone; only page faults share it. A process has 512 descriptors.
 - One lock covers the whole family of processes: `fork`, exit, `wait4` and sending signals.
 - Shared anonymous memory is filled in whole at the first `fork`.
 - Small objects and thread stacks keep the memory they once took.
-- Timed sleep and timers end at the next tick, so up to 4 ms late.
+- On a processor without a deadline timer, timed sleep ends at the next tick, so up to 4 ms late.
 - `timer_create` isn't there yet. Every change of what an `epoll` watches takes one lock for the whole system.
 - A frame freed to a list never becomes part of a larger block again.
 - The clock assumes a TSC that runs at one speed on all processors.

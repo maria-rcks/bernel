@@ -53,6 +53,13 @@ pub fn area_set_prot(x: u64, prot: u64) needs { Hw } { Hw.w64(x + AR_PROT, prot)
 pub fn area_find(space: u64, at: u64) -> u64 needs { Hw } {
     let last = Hw.r64(space + S_LAST)
     if last != 0 && Hw.r64(last + AR_FROM) <= at && at < Hw.r64(last + AR_TO) { return last }
+    let best = area_search(space, at)
+    if best != 0 { Hw.w64(space + S_LAST, best) }
+    best
+}
+
+/// The same without remembering it, for those who only share the space.
+pub fn area_search(space: u64, at: u64) -> u64 needs { Hw } {
     let best: u64 = 0
     let x = Hw.r64(space + S_ROOT)
     while x != 0 {
@@ -61,7 +68,6 @@ pub fn area_find(space: u64, at: u64) -> u64 needs { Hw } {
             x = Hw.r64(x + AR_LEFT)
         } else { x = Hw.r64(x + AR_RIGHT) }
     }
-    if best != 0 { Hw.w64(space + S_LAST, best) }
     best
 }
 
@@ -174,6 +180,7 @@ pub fn area_remove(space: u64, x: u64) needs { Hw } {
     map_forget(x)
     Hw.w64(space + S_COUNT, Hw.r64(space + S_COUNT) - 1)
     Hw.w64(space + S_LAST, 0)
+    space_last_gone(space)
     Hw.w64(x + AR_NEXT, Hw.r64(space + S_GONE))
     Hw.w64(space + S_GONE, x)
 }

@@ -14,6 +14,7 @@ pub const K_SPACE: u64 = 5
 pub const K_AREA: u64 = 6
 /// The queue of a process's signals: see [[signals_hold]].
 pub const K_SIGNAL_QUEUE: u64 = 7
+pub const K_LIMITS: u64 = 8
 /// Kinds from here on belong to `io/`.
 pub const K_IO: u64 = 32
 pub const KINDS: u64 = 64
@@ -23,13 +24,14 @@ pub const KINDS: u64 = 64
 fn object_size(kind: u64) -> u64 {
     match kind {
         K_THREAD => 512,
-        K_PROCESS => 512,
+        K_PROCESS => 576,
         K_FILE => 128,
         K_PIPE => 288,
         K_POLL => 64,
         K_SPACE => SPACE_SIZE,
         K_AREA => AREA_SIZE,
         K_SIGNAL_QUEUE => 48,
+        K_LIMITS => LIMITS_SIZE,
         _ => io_object_size(kind),
     }
 }

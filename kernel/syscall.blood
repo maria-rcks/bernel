@@ -124,9 +124,9 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             0
         }
         39 => Hw.r64(this_process() + R_ID),
-        56 => process_clone(frame, a & 0xffff_ffff_ffff_ff00, b, c, arg(frame, F_R10), arg(frame, F_R8))?,
-        57 => process_clone(frame, 0, 0, 0, 0, 0)?,
-        58 => process_clone(frame, 0x4100, 0, 0, 0, 0)?,
+        56 => process_clone(frame, a & 0xffff_ff00, b, c, arg(frame, F_R10), arg(frame, F_R8), a & 0xff)?,
+        57 => process_clone(frame, 0, 0, 0, 0, 0, SIGCHLD)?,
+        58 => process_clone(frame, 0x4100, 0, 0, 0, 0, SIGCHLD)?,
         59 => {
             process_exec(a, b, c)?
             0
@@ -145,6 +145,16 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         96 => {
             if a != 0 { let _ = clock_gettime(0, a)?; put_user64(a + 8, get_user64(a + 8)? / 1000)? }
             if b != 0 { zero_out(b, 8)? }
+            0
+        }
+        97 => {
+            limit_change(0, a, 0, b)?
+            0
+        }
+        160 => {
+            // The new one comes from the program's memory, so 0 is no way to leave it out here.
+            if b == 0 { fail EFAULT }
+            limit_change(0, a, b, 0)?
             0
         }
         98 => {
@@ -283,6 +293,34 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             signal_thread(a, b, c)?
             0
         }
+        23 => {
+            let at = arg(frame, F_R8)
+            let time: u64 = if at == 0 { NEVER } else { nanos() + micros_in(at)? }
+            let r = try select(a, b, c, arg(frame, F_R10), time)
+            // What is left of the time goes back to the program, whatever came of the call.
+            if at != 0 {
+                let left = time_left(time)
+                let _ = try { put_user64(at, left / 1_000_000_000)?; put_user64(at + 8, left % 1_000_000_000 / 1000)?; true } catch { Errno { .. } => false }
+            }
+            unpack(r)?
+        }
+        270 => {
+            let at = arg(frame, F_R8)
+            let time: u64 = if at == 0 { NEVER } else { nanos() + time_in(at)? }
+            // The mask is behind one more pointer, together with its size.
+            let pair = arg(frame, F_R9)
+            if pair != 0 {
+                let mask = get_user64(pair)?
+                if mask != 0 && get_user64(pair + 8)? != 8 { fail EINVAL }
+                mask_for_call(mask)?
+            }
+            let r = try mask_over(try select(a, b, c, arg(frame, F_R10), time))
+            if at != 0 {
+                let left = time_left(time)
+                let _ = try { put_user64(at, left / 1_000_000_000)?; put_user64(at + 8, left % 1_000_000_000)?; true } catch { Errno { .. } => false }
+            }
+            unpack(r)?
+        }
         271 => {
             let time: u64 = if c == 0 { NEVER } else { nanos() + time_in(c)? }
             mask_for_call(arg(frame, F_R10))?
@@ -341,10 +379,20 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             dup_to(a, b, c != 0)?
         }
         293 => pipe(a, b)?,
-        302 => prlimit(b, c, arg(frame, F_R10))?,
+        302 => {
+            limit_change(a & 0xffff_ffff, b, c, arg(frame, F_R10))?
+            0
+        }
+        435 => process_clone_list(frame, a, b)?,
+        436 => close_range(a & 0xffff_ffff, b & 0xffff_ffff, c)?,
         318 => getrandom(a, b, c)?,
         _ => io_call(frame, nr)?,
     }
+}
+
+fn time_left(until: u64) -> u64 needs { Hw } {
+    let now = nanos()
+    if until > now { until - now } else { 0 }
 }
 
 /// The mask at `at` holds for this call only.
@@ -589,7 +637,10 @@ pub fn path_in(at: u64) -> Bytes needs { Hw } fails { Errno } {
     fail r
 }
 
-fn dup(fd: u64, from: u64, cloexec: bool) -> u64 needs { Hw } fails { Errno } { fd_new(fd_file(fd)?, from, cloexec)? }
+fn dup(fd: u64, from: u64, cloexec: bool) -> u64 needs { Hw } fails { Errno } {
+    if from != 0 && from >= my_limit(LIMIT_FILES) { fail EINVAL }
+    fd_new(fd_file(fd)?, from, cloexec)?
+}
 
 fn dup_to(fd: u64, to: u64, cloexec: bool) -> u64 needs { Hw } fails { Errno } {
     let f = fd_file(fd)?
@@ -765,13 +816,15 @@ fn clock_gettime(clock: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
     0
 }
 
-fn prlimit(what: u64, new: u64, old: u64) -> u64 needs { Hw } fails { Errno } {
-    if what > 15 { fail EINVAL }
-    if new != 0 { fail EPERM }
-    if old != 0 {
-        if !user_range(old, 16) { fail EFAULT }
-        put_user64(old, if what == 3 { 0x80_0000 } else { if what == 7 { FILES_MAX } else { 0xffff_ffff_ffff_ffff } })?
-        put_user64(old + 8, if what == 7 { FILES_MAX } else { 0xffff_ffff_ffff_ffff })?
+/// Close all descriptors from `first` to `last`, or with 4 in `how` only see that `execve` does.
+fn close_range(first: u64, last: u64, how: u64) -> u64 needs { Hw } fails { Errno } {
+    // 2 asks for a table of its own first, which every process has.
+    if first > last || how & (6 ^ NONE) != 0 { fail EINVAL }
+    for fd in first..smaller(last, FILES_MAX - 1) + 1 {
+        if how & 4 != 0 { let _ = try { fd_cloexec(fd, true, true)? } catch { Errno { .. } => false } } else {
+            let f = try { fd_swap(fd, 0, false)? } catch { Errno { .. } => 0 }
+            if f != 0 { file_drop(f) }
+        }
     }
     0
 }

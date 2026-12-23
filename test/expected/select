@@ -1,0 +1,37 @@
+nothing to read: 0 [] []
+room to write: 1 [] [b]
+both: 3 [a] [bd]
+only the first few: 1 [a] []
+nobody asks: 0 [] []
+a while: 0 [] []
+in time 1
+someone writes: 1 [c] []
+without a limit: 1 [c] []
+not open: -1 Bad file descriptor [aq] []
+a file is always ready: 2 [e] [e]
+the end can be read: 1 [a] []
+nobody reads: 1 [] [d]
+below zero: -1 Invalid argument
+a bad address: -1 Bad address
+a strange time: -1 Invalid argument
+higher than any: 0 
+in the middle: 1 
+time left 1
+none left 0 0
+a signal ends it: -1 Interrupted system call
+handled 1, asked still 1
+blocked: 0 
+handled 1
+let in for the call: -1 Interrupted system call
+handled 2
+blocked again 1
+something to read comes first: 1 
+handled 2
+a mask of a strange size: -1 Invalid argument
+no mask, any size: 0 
+an event: 1 
+0 1
+nothing typed: 0 
+half a line: 0 
+a line: 1 
+done

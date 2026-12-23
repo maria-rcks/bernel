@@ -195,7 +195,11 @@ fn sleeper_add(t: u64, time: u64) needs { Hw } {
     Hw.w64(t + T_SLEEP_CPU, list)
     if first != 0 { Hw.w64(first + T_SLEEP_BEFORE, t) }
     Hw.w64(list + 16, t)
-    if first == 0 || time < Hw.r64(list + 24) { Hw.w64(list + 24, time) }
+    let soonest = first == 0 || time < Hw.r64(list + 24)
+    if soonest {
+        Hw.w64(list + 24, time)
+        timer_earlier(time)
+    }
     unlock(list, flags)
 }
 

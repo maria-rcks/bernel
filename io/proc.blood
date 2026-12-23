@@ -1082,7 +1082,9 @@ const L_CAUGHT: u64 = 568
 const L_NAME: u64 = 576
 /// How many groups, and the first of them, 32 bits each.
 const L_GROUPS: u64 = 600
-const L_GROUPS_MOST: u64 = 800
+const L_GROUPS_MOST: u64 = 700
+/// Its limits, all of them.
+const L_LIMITS: u64 = 3600
 
 /// Copy process `pid` to `to`, and hold its memory, whose address is then [[R_SPACE]] of the copy. With `thread`, state
 /// and name are that thread's.
@@ -1119,6 +1121,7 @@ fn look_at(pid: u64, serial: u64, thread: u64, to: u64) -> bool needs { Hw } {
         Hw.w64(to + L_GROUPS, n)
         if n != 0 { Hw.copy(to + L_GROUPS + 8, groups + 8, n * 4) }
         unlock(r + R_LOCK, own)
+        Hw.copy(to + L_LIMITS, Hw.r64(r + R_LIMITS), LIMITS_SIZE)
         Hw.w64(to + L_IGNORED, ignored)
         Hw.w64(to + L_CAUGHT, caught)
     }
@@ -1147,7 +1150,7 @@ fn process_text(x: u64, n: u64) needs { Hw } fails { Errno } {
                 say_at(x, r + L_NAME, 16)
                 out(x, 10)
             }
-            E_P_LIMITS => limits_text(x),
+            E_P_LIMITS => limits_text(x, r),
             E_P_LOGINUID | E_P_SESSIONID => say(x, "4294967295"),
             E_P_MAPS => maps_text(x, space)?,
             E_P_MOUNTINFO => mounts_text(x, true)?,
@@ -1197,25 +1200,31 @@ fn memory_text(x: u64, space: u64, from: u64, to: u64) needs { Hw } {
     frame_free(page)
 }
 
-fn limits_text(x: u64) needs { Hw } {
+fn limits_text(x: u64, r: u64) needs { Hw } {
     say(x, "Limit                     Soft Limit           Hard Limit           Units     \n")
-    say(x, "Max cpu time              unlimited            unlimited            seconds   \n")
-    say(x, "Max file size             unlimited            unlimited            bytes     \n")
-    say(x, "Max data size             unlimited            unlimited            bytes     \n")
-    say(x, "Max stack size            8388608              unlimited            bytes     \n")
-    say(x, "Max core file size        0                    unlimited            bytes     \n")
-    say(x, "Max resident set          unlimited            unlimited            bytes     \n")
-    say(x, "Max processes             unlimited            unlimited            processes \n")
-    say(x, "Max open files            512                  512                  files     \n")
-    say(x, "Max locked memory         unlimited            unlimited            bytes     \n")
-    say(x, "Max address space         unlimited            unlimited            bytes     \n")
-    say(x, "Max file locks            unlimited            unlimited            locks     \n")
-    say(x, "Max pending signals       unlimited            unlimited            signals   \n")
-    say(x, "Max msgqueue size         0                    0                    bytes     \n")
-    say(x, "Max nice priority         0                    0                    \n")
-    say(x, "Max realtime priority     0                    0                    \n")
-    say(x, "Max realtime timeout      unlimited            unlimited            us        \n")
+    for i in 0..16 {
+        let start = Hw.r64(x + TX_LEN)
+        say(x, match i {
+            0 => "Max cpu time", 1 => "Max file size", 2 => "Max data size", 3 => "Max stack size", 4 => "Max core file size", 5 => "Max resident set",
+            6 => "Max processes", 7 => "Max open files", 8 => "Max locked memory", 9 => "Max address space", 10 => "Max file locks",
+            11 => "Max pending signals", 12 => "Max msgqueue size", 13 => "Max nice priority", 14 => "Max realtime priority", _ => "Max realtime timeout",
+        })
+        fill_to(x, start + 26)
+        for part in 0..2 {
+            let v = Hw.r64(r + L_LIMITS + i * 16 + part * 8)
+            if v == NO_LIMIT { say(x, "unlimited") } else { say_dec(x, v) }
+            fill_to(x, start + 47 + part * 21)
+        }
+        say(x, match i {
+            0 => "seconds   ", 1 | 2 | 3 | 4 | 5 | 8 | 9 | 12 => "bytes     ", 6 => "processes ", 7 => "files     ", 10 => "locks     ", 11 => "signals   ",
+            15 => "us        ", _ => "",
+        })
+        out(x, 10)
+    }
 }
+
+/// Spaces up to place `to` of the text.
+fn fill_to(x: u64, to: u64) needs { Hw } { while Hw.r64(x + TX_LEN) < to && Hw.r64(x + TX_FULL) == 0 { out(x, 32) } }
 
 /// 52 numbers. Those this kernel doesn't count are 0.
 fn process_stat(x: u64, r: u64, space: u64, id: u64) needs { Hw } {

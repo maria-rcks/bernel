@@ -184,6 +184,7 @@ pub fn timer_start() needs { Hw } {
         Hw.lfence()
         set_this_cpu(C_NEXT_TICK, Hw.rdtsc())
         timer_next()
+        Hw.wrmsr(MSR_DEADLINE, this_cpu(C_NEXT_TICK))
     } else {
         apic_write(R_DIVIDE, 3)
         apic_write(R_TIMER, 0x2_0000 | VECTOR_TIMER)
@@ -208,14 +209,41 @@ fn timer_next() needs { Hw } {
         next = now + period
     }
     set_this_cpu(C_NEXT_TICK, next)
+}
+
+/// Set the timer for the next tick, or for the first sleeper of this processor if that wakes before.
+fn timer_set_next() needs { Hw } {
+    let next = this_cpu(C_NEXT_TICK)
+    let first = this_cpu(C_SLEEPERS + 24)
+    let now = nanos()
+    // Later ones are near enough once their tick has come.
+    if this_cpu(C_SLEEPERS + 16) != 0 && first < now + TICK_NANOS {
+        let at = ticks_at(larger(first, now))
+        if at < next { next = at }
+    }
     Hw.wrmsr(MSR_DEADLINE, next)
 }
 
-pub fn timer_tick() needs { Hw } {
-    set_this_cpu(C_TICKS, this_cpu(C_TICKS) + 1)
-    if has_deadline() { timer_next() }
+/// A sleeper was added that wakes at `time`, before all others here. Interrupts are off.
+pub fn timer_earlier(time: u64) needs { Hw } { if has_deadline() && time < nanos() + TICK_NANOS { timer_set_next() } }
+
+/// The TSC when [[nanos]] is `t`, not before. Only for a time that is near.
+fn ticks_at(t: u64) -> u64 needs { Hw } {
+    let khz = global(V_TSC_KHZ)
+    global(V_BOOT_TSC) + t / 1_000_000 * khz + (t % 1_000_000 * khz + 999_999) / 1_000_000
+}
+
+/// The timer went off. True for a tick, false when it only was time for a sleeper.
+pub fn timer_tick() -> bool needs { Hw } {
+    let early = has_deadline() && Hw.rdtsc() < this_cpu(C_NEXT_TICK)
+    if !early {
+        set_this_cpu(C_TICKS, this_cpu(C_TICKS) + 1)
+        if has_deadline() { timer_next() }
+    }
     threads_tick()
+    if has_deadline() { timer_set_next() }
     apic_done()
+    !early
 }
 
 /// The TSC now, and not a little earlier: without the fence the processor may read it before it has finished what comes

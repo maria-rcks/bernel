@@ -1,17 +1,22 @@
 /// A program's address space: its areas, and the page tables filled in as it touches them.
 ///
-/// One mutex covers the areas and the tables. Every `pub fn` here that takes a space takes that mutex itself. Threads on
-/// several processors may run in one space.
+/// Threads on several processors may run in one space. Whoever changes it, that is its areas or what the tables say
+/// about pages that are there, holds it alone ([[space_lock]]). Page faults share it ([[space_share]]): they only look at
+/// areas, and put pages where there were none, each with one compare and swap. So the faults of many threads don't
+/// wait for each other. A fault notes itself on a cache line of its processor's own, and who wants the space alone
+/// looks at all of those.
 ///
-/// The mutex is never held while asking a file for a page or closing a file: whoever holds that file's locks may be
-/// copying to or from this very space, and wait for the mutex in a page fault.
+/// Neither is held while asking a file for a page or closing a file: whoever holds that file's locks may be copying to
+/// or from this very space, and wait here in a page fault.
 namespace bernel
 
 const S_PML4: u64 = 0
 pub const S_COUNT: u64 = 16
 const S_BRK: u64 = 24
 const S_BRK_START: u64 = 32
-const S_PAGES: u64 = 40
+/// A frame with a cache line for each processor, or for each 64th one: how many share the space there now, how many
+/// pages were added there, and the area a fault found last.
+const S_SHARERS: u64 = 40
 /// The processes that use it.
 const S_USERS: u64 = 48
 /// The processors that run in it now, one bit each.
@@ -29,7 +34,11 @@ pub const S_SEED: u64 = 184
 const S_CHANGES: u64 = 192
 /// How many look at it for a file that was cut.
 pub const S_PINS: u64 = 200
-pub const SPACE_SIZE: u64 = 208
+/// 1 while somebody has it alone or waits for that.
+const S_ALONE: u64 = 208
+/// The lines that were ever used, one bit each: the only ones that need a look.
+const S_SEEN: u64 = 216
+pub const SPACE_SIZE: u64 = 256
 
 pub const PROT_READ: u64 = 1
 pub const PROT_WRITE: u64 = 2
@@ -40,11 +49,79 @@ const MMAP_TOP: u64 = 0x7fff_f000_0000
 /// The lowest address a program may map.
 const MMAP_LOW: u64 = 0x1_0000
 
-fn space_lock(space: u64) needs { Hw } { mutex_lock(space + S_MUTEX) }
+const SH_COUNT: u64 = 0
+const SH_PAGES: u64 = 8
+const SH_LAST: u64 = 16
+
+@inline
+fn sharer_of(space: u64, cpu: u64) -> u64 needs { Hw } { Hw.r64(space + S_SHARERS) + cpu % 64 * 64 }
+
+/// Have the space alone: nobody else changes it, and no fault is under way.
+fn space_lock(space: u64) needs { Hw } {
+    mutex_lock(space + S_MUTEX)
+    Hw.vw64(space + S_ALONE, 1)
+    // Either a fault that begins now sees that, or it is seen here.
+    Hw.fence()
+    let seen = Hw.vr64(space + S_SEEN)
+    while seen != 0 {
+        let line = sharer_of(space, lowest(seen))
+        seen = seen & (seen - 1)
+        // A fault never sleeps while it shares the space, but the host may have paused its processor.
+        let looks: u64 = 0
+        while Hw.load_acq64(line + SH_COUNT) != 0 {
+            Hw.pause()
+            looks += 1
+            if looks % 4096 == 0 { thread_yield() }
+        }
+    }
+}
+
+/// Share the space for a page fault. Returns this processor's line, for [[space_unshare]]. Not to sleep with.
+fn space_share(space: u64) -> u64 needs { Hw } {
+    while true {
+        let line = sharer_of(space, this_cpu(C_INDEX))
+        // Marked before it is used. Who looks may come from outside, so running in the space is not what counts.
+        let bit: u64 = 1 << (this_cpu(C_INDEX) % 64)
+        if Hw.vr64(space + S_SEEN) & bit == 0 { let _ = Hw.or64(space + S_SEEN, bit) }
+        let _ = Hw.add64(line + SH_COUNT, 1)
+        if Hw.load_acq64(space + S_ALONE) == 0 { return line }
+        let _ = Hw.add64(line + SH_COUNT, NONE)
+        // Wait in line with those who want it alone, instead of spinning.
+        mutex_lock(space + S_MUTEX)
+        mutex_unlock(space + S_MUTEX)
+    }
+    0
+}
+
+@inline
+fn space_unshare(line: u64) needs { Hw } { let _ = Hw.add64(line + SH_COUNT, NONE) }
+
+@inline
+fn pages_count(space: u64, change: u64) needs { Hw } { let _ = Hw.add64(sharer_of(space, this_cpu(C_INDEX)) + SH_PAGES, change) }
+
+/// Forget the area each processor found last: one of them goes away. The space is held alone.
+pub fn space_last_gone(space: u64) needs { Hw } {
+    let seen = Hw.vr64(space + S_SEEN)
+    while seen != 0 {
+        Hw.w64(sharer_of(space, lowest(seen)) + SH_LAST, 0)
+        seen = seen & (seen - 1)
+    }
+}
+
+/// The area `va` is in, or 0, for a fault that shares the space.
+fn area_for_fault(space: u64, line: u64, va: u64) -> u64 needs { Hw } {
+    let last = Hw.vr64(line + SH_LAST)
+    if last != 0 && area_from(last) <= va && va < area_to(last) { return last }
+    let x = area_search(space, va)
+    if x == 0 || area_from(x) > va { return 0 }
+    Hw.vw64(line + SH_LAST, x)
+    x
+}
 
 /// Unlock, and only then close the files of areas that went away.
 fn space_unlock(space: u64) needs { Hw } {
     let gone = areas_gone(space)
+    Hw.store_rel64(space + S_ALONE, 0)
     mutex_unlock(space + S_MUTEX)
     areas_bury(gone)
 }
@@ -57,10 +134,14 @@ fn space_changed(space: u64) needs { Hw } { Hw.w64(space + S_CHANGES, Hw.r64(spa
 pub fn space_new() -> u64 needs { Hw } fails { Errno } {
     let space = object_new(K_SPACE)?
     let pml4 = frame_try()
-    if pml4 == 0 {
+    let sharers = frame_try()
+    if pml4 == 0 || sharers == 0 {
+        if pml4 != 0 { frame_free(pml4) }
+        if sharers != 0 { frame_free(sharers) }
         object_free(K_SPACE, space)
         fail ENOMEM
     }
+    Hw.w64(space + S_SHARERS, DIRECT + sharers)
     Hw.copy(DIRECT + pml4 + 2048, DIRECT + global(V_PML4) + 2048, 2048)
     Hw.w64(space + S_PML4, pml4)
     Hw.w64(space + S_USERS, 1)
@@ -99,6 +180,7 @@ pub fn space_drop(space: u64) needs { Hw } {
     let pml4 = Hw.r64(space + S_PML4)
     for i in 0..256 { table_free(Hw.r64(DIRECT + pml4 + i * 8), 3) }
     frame_free(pml4)
+    frame_free(Hw.r64(space + S_SHARERS) - DIRECT)
     // The list is in the same form as that of removed areas.
     areas_bury(Hw.r64(space + S_FIRST))
     object_free(K_SPACE, space)
@@ -117,18 +199,26 @@ fn table_free(entry: u64, level: u64) needs { Hw } {
 /// processor that waits for this one in the same way never gets an answer.
 fn forget(space: u64) needs { Hw } {
     Hw.set_cr3(Hw.cr3())
-    let me = this_cpu(C_INDEX)
     Hw.fence()
-    for word in 0..4 {
-        let bits = Hw.vr64(space + S_CPUS + word * 8)
-        if word == me / 64 { bits = bits & ((1 << (me % 64)) ^ 0xffff_ffff_ffff_ffff) }
-        while bits != 0 {
-            let i = word * 64 + lowest(bits)
-            bits = bits & (bits - 1)
-            let cpu = cpu_at(i)
-            let ticket = Hw.add64(cpu + C_FORGET, 1) + 1
-            apic_send(Hw.r64(cpu + C_APIC), VECTOR_FORGET)
-            while Hw.load_acq64(cpu + C_FORGOTTEN) < ticket { Hw.pause() }
+    // Tell all of them first and wait then, so they do it at the same time.
+    for round in 0..2 {
+        let me = this_cpu(C_INDEX)
+        for word in 0..4 {
+            let bits = Hw.vr64(space + S_CPUS + word * 8)
+            if word == me / 64 { bits = bits & ((1 << (me % 64)) ^ NONE) }
+            while bits != 0 {
+                let cpu = cpu_at(word * 64 + lowest(bits))
+                bits = bits & (bits - 1)
+                if round == 0 {
+                    let _ = Hw.add64(cpu + C_FORGET, 1)
+                    apic_send(Hw.r64(cpu + C_APIC), VECTOR_FORGET)
+                } else {
+                    // The newest ticket there is ours or a later one. A processor that came into the space since the
+                    // first round read the tables afresh, and waiting for its older ticket does no harm.
+                    let ticket = Hw.load_acq64(cpu + C_FORGET)
+                    while Hw.load_acq64(cpu + C_FORGOTTEN) < ticket { Hw.pause() }
+                }
+            }
         }
     }
 }
@@ -167,7 +257,12 @@ fn page_slot(space: u64, va: u64, make: bool) -> u64 needs { Hw } {
             let page = frame_try()
             if page == 0 { return 0 }
             e = page | PTE_P | PTE_W | PTE_U
-            Hw.w64(slot, e)
+            // Another fault may have made it at the same time. Then that one counts.
+            let was = Hw.cas64(slot, 0, e)
+            if was != 0 {
+                frame_free(page)
+                e = was
+            }
         }
         table = e & PTE_ADDR
         shift -= 9
@@ -190,14 +285,15 @@ fn page_flags(prot: u64) -> u64 {
 @derive(Copy, Eq)
 pub enum Fault { Served, NoArea, NoRight, NoPage, NoMemory }
 
-/// Serve a page fault at `va`.
+/// Serve a page fault at `va`. Every step ends in one compare and swap, so of two faults at the same page one wins, and
+/// the other finds its work done.
 pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> Fault needs { Hw } {
     if va >= USER_END { return .NoArea }
     let page_at = round_down(va, PAGE)
-    space_lock(space)
+    let line = space_share(space)
     let r = Fault.Served
     while true {
-        let x = area_at(space, va)
+        let x = area_for_fault(space, line, va)
         if x == 0 {
             r = .NoArea
             break
@@ -212,7 +308,7 @@ pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> Fault needs 
             r = .NoMemory
             break
         }
-        let e = Hw.r64(slot)
+        let e = Hw.vr64(slot)
         let off = page_at - a.from
         let from_file = a.file != 0 && off < a.len
         if e & PTE_P != 0 && (!write || e & PTE_W != 0) { break }
@@ -222,14 +318,14 @@ pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> Fault needs 
         }
         if !from_file {
             let page = frame_try()
-            if page == 0 { r = .NoMemory } else { page_enter(space, slot, page | page_flags(a.prot)) }
+            if page == 0 { r = .NoMemory } else { page_offer(space, slot, page | page_flags(a.prot)) }
             break
         }
-        // Ask the file without the mutex, and look afterwards whether everything is still as it was.
+        // Ask the file without sharing the space, and look afterwards whether everything is still as it was.
         let index = (a.offset + off) / PAGE
-        let changes = Hw.r64(space + S_CHANGES)
+        let changes = Hw.vr64(space + S_CHANGES)
         file_keep(a.file)
-        space_unlock(space)
+        space_unshare(line)
         let got = try kind_page(a.file, index)
         let writes = write && a.shared == 1
         if writes && got is .Ok(frame) {
@@ -240,7 +336,8 @@ pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> Fault needs 
             }
         }
         file_drop(a.file)
-        space_lock(space)
+        // Maybe on another processor by now.
+        line = space_share(space)
         match got {
             .Err(why) => {
                 r = if why.code == ENOMEM.code { .NoMemory } else { .NoPage }
@@ -248,13 +345,16 @@ pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> Fault needs 
             }
             .Ok(frame) => {
                 let now = page_slot(space, va, false)
-                if Hw.r64(space + S_CHANGES) != changes || now == 0 || Hw.r64(now) != e {
+                if Hw.vr64(space + S_CHANGES) != changes || now == 0 || Hw.vr64(now) != e {
                     frame_free(frame)
                     continue
                 }
                 if e != 0 {
                     // It was there to read. The file's page can't have changed under it, but be sure.
-                    Hw.w64(now, frame | page_flags(a.prot))
+                    if Hw.cas64(now, e, frame | page_flags(a.prot)) != e {
+                        frame_free(frame)
+                        continue
+                    }
                     Hw.invlpg(va)
                     if e & PTE_ADDR != frame && elsewhere(space) { forget(space) }
                     frame_free(e & PTE_ADDR)
@@ -263,42 +363,50 @@ pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> Fault needs 
                 let whole = a.len - off >= PAGE
                 if a.shared == 1 || (!write && whole) {
                     let shown = page_flags(a.prot) & (if writes { 0xffff_ffff_ffff_ffff } else { PTE_W ^ 0xffff_ffff_ffff_ffff })
-                    page_enter(space, now, frame | shown)
+                    page_offer(space, now, frame | shown)
                     break
                 }
                 // Its own copy, because it writes, or because only a part is the file's and the rest must be zero.
-                let page = frame_try()
+                let page = if whole { frame_unclean() } else { frame_try() }
                 if page == 0 { r = .NoMemory } else {
                     Hw.copy(DIRECT + page, DIRECT + frame, if whole { PAGE } else { a.len - off })
-                    page_enter(space, now, page | page_flags(a.prot))
+                    page_offer(space, now, page | page_flags(a.prot))
                 }
                 frame_free(frame)
                 break
             }
         }
     }
-    space_unlock(space)
+    space_unshare(line)
     r
 }
 
+/// Put a page where there is none. If another fault was faster, its page stays and this one goes.
+fn page_offer(space: u64, slot: u64, e: u64) needs { Hw } { if Hw.cas64(slot, 0, e) == 0 { pages_count(space, 1) } else { frame_free(e & PTE_ADDR) } }
+
 fn page_enter(space: u64, slot: u64, e: u64) needs { Hw } {
     Hw.w64(slot, e)
-    Hw.w64(space + S_PAGES, Hw.r64(space + S_PAGES) + 1)
+    pages_count(space, 1)
 }
 
 /// The first write to a page someone else may have too: take it over when nobody does, else make a copy.
 fn copy_on_write(space: u64, va: u64, slot: u64, e: u64, prot: u64) -> bool needs { Hw } {
     let old = e & PTE_ADDR
     if frame_mine(old) {
-        // Others at most remember it as read-only, and come here to find it writable.
-        Hw.w64(slot, old | page_flags(prot))
+        // Others at most remember it as read-only, and come here to find it writable. Nobody can share it anew
+        // meanwhile: a fork has the space alone.
+        let _ = Hw.cas64(slot, e, old | page_flags(prot))
         Hw.invlpg(va)
         return true
     }
-    let page = frame_try()
+    let page = frame_unclean()
     if page == 0 { return false }
     Hw.copy(DIRECT + page, DIRECT + old, PAGE)
-    Hw.w64(slot, page | page_flags(prot))
+    if Hw.cas64(slot, e, page | page_flags(prot)) != e {
+        // Another thread copied it first.
+        frame_free(page)
+        return true
+    }
     // Threads elsewhere must not go on reading the old page.
     if elsewhere(space) { forget(space) } else { Hw.invlpg(va) }
     frame_free(old)
@@ -335,7 +443,7 @@ fn pages_drop(space: u64, from: u64, to: u64) needs { Hw } {
         let e = Hw.r64(slot)
         if e != 0 {
             Hw.w64(slot, 0)
-            Hw.w64(space + S_PAGES, Hw.r64(space + S_PAGES) - 1)
+            pages_count(space, NONE)
             if several {
                 if batch == 0 {
                     forget(space)
@@ -390,6 +498,7 @@ fn unmap(space: u64, from: u64, len: u64) needs { Hw } fails { Errno } {
 /// Map `a` over whatever was there. It takes its own reference to the file.
 fn map_at(space: u64, a: Area) needs { Hw } fails { Errno } {
     if !page_range(a.from, a.to - a.from) || a.from < MMAP_LOW { fail EINVAL }
+    if !limit_space(space, a.to - a.from, if a.shared == 0 && a.prot & PROT_WRITE != 0 { a.to - a.from } else { 0 }) { fail ENOMEM }
     unmap(space, a.from, a.to - a.from)?
     let x = area_add(space, a)?
     if a.file != 0 { file_keep(a.file) }
@@ -495,6 +604,7 @@ fn remap(space: u64, from: u64, old_len: u64, new_len: u64, may_move: bool, to: 
     } else {
         if new < old { unmap(space, from + new, old - new)? }
         if new <= old { return from }
+        if !limit_space(space, new - old, new - old) { fail ENOMEM }
         if area_to(x) == from + old && user_range(from, new) && area_free(space, from + old, from + new) {
             area_grow(x, from + new)
             space_changed(space)
@@ -746,12 +856,32 @@ pub fn space_cut(space: u64, node: u64, size: u64) needs { Hw } {
 // ---- looking at a space from outside, for `/proc`
 
 /// Pages it has now.
-pub fn space_pages(space: u64) -> u64 needs { Hw } { Hw.vr64(space + S_PAGES) }
+@overflow(wrap)
+pub fn space_pages(space: u64) -> u64 needs { Hw } {
+    let n: u64 = 0
+    for i in 0..64 { n += Hw.vr64(sharer_of(space, i) + SH_PAGES) }
+    // While faults come in, the parts don't fit together exactly.
+    if n >> 63 == 1 { 0 } else { n }
+}
 
 /// Where `brk` memory begins and ends.
 pub fn space_brk_from(space: u64) -> u64 needs { Hw } { Hw.vr64(space + S_BRK_START) }
 
 pub fn space_brk_to(space: u64) -> u64 needs { Hw } { Hw.vr64(space + S_BRK) }
+
+/// Bytes of all its areas, and of those that are private and writable. The caller has it alone.
+pub fn space_sums(space: u64) -> (u64, u64) needs { Hw } {
+    let all: u64 = 0
+    let own: u64 = 0
+    let x = Hw.r64(space + S_FIRST)
+    while x != 0 {
+        let a = area_read(x)
+        all += a.to - a.from
+        if a.shared == 0 && a.prot & PROT_WRITE != 0 { own += a.to - a.from }
+        x = area_next(x)
+    }
+    (all, own)
+}
 
 /// Bytes of all its areas together.
 pub fn space_size(space: u64) -> u64 needs { Hw } {
