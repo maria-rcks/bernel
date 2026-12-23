@@ -238,12 +238,16 @@ fn raw_send(l: u64, mac: u64, kind: u64, body: u64, n: u64) needs { Hw } {
     put_turned(h + 12, kind)
     Hw.copy(h + ETHERNET, body, n)
     let len = larger(ETHERNET + n, 60)
-    let sent = match Hw.r64(l + LK_KIND) {
+    if !frame_out(l, f, len) { frame_free(f) }
+}
+
+/// Give a whole frame of `len` bytes to the link's card. False when that has no room, and then it still is the caller's.
+pub fn frame_out(l: u64, f: u64, len: u64) -> bool needs { Hw } {
+    match Hw.r64(l + LK_KIND) {
         LINK_VIRTIO => netcard_send_frame(l, f, len),
         LINK_METAL => card_send(Hw.r64(l + LK_CARD), f, len),
         _ => false,
     }
-    if !sent { frame_free(f) }
 }
 
 // ---- neighbors: which card has an address. 1,024 places of 64 bytes in sets of 8, found by the address. Readers take no lock
@@ -472,6 +476,7 @@ fn frame_read(l: u64, c: u64, off: u64, len: u64, checked: bool) needs { Hw } {
     let _ = Hw.add64(l + LK_IN_BYTES, len)
     let taken = false
     if row >= ETHERNET && link_is_up(l) {
+        taps_see(l, c, off, len, h)
         let to = card_of(h)
         // For us, for everyone, or for a group.
         if to == Hw.r64(l + LK_ADDRESS) || to & 1 != 0 {

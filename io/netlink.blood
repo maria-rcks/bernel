@@ -1,0 +1,496 @@
+/// Netlink, as far as the network is concerned: lists of links, addresses, routes and neighbors, and changing them. The C
+/// libraries ask it for the machine's addresses, and `ip` does everything with it.
+///
+/// Such a socket talks to the kernel. What a program sends is a row of messages, each a head of 16 bytes (length, type,
+/// flags, a number to tell answers apart, the socket's own number) and a body: a fixed part, then attributes (length,
+/// type, bytes). The answers are put into the socket's queue before the call returns.
+namespace bernel
+
+pub const AF_NETLINK: u64 = 16
+
+/// The socket's own number, where other sockets keep their port.
+const NL_NUMBER: u64 = I_PORT
+
+const NL_HEAD: u64 = 16
+const NL_ACK: u64 = 4
+const NL_DUMP: u64 = 0x300
+const NL_EXCL: u64 = 0x200
+const NL_REPLACE: u64 = 0x100
+const NL_MULTI: u64 = 2
+const NL_ERROR: u64 = 2
+const NL_DONE: u64 = 3
+/// The longest request.
+const NL_MOST: u64 = 16384
+
+pub fn netlink_new(kind: u64, protocol: u64) -> u64 needs { Hw } fails { Errno } {
+    if kind != SOCK_DGRAM && kind != SOCK_RAW { fail ESOCKTNOSUPPORT }
+    if protocol != 0 { fail EPROTONOSUPPORT }
+    let s = object_new(K_UDP)?
+    socket_begin(s, AF_NETLINK, kind, protocol)
+    Hw.w64(s + I_COUNT, 1)
+    s
+}
+
+/// `struct sockaddr_nl`: the family, a number at 4, groups at 8. Groups are accepted, but nothing is sent to them yet.
+pub fn netlink_bind(s: u64, name: Bytes) needs { Hw } fails { Errno } {
+    if name.len < 12 || le16(name.at) != AF_NETLINK { fail EINVAL }
+    let want = le32(name.at + 4)
+    if Hw.r64(s + NL_NUMBER) != 0 && want != Hw.r64(s + NL_NUMBER) { fail EINVAL }
+    netlink_number(s, want)
+}
+
+/// Give it a number: the wanted one, or any.
+fn netlink_number(s: u64, want: u64) needs { Hw } { if Hw.r64(s + NL_NUMBER) == 0 { Hw.w64(s + NL_NUMBER, if want != 0 { want } else { 0x8000_0000 | Hw.r64(s + S_NUMBER) & 0x7fff_ffff }) } }
+
+/// Its own address, or the kernel's. `to` has room for 12 bytes.
+pub fn netlink_name(s: u64, other: bool, to: u64) needs { Hw } {
+    Hw.w64(to, AF_NETLINK | (if other { 0 } else { Hw.r64(s + NL_NUMBER) << 32 }))
+    Hw.w32(to + 8, 0)
+}
+
+pub fn netlink_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let s = a.s
+    let n = a.v.left
+    // Other programs can't be written to.
+    if a.name != 0 && (a.name_len < 12 || le16(a.name) != AF_NETLINK) { fail EINVAL }
+    if a.name != 0 && le32(a.name + 4) != 0 { fail ECONNREFUSED }
+    if n > NL_MOST { fail EMSGSIZE }
+    netlink_number(s, 0)
+    let c = chunk_new(larger(n, 1))?
+    let r: Result<u64, Errno> = try {
+        chunk_fill(c, 0, n, mut a.v)?
+        netlink_serve(s, c, n)?
+        0
+    }
+    chunk_drop(c)
+    let _ = unpack(r)?
+    n
+}
+
+pub fn netlink_receive(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    mutex_lock(a.s + U_TAKING)
+    let r: Result<u64, Errno> = try {
+        if Hw.load_acq64(a.s + U_FIRST) == 0 { fail EAGAIN }
+        record_take_out(mut a)?
+    }
+    mutex_unlock(a.s + U_TAKING)
+    let n = unpack(r)?
+    if Hw.vr64(a.s + U_FIRST) != 0 { wake(a.s + S_READERS, IN, 1) }
+    n
+}
+
+/// Every message of a request, one after the other.
+fn netlink_serve(s: u64, c: u64, n: u64) needs { Hw } fails { Errno } {
+    // One message at a time lies in a row here. A longer one than this nobody needs.
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let m = DIRECT + page
+    let r: Result<u64, Errno> = try {
+        let off: u64 = 0
+        while off + NL_HEAD <= n {
+            chunk_copy(c, off, NL_HEAD, m)
+            let len = le32(m)
+            if len < NL_HEAD || len > n - off { break }
+            if len > PAGE { fail EMSGSIZE }
+            chunk_copy(c, off, len, m)
+            // What isn't a request is for nobody.
+            if le16(m + 6) & 1 != 0 && le16(m + 4) >= 16 { netlink_one(s, m, len)? }
+            off += round_up(len, 4)
+        }
+        0
+    }
+    frame_free(page)
+    let _ = unpack(r)?
+}
+
+fn netlink_one(s: u64, m: u64, len: u64) needs { Hw } fails { Errno } {
+    let what = le16(m + 4)
+    let flags = le16(m + 6)
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let o = Out { s, at: DIRECT + page, len: 0, number: le32(m + 8), start: 0 }
+    let done: Result<u64, Errno> = try {
+        // Everybody may ask, only root may change.
+        if what & 3 != 2 && my_uid() != 0 { fail EPERM }
+        match what {
+            RTM_GETLINK => links_tell(mut o, m, len, flags & NL_DUMP == NL_DUMP)?,
+            RTM_GETADDR => addresses_tell(mut o, m, len)?,
+            RTM_GETROUTE => routes_tell(mut o, m, len, flags & NL_DUMP == NL_DUMP)?,
+            RTM_GETNEIGH => neighbors_tell(mut o)?,
+            RTM_NEWLINK | RTM_SETLINK => link_change(m, len)?,
+            RTM_NEWADDR => address_change(m, len, true, flags & NL_REPLACE != 0)?,
+            RTM_DELADDR => address_change(m, len, false, false)?,
+            RTM_NEWROUTE => route_change(m, len, true, flags & NL_EXCL != 0)?,
+            RTM_DELROUTE => route_change(m, len, false, false)?,
+            _ => fail ENOTSUP,
+        }
+        0
+    }
+    let r: Result<u64, Errno> = try {
+        if done is .Ok(_) && what & 3 == 2 && flags & NL_DUMP == NL_DUMP {
+            out_begin(mut o, NL_DONE, NL_MULTI, 4)?
+            put32(o.at + o.len - 4, 0)
+            out_end(mut o)
+        } else {
+            let failed = if done is .Err(e) { e.code } else { 0 }
+            if failed != 0 || flags & NL_ACK != 0 {
+                // The error, and the head of what it is about.
+                out_begin(mut o, NL_ERROR, 0, 20)?
+                put32(o.at + o.len - 20, 0x1_0000_0000 - failed)
+                if failed == 0 { put32(o.at + o.len - 20, 0) }
+                Hw.copy(o.at + o.len - 16, m, NL_HEAD)
+                out_end(mut o)
+            }
+        }
+        out_flush(mut o)?
+        0
+    }
+    frame_free(page)
+    let _ = unpack(r)?
+}
+
+// ---- writing answers: a page that goes into the queue when it is full
+
+@derive(Copy)
+struct Out { s: u64, at: u64, len: u64, number: u64, start: u64 }
+
+/// Begin a message with `n` zero bytes of body. No message is longer than 1,024 bytes.
+fn out_begin(mut o: Out, what: u64, flags: u64, n: u64) needs { Hw } fails { Errno } {
+    if o.len + 1024 > PAGE { out_flush(mut o)? }
+    o.start = o.len
+    let h = o.at + o.len
+    Hw.zero(h, NL_HEAD + n)
+    put16(h + 4, what)
+    put16(h + 6, flags)
+    put32(h + 8, o.number)
+    put32(h + 12, Hw.r64(o.s + NL_NUMBER))
+    o.len += NL_HEAD + n
+}
+
+fn out_end(mut o: Out) needs { Hw } {
+    put32(o.at + o.start, o.len - o.start)
+    o.len = round_up(o.len, 4)
+}
+
+/// An attribute of `n` bytes, zeroed. Returns where they go.
+fn out_attribute(mut o: Out, what: u64, n: u64) -> u64 needs { Hw } {
+    o.len = round_up(o.len, 4)
+    let h = o.at + o.len
+    Hw.zero(h, 4 + round_up(n, 4))
+    put16(h, 4 + n)
+    put16(h + 2, what)
+    o.len += 4 + n
+    h + 4
+}
+
+fn out_number(mut o: Out, what: u64, v: u64) needs { Hw } { put32(out_attribute(mut o, what, 4), v) }
+
+/// An address: 4 bytes or 16.
+fn out_address(mut o: Out, what: u64, a: Addr) needs { Hw } {
+    if is_four(a) { put32(out_attribute(mut o, what, 4), a.lo >> 32) } else {
+        let to = out_attribute(mut o, what, 16)
+        Hw.w64(to, a.hi)
+        Hw.w64(to + 8, a.lo)
+    }
+}
+
+fn out_text(mut o: Out, what: u64, word: u64) needs { Hw } {
+    let n: u64 = 0
+    while n < 8 && (word >> (n * 8)) & 0xff != 0 { n += 1 }
+    let to = out_attribute(mut o, what, n + 1)
+    for i in 0..n { Hw.w8(to + i, ((word >> (i * 8)) & 0xff).to_u8()) }
+}
+
+/// Into the socket's queue. When that is full the program hears so with its next read, as on Linux.
+fn out_flush(mut o: Out) needs { Hw } fails { Errno } {
+    if o.len == 0 { return }
+    if Hw.vr64(o.s + U_BYTES) > Hw.r64(o.s + S_READ_ROOM) {
+        Hw.vw64(o.s + S_ERROR, ENOBUFS.code)
+        o.len = 0
+        return
+    }
+    let m = message_make(o.len)?
+    let off: u64 = 0
+    while off < o.len {
+        let n: u64 = 0
+        let to = message_at(m, off, mut n)
+        n = smaller(n, o.len - off)
+        Hw.copy(to, o.at + off, n)
+        off += n
+    }
+    let from = try { object_new(K_LONG_NAME)? } catch { e => {
+        message_free(m)
+        fail e
+    } }
+    netlink_name(o.s, true, from)
+    message_from(m, from, 12)
+    if message_hang(o.s, m) { wake(o.s + S_READERS, IN, 1) } else { message_free(m) }
+    o.len = 0
+}
+
+// ---- reading requests
+
+/// Attribute `what` behind a fixed part of `fixed` bytes: where its bytes are, or 0 when it isn't there or shorter than
+/// `least`.
+fn attribute(m: u64, len: u64, fixed: u64, what: u64, least: u64) -> u64 needs { Hw } {
+    let off = NL_HEAD + round_up(fixed, 4)
+    while off + 4 <= len {
+        let n = le16(m + off)
+        if n < 4 || n > len - off { return 0 }
+        // The two highest bits only say how to read it.
+        if le16(m + off + 2) & 0x3fff == what { return if n - 4 >= least { m + off + 4 } else { 0 } }
+        off += round_up(n, 4)
+    }
+    0
+}
+
+/// An address in an attribute, in the family the message is about.
+fn attribute_address(m: u64, len: u64, fixed: u64, what: u64, family: u64) -> Peer needs { Hw } {
+    let at = attribute(m, len, fixed, what, if family == AF_INET { 4 } else { 16 })
+    if at == 0 { return NOBODY }
+    Peer { addr: if family == AF_INET { addr4(le32(at)) } else { addr_at(at) }, port: 0, given: true }
+}
+
+fn family_right(family: u64) fails { Errno } { if family != AF_INET && family != AF_INET6 { fail EAFNOSUPPORT } }
+
+/// How many bits of an address name a network, from the 128 we count to those of its family and back.
+fn bits_out(a: Addr, bits: u64) -> u64 { if is_four(a) { bits - 96 } else { bits } }
+fn bits_in(family: u64, bits: u64) -> u64 fails { Errno } {
+    if bits > (if family == AF_INET { 32 } else { 128 }) { fail EINVAL }
+    if family == AF_INET { bits + 96 } else { bits }
+}
+
+// ---- links: a family, a kind at 2, a number at 4, flags at 8 and which of them to change at 12
+
+const RTM_NEWLINK: u64 = 16
+const RTM_GETLINK: u64 = 18
+const RTM_SETLINK: u64 = 19
+const LINK_PART: u64 = 16
+
+fn links_tell(mut o: Out, m: u64, len: u64, all: bool) needs { Hw } fails { Errno } {
+    let one: u64 = if all { 0 } else { link_meant(m, len)? }
+    for i in 0..links_count() {
+        let l = link_at(i)
+        if one != 0 && l != one { continue }
+        let loops = Hw.r64(l + LK_KIND) == LINK_LOOP
+        out_begin(mut o, RTM_NEWLINK, if all { NL_MULTI } else { 0 }, LINK_PART)?
+        let b = o.at + o.len - LINK_PART
+        put16(b + 2, if loops { 772 } else { 1 })
+        put32(b + 4, i + 1)
+        // Running also means that the lower layer is up.
+        let flags = Hw.vr64(l + LK_FLAGS)
+        put32(b + 8, flags | (if flags & 0x40 != 0 { 0x1_0000 } else { 0 }))
+        out_text(mut o, 3, Hw.r64(l + LK_NAME))
+        out_number(mut o, 13, 1000)
+        Hw.w8(out_attribute(mut o, 16, 1), if loops { 0 } else { if flags & 1 != 0 { 6 } else { 2 } })
+        Hw.w8(out_attribute(mut o, 17, 1), 0)
+        out_number(mut o, 4, Hw.r64(l + LK_MTU))
+        out_number(mut o, 27, 0)
+        out_text(mut o, 6, if loops { 0x6575_6575_716f_6e } else { 0x6f_6669_66 })
+        put_card(out_attribute(mut o, 1, 6), Hw.r64(l + LK_ADDRESS))
+        put_card(out_attribute(mut o, 2, 6), if loops { 0 } else { 0xffff_ffff_ffff })
+        // The counts, once as 32 and once as 64 bits: packets in and out, bytes in and out, errors, and lost ones.
+        let old = out_attribute(mut o, 7, 96)
+        let new = out_attribute(mut o, 23, 192)
+        for k in 0..8 {
+            let v = match k { 0 => Hw.vr64(l + LK_IN), 1 => Hw.vr64(l + LK_OUT), 2 => Hw.vr64(l + LK_IN_BYTES), 3 => Hw.vr64(l + LK_OUT_BYTES), 6 => Hw.vr64(l + LK_IN_LOST), 7 => Hw.vr64(l + LK_OUT_LOST), _ => 0 }
+            put32(old + k * 4, v & 0xffff_ffff)
+            Hw.w64(new + k * 8, v)
+        }
+        out_end(mut o)
+    }
+}
+
+/// The link a message is about, by number or name.
+fn link_meant(m: u64, len: u64) -> u64 needs { Hw } fails { Errno } {
+    if len < NL_HEAD + LINK_PART { fail EINVAL }
+    let n = le32(m + NL_HEAD + 4)
+    if n != 0 {
+        if n > links_count() { fail ENODEV }
+        return link_at(n - 1)
+    }
+    let at = attribute(m, len, LINK_PART, 3, 1)
+    if at == 0 { fail EINVAL }
+    // Up to its zero, or the end of the attribute.
+    let most = le16(at - 4) - 4
+    let word: u64 = 0
+    let i: u64 = 0
+    while i < most && Hw.r8(at + i) != 0 {
+        if i == 8 { fail ENODEV }
+        word = word | (Hw.r8(at + i).to_u64() << (i * 8))
+        i += 1
+    }
+    let l = link_named(word, 0)
+    if l == 0 { fail ENODEV }
+    l
+}
+
+fn link_change(m: u64, len: u64) needs { Hw } fails { Errno } {
+    let l = link_meant(m, len)?
+    let mtu = attribute(m, len, LINK_PART, 4, 4)
+    if mtu != 0 {
+        let v = le32(mtu)
+        if v < 576 || v > (if Hw.r64(l + LK_KIND) == LINK_LOOP { 65536 } else { 1500 }) { fail EINVAL }
+        Hw.vw64(l + LK_MTU, v)
+    }
+    if le32(m + NL_HEAD + 12) & 1 != 0 { link_up(l, le32(m + NL_HEAD + 8) & 1 != 0) }
+}
+
+// ---- addresses: a family, how many bits name the network at 1, flags at 2, how far it reaches at 3, the link at 4
+
+const RTM_NEWADDR: u64 = 20
+const RTM_DELADDR: u64 = 21
+const RTM_GETADDR: u64 = 22
+const ADDRESS_PART: u64 = 8
+
+fn addresses_tell(mut o: Out, m: u64, len: u64) needs { Hw } fails { Errno } {
+    let family = if len > NL_HEAD { Hw.r8(m + NL_HEAD).to_u64() } else { 0 }
+    for four in 0..2 {
+        for i in 0..ADDRESSES_MAX {
+            let e = address_at(i)
+            let n = Hw.load_acq64(e + AD_LINK)
+            let a = addr_at(e)
+            let its = if is_four(a) { AF_INET } else { AF_INET6 }
+            // IPv4 first, as Linux has it.
+            if n == 0 || is_four(a) != (four == 0) || family != 0 && family != its { continue }
+            let l = link_at(n - 1)
+            let bits = Hw.r64(e + AD_BITS)
+            out_begin(mut o, RTM_NEWADDR, NL_MULTI, ADDRESS_PART)?
+            let b = o.at + o.len - ADDRESS_PART
+            Hw.w8(b, its.to_u8())
+            Hw.w8(b + 1, bits_out(a, bits).to_u8())
+            // It stays, and it was given by hand.
+            Hw.w8(b + 2, 0x80)
+            Hw.w8(b + 3, if is_loop(a) { 254 } else { 0 })
+            put32(b + 4, n)
+            out_address(mut o, 1, a)
+            if is_four(a) {
+                out_address(mut o, 2, a)
+                if Hw.r64(l + LK_KIND) != LINK_LOOP && bits < 127 { out_address(mut o, 4, addr_filled(a, bits)) }
+                out_text(mut o, 3, Hw.r64(l + LK_NAME))
+            }
+            out_number(mut o, 8, 0x80)
+            let life = out_attribute(mut o, 6, 16)
+            Hw.w64(life, NONE)
+            out_end(mut o)
+        }
+    }
+}
+
+fn address_change(m: u64, len: u64, add: bool, replace: bool) needs { Hw } fails { Errno } {
+    if len < NL_HEAD + ADDRESS_PART { fail EINVAL }
+    let family = Hw.r8(m + NL_HEAD).to_u64()
+    family_right(family)?
+    let n = le32(m + NL_HEAD + 4)
+    if n == 0 || n > links_count() { fail ENODEV }
+    let bits = bits_in(family, Hw.r8(m + NL_HEAD + 1).to_u64())?
+    let own = attribute_address(m, len, ADDRESS_PART, 2, family)
+    if !own.given { own = attribute_address(m, len, ADDRESS_PART, 1, family) }
+    if !own.given { fail EINVAL }
+    if !add {
+        address_remove(link_at(n - 1), own.addr)?
+        return
+    }
+    if is_any(own.addr) || is_multi(own.addr) { fail EINVAL }
+    if replace { let _ = try { address_remove(link_at(n - 1), own.addr)?; true } catch { Errno { .. } => false } }
+    address_add(link_at(n - 1), own.addr, bits)?
+}
+
+// ---- routes: a family, bits of where to at 1, the table at 4, who made it at 5, how far it reaches at 6, its kind at 7
+
+const RTM_NEWROUTE: u64 = 24
+const RTM_DELROUTE: u64 = 25
+const RTM_GETROUTE: u64 = 26
+const ROUTE_PART: u64 = 12
+
+fn routes_tell(mut o: Out, m: u64, len: u64, all: bool) needs { Hw } fails { Errno } {
+    let family = if len > NL_HEAD { Hw.r8(m + NL_HEAD).to_u64() } else { 0 }
+    if !all {
+        // The way to one address.
+        if len < NL_HEAD + ROUTE_PART { fail EINVAL }
+        family_right(family)?
+        let to = attribute_address(m, len, ROUTE_PART, 1, family)
+        if !to.given { fail EINVAL }
+        let local = addr_ours(to.addr)
+        let way = if local { Hop { link: link_at(0), next: to.addr, from: to.addr } } else { way_to(to.addr)? }
+        route_tell(mut o, to.addr, 128, if addr_same(way.next, to.addr) { ANY6 } else { way.next }, way.link, way.from, local, 0)?
+        return
+    }
+    for i in 0..ROUTES_MAX {
+        let r = route_at(i)
+        let n = Hw.load_acq64(r + RT_LINK)
+        let to = addr_at(r)
+        if n == 0 || family != 0 && family != (if is_four(to) { AF_INET } else { AF_INET6 }) { continue }
+        route_tell(mut o, to, Hw.r64(r + RT_BITS), addr_at(r + RT_NEXT), link_at(n - 1), addr_at(r + RT_FROM), false, NL_MULTI)?
+    }
+}
+
+fn route_tell(mut o: Out, to: Addr, bits: u64, next: Addr, l: u64, from: Addr, local: bool, flags: u64) needs { Hw } fails { Errno } {
+    out_begin(mut o, RTM_NEWROUTE, flags, ROUTE_PART)?
+    let b = o.at + o.len - ROUTE_PART
+    let far = !is_any(next)
+    Hw.w8(b, (if is_four(to) { AF_INET } else { AF_INET6 }).to_u8())
+    Hw.w8(b + 1, bits_out(to, bits).to_u8())
+    // The main table, or that of our own addresses. Made by the kernel for an address, or by hand.
+    Hw.w8(b + 4, if local { 255 } else { 254 })
+    Hw.w8(b + 5, if far { 3 } else { 2 })
+    Hw.w8(b + 6, if local { 254 } else { if far { 0 } else { 253 } })
+    Hw.w8(b + 7, if local { 2 } else { 1 })
+    out_number(mut o, 15, if local { 255 } else { 254 })
+    if bits_out(to, bits) != 0 { out_address(mut o, 1, to) }
+    if far { out_address(mut o, 5, next) }
+    if !is_any(from) { out_address(mut o, 7, from) }
+    out_number(mut o, 4, link_number(l))
+    out_end(mut o)
+}
+
+fn route_change(m: u64, len: u64, add: bool, new: bool) needs { Hw } fails { Errno } {
+    if len < NL_HEAD + ROUTE_PART { fail EINVAL }
+    let family = Hw.r8(m + NL_HEAD).to_u64()
+    family_right(family)?
+    let bits = bits_in(family, Hw.r8(m + NL_HEAD + 1).to_u64())?
+    let to = attribute_address(m, len, ROUTE_PART, 1, family)
+    if !to.given {
+        if bits_in(family, 0)? != bits { fail EINVAL }
+        to = Peer { addr: if family == AF_INET { ANY4 } else { ANY6 }, port: 0, given: true }
+    }
+    let next = attribute_address(m, len, ROUTE_PART, 5, family)
+    let from = attribute_address(m, len, ROUTE_PART, 7, family)
+    let at = attribute(m, len, ROUTE_PART, 4, 4)
+    let l: u64 = 0
+    if at != 0 {
+        let n = le32(at)
+        if n == 0 || n > links_count() { fail ENODEV }
+        l = link_at(n - 1)
+    }
+    if l == 0 && next.given && add { l = way_to(next.addr)?.link }
+    route_set(to.addr, bits, next, l, from, add)?
+}
+
+// ---- neighbors: a family, the link at 4, a state at 8
+
+const RTM_NEWNEIGH: u64 = 28
+const RTM_GETNEIGH: u64 = 30
+const NEIGHBOR_PART: u64 = 12
+
+fn neighbors_tell(mut o: Out) needs { Hw } fails { Errno } {
+    for i in 0..NEIGHBOR_SETS * 8 {
+        let e = neighbors() + i * 64
+        if Hw.load_acq64(e + NB_STATE) == 0 { continue }
+        let a = addr_at(e)
+        let l = Hw.r64(e + NB_LINK)
+        let known = Hw.r64(e + NB_STATE) == NB_KNOWN
+        let mac = Hw.r64(e + NB_CARD)
+        let now = nanos()
+        out_begin(mut o, RTM_NEWNEIGH, NL_MULTI, NEIGHBOR_PART)?
+        let b = o.at + o.len - NEIGHBOR_PART
+        Hw.w8(b, (if is_four(a) { AF_INET } else { AF_INET6 }).to_u8())
+        put32(b + 4, link_number(l))
+        // Reachable, stale, or not found yet.
+        put16(b + 8, if !known { 1 } else { if now - smaller(Hw.r64(e + NB_HEARD), now) < NEIGHBOR_FRESH { 2 } else { 4 } })
+        Hw.w8(b + 11, 1)
+        out_address(mut o, 1, a)
+        if known { put_card(out_attribute(mut o, 2, 6), mac) }
+        out_end(mut o)
+    }
+}

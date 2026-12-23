@@ -51,6 +51,8 @@ const LINKS_ADDRESSES: u64 = 4096 - 72
 const LINKS_ROUTES: u64 = 4096 - 80
 const LINKS_NEIGHBORS: u64 = 4096 - 88
 const LINKS_NEIGHBOR_LOCK: u64 = 4096 - 112
+/// The first packet socket and a lock, see `io/tap.blood`.
+pub const LINKS_TAPS: u64 = 4096 - 144
 const LINKS_ONLY: u64 = 15
 
 /// The table of neighbors, see `io/ip.blood`, and its lock.
@@ -98,7 +100,7 @@ pub fn link_at(n: u64) -> u64 needs { Hw } { global(V_LINKS) + n * LINK_SIZE }
 pub fn link_number(l: u64) -> u64 needs { Hw } { (l - global(V_LINKS)) / LINK_SIZE + 1 }
 pub fn link_is_up(l: u64) -> bool needs { Hw } { Hw.vr64(l + LK_FLAGS) & LINK_UP != 0 }
 
-fn link_named(name: u64, more: u64) -> u64 needs { Hw } {
+pub fn link_named(name: u64, more: u64) -> u64 needs { Hw } {
     for i in 0..links_count() { if Hw.r64(link_at(i) + LK_NAME) == name && more == 0 { return link_at(i) } }
     0
 }
@@ -245,7 +247,11 @@ pub fn way_to(to: Addr) -> Hop needs { Hw } fails { Errno } {
             most = bits + 1
         }
     }
-    if best == 0 { fail ENETUNREACH }
+    if best == 0 {
+        // Who has no address yet asks everyone for one: over the first card that is up.
+        if is_four(to) && to.lo == 0xffff_ffff_ffff_0000 { for i in 1..links_count() { if link_is_up(link_at(i)) { return Hop { link: link_at(i), next: to, from: ANY4 } } } }
+        fail ENETUNREACH
+    }
     let next = addr_at(best + RT_NEXT)
     Hop { link: link_at(Hw.r64(best + RT_LINK) - 1), next: if is_any(next) { to } else { next }, from: addr_at(best + RT_FROM) }
 }
@@ -276,7 +282,7 @@ pub fn addr_cuts(to: Addr) -> bool needs { Hw } {
     can & (if is_four(to) { CAN_CUT4 } else { CAN_CUT6 }) != 0
 }
 
-fn link_up(l: u64, up: bool) needs { Hw } {
+pub fn link_up(l: u64, up: bool) needs { Hw } {
     if up { let _ = Hw.or64(l + LK_FLAGS, LINK_UP | LINK_RUNS) } else { let _ = Hw.and64(l + LK_FLAGS, (LINK_UP | LINK_RUNS) ^ NONE) }
 }
 
@@ -415,18 +421,25 @@ fn route_ioctl(at: u64, add: bool) needs { Hw } fails { Errno } {
     }
     let gateway = flags & 2 != 0
     if gateway && l == 0 { l = way_to(addr4(next))?.link }
+    route_set(addr4(to), bits, if gateway { Peer { addr: addr4(next), port: 0, given: true } } else { NOBODY }, l, NOBODY, add)?
+}
+
+/// Add a route or take one away: where to, how many bits of that count, the next machine if any, the link, and the address
+/// to use if not the link's first.
+pub fn route_set(to: Addr, bits: u64, next: Peer, l: u64, from: Peer, add: bool) needs { Hw } fails { Errno } {
     mutex_lock(links_mutex())
     let r: Result<u64, Errno> = try {
         let place: u64 = 0
         for i in 0..ROUTES_MAX {
             let r = route_at(i)
-            if Hw.r64(r + RT_LINK) != 0 && is_four(addr_at(r)) && Hw.r64(r + RT_BITS) == bits && addr_same(addr_at(r), addr_masked(addr4(to), bits)) && (!gateway || add || addr_same(addr_at(r + RT_NEXT), addr4(next))) { place = r }
+            if Hw.r64(r + RT_LINK) != 0 && is_four(addr_at(r)) == is_four(to) && Hw.r64(r + RT_BITS) == bits && addr_same(addr_at(r), addr_masked(to, bits)) && (add || !next.given || addr_same(addr_at(r + RT_NEXT), next.addr)) { place = r }
         }
         if add {
             if place != 0 { fail EEXIST }
             if l == 0 { fail ENODEV }
-            let own = link_address(l, true)
-            route_put(addr_masked(addr4(to), bits), bits, if gateway { addr4(next) } else { ANY6 }, l, if own == 0 { ANY4 } else { addr_at(own) })?
+            let own = link_address(l, is_four(to))
+            let none = if is_four(to) { ANY4 } else { ANY6 }
+            route_put(addr_masked(to, bits), bits, if next.given { next.addr } else { ANY6 }, l, if from.given { from.addr } else { if own == 0 { none } else { addr_at(own) } })?
         } else {
             if place == 0 { fail ESRCH }
             Hw.store_rel64(place + RT_LINK, 0)

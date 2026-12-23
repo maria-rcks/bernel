@@ -152,6 +152,11 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             limit_change(0, a, 0, b)?
             0
         }
+        140 => priority_get(a & 0xffff_ffff, b & 0xffff_ffff)?,
+        141 => {
+            priority_set(a & 0xffff_ffff, b & 0xffff_ffff, c & 0xffff_ffff)?
+            0
+        }
         160 => {
             // The new one comes from the program's memory, so 0 is no way to leave it out here.
             if b == 0 { fail EFAULT }

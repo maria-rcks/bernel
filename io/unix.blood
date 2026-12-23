@@ -522,6 +522,12 @@ pub fn message_free(m: u64) needs { Hw } {
     object_free(K_MESSAGE, m)
 }
 
+/// Say who sent it: an object of the names' kind with `len` bytes.
+pub fn message_from(m: u64, from: u64, len: u64) needs { Hw } {
+    Hw.w64(m + MS_FROM, from)
+    Hw.w64(m + MS_FROM_LEN, len)
+}
+
 /// Where byte `off` of a message is, and in `n` how many follow it in a row.
 pub fn message_at(m: u64, off: u64, mut n: u64) -> u64 needs { Hw } {
     let left = Hw.r64(m + MS_LEN) - off
@@ -820,7 +826,7 @@ fn stream_take(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
 }
 
 /// Take one record: what doesn't fit is lost.
-fn record_take_out(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+pub fn record_take_out(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
     let s = a.s
     let peek = a.flags & MSG_PEEK != 0
     let m = Hw.r64(s + U_FIRST)

@@ -985,7 +985,10 @@ fn call_truncate(at: u64, size: u64) -> u64 needs { Hw } fails { Errno } {
     let r: Result<u64, Errno> = try {
         if !may(node_of(p), MAY_WRITE) { fail EACCES }
         if mount_reads_only(p.mount) { fail EROFS }
-        resize(node_of(p), size)?
+        write_begin(node_of(p))?
+        let r: Result<u64, Errno> = try { resize(node_of(p), size)? }
+        write_end(node_of(p))
+        unpack(r)?
     }
     place_let_go(p)
     unpack(r)?

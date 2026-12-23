@@ -262,7 +262,7 @@ fn process_new(from: u64, space: u64) -> u64 needs { Hw } fails { Errno } {
         }
     }
     let grouped = groups_copy(r, from)
-    Hw.copy(limits, Hw.r64(from + R_LIMITS), LIMITS_SIZE)
+    Hw.copy(limits, Hw.r64(from + R_LIMITS), LIMITS_WHOLE)
     Hw.copy(r + R_SUID, from + R_SUID, 16)
     // The handlers, not what is pending.
     Hw.copy(DIRECT + signals, Hw.r64(from + R_SIGNALS), PAGE / 2)
@@ -982,6 +982,7 @@ const FIRST_LINE: u64 = 255
 
 fn exec_file(file: u64, name: Bytes, words: u64, args: u64, env: u64) needs { Hw } fails { Errno } {
     file_runs(file)?
+    run_begin(file)?
     let page = frame_try()
     if page == 0 { fail ENOMEM }
     let line = Bytes { at: DIRECT + page, len: FIRST_LINE }

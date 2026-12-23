@@ -27,6 +27,8 @@ pub const I_TTL: u64 = 480
 pub const I_TOS: u64 = 488
 /// Who made it, for sharing a port.
 pub const I_USER: u64 = 496
+/// The number of the link it is bound to, or 0.
+pub const I_LINK: u64 = 504
 pub const I_SIZE: u64 = 512
 
 /// In [[I_FLAGS]]: it is in the table of ports; the program chose the address, the port; it has another side; only IPv6.

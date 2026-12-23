@@ -45,6 +45,8 @@ pub const N_NAME: u64 = 352
 /// Records of who locked which part, see `io/locks.blood`, and for a named pipe that is open its pipe.
 pub const N_LOCKS: u64 = 360
 pub const N_PIPE: u64 = 368
+/// How many have it open for writing, and in the upper half how many run it. Never both, see [[run_begin]].
+pub const N_USES: u64 = 376
 /// Blocks of 512 bytes, as `stat` shows them.
 pub const N_SECTORS: u64 = 320
 /// The file system's own, from here to 640.

@@ -62,6 +62,9 @@ pub fn socket_begin(s: u64, family: u64, kind: u64, protocol: u64) needs { Hw } 
     Hw.w64(s + S_READ_ROOM, ROOM_FIRST)
 }
 
+/// Whether it is one of the internet's. What is neither that nor a Unix socket is one of `io/netlink.blood` or `io/tap.blood`.
+fn is_inet(s: u64) -> bool needs { Hw } { Hw.r64(s + S_FAMILY) == AF_INET || Hw.r64(s + S_FAMILY) == AF_INET6 }
+
 @inline
 fn is_unix(s: u64) -> bool needs { Hw } { Hw.r64(s + S_FAMILY) == AF_UNIX }
 
@@ -126,7 +129,14 @@ fn ask_try(mut a: Ask) -> Result<u64, Errno> needs { Hw } {
             _ => try unix_connect(mut a),
         }
     }
-    try inet_ask(mut a)
+    if is_inet(a.s) { return try inet_ask(mut a) }
+    let tap = Hw.r64(a.s + S_FAMILY) == AF_PACKET
+    match a.what {
+        ASK_SEND => if tap { try tap_send(mut a) } else { try netlink_send(mut a) },
+        ASK_RECEIVE => try netlink_receive(mut a),
+        ASK_CONNECT if !tap => .Ok(0),
+        _ => .Err(ENOTSUP),
+    }
 }
 
 /// Do it, waiting for as long as the socket and the flags allow.
@@ -236,7 +246,7 @@ pub fn socket_poll(f: u64) -> u64 needs { Hw } { if is_unix(file_data(f)) { unix
 
 pub fn socket_close(f: u64) needs { Hw } { close(file_data(f)) }
 
-fn close(s: u64) needs { Hw } { if is_unix(s) { unix_close(s) } else { inet_close(s) } }
+fn close(s: u64) needs { Hw } { if is_unix(s) { unix_close(s) } else { if Hw.r64(s + S_FAMILY) == AF_PACKET { tap_close(s) } else { inet_close(s) } } }
 
 /// A descriptor for a new socket, whose only user it is.
 fn socket_file(s: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
@@ -255,6 +265,8 @@ fn socket_new(family: u64, kind: u64, protocol: u64) -> u64 needs { Hw } fails {
     match family {
         AF_UNIX => unix_new(kind & 0xff, protocol)?,
         AF_INET | AF_INET6 => inet_new(family, kind & 0xff, protocol)?,
+        AF_NETLINK => netlink_new(kind & 0xff, protocol)?,
+        AF_PACKET => tap_new(kind & 0xff, protocol)?,
         _ => fail EAFNOSUPPORT,
     }
 }
@@ -335,7 +347,7 @@ fn call_with_name(fd: u64, at: u64, len: u64, what: u64) -> u64 needs { Hw } fai
         let r: Result<u64, Errno> = try {
             if name.len < 2 { fail EINVAL }
             if is_unix(s) && le16(name.at) != AF_UNIX && !(what == NAMES_CONNECT && le16(name.at) == 0) { fail EINVAL }
-            if what == NAMES_BIND { if is_unix(s) { unix_bind(s, name)? } else { inet_bind(s, name)? } } else {
+            if what == NAMES_BIND { if is_unix(s) { unix_bind(s, name)? } else { if is_inet(s) { inet_bind(s, name)? } else { if Hw.r64(s + S_FAMILY) == AF_PACKET { tap_bind(s, name)? } else { netlink_bind(s, name)? } } } } else {
                 let a = ask_new(ASK_CONNECT, s, pieces_of(Buf { at: 0, left: 0, user: false }), if file_flags(f) & O_NONBLOCK != 0 { MSG_DONTWAIT } else { 0 })
                 a.name = name.at
                 a.name_len = name.len
@@ -389,7 +401,18 @@ pub fn call_accept(fd: u64, at: u64, len_at: u64, flags: u64) -> u64 needs { Hw 
 }
 
 fn socket_name_out(s: u64, other: bool, at: u64, len_at: u64) needs { Hw } fails { Errno } {
-    if is_unix(s) { unix_name_out(s, other, at, len_at)? } else { peer_name_out(s, inet_name(s, other)?, at, len_at)? }
+    if is_unix(s) { unix_name_out(s, other, at, len_at)? } else {
+        if is_inet(s) { peer_name_out(s, inet_name(s, other)?, at, len_at)? } else {
+            let tap = Hw.r64(s + S_FAMILY) == AF_PACKET
+            if tap && other { fail ENOTSUP }
+            let page = frame_try()
+            if page == 0 { fail ENOMEM }
+            if tap { tap_name(s, DIRECT + page) } else { netlink_name(s, other, DIRECT + page) }
+            let r: Result<u64, Errno> = try { name_out(Bytes { at: DIRECT + page, len: if tap { 20 } else { 12 } }, at, len_at)?; 0 }
+            frame_free(page)
+            let _ = unpack(r)?
+        }
+    }
 }
 
 /// An address of the internet to a program, with its length.
@@ -441,7 +464,7 @@ fn send_named(f: u64, v: Pieces, flags: u64, name: u64, name_len: u64, files: u6
         a.has_creds = true
     }
     let n = Bytes { at: 0, len: 0 }
-    if name != 0 && name_len & 0xffff_ffff != 0 { if is_unix(a.s) { n = name_in(name, name_len & 0xffff_ffff)? } else { a.peer = peer_from_user(a.s, name, name_len & 0xffff_ffff)? } }
+    if name != 0 && name_len & 0xffff_ffff != 0 { if !is_inet(a.s) { n = name_in(name, name_len & 0xffff_ffff)? } else { a.peer = peer_from_user(a.s, name, name_len & 0xffff_ffff)? } }
     a.name = n.at
     a.name_len = n.len
     let r: Result<u64, Errno> = try { send_all(f, mut a)? }
@@ -694,6 +717,11 @@ pub fn call_setsockopt(fd: u64, level: u64, what: u64, at: u64, len: u64) -> u64
         let s = socket_of(f)?
         if level & 0xffff_ffff != SOL_SOCKET {
             if is_unix(s) { fail ENOTSUP }
+            // What they can be told so far changes nothing: which groups to hear of, and how strictly to read.
+            if !is_inet(s) {
+                file_drop(f)
+                return 0
+            }
             // These may also be a single byte.
             if len & 0xffff_ffff == 0 { fail EINVAL }
             let v = get_user32(at)?.to_u64()
@@ -721,6 +749,15 @@ pub fn call_setsockopt(fd: u64, level: u64, what: u64, at: u64, len: u64) -> u64
                 if n == 9 && !is_unix(s) && is_tcp(s) { tcp_alive_begin(s) }
             }
             12 => {}
+            // SO_BINDTODEVICE: only what goes to everyone asks for it so far. SO_ATTACH_FILTER: whoever has one must be able to
+            // do without, because packets may come before it is in place.
+            25 => {
+                let word = if v == 0 { 0 } else { get_user32(at)?.to_u64() & 0xffff_ffff }
+                if len & 0xffff_ffff > 4 { word = word | ((get_user32(at + 4)?.to_u64()) << 32) }
+                if !is_inet(s) || word != 0 && link_named(word, 0) == 0 { fail ENODEV }
+                Hw.w64(s + I_LINK, if word == 0 { 0 } else { link_number(link_named(word, 0)) })
+            }
+            26 | 27 => {}
             // SO_LINGER: whether, and for how many seconds.
             13 => {
                 if len & 0xffff_ffff < 8 { fail EINVAL }
@@ -741,7 +778,7 @@ pub fn call_getsockopt(fd: u64, level: u64, what: u64, at: u64, len_at: u64) -> 
         let s = socket_of(f)?
         let room = get_user32(len_at)?.to_u64()
         if room >= 1 << 31 { fail EINVAL }
-        if level & 0xffff_ffff != SOL_SOCKET && is_unix(s) { fail ENOTSUP }
+        if level & 0xffff_ffff != SOL_SOCKET && !is_inet(s) { fail if is_unix(s) { ENOTSUP } else { ENOPROTOOPT } }
         let size: u64 = 4
         let low: u64 = 0
         let high: u64 = 0

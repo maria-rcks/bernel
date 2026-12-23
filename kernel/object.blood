@@ -31,7 +31,7 @@ fn object_size(kind: u64) -> u64 {
         K_SPACE => SPACE_SIZE,
         K_AREA => AREA_SIZE,
         K_SIGNAL_QUEUE => 48,
-        K_LIMITS => LIMITS_SIZE,
+        K_LIMITS => LIMITS_WHOLE,
         _ => io_object_size(kind),
     }
 }

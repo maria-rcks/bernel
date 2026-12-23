@@ -1,0 +1,142 @@
+/// Packet sockets: a program gets what a card brings, as it came, and sends what it likes. DHCP clients need them, because
+/// they speak before the machine has an address.
+namespace bernel
+
+pub const AF_PACKET: u64 = 17
+pub const SOCK_RAW: u64 = 3
+
+/// The protocol it wants, as a number, where others keep their port, and the link's number or 0 for all.
+const TP_PROTOCOL: u64 = I_PORT
+const TP_LINK: u64 = I_ITS_PORT
+const EVERYTHING: u64 = 3
+
+/// The first of them in a list. Readers take no lock: one that left stays linked, and goes with [[retire]].
+fn taps() -> u64 needs { Hw } { global(V_LINKS) + LINKS_TAPS }
+
+pub fn tap_new(kind: u64, protocol: u64) -> u64 needs { Hw } fails { Errno } {
+    if my_uid() != 0 { fail EPERM }
+    if kind != SOCK_DGRAM && kind != SOCK_RAW { fail ESOCKTNOSUPPORT }
+    let s = object_new(K_UDP)?
+    socket_begin(s, AF_PACKET, kind, protocol)
+    Hw.w64(s + I_COUNT, 1)
+    Hw.w64(s + TP_PROTOCOL, turn16(protocol))
+    let flags = lock(taps() + 8)
+    Hw.w64(s + I_NEXT, Hw.r64(taps()))
+    Hw.store_rel64(taps(), s)
+    unlock(taps() + 8, flags)
+    s
+}
+
+pub fn tap_close(s: u64) needs { Hw } {
+    let flags = lock(taps() + 8)
+    let at = taps()
+    while Hw.r64(at) != 0 && Hw.r64(at) != s { at = Hw.r64(at) + I_NEXT }
+    if Hw.r64(at) == s { Hw.store_rel64(at, Hw.r64(s + I_NEXT)) }
+    unlock(taps() + 8, flags)
+    // Whoever found it a moment ago can't hang anything into it after this.
+    udp_shut(s, SHUT_READ | SHUT_WRITE)
+    messages_free(queue_take(s))
+    inet_drop(s)
+}
+
+/// `struct sockaddr_ll`: the family, the protocol at 2 in the order of the wire, the link at 4, the kind of card at 8, whom it
+/// was for at 10, how long the card's address is at 11, and that at 12. 20 bytes.
+pub fn tap_bind(s: u64, name: Bytes) needs { Hw } fails { Errno } {
+    if name.len < 12 || le16(name.at) != AF_PACKET { fail EINVAL }
+    let n = le32(name.at + 4)
+    if n > links_count() { fail ENODEV }
+    if le16(name.at + 2) != 0 { Hw.vw64(s + TP_PROTOCOL, turn16(le16(name.at + 2))) }
+    Hw.vw64(s + TP_LINK, n)
+}
+
+fn tap_name_put(to: u64, protocol: u64, link: u64, whom: u64, mac: u64) needs { Hw } {
+    let loops = link == 1
+    Hw.w64(to, AF_PACKET | (turn16(protocol) << 16) | (link << 32))
+    Hw.w64(to + 8, (if loops { 772 } else { 1 }) | (whom << 16) | (6 << 24) | ((mac & 0xffff_ffff) << 32))
+    Hw.w32(to + 16, (mac >> 32).to_u32())
+}
+
+pub fn tap_name(s: u64, to: u64) needs { Hw } {
+    let n = Hw.r64(s + TP_LINK)
+    tap_name_put(to, Hw.r64(s + TP_PROTOCOL), n, 0, if n == 0 { 0 } else { Hw.r64(link_at(n - 1) + LK_ADDRESS) })
+}
+
+/// A frame came in: a copy for everyone who wants such. `h` is its Ethernet header.
+pub fn taps_see(l: u64, c: u64, off: u64, len: u64, h: u64) needs { Hw } {
+    let s = Hw.load_acq64(taps())
+    if s == 0 { return }
+    let protocol = turn16(le16(h + 12))
+    let to = card_of(h)
+    let whom: u64 = if to == Hw.r64(l + LK_ADDRESS) { 0 } else { if to == EVERY_CARD { 1 } else { if to & 1 != 0 { 2 } else { 3 } } }
+    while s != 0 {
+        let want = Hw.vr64(s + TP_PROTOCOL)
+        let link = Hw.vr64(s + TP_LINK)
+        if (want == EVERYTHING || want == protocol) && (link == 0 || link == link_number(l)) { tap_give(s, l, c, off, len, protocol, whom, card_of(h + 6)) }
+        s = Hw.load_acq64(s + I_NEXT)
+    }
+}
+
+fn tap_give(s: u64, l: u64, c: u64, off: u64, len: u64, protocol: u64, whom: u64, mac: u64) needs { Hw } {
+    if Hw.vr64(s + U_BYTES) + Hw.vr64(s + U_MESSAGES) * 768 > Hw.r64(s + S_READ_ROOM) { return }
+    // Without the header for one that doesn't want it.
+    let skip = if Hw.r64(s + S_TYPE) == SOCK_RAW { 0 } else { ETHERNET }
+    let n = len - skip
+    let m = try { message_make(n)? } catch { Errno { .. } => 0 }
+    if m == 0 { return }
+    let done: u64 = 0
+    while done < n {
+        let k: u64 = 0
+        let to = message_at(m, done, mut k)
+        k = smaller(k, n - done)
+        chunk_copy(c, off + skip + done, k, to)
+        done += k
+    }
+    let from = try { object_new(K_LONG_NAME)? } catch { Errno { .. } => 0 }
+    if from != 0 {
+        tap_name_put(from, protocol, link_number(l), whom, mac)
+        message_from(m, from, 20)
+    }
+    if message_hang(s, m) { wake(s + S_READERS, IN, 1) } else { message_free(m) }
+}
+
+/// Send one frame, with the header the program made, or with one from the address it names.
+pub fn tap_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    let s = a.s
+    let n = a.v.left
+    let raw = Hw.r64(s + S_TYPE) == SOCK_RAW
+    let link = Hw.r64(s + TP_LINK)
+    let protocol = Hw.r64(s + TP_PROTOCOL)
+    let mac: u64 = 0
+    if a.name != 0 {
+        if a.name_len < 12 || le16(a.name) != AF_PACKET { fail EINVAL }
+        link = le32(a.name + 4)
+        if le16(a.name + 2) != 0 { protocol = turn16(le16(a.name + 2)) }
+        if a.name_len >= 18 { mac = card_of(a.name + 12) }
+    }
+    if link == 0 || link > links_count() { fail ENXIO }
+    let l = link_at(link - 1)
+    if !link_is_up(l) { fail ENETDOWN }
+    if Hw.r64(l + LK_KIND) == LINK_LOOP { fail ENOTSUP }
+    let most = Hw.r64(l + LK_MTU) + (if raw { ETHERNET } else { 0 })
+    if n > most { fail EMSGSIZE }
+    if raw && n < ETHERNET { fail EINVAL }
+    let f = frame_try()
+    if f == 0 { fail ENOBUFS }
+    let h = DIRECT + f
+    let head = if raw { 0 } else { ETHERNET }
+    let r: Result<u64, Errno> = try { pieces_get(mut a.v, h + head, n)?; 0 }
+    if r is .Err(e) {
+        frame_free(f)
+        fail e
+    }
+    if !raw {
+        put_card(h, mac)
+        put_card(h + 6, Hw.r64(l + LK_ADDRESS))
+        put_turned(h + 12, protocol)
+    }
+    if !frame_out(l, f, larger(head + n, 60)) {
+        frame_free(f)
+        fail ENOBUFS
+    }
+    n
+}

@@ -13,6 +13,8 @@ const OP_AHEAD: u64 = 40
 pub const OP_NEXT: u64 = 64
 /// For a named pipe opened without waiting: how often it had been opened for writing by then, or all ones.
 pub const OP_WRITERS: u64 = 88
+/// 1 for a program that runs.
+const OP_RUNS: u64 = 96
 
 /// Open `at` as `flags` say. Takes over its references. `made` says this caller just created it, so its mode doesn't
 /// matter yet.
@@ -100,18 +102,46 @@ fn open_device(at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errno 
 
 /// A file with an object of ours behind it. Takes over the references of `at` when it succeeds.
 pub fn open_file(kind: u64, at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
-    let o = object_new(K_OPEN)?
+    let writes = writes_to_disk(kind, n, flags)
+    if writes { write_begin(n)? }
+    let o = object_new(K_OPEN) ?? 0
+    if o == 0 {
+        if writes { write_end(n) }
+        fail ENOMEM
+    }
     Hw.w64(o + OP_MOUNT, at.mount)
     Hw.w64(o + OP_NAME, at.name)
     Hw.w64(o + OP_NODE, n)
     // What opening was about doesn't stay.
     let f = try { file_new(kind, o, flags & ((O_CREAT | O_EXCL | O_TRUNC | O_NOFOLLOW | O_CLOEXEC | 0x100) ^ NONE))? } catch { e => {
         object_free(K_OPEN, o)
+        if writes { write_end(n) }
         fail e
     } }
     node_keep(n)
-    if writes_to_disk(kind, n, flags) { mount_writer(at.mount, 1) }
+    if writes { mount_writer(at.mount, 1) }
     f
+}
+
+// ---- a program that runs can't be written to, or it would crash, and one that is being written can't be run
+
+pub fn write_begin(n: u64) needs { Hw } fails { Errno } {
+    if Hw.add64(n + N_USES, 1) >> 32 == 0 { return }
+    write_end(n)
+    fail ETXTBSY
+}
+
+pub fn write_end(n: u64) needs { Hw } { let _ = Hw.add64(n + N_USES, NONE) }
+
+/// This open file is a program about to run. That lasts until its last user closes it: a process keeps its program open.
+pub fn run_begin(f: u64) needs { Hw } fails { Errno } {
+    let n = file_node(f)
+    if n == 0 || file_kind(f) != KIND_FILE { return }
+    if Hw.add64(n + N_USES, 1 << 32) & 0xffff_ffff != 0 {
+        let _ = Hw.add64(n + N_USES, NONE << 32)
+        fail ETXTBSY
+    }
+    Hw.w64(open_of(f) + OP_RUNS, 1)
 }
 
 /// Whether an open file keeps its file system from becoming read-only.
@@ -122,7 +152,11 @@ pub fn open_close(f: u64) needs { Hw } {
     if o == 0 { return }
     let n = Hw.r64(o + OP_NODE)
     locks_of_file(f, n)
-    if writes_to_disk(file_kind(f), n, file_flags(f)) { mount_writer(Hw.r64(o + OP_MOUNT), NONE) }
+    if writes_to_disk(file_kind(f), n, file_flags(f)) {
+        mount_writer(Hw.r64(o + OP_MOUNT), NONE)
+        write_end(n)
+    }
+    if Hw.r64(o + OP_RUNS) != 0 { let _ = Hw.add64(n + N_USES, NONE << 32) }
     if Hw.r64(o + OP_NEXT) != 0 { name_drop(Hw.r64(o + OP_NEXT)) }
     node_drop(Hw.r64(o + OP_NODE))
     place_let_go(Place { mount: Hw.r64(o + OP_MOUNT), name: Hw.r64(o + OP_NAME) })

@@ -1,6 +1,7 @@
 // Paths, links, renames, directories and sizes, printed so that the output can be compared with Linux. With an argument
 // it does all of it in a file system of that kind on /dev/vda, else in tmpfs.
 #define _GNU_SOURCE
+#include <sys/wait.h>
 #include <signal.h>
 #include <sys/uio.h>
 #include <dirent.h>
@@ -51,6 +52,7 @@ static void list(const char *p) {
 }
 static char big[300000], back[300000];
 int main(int argc, char **argv) {
+    if (argc > 1) { write(5, "", 1); for (;;) pause(); }
     setvbuf(stdout, 0, _IONBF, 0);
     mkdir("/dev", 0755);
     say("mount /dev", mount("dev", "/dev", "devtmpfs", 0, 0) < 0 && errno != EBUSY ? -1 : 0);
@@ -151,6 +153,9 @@ int main(int argc, char **argv) {
     say("none", writev(f, v, 0)), say("only empty", writev(f, v + 1, 1)), say("too many", writev(f, v, 1025)), v[1].iov_len = -1, say("negative", writev(f, v, 2)), v[1] = (struct iovec){(void *)-4096, 5}, say("bad piece", writev(f, v, 2)), v[1] = (struct iovec){"", 0}, close(f);
     f = open("vec", O_WRONLY | O_APPEND), say("append", writev(f, v, 2)), stat("vec", &s), say("size", s.st_size), say("can't read", readv(f, w, 1)), close(f), f = open("vec", O_RDONLY), say("can't write", writev(f, v, 1)), close(f), unlink("vec");
     pipe(pp), say("pipe", writev(pp[1], v, 4)), say("pipe place", pwritev(pp[1], v, 1, 0)), say("what is there", readv(pp[0], w, 3)), write(pp[1], big, 3), say("less", readv(pp[0], w, 3)), signal(SIGPIPE, SIG_IGN), close(pp[0]), say("nobody", writev(pp[1], v, 1)), close(pp[1]), say("closed", readv(pp[1], w, 1));
+    // a program that runs can't be written to, and one that is open for writing can't be run
+    int src = open("/paths", O_RDONLY), dst = open("prog", O_CREAT | O_RDWR, 0755), part, k, x; while ((part = read(src, big, 65536)) > 0) write(dst, big, part); close(src); if (!(k = fork())) { execl("/w/prog", "prog", "wait", NULL), _exit(errno == ETXTBSY ? 7 : 9); } waitpid(k, &x, 0), say("open for writing", WEXITSTATUS(x)), close(dst);
+    pipe(pp); if (!(k = fork())) { dup2(pp[1], 5), execl("/w/prog", "prog", "wait", NULL), _exit(9); } read(pp[0], t, 1), say("write to it", open("prog", O_WRONLY)), say("cut it open", open("prog", O_RDONLY | O_TRUNC)), say("cut it", truncate("prog", 5)), f = open("prog", O_RDONLY), say("read it", f >= 0), close(f), say("new rights", chmod("prog", 0700)), say("another name", rename("prog", "prog2")), say("still runs", open("prog2", O_RDWR)); if (!fork()) _exit(0); wait(0), say("and still", open("prog2", O_RDWR)), kill(k, 9), waitpid(k, &x, 0), f = open("prog2", O_RDWR), say("ended", f >= 0), close(f), say("cut it", truncate("prog2", 5)), unlink("prog2"), close(pp[0]), close(pp[1]);
     // devices
     f = open("/dev/null", O_RDWR), say("null", write(f, big, 1000)), say("empty", read(f, t, 9)), close(f);
     f = open("/dev/zero", O_RDWR), t[0] = 1, say("zero", read(f, t, 99)), say("is", t[0]), close(f);
