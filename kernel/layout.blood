@@ -68,6 +68,8 @@ pub const V_RUN_COUNT: u64 = 1728
 /// The frame of [[kernel/vdso.blood]], and nanoseconds for each tick of the TSC in 60 bits after the point.
 pub const V_VDSO: u64 = 1736
 pub const V_NANO_FACTOR: u64 = 1744
+/// How many logins there were, see [[login_set]].
+pub const V_LOGINS: u64 = 1752
 /// The address of each processor's block.
 pub const V_CPU_TABLE: u64 = 2048
 pub const CPUS_MAX: u64 = 256

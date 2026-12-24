@@ -322,16 +322,24 @@ fn proc_node(fs: u64, what: u64, mode: u64, pid: u64, serial: u64, extra: u64) -
         if pid != 0 {
             let flags = family_lock()
             let r = process_known(pid, serial)
-            if r != 0 {
-                Hw.w64(n + N_UID, Hw.r64(r + R_EUID))
-                Hw.w64(n + N_GID, Hw.r64(r + R_EGID))
-            }
+            if r != 0 { proc_owner(n, r) }
             family_unlock(flags)
         }
         if mode & S_IFMT == S_IFDIR { let _ = node_set(n, NODE_LIVE) }
         node_loaded(n, true)
     }
     n
+}
+
+/// The files of a process are its user's. Those of one that doesn't want to be looked into are root's, but the folder and
+/// its descriptors still show the user, because it may look at those itself.
+fn proc_owner(n: u64, r: u64) needs { Hw } {
+    let what = proc_what(n)
+    let shown = Hw.vr64(r + R_HIDDEN) == 0 || what == E_PROCESS || what == E_THREAD || what == E_TASKS || what == E_FDS || what == E_FD_INFOS
+    let user: u64 = if shown { Hw.vr64(r + R_EUID) } else { 0 }
+    let group: u64 = if shown { Hw.vr64(r + R_EGID) } else { 0 }
+    if Hw.vr64(n + N_UID) != user { Hw.vw64(n + N_UID, user) }
+    if Hw.vr64(n + N_GID) != group { Hw.vw64(n + N_GID, group) }
 }
 
 /// The process with that number, if it is still the same one. With the family locked.
@@ -351,6 +359,7 @@ pub fn proc_name_good(nm: u64) -> bool needs { Hw } {
     if pid == 0 { return true }
     let r = process_find(pid)
     if r == 0 || Hw.vr64(r + R_SERIAL) & 0xffff_ffff != Hw.r64(n + N_SERIAL) { return false }
+    proc_owner(n, r)
     let extra = proc_extra(n)
     match proc_what(n) {
         E_FD | E_FD_INFO => {
@@ -513,7 +522,7 @@ fn number_after(what: u64, pid: u64, serial: u64, from: u64) -> u64 needs { Hw }
 // ---- links
 
 /// Whether the running program may look into process `r`: it is root's, or its own.
-fn may_look(r: u64) -> bool needs { Hw } { my_uid() == 0 || my_uid() == Hw.r64(r + R_EUID) }
+fn may_look(r: u64) -> bool needs { Hw } { r == this_process() || my_uid() == 0 || (my_uid() == Hw.r64(r + R_EUID) && Hw.vr64(r + R_HIDDEN) == 0) }
 
 /// What a link leads to: a file held in `f`, a place held in `place`, or neither, and then [[proc_link]] has its text.
 @derive(Copy)
@@ -1133,6 +1142,7 @@ const L_LIMITS: u64 = 3600
 const L_NICE: u64 = 3592
 /// Which processors its thread may run on.
 const L_ALLOWED: u64 = 3552
+const L_LOGIN: u64 = 3544
 
 /// Copy process `pid` to `to`, and hold its memory, whose address is then [[R_SPACE]] of the copy. With `thread`, state
 /// and name are that thread's.
@@ -1154,6 +1164,7 @@ fn look_at(pid: u64, serial: u64, thread: u64, to: u64) -> bool needs { Hw } {
             any = Hw.r64(any + T_SIBLING_NEXT)
         }
         Hw.w64(to + L_THREADS, count)
+        Hw.w64(to + L_LOGIN, login_of(r, thread))
         Hw.w64(to + L_FILES, fds_end(r))
         // Running or ready, asleep, stopped, or ended and not waited for.
         let state: u8 = if Hw.r64(r + R_STOPPED) != 0 { 'T' } else { if t == 0 { 'Z' } else { if Hw.vr32(t) == 2 { 'S' } else { 'R' } } }
@@ -1202,7 +1213,8 @@ fn process_text(x: u64, n: u64) needs { Hw } fails { Errno } {
                 out(x, 10)
             }
             E_P_LIMITS => limits_text(x, r),
-            E_P_LOGINUID | E_P_SESSIONID => say(x, "4294967295"),
+            E_P_LOGINUID => say_dec(x, Hw.r64(r + L_LOGIN) & 0xffff_ffff),
+            E_P_SESSIONID => say_dec(x, Hw.r64(r + L_LOGIN) >> 32),
             E_P_MAPS => maps_text(x, space)?,
             E_P_MOUNTINFO => mounts_text(x, true)?,
             E_P_MOUNTS => mounts_text(x, false)?,
@@ -1634,9 +1646,10 @@ fn part_text(x: u64, nm: u64, top: u64) needs { Hw } {
 // ---- writing
 
 /// Few of these files can be changed. A write is one whole value.
-pub fn proc_write(f: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
+pub fn proc_write(f: u64, mut b: Buf, from: u64) -> u64 needs { Hw } fails { Errno } {
     let n = file_node(f)
     let len = b.left
+    if proc_what(n) == E_P_LOGINUID { return login_write(n, mut b, from)? }
     let page = frame_try()
     if page == 0 { fail ENOMEM }
     let at = DIRECT + page
@@ -1654,6 +1667,58 @@ pub fn proc_write(f: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
     len
 }
 
+/// Whether the next write goes behind the last one, or to the start again.
+pub fn proc_moves(f: u64) -> bool needs { Hw } { proc_what(file_node(f)) != E_P_LOGINUID }
+
+/// Unlike the others this takes a number and at most one line end, from the start only.
+fn login_write(n: u64, mut b: Buf, from: u64) -> u64 needs { Hw } fails { Errno } {
+    let len = b.left
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let at = DIRECT + page
+    let r = try {
+        let flags = family_lock()
+        let r = process_known(Hw.r64(n + N_PID), Hw.r64(n + N_SERIAL))
+        let mine = r == this_process() && login_mine(r, proc_extra(n))
+        family_unlock(flags)
+        if r == 0 { fail ESRCH }
+        if !mine { fail EPERM }
+        if from != 0 { fail EINVAL }
+        let size = smaller(len, PAGE - 1)
+        buf_get(mut b, at, size)?
+        let user = login_number(at, size)?
+        let flags = family_lock()
+        let done = login_set(r, proc_extra(n), user)
+        family_unlock(flags)
+        if !done { fail EPERM }
+        0u64
+    }
+    frame_free(page)
+    let _ = unpack(r)?
+    b.left = 0
+    len
+}
+
+/// A decimal number of 32 bits, perhaps with a plus, up to a zero byte or the end.
+fn login_number(at: u64, size: u64) -> u64 needs { Hw } fails { Errno } {
+    let end: u64 = 0
+    while end < size && Hw.r8(at + end) != 0 { end += 1 }
+    if end != 0 && Hw.r8(at + end - 1) == 10 { end -= 1 }
+    let i: u64 = if end != 0 && Hw.r8(at) == '+' { 1 } else { 0 }
+    if i == end { fail EINVAL }
+    let v: u64 = 0
+    let over = false
+    while i < end {
+        let d = Hw.r8(at + i).to_u64()
+        if d < 48 || d > 57 { fail EINVAL }
+        if !over { v = v * 10 + d - 48 }
+        if v > 0xffff_ffff { over = true }
+        i += 1
+    }
+    if over { fail ERANGE }
+    v
+}
+
 fn proc_set(n: u64, t: Bytes) needs { Hw } fails { Errno } {
     let what = proc_what(n)
     if what >= E_G_FOLDER { return cg_set(n, t)? }
@@ -1664,7 +1729,7 @@ fn proc_set(n: u64, t: Bytes) needs { Hw } fails { Errno } {
         Hw.copy(to, t.at, t.len)
         return
     }
-    if what != E_P_COMM && what != E_P_OOM_ADJ && what != E_P_LOGINUID { fail EINVAL }
+    if what != E_P_COMM && what != E_P_OOM_ADJ { fail EINVAL }
     let v: u64 = 1000
     if what == E_P_OOM_ADJ {
         let less = t.len != 0 && Hw.r8(t.at) == '-'

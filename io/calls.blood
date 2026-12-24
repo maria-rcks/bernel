@@ -1044,9 +1044,12 @@ fn call_ftruncate(fd: u64, size: u64) -> u64 needs { Hw } fails { Errno } {
     if size >= 1 << 63 { fail EINVAL }
     let f = fd_file(fd)?
     let r: Result<u64, Errno> = try {
-        if file_kind(f) != KIND_FILE || file_flags(f) & 3 == 0 { fail EINVAL }
-        let _ = resize(file_node(f), size)?
-        told_file(f, IN_MODIFY)
+        // Files that are only made up have no length to change, and don't mind.
+        if file_flags(f) & 3 == 0 || (file_kind(f) != KIND_FILE && file_kind(f) != KIND_PROC) { fail EINVAL }
+        if file_kind(f) == KIND_FILE {
+            let _ = resize(file_node(f), size)?
+            told_file(f, IN_MODIFY)
+        }
         0
     }
     file_drop(f)

@@ -61,4 +61,153 @@ the same user: 0
 first: -1 Operation not permitted
 ended f
 ended by 15
+mode 100644
+mode 100444
+as it is: 10 
+ends in 53
+a part: 4 
+4967
+at first: 4294967295, a session 0
+root: 4 
+then: 1000, a session 1
+a child: 1000, a session 1
+the same session 1
+after exec: 1000, a session 1
+may be dumped 1
+another: 4 
+then: 1001, a session 1
+the next session 1
+the same again: 4 
+the next session 1
+nobody: 10 
+then: 4294967295, a session 0
+one more: 1 
+the next session 1
+not in the parent: 4294967295, a session 0
+ 0 written: 5 
+   then: 1000, a session 1
+ 1 written: -1 Invalid argument
+   then: 4294967295, a session 0
+ 2 written: -1 Invalid argument
+   then: 4294967295, a session 0
+ 3 written: -1 Invalid argument
+   then: 4294967295, a session 0
+ 4 written: 3 
+   then: 10, a session 1
+ 5 written: 2 
+   then: 5, a session 1
+ 6 written: -1 Invalid argument
+   then: 4294967295, a session 0
+ 7 written: -1 Invalid argument
+   then: 4294967295, a session 0
+ 8 written: 10 
+   then: 4294967294, a session 1
+ 9 written: -1 Result not representable
+   then: 4294967295, a session 0
+10 written: -1 Result not representable
+   then: 4294967295, a session 0
+11 written: -1 Invalid argument
+   then: 4294967295, a session 0
+12 written: -1 Invalid argument
+   then: 4294967295, a session 0
+13 written: -1 Invalid argument
+   then: 4294967295, a session 0
+14 written: -1 Invalid argument
+   then: 4294967295, a session 0
+15 written: -1 Invalid argument
+   then: 4294967295, a session 0
+16 written: 1 
+   then: 0, a session 1
+nothing: -1 Invalid argument
+with a zero: 3 
+then: 12, a session 1
+long: 5000 
+then: 0, a session 1
+a page less one: 4095 
+a page: 4096 
+then: 0, a session 1
+as long as it may be: 10 
+and a little longer: 20 
+then: 7, a session 1
+further on: -1 Invalid argument
+at the start: 2 
+goes on: 1 
+then: 2, a session 1
+read behind it: 1 
+read from the start: 1 
+2
+to the session: -1 Invalid argument
+from nowhere: -1 Bad address
+cut: 0 
+another's: -1 Operation not permitted
+still 4294967295
+a user reads another's 4294967295
+open: and writes: -1 Permission denied
+open: nobody's: -1 No such file or directory
+open: a user: -1 Permission denied
+then: 4294967295, a session 0
+open: changes: -1 Permission denied
+open: the same: -1 Permission denied
+open: leaves: -1 Permission denied
+then: 4294967295, a session 0
+opened as root: 1 
+then: 9, a session 1
+open: set by root before: -1 Permission denied
+then: 11, a session 1
+opened as root, and set: -1 Operation not permitted
+then: 11, a session 1
+through its parent's: -1 Operation not permitted
+then: 4294967295, a session 0
+open: a user leaves what isn't set: -1 Permission denied
+then: 4294967295, a session 0
+open: for a while: -1 Permission denied
+open: again: -1 Permission denied
+then: 4294967295, a session 0
+a thread writes its process's: -1 Operation not permitted
+its own: 1 
+its own is 8, its process's 4294967295
+a thread's child: 8, a session 1
+a new thread has its maker's 8
+the process: 4294967295, a session 0
+a thread writes its process's: -1 Operation not permitted
+its own: 1 
+its own is 8, its process's 4294967295
+a thread's child: 8, a session 1
+a new thread has its maker's 8
+after exec: 8, a session 1
+may be dumped 1
+after exec: 21, a session 1
+may be dumped 1
+a user's program, owner 5 0, may be dumped 1
+at first: 4294967295, a session 0
+nothing: 10 
+sets: 1 
+then: 5, a session 1
+changes: -1 Operation not permitted
+the same: -1 Operation not permitted
+leaves: -1 Operation not permitted
+then: 5, a session 1
+a user's program, owner 5 0, may be dumped 1
+at first: 31, a session 1
+nothing: -1 Operation not permitted
+sets: -1 Operation not permitted
+then: 31, a session 1
+changes: -1 Operation not permitted
+the same: -1 Operation not permitted
+leaves: -1 Operation not permitted
+then: 31, a session 1
+became one, owner 0 0, may be dumped 0
+so again: 0 
+owner 5 6
+now: 1 
+not any more: 0 
+owner 0 0
+the folder's 5 6
+two: -1 Invalid argument
+root may be dumped 1, another real user 1, no groups 1, the same 1, another group 0
+a child of such a one 0
+after exec: 4294967295, a session 0
+may be dumped 1
+after exec: 4294967295, a session 0
+may be dumped 0
 done

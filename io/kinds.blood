@@ -46,7 +46,7 @@ pub fn kind_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno 
 pub fn kind_write(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {
     match file_kind(f) {
         KIND_TERMINAL | KIND_PTY => terminal_write(f, mut b)?,
-        KIND_PROC => proc_write(f, mut b)?,
+        KIND_PROC => proc_write(f, mut b, at)?,
         KIND_EVENT => event_write(file_data(f), mut b)?,
         KIND_PIPE => pipe_write(file_data(f), mut b)?,
         KIND_FIFO => pipe_write(fifo_pipe(f), mut b)?,
@@ -62,6 +62,9 @@ pub fn kind_write(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno
         _ => fail EINVAL,
     }
 }
+
+/// Whether a write takes the file's position along.
+pub fn kind_moves(f: u64) -> bool needs { Hw } { file_kind(f) != KIND_PROC || proc_moves(f) }
 
 /// The queue that wakes when an operation that failed with `EAGAIN` is worth trying again. A kind that never fails
 /// that way has none.

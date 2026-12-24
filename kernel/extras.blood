@@ -184,6 +184,7 @@ pub fn memory_of(id: u64, list: u64, count: u64, its: u64, its_count: u64, flags
 fn may_reach(r: u64) -> bool needs { Hw } {
     let me = this_process()
     if r == me || is_root() { return true }
+    if Hw.vr64(r + R_HIDDEN) != 0 { return false }
     let uid = Hw.r64(me + R_UID)
     let gid = Hw.r64(me + R_GID)
     uid == Hw.r64(r + R_UID) && uid == Hw.r64(r + R_EUID) && uid == Hw.r64(r + R_SUID) && gid == Hw.r64(r + R_GID) && gid == Hw.r64(r + R_EGID) && gid == Hw.r64(r + R_SGID)

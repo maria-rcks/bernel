@@ -17,6 +17,7 @@ fn ids_of(r: u64, groups: bool) -> Ids needs { Hw } {
 }
 
 fn ids_set(r: u64, groups: bool, i: Ids) needs { Hw } {
+    if i.now != Hw.r64(r + (if groups { R_EGID } else { R_EUID })) { Hw.vw64(r + R_HIDDEN, 1) }
     let flags = lock(r + R_LOCK)
     Hw.vw64(r + (if groups { R_GID } else { R_UID }), i.real)
     Hw.vw64(r + (if groups { R_EGID } else { R_EUID }), i.now)
@@ -66,6 +67,39 @@ pub fn ids_out(groups: bool, a: u64, b: u64, c: u64) needs { Hw } fails { Errno 
     put_user32(a, i.real.to_u32())?
     put_user32(b, i.now.to_u32())?
     put_user32(c, i.saved.to_u32())?
+}
+
+// ---- who logged in
+
+/// By thread: the user somebody logged in as, and above it the number of that session, both 32 bits and inverted, so 0 is
+/// neither. A change of user leaves it alone, so it still says who it was after `su` or `sudo`.
+pub const T_LOGIN: u64 = 592
+
+/// That of thread `thread` of process `r`, or of the process itself for 0, the right way round. With the family locked.
+pub fn login_of(r: u64, thread: u64) -> u64 needs { Hw } {
+    let t = login_thread(r, thread)
+    (if t == 0 { Hw.r64(r + R_LOGIN) } else { Hw.vr64(t + T_LOGIN) }) ^ NONE
+}
+
+/// The process's own is its first thread's, or if that has ended, another's.
+fn login_thread(r: u64, thread: u64) -> u64 needs { Hw } {
+    let t = thread_find(if thread == 0 { Hw.r64(r + R_ID) } else { thread })
+    if t != 0 && Hw.r64(t + T_PROCESS) == r { t } else { Hw.r64(r + R_THREAD) }
+}
+
+/// Whether it is the running thread's.
+pub fn login_mine(r: u64, thread: u64) -> bool needs { Hw } { login_thread(r, thread) == this_thread() }
+
+/// Set it. Only a thread itself can, and once it is set, only as root. A new user begins a new session. With the family
+/// locked.
+pub fn login_set(r: u64, thread: u64, user: u64) -> bool needs { Hw } {
+    let me = this_thread()
+    if !login_mine(r, thread) { return false }
+    if Hw.r64(me + T_LOGIN) & SAME_ID != 0 && !is_root() { return false }
+    let session = SAME_ID
+    if user != SAME_ID { session = (Hw.add64(Hw.at_k_vars() + V_LOGINS, 1) + 1) & SAME_ID }
+    Hw.vw64(me + T_LOGIN, (user | (session << 32)) ^ NONE)
+    true
 }
 
 // ---- further groups

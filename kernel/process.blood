@@ -88,6 +88,11 @@ pub const R_FILES_MORE: u64 = 568
 /// Which kinds of `membarrier` it said it would use, and what `personality` was last told. The kernel makes no use of that.
 pub const R_BARRIERS: u64 = 600
 pub const R_PERSONA: u64 = 608
+/// 1 while other programs of the same user may not look into it: after a change of user or group, or by its own wish with
+/// `PR_SET_DUMPABLE`.
+pub const R_HIDDEN: u64 = 616
+/// The [[T_LOGIN]] of its last thread, once that has ended.
+pub const R_LOGIN: u64 = 624
 /// Real and effective user and group.
 pub const R_UID: u64 = 280
 pub const R_EUID: u64 = 288
@@ -206,7 +211,7 @@ fn process_new(from: u64, space: u64) -> u64 needs { Hw } fails { Errno } {
     if Hw.r64(r + R_PROGRAM) != 0 { file_keep(Hw.r64(r + R_PROGRAM)) }
     Hw.w64(r + R_NO_NEW_RIGHTS, Hw.r64(from + R_NO_NEW_RIGHTS))
     Hw.copy(r + R_WORDS, from + R_WORDS, 40)
-    Hw.copy(r + R_BARRIERS, from + R_BARRIERS, 16)
+    Hw.copy(r + R_BARRIERS, from + R_BARRIERS, 24)
     if !grouped || !copied {
         process_empty(r)
         signals_let_go(queue)
@@ -394,6 +399,7 @@ pub fn process_clone(frame: u64, flags: u64, stack: u64, parent_tid: u64, child_
     Hw.w64(t + T_SPACE, Hw.r64(r + R_SPACE))
     Hw.w64(t + T_MASK, Hw.r64(me + T_MASK))
     sched_inherit(t, me)
+    Hw.w64(t + T_LOGIN, Hw.r64(me + T_LOGIN))
     if flags & CLONE_VM == 0 || flags & CLONE_VFORK != 0 { Hw.copy(t + T_ALT_SP, me + T_ALT_SP, 24) }
     if flags & CLONE_CHILD_CLEARTID != 0 { Hw.w64(t + T_CLEAR_TID, child_tid) }
     if flags & CLONE_CHILD_SETTID != 0 { Hw.w64(t + T_SET_TID, child_tid) }
@@ -511,6 +517,7 @@ pub fn thread_exit(status: u64) needs { Hw } {
     Hw.w64(if before == 0 { r + R_THREAD } else { before + T_SIBLING_NEXT }, next)
     if next != 0 { Hw.w64(next + T_SIBLING_BEFORE, before) }
     Hw.w64(global(V_IDS) + Hw.r64(t + T_ID) * 16, 0)
+    Hw.w64(r + R_LOGIN, Hw.r64(t + T_LOGIN))
     Hw.w64(r + R_USER, Hw.r64(r + R_USER) + Hw.r64(t + T_USER))
     Hw.w64(r + R_KERNEL, Hw.r64(r + R_KERNEL) + Hw.r64(t + T_KERNEL))
     let left = Hw.r64(r + R_THREAD_COUNT) - 1
@@ -873,6 +880,8 @@ fn process_become(file: u64, name: Bytes, words: u64) needs { Hw } fails { Errno
     if old != 0 { space_drop(old) }
     vfork_done(r)
     let gained = rights_of_file(r, file)
+    // Who may run a program but not read it can't read it from its memory either.
+    Hw.vw64(r + R_HIDDEN, if gained || !may(file_node(file), MAY_READ) { 1 } else { 0 })
     let sp = match mapped {
         .Ok(p) => try { elf_stack(p, name, words, r + R_WORDS, gained)? } catch { Errno { .. } => 0 },
         .Err(_) => 0,

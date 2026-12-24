@@ -108,7 +108,7 @@ pub fn file_write(f: u64, b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {
         mutex_lock(f + O_LOCK)
         let from: u64 = if file_flags(f) & O_APPEND != 0 { kind_size(f) } else { Hw.r64(f + O_POSITION) }
         let r = try file_move(f, b, from, true)
-        if r is .Ok(n) { Hw.w64(f + O_POSITION, from + n) }
+        if r is .Ok(n) && kind_moves(f) { Hw.w64(f + O_POSITION, from + n) }
         mutex_unlock(f + O_LOCK)
         return unpack(r)?
     }

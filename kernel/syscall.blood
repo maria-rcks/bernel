@@ -518,9 +518,13 @@ fn prctl(what: u64, a: u64) -> u64 needs { Hw } fails { Errno } {
             Hw.vw64(r + R_DEATH_SIGNAL, a)
         }
         2 => put_user32(a, Hw.vr64(r + R_DEATH_SIGNAL).to_u32())?,
-        // Whether it can be looked into, and keeping rights over a change of user: kept as they are.
-        3 => return 1,
-        4 | 7 | 8 => {}
+        3 => return if Hw.vr64(r + R_HIDDEN) == 0 { 1 } else { 0 },
+        4 => {
+            if a > 1 { fail EINVAL }
+            Hw.vw64(r + R_HIDDEN, 1 - a)
+        }
+        // Keeping rights over a change of user: kept as it is.
+        7 | 8 => {}
         15 => {
             let name = thread_name(this_thread(), true)
             let word = this_thread() + T_WORD
