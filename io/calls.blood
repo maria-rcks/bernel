@@ -1314,7 +1314,7 @@ fn call_syncfs(fd: u64) -> u64 needs { Hw } fails { Errno } {
     let f = fd_file(fd)?
     let r: Result<u64, Errno> = try {
         let n = file_named(f)
-        if n != 0 { fs_sync(Hw.r64(n + N_FS))? }
+        if n != 0 { fs_sync_all(Hw.r64(n + N_FS), f)? }
         0
     }
     file_drop(f)

@@ -178,6 +178,8 @@ fn call_sync_range(fd: u64, at: u64, count: u64, flags: u64) -> u64 needs { Hw }
         let n = file_node(f)
         if n == 0 { fail ESPIPE }
         if flags & (RANGE_WRITE | RANGE_WAIT_BEFORE | RANGE_WAIT_AFTER) != 0 { fs_write_back(n, at / PAGE, if count == 0 { NONE } else { (at + count - 1) / PAGE }, false) }
+        // Whoever makes many files safe this way asks no `fsync` of each, which still says it too.
+        if node_flags(n) & NODE_LOST != 0 { fail EIO }
         0
     }
     file_drop(f)

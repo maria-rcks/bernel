@@ -94,12 +94,13 @@ one threads-everywhere 16 8G 33 'programs finished: 48' 'init=/threads everywher
 (test/wire.sh > "$dir/wire" 2>&1 || echo "FAIL wire" >> "$dir/wire"; cat "$dir/wire") &
 (test/dhcp.sh > "$dir/dhcp" 2>&1 || echo "FAIL dhcp" >> "$dir/dhcp"; cat "$dir/dhcp") &
 (test/pressure.sh > "$dir/pressure" 2>&1 || echo "FAIL pressure" >> "$dir/pressure"; cat "$dir/pressure") &
+(test/lost.sh > "$dir/lost" 2>&1 || echo "FAIL lost" >> "$dir/lost"; cat "$dir/lost") &
 (test/tables.sh > "$dir/tables" 2>&1 || echo "FAIL tables" >> "$dir/tables"; cat "$dir/tables") &
 # A few seconds of damaged disks. Finding something new takes hours on another machine, but what was fixed stays fixed.
 (AIM=1 test/fuzzdisk.sh 15 > "$dir/fuzzdisk" 2>&1 || echo "FAIL fuzzdisk" >> "$dir/fuzzdisk"; cat "$dir/fuzzdisk") &
 (test/wire.sh hostile > "$dir/damage" 2>&1 || echo "FAIL damage" >> "$dir/damage"; cat "$dir/damage") &
 wait
-cat "$dir/root" "$dir/exchange" "$dir/wire" "$dir/damage" "$dir/dhcp" "$dir/pressure" "$dir/tables" "$dir/fuzzdisk" | grep '^FAIL' >> "$dir/failed"
+cat "$dir/root" "$dir/exchange" "$dir/wire" "$dir/damage" "$dir/dhcp" "$dir/pressure" "$dir/lost" "$dir/tables" "$dir/fuzzdisk" | grep '^FAIL' >> "$dir/failed"
 # The kernel with faults planted in it, to see that all this would notice.
 if test/planted.sh > "$dir/planted"; then cat "$dir/planted"; else cat "$dir/planted"; echo planted >> "$dir/failed"; fi
 end

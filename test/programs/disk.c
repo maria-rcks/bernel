@@ -49,6 +49,8 @@ static void model_put(struct file *m, int slot, u64 step, u64 at, u64 n) {
     for (u64 i = 0; i < n; i++) m->step[at + i] = step, m->from[at + i] = slot;
     if (at + n > m->words) m->words = at + n;
 }
+// Every way to make a file safe. `syncfs` does it for all of them.
+static int safe(int d, u64 step) { return step % 3 ? fsync(d) : syncfs(d); }
 // One step. With `real` unset only the model takes it, which is how the checker learns what should be there.
 static void step(u64 seed, u64 i, int real, int *a, int *b, int *gone) {
     *gone = -1;
@@ -59,18 +61,18 @@ static void step(u64 seed, u64 i, int real, int *a, int *b, int *gone) {
     name(p, slot), name(q, other), *a = slot, *b = slot;
     struct file *m = &f[slot];
     if (what < 6 || !m->exists) {           // write in place, or make it
-        if (real) { int d = open(p, O_CREAT | O_WRONLY, 0644); MUST(d); put(d, slot, i, at, n); MUST(fsync(d)); close(d); }
+        if (real) { int d = open(p, O_CREAT | O_WRONLY, 0644); MUST(d); put(d, slot, i, at, n); MUST(safe(d, i)); close(d); }
         model_put(m, slot, i, at, n);
     } else if (what < 9) {                                  // replace it as a whole
         if (real) {
             char t[320]; sprintf(t, "%s.new", p);
-            int d = open(t, O_CREAT | O_WRONLY | O_TRUNC, 0644); MUST(d); put(d, slot, i, 0, n); MUST(fsync(d)); close(d);
+            int d = open(t, O_CREAT | O_WRONLY | O_TRUNC, 0644); MUST(d); put(d, slot, i, 0, n); MUST(safe(d, i)); close(d);
             MUST(rename(t, p)); sync_dir(slot);
         }
         m->exists = 0, model_put(m, slot, i, 0, n);
     } else if (what < 11) {                                 // cut or grow it
         n = draw() % 2 ? draw() % (m->words + 1) : draw() % (WORDS / 2);
-        if (real) { int d = open(p, O_WRONLY); MUST(d); MUST(ftruncate(d, n * 8)); MUST(fsync(d)); close(d); }
+        if (real) { int d = open(p, O_WRONLY); MUST(d); MUST(ftruncate(d, n * 8)); MUST(safe(d, i)); close(d); }
         for (u64 k = m->words; k < n; k++) m->step[k] = 0;
         m->words = n;
     } else if (what < 12) {                                 // append, data only
@@ -81,7 +83,7 @@ static void step(u64 seed, u64 i, int real, int *a, int *b, int *gone) {
         at = f[other].exists ? f[other].words : 0, n = m->words + 512;
         if (n > WORDS - at) n = WORDS - at;
         if (!n) at = 0, n = 1;
-        if (real) { MUST(unlink(p)); int d = open(q, O_CREAT | O_WRONLY, 0644); MUST(d); put(d, other, i, at, n); MUST(fsync(d)); close(d); sync_dir(slot); }
+        if (real) { MUST(unlink(p)); int d = open(q, O_CREAT | O_WRONLY, 0644); MUST(d); put(d, other, i, at, n); MUST(safe(d, i)); close(d); sync_dir(slot); }
         m->exists = 0, model_put(&f[other], other, i, at, n), *b = other, *gone = slot;
     } else if (slot != other && m->exists) {                // move it over another
         if (real) { MUST(rename(p, q)); sync_dir(slot), sync_dir(other); }
@@ -96,6 +98,8 @@ static void crash(u64 steps, u64 seed) {
     static u64 mark[512];
     // A neighbour that never syncs keeps the journal busy.
     int noise = fork();
+    // With every other seed one more writes everything back all the time, so what a step waits for is often under way.
+    if (!noise && seed % 2 && !fork()) { while (getppid() != 1) sync(), usleep(300); _exit(0); }
     if (!noise) {
         state = seed ^ 99;
         char n[300]; sprintf(n, "%s/noise", base); mkdir(n, 0755);

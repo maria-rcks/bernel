@@ -46,6 +46,8 @@ pub const X4_FLEX: u64 = FS_OWN + 248
 pub const X4_FIRST_META: u64 = FS_OWN + 256
 /// Whether the journal's blocks count as the file system's own already, see [[journal_claim]].
 pub const X4_CLAIMED: u64 = FS_OWN + 264
+/// A mutex: held while files are taken from the list of those that wait, until they are written.
+const X4_WRITER: u64 = FS_OWN + 272
 
 const COMPAT_JOURNAL: u64 = 4
 pub const COMPAT_INDEX: u64 = 0x20
@@ -751,12 +753,15 @@ pub fn ext4_sync_node(n: u64, only_data: bool) needs { Hw } fails { Errno } {
 /// Write back every file that is waiting since `before`, and save the running transaction.
 pub fn ext4_sync(fs: u64, before: u64) needs { Hw } fails { Errno } {
     if journal_of(fs) == 0 { return }
+    // One at a time: a file somebody else took is in no list, and may not be written yet.
+    mutex_lock(fs + X4_WRITER)
     while true {
         let n = node_take_listed(fs, before)
         if n == 0 { break }
         ext4_write_back(n, 0, NONE, true)
         node_drop(n)
     }
+    mutex_unlock(fs + X4_WRITER)
     if journal_broken(fs) { fail EIO }
     journal_save_all(fs)?
     disk_flush(Hw.r64(fs + X4_DISK))?

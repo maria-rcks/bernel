@@ -137,6 +137,7 @@ pub fn open_file(kind: u64, at: Place, n: u64, flags: u64) -> u64 needs { Hw } f
         if writes { write_end(n) }
         fail e
     } }
+    Hw.w64(f + O_LOST, fs_told(Hw.r64(n + N_FS)))
     node_keep(n)
     if writes { mount_writer(at.mount, 1) }
     f

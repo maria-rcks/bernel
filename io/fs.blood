@@ -15,6 +15,9 @@ pub const FS_NEXT_NUMBER: u64 = 80
 const FS_NEXT: u64 = 88
 pub const FS_READ_ONLY: u64 = 96
 pub const FS_MOUNTS: u64 = 104
+/// How often something written could not be kept, and how many of those somebody has been told of, see [[fs_lost]].
+const FS_LOST: u64 = 112
+const FS_TOLD: u64 = 120
 /// The file system's own, from here to 1024.
 pub const FS_OWN: u64 = 128
 
@@ -224,6 +227,22 @@ pub fn fs_sync_node(n: u64, only_data: bool) needs { Hw } fails { Errno } {
         _ => {}
     }
     if node_unset(n, NODE_LOST) & NODE_LOST != 0 { fail EIO }
+}
+
+/// Something of a file on it could not be written.
+pub fn fs_lost(fs: u64) needs { Hw } { let _ = Hw.add64(fs + FS_LOST, 1) }
+
+/// Up to which loss a file that is opened now needs to be told nothing: only what nobody has heard of is news to it.
+pub fn fs_told(fs: u64) -> u64 needs { Hw } { Hw.vr64(fs + FS_TOLD) }
+
+/// `syncfs` through the open file `f`: also fail when any file lost something since this one was told last.
+pub fn fs_sync_all(fs: u64, f: u64) needs { Hw } fails { Errno } {
+    fs_sync(fs)?
+    let lost = Hw.vr64(fs + FS_LOST)
+    if Hw.swap64(f + O_LOST, lost) != lost {
+        Hw.vw64(fs + FS_TOLD, lost)
+        fail EIO
+    }
 }
 
 /// `sync`: the same for everything on it.
