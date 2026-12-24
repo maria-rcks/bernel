@@ -56,6 +56,7 @@ if [ -r out/blibc/lib/libc.a ]; then
 fi
 CPU_FLAGS=,-fsgsbase one no-fsgsbase 2 512M 33 'busy thread: 9' init=/threads-glibc &
 one gs 4 512M 33 'gs program done, 0 bad' 'init=gs everywhere runs=3' &
+one harm-everywhere 8 2G 33 'the kernel is still there' init=/harm &
 one step 4 512M 35 'program killed: debug trap' 'init=step everywhere runs=3' &
 one missing 1 256M 35 'error 2' init=nothing &
 # Threads that never give way, with and without interrupts.

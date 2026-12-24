@@ -97,7 +97,12 @@ fn elf_load(space: u64, f: u64, room: u64, second: bool) -> Image needs { Hw } f
         high = round_up(at + size, PAGE)
     }
     if high == 0 { fail ENOEXEC }
-    let base: u64 = if kind == 2 { 0 } else { if second { space_room(space, high - low)? - low } else { PIE_BASE } }
+    let base: u64 = if kind == 2 { 0 } else { if second {
+        let room = space_room(space, high - low)?
+        // Nobody links one that high.
+        if room < low { fail ENOEXEC }
+        room - low
+    } else { PIE_BASE } }
     if !user_range(base + low, high - low) { fail ENOEXEC }
 
     for i in 0..count {

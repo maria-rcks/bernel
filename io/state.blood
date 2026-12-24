@@ -56,6 +56,11 @@ pub fn smaller(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
 @inline
 pub fn larger(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
 
+/// How far `a` is past `b`, or 0. For two numbers that others change meanwhile, when nothing keeps them apart: one of
+/// them may be newer than the other.
+@inline
+pub fn past(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
 // ---- what each processor keeps: a frame whose address is in its block
 
 /// Byte 1984 of a processor's block. The 56 bytes after it are free for `io/`.

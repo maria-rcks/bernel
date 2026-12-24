@@ -596,6 +596,7 @@ const ALWAYS_OK: u64 = 0xffff_ffff_fffb_feff
 /// `rt_sigreturn`: put back what [[signal_push]] saved. Nothing the program wrote there may harm the kernel.
 pub fn signal_return(frame: u64) -> u64 needs { Hw } fails { Errno } {
     let t = this_thread()
+    if Hw.r64(frame + F_RSP) < 8 { fail EFAULT }
     let at = Hw.r64(frame + F_RSP) - 8
     if !user_range(at, FRAME_BYTES) { fail EFAULT }
     let page = DIRECT + Hw.r64(t + T_FPU)

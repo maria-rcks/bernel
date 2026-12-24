@@ -9,8 +9,9 @@ to=$(mktemp -d); trap 'rm -rf "$to"' EXIT
 cc() { musl-gcc -static -O2 -w "$@" || touch "$to.failed"; }
 for p in hello groups memory files paths copies names mounts locks notify unix inet wire terminal events honest truth users limits clone pidfd sched timers select holes diag formats pressure lost disk exchange fsbench process threads maps fuzz bench gs; do cc -o "$to"/$p test/programs/$p.c & done
 cc -o "$to"/proc-test test/programs/proc.c &
-# It needs the interface headers of the kernel, which musl leaves to the system.
+# These need the interface headers of the kernel, which musl leaves to the system.
 cc -idirafter /usr/include -idirafter /usr/include/x86_64-linux-gnu -o "$to"/netlink test/programs/netlink.c &
+cc -idirafter /usr/include -idirafter /usr/include/x86_64-linux-gnu -o "$to"/harm test/programs/harm.c &
 cc -DSTEP -o "$to"/step test/programs/gs.c &
 cc -static-pie -fPIE -o "$to"/pie test/programs/hello.c &
 clang -static -O2 -o "$to"/glibc test/programs/hello.c &

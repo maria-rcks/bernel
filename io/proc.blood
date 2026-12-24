@@ -717,13 +717,19 @@ pub fn proc_reopen(n: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     unpack(r)?
 }
 
-// ---- texts: a mutex, a frame of frames, how long, and whether it was made
+// ---- texts: a mutex, a frame of frames, how long, and whether it was made. The last word of that frame is the next one
+// like it, for lists that get long
 
 pub const K_TEXT: u64 = 61
 const TX_TABLE: u64 = 48
 const TX_LEN: u64 = 56
 const TX_FULL: u64 = 64
 const TX_MADE: u64 = 72
+/// The frame that is being filled. The word before is TX_SEEN.
+const TX_HERE: u64 = 88
+const TX_EACH: u64 = PAGE / 8 - 1
+/// 64 MiB, so that nobody can fill the memory with what nobody needs.
+const TX_MOST: u64 = 1 << 26
 pub const TEXT_SIZE: u64 = 96
 
 /// Open a file here. Takes over the references of `at` when it succeeds.
@@ -754,17 +760,41 @@ pub fn proc_close(f: u64) needs { Hw } {
 
 fn text_clear(x: u64) needs { Hw } {
     let table = Hw.r64(x + TX_TABLE)
-    if table != 0 {
-        for i in 0..PAGE / 8 {
+    while table != 0 {
+        for i in 0..TX_EACH {
             let f = Hw.r64(table + i * 8)
             if f == 0 { break }
             io_frame_free(f)
         }
+        let next = Hw.r64(table + TX_EACH * 8)
         io_frame_free(table - DIRECT)
+        table = next
     }
     Hw.w64(x + TX_TABLE, 0)
     Hw.w64(x + TX_LEN, 0)
     Hw.w64(x + TX_FULL, 0)
+}
+
+/// Where the address of frame `n` stands. The frame of frames it is in must exist.
+fn text_slot(x: u64, n: u64) -> u64 needs { Hw } {
+    let table = Hw.r64(x + TX_TABLE)
+    for _ in 0..n / TX_EACH { table = Hw.r64(table + TX_EACH * 8) }
+    table + n % TX_EACH * 8
+}
+
+/// One more frame for a text whose others are full. False when there is none.
+fn text_grow(x: u64, n: u64) -> bool needs { Hw } {
+    if n * PAGE >= TX_MOST { return false }
+    if n % TX_EACH == 0 {
+        let t = io_frame_new()
+        if t == 0 { return false }
+        Hw.w64(if n == 0 { x + TX_TABLE } else { text_slot(x, n - 1) + 8 }, DIRECT + t)
+    }
+    let f = io_frame_new()
+    if f == 0 { return false }
+    Hw.w64(text_slot(x, n), f)
+    Hw.w64(x + TX_HERE, DIRECT + f)
+    true
 }
 
 pub fn proc_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {
@@ -784,7 +814,7 @@ pub fn proc_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno 
         while b.left != 0 && at + done < len {
             let place = at + done
             let k = smaller(smaller(b.left, PAGE - place % PAGE), len - place)
-            let put = try { buf_put(mut b, DIRECT + Hw.r64(Hw.r64(x + TX_TABLE) + place / PAGE * 8) + place % PAGE, k)?; 0u64 }
+            let put = try { buf_put(mut b, DIRECT + Hw.r64(text_slot(x, place / PAGE)) + place % PAGE, k)?; 0u64 }
             if put is .Err(e) {
                 if done == 0 { fail e }
                 break
@@ -801,18 +831,12 @@ fn out(x: u64, c: u8) needs { Hw } {
     let len = Hw.r64(x + TX_LEN)
     if len % PAGE == 0 {
         if Hw.r64(x + TX_FULL) != 0 { return }
-        if Hw.r64(x + TX_TABLE) == 0 {
-            let t = io_frame_new()
-            if t != 0 { Hw.w64(x + TX_TABLE, DIRECT + t) }
-        }
-        let f: u64 = if Hw.r64(x + TX_TABLE) == 0 || len / PAGE >= PAGE / 8 { 0 } else { io_frame_new() }
-        if f == 0 {
+        if !text_grow(x, len / PAGE) {
             Hw.w64(x + TX_FULL, 1)
             return
         }
-        Hw.w64(Hw.r64(x + TX_TABLE) + len / PAGE * 8, f)
     }
-    Hw.w8(DIRECT + Hw.r64(Hw.r64(x + TX_TABLE) + len / PAGE * 8) + len % PAGE, c)
+    Hw.w8(Hw.r64(x + TX_HERE) + len % PAGE, c)
     Hw.w64(x + TX_LEN, len + 1)
 }
 
@@ -915,7 +939,7 @@ fn proc_text(x: u64, n: u64) needs { Hw } fails { Errno } {
             }
             say_dec(x, threads_wanting())
             out(x, '/')
-            say_dec(x, objects_live(K_THREAD) - global(V_CPUS))
+            say_dec(x, past(objects_live(K_THREAD), global(V_CPUS)))
             out(x, 32)
             say_line(x, global(V_NEXT_ID))
         }
@@ -1013,7 +1037,7 @@ fn memory_line(x: u64, name: str, pages: u64) needs { Hw } {
 
 fn meminfo_text(x: u64) needs { Hw } {
     let free = frames_free_now()
-    let files = smaller(io_frames(), global(V_FRAMES_ALL) - free)
+    let files = smaller(io_frames(), past(global(V_FRAMES_ALL), free))
     let kept = smaller(tally_about(TALLY_MEMORY), files)
     memory_line(x, "MemTotal", global(V_FRAMES_ALL))
     memory_line(x, "MemFree", free)

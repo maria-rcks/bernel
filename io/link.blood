@@ -236,26 +236,33 @@ pub struct Hop { link: u64, next: Addr, from: Addr }
 
 /// The way over the route that names the most bits of `to`. Fails when there is none. Not for this machine's own.
 pub fn way_to(to: Addr) -> Hop needs { Hw } fails { Errno } {
-    let best: u64 = 0
-    let most: u64 = 0
-    for i in 0..ROUTES_MAX {
-        let r = route_at(i)
-        let n = Hw.load_acq64(r + RT_LINK)
-        if n == 0 || !link_is_up(link_at(n - 1)) { continue }
-        let bits = Hw.r64(r + RT_BITS)
-        // IPv4 lives in the 96 bits behind `::ffff:`, so both families can share a table.
-        if bits + 1 > most && is_four(addr_at(r)) == is_four(to) && addr_same(addr_masked(to, bits), addr_masked(addr_at(r), bits)) {
-            best = r
-            most = bits + 1
+    while true {
+        let best: u64 = 0
+        let most: u64 = 0
+        let link: u64 = 0
+        for i in 0..ROUTES_MAX {
+            let r = route_at(i)
+            let n = Hw.load_acq64(r + RT_LINK)
+            if n == 0 || !link_is_up(link_at(n - 1)) { continue }
+            let bits = Hw.r64(r + RT_BITS)
+            // IPv4 lives in the 96 bits behind `::ffff:`, so both families can share a table.
+            if bits + 1 > most && is_four(addr_at(r)) == is_four(to) && addr_same(addr_masked(to, bits), addr_masked(addr_at(r), bits)) {
+                best = r
+                most = bits + 1
+                link = n
+            }
         }
+        if best == 0 {
+            // Who has no address yet asks everyone for one: over the first card that is up.
+            if is_four(to) && to.lo == 0xffff_ffff_ffff_0000 { for i in 1..links_count() { if link_is_up(link_at(i)) { return Hop { link: link_at(i), next: to, from: ANY4 } } } }
+            fail ENETUNREACH
+        }
+        let next = addr_at(best + RT_NEXT)
+        let hop = Hop { link: link_at(link - 1), next: if is_any(next) { to } else { next }, from: addr_at(best + RT_FROM) }
+        // Unless it was taken away meanwhile, and maybe another one put there.
+        if Hw.load_acq64(best + RT_LINK) == link && Hw.vr64(best + RT_BITS) == most - 1 { return hop }
     }
-    if best == 0 {
-        // Who has no address yet asks everyone for one: over the first card that is up.
-        if is_four(to) && to.lo == 0xffff_ffff_ffff_0000 { for i in 1..links_count() { if link_is_up(link_at(i)) { return Hop { link: link_at(i), next: to, from: ANY4 } } } }
-        fail ENETUNREACH
-    }
-    let next = addr_at(best + RT_NEXT)
-    Hop { link: link_at(Hw.r64(best + RT_LINK) - 1), next: if is_any(next) { to } else { next }, from: addr_at(best + RT_FROM) }
+    fail ENETUNREACH
 }
 
 /// The address a packet to `to` leaves from, if the socket has none of its own.

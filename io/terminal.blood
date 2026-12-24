@@ -412,10 +412,10 @@ fn front_only(ty: u64, sig: u64) needs { Hw } fails { Errno } {
     fail RESTART
 }
 
-// ---- output. With the terminal locked
+// ---- output. With the terminal locked, but [[terminal_poll]] asks [[tty_room]] and [[typed_full]] without
 
 @inline
-fn tty_room(ty: u64) -> u64 needs { Hw } { OUTPUT_MOST - (Hw.r64(ty + TY_OUT_TAIL) - Hw.r64(ty + TY_OUT_HEAD)) }
+fn tty_room(ty: u64) -> u64 needs { Hw } { past(OUTPUT_MOST, past(Hw.r64(ty + TY_OUT_TAIL), Hw.r64(ty + TY_OUT_HEAD))) }
 
 /// One byte as it is. Dropped when there is no room: who writes looks first, and an echo nobody reads isn't kept.
 fn tty_emit(ty: u64, b: u8) needs { Hw } {
@@ -620,7 +620,7 @@ fn tty_go_on(ty: u64) needs { Hw } {
 /// that never waits: it loses its end.
 @inline
 fn typed_full(ty: u64) -> bool needs { Hw } {
-    Hw.r64(ty + TY_TAIL) - Hw.r64(ty + TY_HEAD) >= LINE_MOST
+    past(Hw.r64(ty + TY_TAIL), Hw.r64(ty + TY_HEAD)) >= LINE_MOST
         && (Hw.r32(ty + TY_LINE_FLAGS) & ICANON == 0 || Hw.r64(ty + TY_WHOLE) != Hw.r64(ty + TY_HEAD))
 }
 
@@ -884,7 +884,7 @@ pub fn terminal_poll(f: u64) -> u64 needs { Hw } {
         return (if some { IN } else { 0 }) | (if Hw.vr64(ty + TY_LEFT) != 0 { HUP } else { 0 }) | (if typed_full(ty) { 0 } else { OUT })
     }
     if Hw.vr64(ty + TY_HUNG) != 0 { return IN | OUT | ERR | HUP }
-    let count = Hw.vr64(ty + TY_WHOLE) - Hw.vr64(ty + TY_HEAD)
+    let count = past(Hw.vr64(ty + TY_WHOLE), Hw.vr64(ty + TY_HEAD))
     let least: u64 = if Hw.r32(ty + TY_LINE_FLAGS) & ICANON != 0 || Hw.r8(ty + TY_CHARS + CC_TIME) != 0 { 1 } else { larger(Hw.r8(ty + TY_CHARS + CC_MIN).to_u64(), 1) }
     (if count >= least { IN } else { 0 }) | (if Hw.vr64(ty + TY_STOPPED) == 0 && tty_room(ty) >= 8 { OUT } else { 0 })
 }
@@ -963,7 +963,7 @@ pub fn terminal_control(f: u64, what: u64, at: u64) -> u64 needs { Hw } fails { 
 
 /// How many bytes a read could have now.
 fn typed_count(f: u64, ty: u64) -> u64 needs { Hw } {
-    if is_master(f) { return Hw.vr64(ty + TY_OUT_TAIL) - Hw.vr64(ty + TY_OUT_HEAD) }
+    if is_master(f) { return past(Hw.vr64(ty + TY_OUT_TAIL), Hw.vr64(ty + TY_OUT_HEAD)) }
     mutex_lock(ty + TY_MUTEX)
     let n: u64 = 0
     for i in Hw.r64(ty + TY_HEAD)..Hw.r64(ty + TY_WHOLE) { if typed_get(ty, i) & MARK_END == 0 { n += 1 } }

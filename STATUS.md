@@ -76,6 +76,7 @@
 | `test/fuzzdisk.sh` | damaged ext4 disks, see below |
 | `test/root.sh` | boots a shell from an ext4 disk without an archive, and from a partition of a GPT and of an MBR, changes its root and remounts, compared with Linux; the disk must be clean afterwards |
 | `test/programs/holes.c`, on both kernels | every call that moves a program's bytes, with memory that ends in the middle: files, pipes, sockets, TCP and UDP, at the borders of pages, blocks and chunks, and 50 structures of other calls |
+| `test/programs/harm.c`, on both kernels | what no program may be able to do: numbers and pointers out of all bounds, a loader at the end of all addresses, and races of `poll`, `sysinfo`, `/proc` and the routes with whoever changes what they look at; and long lists in `/proc/net` that must not keep a processor busy |
 | `test/pressure.sh` | writes that stop half way, compared with Linux; then a control group with 20 MiB writes, reads, maps and changes a file of 60 MiB, in order and at random, beside one that must not lose anything, and pages are written to through a mapping until they are on the disk; every byte checked, also after mounting again, what must come out is in `test/expected` |
 | `test/lost.sh` | a disk that refuses to write one block: `syncfs`, `sync_file_range` and `fsync` must each say so, once to everybody who has the file system open, compared with Linux |
 | `test/exchange.sh` | passes one disk back and forth between Linux and bernel, five kinds of ext4; each changes a good part of some 30,000 names and prints what it leaves, and the other must find the same |
@@ -138,6 +139,8 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 ## Known gaps
 
 **Don't use a kernel from `b569288` to `18b364c` with an ext4 disk.** On those, any program that may write to a file can stop the machine with one `write` whose memory ends, or for which the disk is full, right after a multiple of 64 pages.
+
+**Up to `5b50f68` any program can stop the machine**, on purpose with one call (`rt_sigreturn` without a stack, `rt_sigqueueinfo` with a wild pointer, a made up loader), or by chance with `poll` on a pipe, a terminal or a socket that others use at the same moment.
 
 - ext4 refuses blocks of 1 and 2 KiB, encryption, inline data and the bitmap clusters of `bigalloc`. Files without extents (from ext2 and ext3) and disks with an unfinished orphan file can only be read.
 - A disk has 15 partitions at most, more are left out. When a partition's length isn't a multiple of 4 KiB, its last few sectors can't be reached. On NVMe and SATA disks one that doesn't start at a multiple of 4 KiB is left out. Unlike Linux, bernel uses the table at the end of a disk when the first one of a GPT is broken.

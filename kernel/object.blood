@@ -141,5 +141,6 @@ pub fn objects_live(kind: u64) -> u64 needs { Hw } {
         made += Hw.r64(list + 16)
         freed += Hw.r64(list + 24)
     }
-    made - freed
+    // One that was made where this had looked already, and freed where it hadn't.
+    past(made, freed)
 }

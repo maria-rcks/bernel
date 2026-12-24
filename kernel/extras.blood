@@ -194,6 +194,7 @@ fn may_reach(r: u64) -> bool needs { Hw } {
 
 /// Send a signal with a description the program wrote itself. `id` is a thread of `group`, or 0 for any.
 pub fn signal_told(group: u64, id: u64, sig: u64, at: u64) needs { Hw } fails { Errno } {
+    if !user_range(at, 32) { fail EFAULT }
     let code = get_user32(at + 8)?.to_u64()
     let who = get_user32(at + 16)?.to_u64()
     let value = get_user64(at + 24)?

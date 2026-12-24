@@ -204,7 +204,7 @@ pub fn pipe_queue(p: u64, write: bool) -> u64 { if write { p + P_WRITE_QUEUE } e
 
 /// What one end could do now.
 pub fn pipe_poll(p: u64, write: bool) -> u64 needs { Hw } {
-    let inside = Hw.load_acq64(p + P_IN) - Hw.load_acq64(p + P_OUT)
+    let inside = pipe_waiting(p)
     if write {
         if Hw.load_acq64(p + P_READERS) == 0 { return OUT | ERR }
         return if inside + PIPE_BUF <= Hw.vr64(p + P_LIMIT) { OUT } else { 0 }

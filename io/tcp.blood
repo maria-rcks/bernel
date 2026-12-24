@@ -359,8 +359,8 @@ const OLD_NEXT: u64 = 0
 const OLD_SINCE: u64 = 8
 const OLD_NEXT_OUT: u64 = 32
 const OLD_NEXT_IN: u64 = 40
-/// 1 once it is out of the table.
-const OLD_GONE: u64 = 48
+/// Which one of its list it is, counted from the start, so without gaps.
+const OLD_NUMBER: u64 = 48
 const OLD_ENTRY: u64 = 64
 pub const OLD_SIZE: u64 = 128
 const L_OLD: u64 = 320
@@ -384,7 +384,9 @@ fn tcp_rest(t: u64) needs { Hw } {
             let list = mine() + L_OLD
             let flags = lock(list)
             let last = Hw.r64(list + 24)
-            Hw.w64(if last == 0 { list + 16 } else { last + OLD_NEXT }, o)
+            Hw.w64(o + OLD_NUMBER, Hw.r64(list + 40))
+            Hw.w64(list + 40, Hw.r64(list + 40) + 1)
+            Hw.store_rel64(if last == 0 { list + 16 } else { last + OLD_NEXT }, o)
             Hw.w64(list + 24, o)
             let n = Hw.r64(list + 32) + 1
             Hw.w64(list + 32, n)
@@ -909,7 +911,10 @@ pub fn tcp_packet(p: u64) needs { Hw } {
 /// Whether the first packet of a new connection is later than all of the old one.
 fn old_gives_way(o: u64, p: u64) -> bool needs { Hw } {
     let next = Hw.r64(o + OLD_NEXT_IN)
-    near(Hw.r64(p + P_SEQ), next) > next && entry_leave(o + OLD_ENTRY, 0)
+    if near(Hw.r64(p + P_SEQ), next) <= next || !entry_leave(o + OLD_ENTRY, 0) { return false }
+    // [[olds_end]] won't find it any more.
+    unuse_port(Hw.r64(o + OLD_ENTRY + EN_PORTS) & 0xffff)
+    true
 }
 
 /// Nobody has that port or that connection.
@@ -1975,11 +1980,11 @@ pub fn tcp_waiting(t: u64) -> u64 needs { Hw } fails { Errno } {
 }
 
 /// Bytes to read. The three numbers change while this looks, so the order matters: none may be older than the one it is
-/// taken from.
+/// taken from. And a socket that gives up its connection to make another sets all three back.
 fn tcp_unread_in(t: u64) -> u64 needs { Hw } {
     let read = Hw.load_acq64(t + TC_READ)
     let ended = Hw.load_acq64(t + TC_ENDED)
-    Hw.vr64(t + TC_NEXT_IN) - ended - read
+    past(past(Hw.vr64(t + TC_NEXT_IN), ended), read)
 }
 
 /// Bytes the other side hasn't confirmed.
@@ -2195,27 +2200,43 @@ pub fn tcp_told(x: Told) -> Told needs { Hw } {
 /// Whether no program has it any more.
 pub fn tcp_orphan(t: u64) -> bool needs { Hw } { has(t, O_ALONE) }
 
-/// The next memory of a connection that ended: number `n` of processor `cpu`. False behind the last.
-pub fn old_told(mut cpu: u64, mut n: u64, mut x: Told) -> bool needs { Hw } {
-    while cpu < global(V_CPUS) {
-        let list = mine_of(cpu) + L_OLD
-        let flags = lock(list)
-        let o = Hw.r64(list + 16)
-        for _ in 0..n { if o != 0 { o = Hw.r64(o + OLD_NEXT) } }
+/// A place in the lists of connections that ended: the processor, the number of the next one, the one before it, when
+/// that was found, and how many were told.
+@derive(Copy)
+pub struct OldWalk { cpu: u64, number: u64, last: u64, seen: u64, told: u64 }
+
+pub fn old_walk() -> OldWalk { OldWalk { cpu: 0, number: 0, last: 0, seen: 0, told: 0 } }
+
+/// The next one of the list. What was found before this thread last gave way may be freed since, see [[retire]]: then
+/// it looks from the start, for the number.
+fn old_after(w: OldWalk) -> u64 needs { Hw } {
+    if w.last != 0 && this_cpu(C_GAVE_WAY) + 1_000_000 < w.seen { return Hw.load_acq64(w.last + OLD_NEXT) }
+    let o = Hw.load_acq64(mine_of(w.cpu) + L_OLD + 16)
+    while o != 0 && Hw.r64(o + OLD_NUMBER) < w.number { o = Hw.load_acq64(o + OLD_NEXT) }
+    o
+}
+
+/// The next memory of a connection that ended. False behind the last.
+pub fn old_told(mut w: OldWalk, mut x: Told) -> bool needs { Hw } {
+    w.told += 1
+    if w.told % 256 == 0 { give_way() }
+    while w.cpu < global(V_CPUS) {
+        let seen = nanos()
+        let o = old_after(w)
         if o != 0 {
             let e = o + OLD_ENTRY
             let here = Peer { addr: addr_at(e + EN_HERE), port: Hw.r64(e + EN_PORTS) & 0xffff, given: true }
             let there = Peer { addr: addr_at(e + EN_THERE), port: Hw.r64(e + EN_PORTS) >> 16, given: true }
-            let age = (nanos() - Hw.r64(o + OLD_SINCE)) / MILLISECOND
+            let age = past(nanos(), Hw.r64(o + OLD_SINCE)) / MILLISECOND
             x = Told { family: if is_four(here.addr) { AF_INET } else { AF_INET6 }, here, there, ends: if age < REST_FOR / MILLISECOND { REST_FOR / MILLISECOND - age } else { 0 }, ..told_nothing() }
-        }
-        unlock(list, flags)
-        if o != 0 {
-            n += 1
+            w.number = Hw.r64(o + OLD_NUMBER) + 1
+            w.last = o
+            w.seen = seen
             return true
         }
-        cpu += 1
-        n = 0
+        w.cpu += 1
+        w.number = 0
+        w.last = 0
     }
     false
 }

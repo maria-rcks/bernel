@@ -255,7 +255,7 @@ pub fn unix_bind(s: u64, name: Bytes) needs { Hw } fails { Errno } {
                 let r: Result<u64, Errno> = try { unix_bind_bytes(s, name)?; 0 }
                 if r is .Err(_) {
                     // Maybe a socket has it that nobody can reach any more.
-                    if nanos() - global(V_FLYING_LOOKED) >= global(V_FLYING_PEACE) { flying_look() } else { flying_ask() }
+                    if past(nanos(), global(V_FLYING_LOOKED)) >= global(V_FLYING_PEACE) { flying_look() } else { flying_ask() }
                     unix_bind_bytes(s, name)?
                 }
             }
@@ -1213,7 +1213,7 @@ pub fn flying_turn() -> u64 needs { Hw } {
     }
     let peace = global(V_FLYING_PEACE)
     let wanted = if global(V_FLYING_ASKED) != 0 || peace > LOOK_ANYWAY { peace } else { LOOK_ANYWAY }
-    let since = nanos() - global(V_FLYING_LOOKED)
+    let since = past(nanos(), global(V_FLYING_LOOKED))
     if since < wanted { return wanted - since }
     flying_look()
     LOOK_ANYWAY

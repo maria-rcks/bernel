@@ -157,10 +157,9 @@ fn inet_list_tell(mut o: Out, m: u64, len: u64, family: u64, protocol: u64, all:
         give_way()
     }
     if kind == SOCK_STREAM && (states >> D_RESTS) & 1 == 1 {
-        let cpu: u64 = 0
-        let n: u64 = 0
+        let w = old_walk()
         let t = Told { ..told_nothing() }
-        while old_told(mut cpu, mut n, mut t) {
+        while old_told(mut w, mut t) {
             let meant = if all { ports_meant(t, m) && rules_say(t, m, len) } else { just_that(t, m) }
             if meant && t.family == family {
                 inet_one_tell(mut o, t, 0, all)?
@@ -404,10 +403,9 @@ fn sockets_text(x: u64, kind: u64, family: u64) needs { Hw } {
         give_way()
     }
     if kind != SOCK_STREAM { return }
-    let cpu: u64 = 0
-    let n: u64 = 0
+    let w = old_walk()
     let t = Told { ..told_nothing() }
-    while old_told(mut cpu, mut n, mut t) {
+    while old_told(mut w, mut t) {
         if t.family == family {
             socket_line(x, line, t, kind)
             line += 1
@@ -498,10 +496,9 @@ fn sockstat_text(x: u64) needs { Hw } {
         give_way()
     }
     let rests: u64 = 0
-    let cpu: u64 = 0
-    let n: u64 = 0
+    let w = old_walk()
     let t = Told { ..told_nothing() }
-    while old_told(mut cpu, mut n, mut t) { rests += 1 }
+    while old_told(mut w, mut t) { rests += 1 }
     say(x, "sockets: used ")
     say_line(x, all)
     say(x, "TCP: inuse ")

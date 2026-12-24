@@ -1,0 +1,6 @@
+back from a signal without a stack: Segmentation fault
+signal told from nowhere: Bad address
+the same to a thread: Bad address
+a loader at the end of all addresses: doesn't run
+many connections that ended: thousands, told soon
+the kernel is still there
