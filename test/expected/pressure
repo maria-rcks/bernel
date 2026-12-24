@@ -1,0 +1,16 @@
+writes from memory with a hole: otherwise 0, wrong pages 0
+full: No space left on device
+writes to a full disk: wrong pages 0, at the end nothing went in 14
+last writes that didn't get to the disk: 0
+writes it: ended with 0, by signal 0
+reads it mapped, in order: ended with 0, by signal 0
+at random: ended with 0, by signal 0
+changes a third of it: ended with 0, by signal 0
+looks at it: ended with 0, by signal 0
+reads it: ended with 0, by signal 0
+ended for lack of room: 0
+the one beside still has its file 1 and all 1
+and every byte 1
+umount 0
+after mounting it again: ended with 0, by signal 0
+done

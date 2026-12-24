@@ -257,16 +257,25 @@ fn tree_mark(n: u64, index: u64) needs { Hw } {
     unlock(n + N_TREE_LOCK, flags)
 }
 
-/// The same for all pages `first..=last` of the part below `at`, which are all there.
+/// The same for the pages `first..=last` of the part below `at`. Some may be missing: a write that failed never put its last
+/// one there, and one that was clean before may have been written back and dropped meanwhile. A place without a page may be
+/// marked, a part of the tree that isn't there can't be.
 fn tree_mark_row(at: u64, levels: u64, first: u64, last: u64) needs { Hw } {
     let shift = (levels - 1) * 6
     let a = first >> shift
     let b = last >> shift
-    // Bits a to b.
-    Hw.w64(at + T_DIRTY, Hw.r64(at + T_DIRTY) | ((NONE >> (63 - (b - a))) << a))
-    if levels == 1 { return }
+    if levels == 1 {
+        // Bits a to b.
+        Hw.w64(at + T_DIRTY, Hw.r64(at + T_DIRTY) | ((NONE >> (63 - (b - a))) << a))
+        return
+    }
     let part: u64 = (1 << shift) - 1
-    for i in a..b + 1 { tree_mark_row(Hw.r64(at + T_SLOTS + i * 8), levels - 1, if i == a { first & part } else { 0 }, if i == b { last & part } else { part }) }
+    for i in a..b + 1 {
+        let below = Hw.r64(at + T_SLOTS + i * 8)
+        if below == 0 { continue }
+        tree_mark_row(below, levels - 1, if i == a { first & part } else { 0 }, if i == b { last & part } else { part })
+        Hw.w64(at + T_DIRTY, Hw.r64(at + T_DIRTY) | (1 << i))
+    }
 }
 
 /// Pages `first..=last` were made dirty with [[page_dirty_later]]: now writing back finds them.
@@ -274,7 +283,10 @@ pub fn pages_dirtied(n: u64, first: u64, last: u64, fresh: u64) needs { Hw } {
     if fresh == 0 { return }
     let flags = lock(n + N_TREE_LOCK)
     let root = Hw.r64(n + N_TREE)
-    if root & 15 != 0 { tree_mark_row(root & 0xffff_ffff_ffff_fff0, root & 15, first, last) }
+    let levels = root & 15
+    // The last page may be the one the tree would have had to grow for.
+    let end = if levels * 6 >= 51 { PAGES_MAX } else { 1 << (levels * 6) }
+    if levels != 0 && first < end { tree_mark_row(root & 0xffff_ffff_ffff_fff0, levels, first, smaller(last, end - 1)) }
     unlock(n + N_TREE_LOCK, flags)
     tally(TALLY_DIRTY, fresh)
 }

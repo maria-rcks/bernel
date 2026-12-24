@@ -1,6 +1,6 @@
 // A control group at its limit works with a file on a disk that is three times as large, while a group beside it keeps all it
 // has. Every byte is checked, also of pages that were changed through a mapping and had to be written to make room. Wants an
-// empty ext4 on /dev/vda. Prints the same on Linux.
+// empty ext4 on /dev/vda. What it must print is in test/expected.
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -41,7 +41,8 @@ static int in_order(void) { long n = 0; map(PROT_READ); for (long p = 0; p < PAG
 static int at_random(void) { long n = 0; map(PROT_READ); for (long k = 0; k < SOME; k++) n += wrong(m + next(k) * WORDS, next(k), 0); return n; }
 static int changes(void) { long n = 0; map(PROT_READ | PROT_WRITE); for (long k = 0; k < PAGES; k++) { long p = next(k); if (changed(p)) n += wrong(m + p * WORDS, p, 0), fill(m + p * WORDS, p, 1); } return n; }
 static int looks(void) { long n = 0; map(PROT_READ); for (long k = 0; k < SOME; k++) { long p = next(k); n += wrong(m + p * WORDS, p, changed(p)); } return n; }
-static int reads(void) { long n = 0; f = open("/d/large", O_RDONLY); for (long p = 0; p < PAGES; p++) n += read(f, b, 4096) != 4096 || wrong(b, p, changed(p)); return n; }
+// Linux may say that there is no memory for a moment, instead of waiting.
+static int reads(void) { long n = 0; f = open("/d/large", O_RDONLY); for (long p = 0; p < PAGES; p++) { long r; int k = 0; while ((r = pread(f, b, 4096, p * 4096)) < 0 && errno == ENOMEM && k++ < 1000) usleep(1000); n += r != 4096 || wrong(b, p, changed(p)); } return n; }
 // What is written through a mapping while the page is on its way to the disk must follow it there, also when the mapping is
 // gone before it has arrived. Each page is written for a moment that is about as long as the disk needs.
 #define LATE 1024
@@ -56,11 +57,22 @@ static void late(void) {
     }
     close(f), printf("last writes that didn't get to the disk: %d\n", lost);
 }
+// Writes that stop half way: the program's memory ends, or the disk is full. What was written counts, and it is there.
+static char *from(int pages, int hole) { char *m = mmap(0, pages * 4096l, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); for (int p = 0; p < pages; p++) fill((uint64_t *)(m + p * 4096l), p, 3); if (hole < pages) munmap(m + hole * 4096l, (pages - hole) * 4096l); return m; }
+static int stopped(int f, char *m, int hole, long at, long r) { int bad = 0; for (long p = 0; p < r / 4096; p++) bad += pread(f, b, 4096, (at + p) * 4096) != 4096 || wrong(b, p, 3); return bad; }
+static void halves(void) {
+    static const int holes[] = {1, 63, 64, 65, 128, 200}, places[] = {0, 1, 63, 64, 4032, 4095, 4096, 262143}; int odd = 0, bad = 0, fd; struct stat st;
+    for (int i = 0; i < 6; i++) { char *m = from(210, holes[i]); for (int k = 0; k < 8; k++) for (int long_ = 0; long_ < 2; long_++) { fd = open("/d/half", O_RDWR | O_CREAT | O_TRUNC, 0600); if (long_) write(fd, "x", 1), pwrite(fd, "x", 1, 300000l * 4096); long r = pwrite(fd, m, 210 * 4096, places[k] * 4096l); if (r != holes[i] * 4096l) odd++, printf("%d pages at %d: %ld\n", holes[i], places[k], r); bad += stopped(fd, m, holes[i], places[k], r), close(fd); } munmap(m, 210 * 4096), sync(); }
+    printf("writes from memory with a hole: otherwise %d, wrong pages %d\n", odd, bad), unlink("/d/half"), sync();
+    char *m = from(256, 256); int full = open("/d/full", O_RDWR | O_CREAT, 0600), none = 0; bad = 0; long r; while ((r = write(full, m, 1 << 20)) > 0); printf("full: %s\n", strerror(errno)), fsync(full), fstat(full, &st);
+    for (int k = 58; k < 72; k += 2) for (int far = 0; far < 2; far++) { st.st_size -= (k + 1) * 4096l, ftruncate(full, st.st_size), sync(), fd = open("/d/last", O_RDWR | O_CREAT | O_TRUNC, 0600); long at = far ? 64 * 64 : 0; for (int again = 0; again < 40; again++) { r = pwrite(fd, m, 1 << 20, at * 4096); if (r <= 0) { none += r < 0 && errno == ENOSPC; break; } bad += stopped(fd, m, 256, at, r), at += 256 + r / 4096; } close(fd); }
+    printf("writes to a full disk: wrong pages %d, at the end nothing went in %d\n", bad, none), close(full), unlink("/d/full"), unlink("/d/last"), sync();
+}
 int main(void) {
     int go[2], said[2], s; char c; long top = 0;
     mkdir("/sys", 0755), mkdir("/dev", 0755), mkdir("/d", 0755), mount("dev", "/dev", "devtmpfs", 0, 0), mount("s", "/sys", "sysfs", 0, 0), mount("c", G, "cgroup2", 0, 0);
     if (mount("/dev/vda", "/d", "ext4", 0, 0)) { printf("WRONG: no disk, %s\n", strerror(errno)), tcdrain(1); return 1; }
-    late(), put(G "/cgroup.subtree_control", "+memory"), mkdir(G "/tight", 0755), mkdir(G "/beside", 0755), put(G "/tight/memory.max", "20M"), put(G "/tight/memory.swap.max", "0"), pipe(go), pipe(said);
+    halves(), late(), put(G "/cgroup.subtree_control", "+memory"), mkdir(G "/tight", 0755), mkdir(G "/beside", 0755), put(G "/tight/memory.max", "20M"), put(G "/tight/memory.swap.max", "0"), pipe(go), pipe(said);
     // The one beside has 32 MiB of its own and a file of 32 MiB that is only cached.
     int other = fork(); if (!other) { put(G "/beside/cgroup.procs", "0"); uint64_t *own = mmap(0, 32 << 20, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); int k = open("/d/other", O_RDWR | O_CREAT, 0600); for (long p = 0; p < 8192; p++) fill(own + p * WORDS, p, 7), fill(b, p, 8), write(k, b, 4096); fsync(k), write(said[1], "s", 1), read(go[0], &c, 1); long n = 0; for (long p = 0; p < 8192; p++) n += wrong(own + p * WORDS, p, 7) + (pread(k, b, 4096, p * 4096) != 4096 || wrong(b, p, 8)); _exit(n != 0); }
     read(said[0], &c, 1); long had = after(G "/beside/memory.stat", "file "), all = atol(get(G "/beside/memory.current"));

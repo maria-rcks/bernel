@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -258,6 +259,8 @@ static void aim(int say) {
 }
 
 static char text[70000];
+// 256 pages, and then nothing: a write from near the end stops after some of them.
+static char *holed(void) { static char *m; if (!m) m = mmap(0, 300 * B, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), memset(m, 'h', 256 * B), munmap(m + 256 * B, 44 * B); return m; }
 static int looked;
 static void look(const char *p, int depth) {
     struct stat s;
@@ -269,6 +272,7 @@ static void look(const char *p, int depth) {
         for (int i = 0; i < 4; i++) (void)!read(f, text, sizeof text);
         (void)!pread(f, text, 5000, s.st_size - 3000), (void)!pread(f, text, 9000, draw() % (s.st_size + 1));
         if (draw() % 3 == 0) (void)!pwrite(f, text, draw() % 30000, draw() % 3 ? draw() % 200000 : (u64)s.st_size + draw() % 100000);
+        if (draw() % 4 == 0) { u64 k = draw() % 3 ? 64 * (draw() % 4) + draw() % 3 : draw() % 256; (void)!pwrite(f, holed() + (256 - k) * B, (k + 20) * B, draw() % 2 ? draw() % 5000 * B : draw() % 200000); }
         if (draw() % 5 == 0) (void)!ftruncate(f, draw() % 2 ? draw() % 100000 : 0);
         if (draw() % 6 == 0) fsync(f);
         close(f);
