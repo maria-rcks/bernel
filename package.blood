@@ -1,1 +1,1 @@
-Package { name: "bernel", ffi: Ffi { symbols: ["bn_*"] }, toolchain: "0.0.20" }
+Package { name: "bernel", ffi: Ffi { symbols: ["bn_*"] }, toolchain: "0.0.22" }

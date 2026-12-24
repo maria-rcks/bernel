@@ -1,6 +1,6 @@
 # Blood without an operating system
 
-What Blood 0.0.19 needs before it runs as a kernel, found while booting this one. 0.0.20 builds it the same way.
+What Blood 0.0.19 needs before it runs as a kernel, found while booting this one. 0.0.20 builds it the same way, 0.0.22 with one more step.
 
 ## What works as it is
 
@@ -10,7 +10,7 @@ Structs, enums, `Option`, `match`, generics, traits, `fails`, `?` and `catch`, c
 
 | Missing | Way around |
 |---|---|
-| A freestanding x86-64 target | `--emit staticlib --lto full` writes LLVM bitcode. `tools/build.sh` leaves out the unit with Blood's runtime, links the rest with ours, and compiles it with kernel rules: no red zone, no vector registers, frame pointers, kernel code model |
+| A freestanding x86-64 target | `--emit staticlib --lto full` hands LLVM bitcode to lld, where `tools/build.sh` takes it. Up to 0.0.20 it was in the library itself. The script leaves out the unit with Blood's runtime, links the rest with ours, and compiles it with kernel rules: no red zone, no vector registers, frame pointers, kernel code model |
 | Inline assembly | One extern service, `Hw`, whose functions are LLVM IR with inline assembly. They are inlined at link time, so each costs its instruction and nothing more |
 | Raw memory in a bare entry point | Only an `@export` may provide `std.Unsafe`, and an `@export` that can fail a check is wrapped in `setjmp`. A signal-safe `@c_fn` is a bare function but can't provide it. So memory access goes through `Hw` too |
 | Atomics on an address | `std.sync.Atomic` works only on its own cells, and the address forms are closed outside `std`. Also in `Hw` |

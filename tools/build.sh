@@ -7,7 +7,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 # Without lld, Blood writes machine code instead of bitcode and doesn't say so.
-for t in blood clang ld.lld llvm-ar llvm-nm llvm-link llvm-objcopy opt llc; do
+for t in blood clang ld.lld llvm-nm llvm-link llvm-objcopy opt llc; do
   command -v $t > /dev/null || { echo "error: $t is not installed"; exit 1; }
 done
 tools/places.sh
@@ -15,9 +15,18 @@ rm -rf out/bc out/bernel; mkdir -p out/bc
 CPU=${BERNEL_CPU:-x86-64-v2}
 
 tools/gen-hw.sh blood | cmp -s - kernel/hw.blood || tools/gen-hw.sh blood > kernel/hw.blood
-BLOOD_CPU=generic blood build bernel --emit staticlib --lto full -o out/blood.a
-
-(cd out/bc && llvm-ar x ../blood.a)
+# Blood has lld join its bitcode to machine code before it goes into the library. So this puts a script in the place of
+# lld that first keeps a copy of all it is given. It is outside of this folder, where Blood wants no links.
+llvm=$(dirname "$(readlink -f "$(command -v ld.lld)")"); w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
+ln -s "$llvm"/* "$w/"; rm "$w/ld.lld"
+cat > "$w/ld.lld" <<END
+#!/bin/sh
+for a; do case \$a in @*) grep '\.o"*\$' "\${a#@}" | tr -d '"' | xargs -I{} cp {} "$PWD/out/bc/" || exit 1 ;; esac; done
+exec "$llvm/ld.lld" "\$@"
+END
+chmod +x "$w/ld.lld"
+BLOOD_LLVM_BIN=$w BLOOD_CPU=generic blood build bernel --emit staticlib --lto full -o out/blood.a
+[ -n "$(ls out/bc)" ] || { echo 'error: Blood gave lld no bitcode'; exit 1; }
 units=
 for f in out/bc/*; do
   if llvm-nm "$f" 2>/dev/null | grep -q ' __blood_rt_init$'; then continue; fi
