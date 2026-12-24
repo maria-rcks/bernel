@@ -1190,8 +1190,13 @@ fn call_ioctl(fd: u64, what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
         file_drop(f)
         return unpack(r)?
     }
-    if file_kind(f) == KIND_NOTIFY && what & 0xffff_ffff == 0x541b {
-        let left = notify_waiting(file_data(f))
+    let kind = file_kind(f)
+    if what & 0xffff_ffff == 0x541b && (kind == KIND_NOTIFY || kind == KIND_PIPE || kind == KIND_FIFO) {
+        let left = match kind {
+            KIND_NOTIFY => notify_waiting(file_data(f)),
+            KIND_PIPE => pipe_waiting(file_data(f)),
+            _ => pipe_waiting(fifo_pipe(f)),
+        }
         file_drop(f)
         put_user32(at, left.to_u32())?
         return 0

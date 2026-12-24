@@ -317,6 +317,8 @@ pub fn interface_ioctl(what: u64, at: u64) needs { Hw } fails { Errno } {
         }
         _ => {}
     }
+    // All 40 bytes have to be there, whatever is asked.
+    let _ = get_user64(at + 32)?
     let l = link_named(get_user64(at)?, get_user64(at + 8)?)
     if l == 0 { fail ENODEV }
     let changes = what == 0x8914 || what == 0x8916 || what == 0x891a || what == 0x891c || what == 0x8922 || what == 0x8924

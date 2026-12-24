@@ -1,6 +1,9 @@
 writes from memory with a hole: otherwise 0, wrong pages 0
 full: No space left on device
 writes to a full disk: wrong pages 0, at the end nothing went in 14
+a file: wrong 0
+a file, always at the end: wrong 0
+ended with 0
 last writes that didn't get to the disk: 0
 writes it: ended with 0, by signal 0
 reads it mapped, in order: ended with 0, by signal 0

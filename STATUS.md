@@ -72,6 +72,7 @@
 | `test/tables.sh` | 44 partition tables, right and broken, compared with Linux; then random broken ones, where everything written to a partition must be found inside of it and nowhere else |
 | `test/fuzzdisk.sh` | damaged ext4 disks, see below |
 | `test/root.sh` | boots a shell from an ext4 disk without an archive, and from a partition of a GPT and of an MBR, changes its root and remounts, compared with Linux; the disk must be clean afterwards |
+| `test/programs/holes.c`, on both kernels | every call that moves a program's bytes, with memory that ends in the middle: files, pipes, sockets, TCP and UDP, at the borders of pages, blocks and chunks, and 50 structures of other calls |
 | `test/pressure.sh` | writes that stop half way, compared with Linux; then a control group with 20 MiB writes, reads, maps and changes a file of 60 MiB, in order and at random, beside one that must not lose anything, and pages are written to through a mapping until they are on the disk; every byte checked, also after mounting again, what must come out is in `test/expected` |
 | `test/exchange.sh` | passes one disk back and forth between Linux and bernel, five kinds of ext4; each changes a good part of some 30,000 names and prints what it leaves, and the other must find the same |
 | `init=/inet net=rough -- rough` | TCP over a line that loses 4% of the packets, doubles 4% and delays 10%, every byte checked |

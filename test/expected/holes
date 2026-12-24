@@ -1,0 +1,73 @@
+a file: wrong 0
+a file, always at the end: wrong 0
+a pipe: wrong 0
+a large pipe: wrong 0
+a unix stream: wrong 0
+unix datagrams: wrong 0, always nothing
+unix records: wrong 0, always nothing
+joined 0
+tcp: wrong 0
+udp: wrong 0, always nothing
+fstat: let through 0 
+statfs: let through 0 
+uname: let through 0 
+sysinfo: let through 0 
+getrusage: let through 0 
+clock_gettime: let through 0 
+getrlimit: let through 0 
+nanosleep: let through 0 
+clock_nanosleep: let through 0 
+pipe: let through 0 
+poll: let through 0 
+poll of 100: let through 0 
+select: let through 0 
+epoll_wait: let through 0 
+epoll_ctl: let through 0 
+rt_sigaction, new: let through 0 
+rt_sigaction, old: let through 0 
+rt_sigprocmask: let through 0 
+sigaltstack: let through 0 
+getsockname: let through 0 
+getsockopt: let through 0 
+its length: let through 0 
+setsockopt: let through 0 
+bind: let through 0 
+sendmsg: let through 0 
+recvmsg: let through 0 
+writev: let through 0 
+readv: let through 0 
+sendto a name: let through 0 
+FIONREAD: let through 0 
+FIONBIO: let through 0 
+TCGETS: let through 0 
+TCSETS: let through 0 
+TIOCGWINSZ: let through 0 
+TIOCSWINSZ: let through 0 
+TIOCGPTN: let through 0 
+SIOCGIFFLAGS: let through 0 
+SIOCGIFCONF: let through 0 
+timerfd_settime: let through 0 
+timerfd_gettime: let through 0 
+utimensat: let through 0 
+fcntl lock: let through 0 
+statx: let through 0 
+getgroups: let through 0 
+getresuid: let through 0 
+prlimit: let through 0 
+sched_getaffinity: let through 0 
+futex time: let through 0 
+clone3: let through 0 
+times: let through 0 
+gettimeofday: let through 0 
+open, no end: let through 0 
+mkdir, no end: let through 0 
+rename, no end: let through 0 
+execve, no end: let through 0 
+its arguments: let through 0 Permission denied
+getcwd: let through 0 
+readlink: let through 0 
+getdents: let through 0 
+inotify: let through 0 Resource temporarily unavailable
+still in the pipe: 3 abc
+and in the socket: 3
+done

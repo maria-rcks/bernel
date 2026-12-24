@@ -72,7 +72,7 @@ int main(void) {
     int go[2], said[2], s; char c; long top = 0;
     mkdir("/sys", 0755), mkdir("/dev", 0755), mkdir("/d", 0755), mount("dev", "/dev", "devtmpfs", 0, 0), mount("s", "/sys", "sysfs", 0, 0), mount("c", G, "cgroup2", 0, 0);
     if (mount("/dev/vda", "/d", "ext4", 0, 0)) { printf("WRONG: no disk, %s\n", strerror(errno)), tcdrain(1); return 1; }
-    halves(), late(), put(G "/cgroup.subtree_control", "+memory"), mkdir(G "/tight", 0755), mkdir(G "/beside", 0755), put(G "/tight/memory.max", "20M"), put(G "/tight/memory.swap.max", "0"), pipe(go), pipe(said);
+    halves(); fflush(stdout); if (!fork()) execl("/holes", "holes", "/d", (char *)0), _exit(1); wait(&s), printf("ended with %d\n", s), late(), put(G "/cgroup.subtree_control", "+memory"), mkdir(G "/tight", 0755), mkdir(G "/beside", 0755), put(G "/tight/memory.max", "20M"), put(G "/tight/memory.swap.max", "0"), pipe(go), pipe(said);
     // The one beside has 32 MiB of its own and a file of 32 MiB that is only cached.
     int other = fork(); if (!other) { put(G "/beside/cgroup.procs", "0"); uint64_t *own = mmap(0, 32 << 20, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); int k = open("/d/other", O_RDWR | O_CREAT, 0600); for (long p = 0; p < 8192; p++) fill(own + p * WORDS, p, 7), fill(b, p, 8), write(k, b, 4096); fsync(k), write(said[1], "s", 1), read(go[0], &c, 1); long n = 0; for (long p = 0; p < 8192; p++) n += wrong(own + p * WORDS, p, 7) + (pread(k, b, 4096, p * 4096) != 4096 || wrong(b, p, 8)); _exit(n != 0); }
     read(said[0], &c, 1); long had = after(G "/beside/memory.stat", "file "), all = atol(get(G "/beside/memory.current"));

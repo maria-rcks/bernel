@@ -15,7 +15,7 @@ for k in bernel linux; do
 done
 # Linux 7.0.0-56 ends programs in the tight group about every time, for lack of room, and 7.0.0-44 hardly ever did. So
 # what is right is in test/expected, and of the lines about the group Linux is asked nothing.
-halves() { grep -E '^(writes (from|to)|full)' "$1"; }
+halves() { grep -E '^(writes (from|to)|full|a file)' "$1"; }
 if diff "$work/bernel.out" test/expected/pressure; then echo "ok   a group at its limit ($(wc -l < test/expected/pressure) lines)"; else echo "FAIL a group at its limit"; fail=1; fi
-if [ "$(halves "$work/linux.out" | wc -l)" = 3 ] && [ "$(halves "$work/linux.out")" = "$(halves test/expected/pressure)" ]; then echo "ok   writes that stop half way, the same on Linux"; else echo "FAIL writes that stop half way: Linux says"; halves "$work/linux.out"; fail=1; fi
+if [ "$(halves "$work/linux.out" | wc -l)" = 5 ] && [ "$(halves "$work/linux.out")" = "$(halves test/expected/pressure)" ]; then echo "ok   writes that stop half way, the same on Linux"; else echo "FAIL writes that stop half way: Linux says"; halves "$work/linux.out"; fail=1; fi
 exit $fail

@@ -561,8 +561,15 @@ fn extras_in(at: u64, len: u64, mut files: u64, mut who: SenderIs) needs { Hw } 
     }
 }
 
-fn send_message(f: u64, at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+/// Whether all of the header can be read, also what isn't used: a message taken from its queue would be lost if its last
+/// words couldn't be written afterwards.
+fn header_there(at: u64) needs { Hw } fails { Errno } {
     if !user_range(at, HEADER_SIZE) { fail EFAULT }
+    let _ = get_user64(at + HEADER_SIZE - 8)?
+}
+
+fn send_message(f: u64, at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+    header_there(at)?
     let name = get_user64(at)?
     let name_len = get_user32(at + 8)?.to_u64()
     let v = pieces_many(get_user64(at + 16)?, get_user64(at + 24)?)?
@@ -651,7 +658,7 @@ fn extras_out(a: Ask, at: u64, room: u64, flags: u64, mut out: u64) -> u64 needs
 }
 
 fn receive_message(f: u64, at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
-    if !user_range(at, HEADER_SIZE) { fail EFAULT }
+    header_there(at)?
     let name = get_user64(at)?
     let control = get_user64(at + 32)?
     let room = get_user64(at + 40)?

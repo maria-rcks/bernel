@@ -259,7 +259,9 @@ fn lock_file(f: u64, fd: u64, what: u64, at: u64) -> u64 needs { Hw } fails { Er
     let head = get_user32(at)?.to_u64()
     let from = get_user64(at + 8)?
     let len = get_user64(at + 16)?
-    if ofd && get_user32(at + 24)? != 0 { fail EINVAL }
+    // The last four bytes mean nothing, but have to be there.
+    let id = get_user64(at + 24)? & 0xffff_ffff
+    if ofd && id != 0 { fail EINVAL }
     if file_kind(f) == KIND_PATH { fail EBADF }
     let n = file_node(f)
     if n == 0 { fail EINVAL }

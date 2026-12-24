@@ -210,6 +210,13 @@ pub fn pipe_poll(p: u64, write: bool) -> u64 needs { Hw } {
     gone | (if inside != 0 { IN } else { 0 })
 }
 
+/// How many bytes are inside.
+pub fn pipe_waiting(p: u64) -> u64 needs { Hw } {
+    // First what was read: the other way round it could seem more than was written.
+    let out = Hw.load_acq64(p + P_OUT)
+    Hw.load_acq64(p + P_IN) - out
+}
+
 /// How many bytes fit into a pipe.
 pub fn pipe_limit(p: u64) -> u64 needs { Hw } { Hw.vr64(p + P_LIMIT) }
 

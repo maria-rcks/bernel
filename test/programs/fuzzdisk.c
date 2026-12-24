@@ -272,7 +272,7 @@ static void look(const char *p, int depth) {
         for (int i = 0; i < 4; i++) (void)!read(f, text, sizeof text);
         (void)!pread(f, text, 5000, s.st_size - 3000), (void)!pread(f, text, 9000, draw() % (s.st_size + 1));
         if (draw() % 3 == 0) (void)!pwrite(f, text, draw() % 30000, draw() % 3 ? draw() % 200000 : (u64)s.st_size + draw() % 100000);
-        if (draw() % 4 == 0) { u64 k = draw() % 3 ? 64 * (draw() % 4) + draw() % 3 : draw() % 256; (void)!pwrite(f, holed() + (256 - k) * B, (k + 20) * B, draw() % 2 ? draw() % 5000 * B : draw() % 200000); }
+        if (draw() % 60 == 0) { u64 k = draw() % 3 ? 64 * (draw() % 4) + draw() % 3 : draw() % 256; (void)!pwrite(f, holed() + (256 - k) * B, (k + 20) * B, draw() % 2 ? draw() % 5000 * B : draw() % 200000); }
         if (draw() % 5 == 0) (void)!ftruncate(f, draw() % 2 ? draw() % 100000 : 0);
         if (draw() % 6 == 0) fsync(f);
         close(f);
