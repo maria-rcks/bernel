@@ -9,9 +9,13 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
 #define P 4096
 static void say(const char *what, long r) { printf("%s: %ld %s\n", what, r < 0 ? -1 : r, r < 0 ? strerror(errno) : ""); }
 static long at(void *p) { return p == MAP_FAILED ? -1 : 1; }
@@ -109,6 +113,26 @@ int main(int argc, char **argv) {
     if (!(pid = fork())) { long s2 = 0; for (int i = 0; i < N; i++) s2 += many[i * (long)P]; _exit(s2 > sum - 100 ? 0 : 1); }
     waitpid(pid, &st, 0), printf("a child has them %d\n", WEXITSTATUS(st));
     say("give all back", munmap(many, N * (long)P));
+
+    // Places a program chooses itself, all over the addresses. What is given back must not leave anything behind.
+    struct sysinfo before, after; long wrong = 0; srandom(7), sysinfo(&before);
+    for (int i = 0; i < 6000; i++) {
+        long to = ((random() << 16) ^ random()) & 0x3ffffff00000; char *q = mmap((void *)to, 64 * P, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (q == MAP_FAILED) { wrong++; continue; } q[0] = q[50 * P] = 1, wrong += munmap(q, 64 * P) != 0;
+    }
+    sysinfo(&after); long less = (long)(before.freeram - after.freeram) / (1 << 20);
+    printf("6000 places all over: wrong %ld, memory gone %s\n", wrong, less < 12 ? "none" : "some"); if (less >= 12) printf("  %ld MiB\n", less);
+    // Neighbours, close to where one table ends and the next begins: what goes must not take others with it.
+    char *base = (char *)0x100000000000 - 8 * P, *have[64] = {0}; int len[64], mark[64];
+    for (int i = 0; i < 20000; i++) {
+        int k = random() % 64; long gap = k < 32 ? k * 4L * P : (k < 48 ? (1L << 21) * (k - 30) - 2 * P : (1L << 30) * (k - 47) - 2 * P);
+        if (have[k]) { for (int j = 0; j < len[k]; j++) wrong += have[k][j * P] != (char)(mark[k] + j); wrong += munmap(have[k], len[k] * P) != 0, have[k] = 0; continue; }
+        len[k] = 1 + random() % 4, mark[k] = random(), have[k] = mmap(base + gap, len[k] * P, 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (have[k] != base + gap) { wrong++, have[k] = 0; continue; }
+        for (int j = 0; j < len[k]; j++) wrong += have[k][j * P] != 0, have[k][j * P] = mark[k] + j;
+        if (i % 500 == 0) { if (!(pid = fork())) { int w = 0; for (int n = 0; n < 64; n++) if (have[n]) { for (int j = 0; j < len[n]; j++) w += have[n][j * P] != (char)(mark[n] + j); if (n % 2) munmap(have[n], len[n] * P); else have[n][0]++; } _exit(w != 0); } waitpid(pid, &st, 0), wrong += st != 0; }
+    }
+    printf("neighbours come and go: wrong %ld\n", wrong);
     unlink(name), tcdrain(1);
     return 0;
 }

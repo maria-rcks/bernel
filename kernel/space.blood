@@ -42,6 +42,8 @@ const S_SEEN: u64 = 216
 const S_VISIBLE: u64 = 224
 /// 1 once it shared a page table with another space, see [[table_own]].
 const S_SHARES_TABLES: u64 = 232
+/// The start of a table's span that was emptied last, and still has its table, see [[tables_drop]]; or 0.
+const S_EMPTY: u64 = 240
 pub const SPACE_SIZE: u64 = 256
 
 pub const PROT_READ: u64 = 1
@@ -700,6 +702,77 @@ fn unmap(space: u64, from: u64, len: u64) needs { Hw } fails { Errno } {
     }
     space_changed(space)
     pages_drop(space, from, to)
+    tables_drop(space, from, to)
+}
+
+/// Tables taken out at once, before every processor is told to forget them.
+const TABLES_EACH: u64 = 32
+
+/// Something in `from..to` was unmapped: free the tables that only this and the emptiness around it used. Programs that
+/// map at places of their own choice, all over the addresses, would collect tables until they end. The first two levels
+/// stay, there are few of those. The space is held alone.
+fn tables_drop(space: u64, from: u64, to: u64) needs { Hw } {
+    let (at, end) = spans_free(space, from, to, 21)
+    if at >= end { return }
+    if end - at > TABLE_SPAN {
+        tables_drop_now(space, from, to)
+        return
+    }
+    // Often the same place is used again at once. So the last single one stays until there is another.
+    let was = Hw.r64(space + S_EMPTY)
+    if was == at { return }
+    Hw.w64(space + S_EMPTY, at)
+    if was != 0 { tables_drop_now(space, was, was + TABLE_SPAN) }
+}
+
+fn tables_drop_now(space: u64, from: u64, to: u64) needs { Hw } {
+    for shift in [30u64, 21] {
+        let (at, end) = spans_free(space, from, to, shift)
+        if at < end { tables_take(space, at, end, shift) }
+    }
+}
+
+/// The whole spans of a table that `from..to` touches, and nothing is mapped in. None when something is in `from..to`.
+fn spans_free(space: u64, from: u64, to: u64, shift: u64) -> (u64, u64) needs { Hw } {
+    let x = area_find(space, from)
+    let top: u64 = if x == 0 { USER_END } else { area_from(x) }
+    if top < to { return (0, 0) }
+    let before = if x == 0 { Hw.r64(space + S_END) } else { area_before(x) }
+    let floor: u64 = if before == 0 { 0 } else { area_to(before) }
+    let span: u64 = 1 << shift
+    let at = if round_down(from, span) >= floor { round_down(from, span) } else { round_up(from, span) }
+    let end = if round_up(to, span) <= top { round_up(to, span) } else { round_down(to, span) }
+    (at, end)
+}
+
+fn tables_take(space: u64, from: u64, to: u64, shift: u64) needs { Hw } {
+    let span: u64 = 1 << shift
+    let at = from
+    while at < to {
+        let out: [u64; 32] = [0; 32]
+        let n: u64 = 0
+        let first: u64 = 0
+        while at < to && n < TABLES_EACH {
+            at = round_down(next_touched(space, at, to), span)
+            if at >= to { break }
+            let slot = slot_at(space, at, false, shift)
+            let e = if slot == 0 { 0 } else { Hw.r64(slot) }
+            if e != 0 {
+                Hw.w64(slot, 0)
+                if n == 0 { first = at }
+                out[n] = e
+                n += 1
+            }
+            at += span
+        }
+        if n == 0 { return }
+        // Processors remember tables, too, until they forget a page in them.
+        if n == 1 { forget_pages(space, first, 1) } else { forget(space) }
+        for i in 0..n {
+            // One of the last level is empty: what it had was dropped before, or was never there.
+            if shift != 21 { table_free(out[i], 2) } else { if frame_leave(out[i] & PTE_ADDR) { frame_free(out[i] & PTE_ADDR) } }
+        }
+    }
 }
 
 /// Map `a` over whatever was there. It takes its own reference to the file.
