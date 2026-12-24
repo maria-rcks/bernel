@@ -84,6 +84,7 @@ pub fn run() needs { Hw } {
     mark(MARK_TESTED)
     try_death()
     if ok { note("boot ok") } else { log("boot FAILED") }
+    if global(V_HAS_RDRAND) == 0 { log("this processor makes no random numbers: make no keys here, they could be guessed") }
     // Who looks at a machine wants to see the rest of it too.
     if !ok && has_word("look") { set_metal(M_SELF_FAILED, 1) } else { if !ok { finish(false) } }
     let main = try { thread_new(RUN_MAIN, 0)? } catch { Errno { .. } => {

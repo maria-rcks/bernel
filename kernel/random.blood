@@ -1,7 +1,8 @@
 /// Random numbers. From the processor's generator when it has one.
 namespace bernel
 
-/// Not good enough for keys without RDRAND, and nothing here makes keys yet.
+/// Without RDRAND it is only a clock, and not good enough for keys. The boot says so. Programs get these, too: from
+/// `getrandom`, `/dev/urandom` and at their start.
 @overflow(wrap)
 pub fn random64() -> u64 needs { Hw } {
     let t = Hw.rdtsc()

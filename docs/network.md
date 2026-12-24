@@ -1,6 +1,6 @@
 # The network: from the card to the program
 
-A design, written before the code. The aim is one copy and no shared lock between the card and the program, on 16 processors. *(open)* marks what has to be measured before it is settled.
+A design, written before the code. Most of it is built, and [STATUS.md](../STATUS.md) says what is missing, CUBIC and timestamps for example. The aim is one copy and no shared lock between the card and the program, on 16 processors. *(open)* marks what has to be measured before it is settled.
 
 ## One packet's way in
 
@@ -49,8 +49,8 @@ Everything after the wire. So: every length is checked before it is used, in the
 
 ## What the kernel side has to provide
 
-- `io_work()`, called from `schedule` when a word of this processor says so. An interrupt sets that word and `C_YIELD`, so system calls pay nothing for it. *(asked)* Within the machine it isn't needed: who sends works through the packets itself before its call returns, with no lock held.
-- `Buf` as a list of pieces, for `sendmsg` and `recvmsg`. Until then they go piece by piece.
+- `io_work()`, called from `schedule` when a word of this processor says so. An interrupt sets that word and `C_YIELD`, so system calls pay nothing for it. Within the machine it isn't needed: who sends works through the packets itself before its call returns, with no lock held.
+- Buffers in several pieces, for `sendmsg` and `recvmsg`: `io/pieces.blood`.
 - `SIGPIPE` and `SIGURG` to a process, from a thread.
 
 ## Order of work
@@ -59,7 +59,7 @@ Everything after the wire. So: every length is checked before it is used, in the
 2. *Done.* Loopback with UDP, then TCP. The same programs on both kernels.
 3. *Works, not fast yet.* virtio-net, ARP, IPv4, ICMP. bernel talks to Linux through a real card, with losses, reordering and duplicates made on purpose. Each processor has its pair of queues. No pieces of longer packets yet.
 4. IPv6 over a card. *Done:* `rtnetlink` for `ip` and the C libraries. DHCP stays a program, for which there are packet sockets.
-5. `sendfile`, `splice`, `sendmmsg`, `io_uring` for sockets.
+5. `splice`, `sendmmsg`, `io_uring` for sockets.
 
 ## Measured from the start
 

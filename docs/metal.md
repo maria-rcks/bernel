@@ -80,7 +80,7 @@ Not used yet: disks with sectors of other sizes than 512 bytes or, on NVMe, 4 Ki
 | Intel's 82576, I210, I211, I350, I225, I226 | the same | the 82576 in QEMU |
 | Realtek's RTL8168 and RTL8111, revisions B to H | Realtek's data sheet for revision B; for the later ones, which have none, FreeBSD's driver | the RTL8139C+ in QEMU, an older card with the same rings |
 
-The network in `io/` only knows virtio cards so far, so programs can't use these yet. `test/cards.sh` asks QEMU's network 2000 questions through each and checks the answers. The stick only listens for three seconds and **sends nothing**, so it can be tried in any network.
+Programs can use them like a virtio card. That is tried in QEMU only. `test/cards.sh` asks QEMU's network 2000 questions through each and checks the answers. The stick only listens for three seconds and **sends nothing**, so it can be tried in any network.
 
 Not there: Realtek's RTL8125 and its relatives, because the maker publishes no data sheet and QEMU has none; Intel's chipsets of 2023 and later; the small programs some Realtek cards want for their cable side; and waking a card that the firmware put to deep sleep, which can happen to an I218 or I219 without a cable.
 
@@ -100,7 +100,6 @@ Not there: Realtek's RTL8125 and its relatives, because the maker publishes no d
 | `fork`, exit, wait | 27959 (17347 to 32799) | 32278 (26551 to 33120) |
 
 The left column is the same as before the change, within its range, in all 15 rows of the test. Seen from outside, through QEMU's monitor, a running program's tables reached the kernel's memory in 40 of 40 looks with shared tables and in none with separate ones.
- The stick's screen says what is on and what is missing.
 
 An update of the processor's microcode is applied before the kernel asks what the processor can do, if the stick has one: `MICROCODE=file tools/stick.sh`, with a file as Intel publishes them. bernel doesn't contain any. Two threads of one core must not load at the same time, so all processors take turns, and the second on a core finds it done. The choice of the right update is tested with Intel's files; loading one is not, because a virtual machine can't. AMD's format isn't read yet.
 

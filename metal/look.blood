@@ -11,8 +11,7 @@ const M_MICROCODE: u64 = 936
 
 /// 1 when the first tests failed, which run before there are threads.
 pub const M_SELF_FAILED: u64 = 944
-/// What the checks found: disks that read badly, their slowest rate, and what the clock is off by.
-const M_DISKS_BAD: u64 = 952
+/// What the checks found: what the clock is off by, whether memory was bad, and how fast it is.
 const M_CLOCK_OFF: u64 = 960
 const M_MEMORY_BAD: u64 = 968
 const M_SPEED: u64 = 976
@@ -254,7 +253,7 @@ fn device_put(id: u64, class: u64) needs { Hw } {
 /// Text with a space in front, if there is any.
 fn put_more(t: Bytes) needs { Hw } { if t.len != 0 { put(" "); put_words(t) } }
 
-/// After the programs: check the rest, and show it all. Doesn't return to who called, because nothing comes after it.
+/// After the programs: check the rest, and show it all.
 pub fn look_finish(programs_ok: bool) needs { Hw } {
     log("looking at this machine")
     devices_put(true)

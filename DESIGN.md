@@ -19,7 +19,7 @@ A PVH loader (`qemu -kernel`) enters `arch/boot.S` in 32-bit mode. That sets up 
 
 - **Frames.** Boot leaves free memory untouched. A processor allocates from its own list and takes the shared lock once per 32 frames.
 - **Raw access.** Blood can't check it, so it stays in few places: user memory only in `kernel/user.blood` and two loops in `arch/boot.S`, page tables of programs only through `page_slot`.
-- **Kernel objects** *(planned)*. One slab cache per type and processor. An object is a small `Copy` struct around its address, with a function per field, so two processors never overwrite each other's fields through a copied struct.
+- **Kernel objects.** One list of free ones per type and processor. Their frames stay with the type: what a busy hour needed is not given back. An object is a small `Copy` struct around its address, with a function per field, so two processors never overwrite each other's fields through a copied struct.
 - **Address spaces.** Areas say what may be where; pages come on first touch. The areas are in a tree under one mutex, which is never held while a file is asked for a page. A file knows who maps it. *(planned)* A lock per area, so page faults in different areas of one process run in parallel.
 - **User memory.** Copies check the range, open SMAP for the copy only, and turn a fault that can't be served into `EFAULT`. A page without rights isn't present at all, so the kernel can't read it for the program either.
 
@@ -32,10 +32,8 @@ A PVH loader (`qemu -kernel`) enters `arch/boot.S` in 32-bit mode. That sets up 
 - Threads sleep on wait queues inside the object they wait for. A file operation never waits for another program; it says `EAGAIN`, and one place does the waiting for blocking calls, `poll` and rings alike. [docs/interface.md](docs/interface.md) has the rules.
 - **Shares.** Only while some control group hands down the `cpu` controller, the next thread is the one whose group is behind, by a time that goes slower with more weight, and each processor also looks at the list of one other. A group over its quota rests on the way back to the program, where a thread holds nothing others wait for.
 - What to run or call is a number and a `match`, never a function pointer.
-- `SYSCALL` enters on the thread's kernel stack and builds the same frame as a trap, so signals will need one way to change it. The kernel uses no vector registers, so a system call doesn't save the program's.
+- `SYSCALL` enters on the thread's kernel stack and builds the same frame as a trap, so signals need only one way to change it. The kernel uses no vector registers, so a system call doesn't save the program's.
 - Locks hand over in order, and each waiter spins on a word of its own.
-
-*(planned)*
 
 - Lookups that happen on every call (files, processes, paths) read without a lock, and memory is reclaimed once every processor has passed a quiet point.
 - No lock covers a whole subsystem on a path a benchmark can reach. Every lock has a rank, checked in test builds.

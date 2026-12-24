@@ -1,6 +1,6 @@
 # Status
 
-**A shell runs from a real disk, with a terminal to type on**, and programs with shared libraries run beside static ones. Next: what a service manager needs as the first process, then the network.
+**A shell runs from a real disk, with a terminal to type on**, and programs with shared libraries run beside static ones. A whole Debian runs on it, with systemd as the first process and a login over the network.
 
 ## Works
 
@@ -66,7 +66,7 @@
 
 | Command | What it does |
 |---|---|
-| `test/boot.sh` | boots 15 machines, with 1 to 16 processors and up to 8 GiB; eight die on purpose, two of them by running a data page |
+| `test/boot.sh` | boots 18 machines, with 1 to 16 processors and up to 8 GiB; eleven die on purpose, two of them by running a data page, and three of those must start again |
 | `test/programs.sh` | programs that work, programs that must be stopped for breaking a memory rule, both fuzzers, crowds of processes and threads on up to 16 processors, and output compared with Linux for a dozen programs, two of them shell scripts |
 | `test/bench.sh`, `bench/boot.py`, `bench/churn.c` | times against Linux in the same machine: calls, boots, and threads that share a memory map |
 | `test/crash.py` | cuts the power at every write of a run, see below. Needs root for loop mounts |
@@ -123,7 +123,7 @@ Milliseconds from starting QEMU to the first line the first program prints, and 
 | | 16 | 8 GiB | 81 (102) | 385 (396) | 1066 (1092) |
 | MiB in use after it | 2 | 512 MiB | 11.6 | 52.0 | 100.3 |
 | | 16 | 8 GiB | 21.9 | 313.0 | 346.0 |
-| MiB on disk | | | 0.8 | 28.1, or 9.0 compressed | 16.3 compressed |
+| MiB on disk | | | 2.0 | 28.1, or 9.0 compressed | 16.3 compressed |
 
 About 50 ms of every row are QEMU and its firmware. bernel's own part was 3 to 4 ms when it was last measured from inside, before ext4 came.
 
@@ -149,6 +149,7 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 - A disk has 15 partitions at most, more are left out. When a partition's length isn't a multiple of 4 KiB, its last few sectors can't be reached. On NVMe and SATA disks one that doesn't start at a multiple of 4 KiB is left out. Unlike Linux, bernel uses the table at the end of a disk when the first one of a GPT is broken.
 - An indexed directory that grows while a program lists it may show a name twice or not at all.
 - One lock covers all descriptors that wait in messages, and while the search for lost sockets runs, none can be sent or received. It gets at most one part in 32 of the time.
+- On a processor without RDRAND, `getrandom` and `/dev/urandom` give numbers that can be guessed. The boot warns of it. Intel's have it since 2012 and AMD's since 2015, but a virtual machine may hide it.
 - TCP has no timestamps, congestion control only as in RFC 5681, and no urgent data. A flood of half-open connections is only limited, without cookies.
 - Over a card: IPv4 only, and no datagrams longer than a packet, in or out. With Intel's cards it is untested. What was sent last keeps its memory until something else is sent or comes in.
 - The options for multicast, for the largest packet on a path, and for errors of a UDP socket are missing or do nothing.
@@ -159,7 +160,7 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 
 - A control group pays for its programs' own memory, cached files, `tmpfs`, page tables, stacks, descriptors and pipes, but not yet for packets that wait in sockets and for small objects of the kernel. `memory.high`, `memory.low`, `memory.min` and `memory.swap.max` are only remembered. `cpu.weight` and `cpu.max` go by ticks of 4 ms, so they are right over some tenths of a second. There is no `io` controller, and groups can't be frozen.
 - Root may do everything and nobody else anything special: there are no single capabilities, and calls that would give one up fail.
-- `/proc` has no counts of page faults, switches or input and output, and network files are missing.
+- `/proc` has no counts of page faults, switches or input and output, and of the network only the lists of sockets.
 - Few mitigations for processor bugs. Against Meltdown programs get page tables of their own, tested only by forcing that on processors without the bug. Nothing keeps one program's branches from misleading another's. `DESIGN.md` says what exists.
 - Forgetting page tables waits for every processor of a program, also one the host has paused.
 - Changing a program's memory map takes the whole map alone; only page faults share it.
@@ -185,4 +186,4 @@ Needs Blood 0.0.22, clang, LLVM and lld 18, QEMU, and for the test programs `mus
 
 To compare with Linux, put a kernel image at `out/vmlinuz`. To test blibc too, copy its `out/lib` to `out/blibc/lib` before `tools/archive.sh`.
 
-On the command line: `quiet` prints less, `marks` shows where the boot's time went, `selftest` tests all processors first, `init=NAME` picks the program, ` -- ` at the end starts its arguments, `root=/dev/vda`, `root=/dev/vda1` or `root=PARTUUID=...` takes the root from a disk or a partition, read-only unless there is also `rw`, `runs=N` repeats it, `trace` logs every system call, `everywhere` runs it on every processor, `stay` keeps the machine up, and `die=` with `panic`, `overflow`, `bounds`, `null`, `text`, `data`, `direct` or `stack` ends it that way.
+On the command line: `quiet` prints less, `marks` shows where the boot's time went, `selftest` tests all processors first, `init=NAME` picks the program, ` -- ` at the end starts its arguments, `root=/dev/vda`, `root=/dev/vda1` or `root=PARTUUID=...` takes the root from a disk or a partition, read-only unless there is also `rw`, `runs=N` repeats it, `trace` logs every system call, `everywhere` runs it on every processor, `stay` keeps the machine up, and `die=` with `panic`, `overflow`, `bounds`, `null`, `text`, `data`, `direct`, `stack`, `early`, `twice`, `stuck` or `deaf` ends it that way. `settle` waits at the end until nothing is left and counts what was not given back. `write=` names the disks of a PC that may be written, and `defend=` and `meltdown=` choose the defenses, see [docs/metal.md](docs/metal.md).

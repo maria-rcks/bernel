@@ -1,6 +1,6 @@
 /// What is plugged into USB: hubs and keyboards (USB 2.0 chapters 9 and 11, HID 1.11).
 ///
-/// Each controller is looked at by one thread, a few hundred times a second. It finds devices that come and go, also
+/// Each controller is looked at by one thread, when it calls, or every 50 ms. It finds devices that come and go, also
 /// behind hubs, asks each what it is, and passes on what keyboards say.
 namespace bernel
 
