@@ -98,6 +98,8 @@ pub const V_STUCK: u64 = 4744
 /// Processors that serve threads, and frames in the kernel's own page tables.
 pub const V_SERVING: u64 = 4752
 pub const V_TABLE_FRAMES: u64 = 4760
+/// Page tables of programs.
+pub const V_PAGE_TABLES: u64 = 1832
 /// Where `main` waits for programs to end.
 pub const V_DONE_QUEUE: u64 = 4800
 /// How many owners each frame has beyond the first, 4 bytes each, and how many frames that covers.

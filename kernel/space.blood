@@ -44,6 +44,8 @@ const S_VISIBLE: u64 = 224
 const S_SHARES_TABLES: u64 = 232
 /// The start of a table's span that was emptied last, and still has its table, see [[tables_drop]]; or 0.
 const S_EMPTY: u64 = 240
+/// How many page tables it has.
+const S_TABLES: u64 = 248
 pub const SPACE_SIZE: u64 = 256
 
 pub const PROT_READ: u64 = 1
@@ -185,10 +187,10 @@ pub fn space_enter(space: u64) needs { Hw } {
     Hw.irq_restore(flags)
 }
 
-/// One more process uses the space.
 /// How many processes use it.
 pub fn space_users(space: u64) -> u64 needs { Hw } { Hw.vr64(space + S_USERS) }
 
+/// One more does.
 pub fn space_keep(space: u64) needs { Hw } { let _ = Hw.add64(space + S_USERS, 1) }
 
 /// A process is done with a space no processor runs in for it any more. The last one frees everything mapped there.
@@ -204,7 +206,7 @@ pub fn space_drop(space: u64) needs { Hw } {
     space_unlock(space)
     while Hw.load_acq64(space + S_PINS) != 0 { thread_yield() }
     let pml4 = Hw.r64(space + S_PML4)
-    for i in 0..256 { table_free(Hw.r64(DIRECT + pml4 + i * 8), 3) }
+    for i in 0..256 { table_free(space, Hw.r64(DIRECT + pml4 + i * 8), 3) }
     frame_free(pml4)
     if Hw.r64(space + S_VISIBLE) != 0 { frame_free(Hw.r64(space + S_VISIBLE)) }
     frame_free(Hw.r64(space + S_SHARERS) - DIRECT)
@@ -213,13 +215,15 @@ pub fn space_drop(space: u64) needs { Hw } {
     object_free(K_SPACE, space)
 }
 
-fn table_free(entry: u64, level: u64) needs { Hw } {
+fn table_free(space: u64, entry: u64, level: u64) needs { Hw } {
     if entry == 0 { return }
     let page = entry & PTE_ADDR
+    if level > 0 { let _ = Hw.add64(space + S_TABLES, NONE) }
     if level == 1 && !frame_leave(page) { return }
     if level > 0 {
         give_way()
-        for i in 0..512 { table_free(Hw.r64(DIRECT + page + i * 8), level - 1) }
+        for i in 0..512 { table_free(space, Hw.r64(DIRECT + page + i * 8), level - 1) }
+        table_counts(page, false)
     }
     frame_free(page)
 }
@@ -334,6 +338,9 @@ fn slot_at(space: u64, va: u64, make: bool, stop: u64) -> u64 needs { Hw } {
             if was != 0 {
                 frame_free(page)
                 e = was
+            } else {
+                let _ = Hw.add64(space + S_TABLES, 1)
+                table_counts(page, true)
             }
         }
         // The table a program runs on needs the entry too, also when another fault has just made it and not come this far
@@ -383,6 +390,8 @@ fn table_own(space: u64, slot: u64) -> u64 needs { Hw } {
                 Hw.w64(DIRECT + page + i * 8, p)
             }
             e = page | PTE_P | PTE_W | PTE_U
+            table_counts(page, true)
+            let _ = Hw.add64(space + S_TABLES, 1)
             Hw.store_rel64(slot, e)
         } else { e = 0 }
     }
@@ -394,7 +403,7 @@ fn table_own(space: u64, slot: u64) -> u64 needs { Hw } {
     if e == 0 { return 0 }
     // Processors may remember where the old table is, and it may be gone once this space has let go of it.
     forget(space)
-    table_free(old, 1)
+    table_free(space, old, 1)
     e
 }
 
@@ -418,6 +427,7 @@ fn table_share(space: u64, new: u64, at: u64) -> bool needs { Hw } {
     Hw.w64(slot, e)
     frame_share(e & PTE_ADDR)
     Hw.w64(to, e)
+    let _ = Hw.add64(new + S_TABLES, 1)
     Hw.w64(space + S_SHARES_TABLES, 1)
     Hw.w64(new + S_SHARES_TABLES, 1)
     true
@@ -770,7 +780,14 @@ fn tables_take(space: u64, from: u64, to: u64, shift: u64) needs { Hw } {
         if n == 1 { forget_pages(space, first, 1) } else { forget(space) }
         for i in 0..n {
             // One of the last level is empty: what it had was dropped before, or was never there.
-            if shift != 21 { table_free(out[i], 2) } else { if frame_leave(out[i] & PTE_ADDR) { frame_free(out[i] & PTE_ADDR) } }
+            if shift != 21 { table_free(space, out[i], 2) } else {
+                let page = out[i] & PTE_ADDR
+                let _ = Hw.add64(space + S_TABLES, NONE)
+                if frame_leave(page) {
+                    table_counts(page, false)
+                    frame_free(page)
+                }
+            }
         }
     }
 }
@@ -1217,6 +1234,9 @@ pub fn space_pages(space: u64) -> u64 needs { Hw } {
     // While faults come in, the parts don't fit together exactly.
     if n >> 63 == 1 { 0 } else { n }
 }
+
+/// Page tables it has.
+pub fn space_tables(space: u64) -> u64 needs { Hw } { Hw.vr64(space + S_TABLES) }
 
 /// Where `brk` memory begins and ends.
 pub fn space_brk_from(space: u64) -> u64 needs { Hw } { Hw.vr64(space + S_BRK_START) }

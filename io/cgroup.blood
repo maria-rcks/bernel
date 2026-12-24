@@ -399,6 +399,8 @@ fn cg_text(x: u64, n: u64) needs { Hw } fails { Errno } {
             say_pair(x, "anon ", (if all > others { all - others } else { 0 }) * PAGE)
             say_pair(x, "file ", (files + shared) * PAGE)
             say_pair(x, "kernel ", kernel * PAGE)
+            say_pair(x, "kernel_stack ", Hw.vr64(g + G_TASKS) * STACK_SIZE)
+            say_pair(x, "pagetables ", group_total(g, G_TABLES) * PAGE)
             say_pair(x, "shmem ", shared * PAGE)
         }
         E_G_C_WEIGHT => say_line(x, Hw.vr64(g + G_WEIGHT)),

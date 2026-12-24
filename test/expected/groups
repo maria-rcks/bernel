@@ -198,6 +198,10 @@ limits: -1 Permission denied
 rmdir: 0 
 rmdir: 0 
 rmdir: 0 
+rmdir: 0 
+a file of a group that is gone: still a file
+and away: 1
+tables for 1000 places: 1, and none left 1
 two at once: 0 
 seen there: 0 
 and gone: -1 No such file or directory

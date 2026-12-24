@@ -76,6 +76,8 @@ pub const G_KERNELS: u64 = 432
 pub const G_SHARED: u64 = 440
 /// The node of its `cgroup.events`, as long as there is one.
 pub const G_NODE: u64 = 448
+/// Of the kernel's pages, those that are page tables.
+pub const G_TABLES: u64 = 456
 /// Up to 255 bytes.
 pub const G_NAME: u64 = 512
 
@@ -184,6 +186,8 @@ pub fn group_remove(g: u64) needs { Hw } fails { Errno } {
     while Hw.r64(at) != g { at = Hw.r64(at) + G_NEXT }
     Hw.w64(at, Hw.r64(g + G_NEXT))
     Hw.vw64(g + G_DYING, 1)
+    Hw.fence()
+    for at in [G_FILES, G_KERNELS, G_SHARED, G_TABLES] { kind_passes(g, at) }
     if Hw.r64(g + G_CONTROL) & CONTROL_CPU != 0 { set_global(V_SHARING, global(V_SHARING) - 1) }
     group_stirs(g)
     family_unlock(flags)
@@ -323,6 +327,34 @@ const STACK_PAGES: u64 = STACK_SIZE / PAGE
 /// Where a group counts its own pages of a kind that isn't [[FOR_PROGRAM]].
 fn kind_place(g: u64, kind: u64) -> u64 { g + G_FILES + (kind - 1) * 8 }
 
+/// One page more or less at a place of [[kind_place]].
+@inline
+fn kind_change(g: u64, place: u64, by: u64) needs { Hw } {
+    let _ = Hw.add64(g + place, by)
+    if Hw.vr64(g + G_DYING) != 0 { kind_passes(g, place) }
+}
+
+/// Pages stay when their group is removed, and count for the one above from then on. So whoever changes a number of a
+/// removed group hands on what is there.
+@inline(never)
+fn kind_passes(g: u64, place: u64) needs { Hw } {
+    let to = Hw.r64(g + G_PARENT)
+    while Hw.vr64(to + G_DYING) != 0 { to = Hw.r64(to + G_PARENT) }
+    let n = Hw.swap64(g + place, 0)
+    if n == 0 { return }
+    let _ = Hw.add64(to + place, n)
+    // It may have been removed just now, and have handed on what it had before this came.
+    if Hw.vr64(to + G_DYING) != 0 { kind_passes(to, place) }
+}
+
+/// The page of a new page table was paid for, or that of an old one is about to be free.
+pub fn table_counts(frame: u64, begin: bool) needs { Hw } {
+    let by = if begin { 1 } else { NONE }
+    let _ = Hw.add64(Hw.at_k_vars() + V_PAGE_TABLES, by)
+    let g = payer_of(frame)
+    if g != 0 { kind_change(g, G_TABLES, by) }
+}
+
 /// Note in the table that the running program's group pays for `frame`. False when the group has no room for it. Then
 /// [[group_makes_room]] sees to that.
 @inline
@@ -344,7 +376,7 @@ fn group_pays_for(g: u64, frame: u64, kind: u64) -> bool needs { Hw } {
     if payer == g && left != 0 {
         Hw.w64(cpu + C_PAID, left - 1)
         payer_note(frame, g, kind)
-        if kind != 0 { let _ = Hw.add64(kind_place(g, kind), 1) }
+        if kind != 0 { kind_change(g, kind_place(0, kind), 1) }
         Hw.irq_restore(irq)
         return true
     }
@@ -366,7 +398,7 @@ fn group_pays_for(g: u64, frame: u64, kind: u64) -> bool needs { Hw } {
         return false
     }
     payer_note(frame, now, kind)
-    if kind != 0 { let _ = Hw.add64(kind_place(now, kind), 1) }
+    if kind != 0 { kind_change(now, kind_place(0, kind), 1) }
     payer_change(now, n - 1)
     true
 }
@@ -403,7 +435,7 @@ pub fn group_pays_anyway(frame: u64, kind: u64) needs { Hw } {
     let g = group_hold_mine(1)
     group_charge_anyway(g, 1)
     payer_note(frame, g, kind)
-    if kind != 0 { let _ = Hw.add64(kind_place(g, kind), 1) }
+    if kind != 0 { kind_change(g, kind_place(0, kind), 1) }
 }
 
 fn group_charge_anyway(g: u64, n: u64) needs { Hw } {
@@ -420,7 +452,7 @@ fn group_charge_anyway(g: u64, n: u64) needs { Hw } {
 fn group_stacks(g: u64, threads: u64, begin: bool) needs { Hw } {
     if g == group_top() || threads == 0 { return }
     let n = threads * STACK_PAGES
-    let _ = Hw.add64(g + G_KERNELS, if begin { n } else { 0 - n })
+    kind_change(g, G_KERNELS, if begin { n } else { 0 - n })
     if begin {
         let _ = Hw.add64(g + G_HOLDS, n)
         group_charge_anyway(g, n)
@@ -503,7 +535,7 @@ fn payer_change(g: u64, n: u64) needs { Hw } {
 /// A page that `g` paid for is free. Interrupts are off.
 @overflow(wrap)
 pub fn group_paid_back(g: u64, kind: u64) needs { Hw } {
-    if kind != 0 { let _ = Hw.add64(kind_place(g, kind), NONE) }
+    if kind != 0 { kind_change(g, kind_place(0, kind), NONE) }
     let cpu = Hw.cpu()
     if Hw.r64(cpu + C_PAYER) != g {
         group_refund(g, 1)
@@ -610,6 +642,7 @@ pub fn group_after(c: u64, g: u64) -> u64 needs { Hw } {
 }
 
 /// The sum of a count over `g` and all below. What removed groups still pay for isn't in it.
+@overflow(wrap)
 pub fn group_total(g: u64, place: u64) -> u64 needs { Hw } {
     let flags = family_lock()
     let n = Hw.vr64(g + place)
@@ -619,7 +652,8 @@ pub fn group_total(g: u64, place: u64) -> u64 needs { Hw } {
         c = group_after(c, g)
     }
     family_unlock(flags)
-    n
+    // While pages come and go, the parts don't fit together exactly.
+    if n >> 63 == 1 { 0 } else { n }
 }
 
 fn group_files(g: u64) -> u64 needs { Hw } { group_total(g, G_FILES) }
@@ -645,4 +679,4 @@ pub fn group_squeeze(g: u64) needs { Hw } {
     }
 }
 
-fn signal_waits_kill() -> bool needs { Hw } { signals_pending() & (1 << (SIGKILL - 1)) != 0 }
+pub fn signal_waits_kill() -> bool needs { Hw } { signals_pending() & (1 << (SIGKILL - 1)) != 0 }

@@ -1056,7 +1056,7 @@ fn meminfo_text(x: u64) needs { Hw } {
     memory_line(x, "Slab", global(V_OBJECT_FRAMES))
     memory_line(x, "SReclaimable", 0)
     memory_line(x, "SUnreclaim", global(V_OBJECT_FRAMES))
-    memory_line(x, "PageTables", global(V_TABLE_FRAMES))
+    memory_line(x, "PageTables", global(V_PAGE_TABLES))
 }
 
 /// Pages of private memory all programs may still write to, touched or not.
@@ -1485,7 +1485,7 @@ fn process_status(x: u64, r: u64, space: u64, id: u64) needs { Hw } {
         kib_field(x, "VmStk", 0)
         kib_field(x, "VmExe", 0)
         kib_field(x, "VmLib", 0)
-        kib_field(x, "VmPTE", 0)
+        kib_field(x, "VmPTE", space_tables(space))
         kib_field(x, "VmSwap", 0)
     }
     say_field(x, "Threads", Hw.r64(r + L_THREADS))
