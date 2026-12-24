@@ -828,8 +828,16 @@ fn journal_runs(fs: u64, j: u64, number: u64) -> u64 needs { Hw } fails { Errno 
         let runs: u64 = 0
         while at < blocks {
             let run = map_find(n, at)?
-            if run.what != WRITTEN || runs == J_RUNS_MOST { fail EUCLEAN }
-            let to = j + J_RUN_TABLE + runs * 24
+            if run.what != WRITTEN { fail EUCLEAN }
+            // Without extents every block comes alone.
+            let last = j + J_RUN_TABLE + runs * 24
+            if runs != 0 && Hw.r64(last - 16) + Hw.r64(last - 8) == run.block {
+                Hw.w64(last - 8, Hw.r64(last - 8) + run.count)
+                at += run.count
+                continue
+            }
+            if runs == J_RUNS_MOST { fail EUCLEAN }
+            let to = last
             Hw.w64(to, at)
             Hw.w64(to + 8, run.block)
             Hw.w64(to + 16, run.count)

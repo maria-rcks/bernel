@@ -49,7 +49,7 @@ fn mount_count(m: u64, change: u64) needs { Hw } {
     if Hw.add64(m + MT_LEFT, change) == 1 && change == NONE { mount_ended(m) }
 }
 
-/// A file was opened for writing through this mount, or closed.
+/// A file was opened for writing through this mount, or closed. Or somebody begins to change a name, or is done.
 pub fn mount_writer(m: u64, change: u64) needs { Hw } { let _ = Hw.add64(users_at(m, this_cpu(C_INDEX)) + 8, change) }
 
 /// Whether any file of a file system is open for writing. Also when that can't be known, because a mount of it was
@@ -407,7 +407,12 @@ fn call_mount(source: u64, at: u64, kind: u64, given: u64, data: u64) -> u64 nee
         let r: Result<u64, Errno> = try {
             if to.name != Hw.r64(to.mount + MT_ROOT) { fail EINVAL }
             if flags & MS_REMOUNT != 0 {
-                if flags & MS_BIND == 0 { fs_remount(Hw.r64(to.mount + MT_FS), flags & MS_READ_ONLY != 0)? }
+                if flags & MS_BIND == 0 {
+                    mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
+                    let r: Result<u64, Errno> = try { fs_remount(Hw.r64(to.mount + MT_FS), flags & MS_READ_ONLY != 0)?; 0 }
+                    mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)
+                    let _ = unpack(r)?
+                }
                 let _ = Hw.and64(to.mount + MT_FLAGS, (MOUNT_READ_ONLY | MOUNT_NO_TIMES) ^ NONE)
                 let _ = Hw.or64(to.mount + MT_FLAGS, own)
             }
@@ -443,8 +448,10 @@ fn call_mount(source: u64, at: u64, kind: u64, given: u64, data: u64) -> u64 nee
         place_let_go(to)
         fail e
     } }
-    let _ = mount_add(fs, Hw.r64(fs + FS_ROOT), to, own)?
-    0
+    let r: Result<u64, Errno> = try { mount_add(fs, Hw.r64(fs + FS_ROOT), to, own)?; 0 }
+    // From here on the mount holds it.
+    if Hw.r64(fs + FS_KIND) == FS_EXT4 { fs_end(fs) }
+    unpack(r)?
 }
 
 /// The file system a program names, or 0.

@@ -923,7 +923,7 @@ pub fn ext4_rename(from: u64, was: Bytes, to: u64, t: Bytes, n: u64, old: u64) n
 /// The last user of a file without a name left: free all it has.
 pub fn ext4_node_end(n: u64) needs { Hw } {
     let fs = x4(n)
-    if Hw.r64(n + N_LINKS) != 0 || Hw.r64(fs + FS_READ_ONLY) != 0 || journal_of(fs) == 0 { return }
+    if Hw.r64(n + N_LINKS) != 0 || journal_of(fs) == 0 || journal_broken(fs) { return }
     let r: Result<u64, Errno> = try {
         if Hw.r64(n + E4_FLAGS) & EXTENTS_FLAG != 0 { ext4_cut(n, 0)? }
         change_start(fs, 14)?

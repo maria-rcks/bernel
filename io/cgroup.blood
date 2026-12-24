@@ -274,13 +274,19 @@ pub fn group_of(fd: u64) -> u64 needs { Hw } fails { Errno } {
 /// Whether the running program may move `r` to `g`: root may, and whoever owns the `cgroup.procs` of the nearest group
 /// above both. So a user who was given a part of the tree can move processes within it, but none into it.
 fn cg_may_move(r: u64, g: u64) -> bool needs { Hw } {
-    if my_uid() == 0 { return true }
     let flags = family_lock()
+    let may = cg_may_move_now(r, g)
+    family_unlock(flags)
+    may
+}
+
+/// The same with the family locked, for a process that isn't this one: it can't end meanwhile.
+fn cg_may_move_now(r: u64, g: u64) -> bool needs { Hw } {
+    if my_uid() == 0 { return true }
     let at = g
     while !group_within(Hw.r64(r + R_CGROUP), at) { at = Hw.r64(at + G_PARENT) }
     let owner = Hw.r64(at + G_OWNERS + 8) & 0xffff_ffff
     let there = Hw.r64(g + G_OWNERS + 8) & 0xffff_ffff
-    family_unlock(flags)
     owner == my_uid() && there == my_uid()
 }
 
@@ -543,14 +549,9 @@ fn cg_move(g: u64, t: Bytes) needs { Hw } fails { Errno } {
     let flags = family_lock()
     let r = if id == 0 { me } else { if id < IDS_MAX { thread_process(id) } else { 0 } }
     let alive = r != 0 && Hw.r64(r + R_THREAD_COUNT) != 0
-    let e: Result<u64, Errno> = if !alive { .Err(ESRCH) } else { .Ok(0) }
-    family_unlock(flags)
-    let _ = unpack(e)?
-    // It may have ended since. Then its object belongs to another one at worst, which root could move as well.
-    if !cg_may_move(r, g) { fail EACCES }
-    flags = family_lock()
     let done = try {
-        if id != 0 && thread_process(id) != r { fail ESRCH }
+        if !alive { fail ESRCH }
+        if !cg_may_move_now(r, g) { fail EACCES }
         group_move(r, g)?
         0u64
     }

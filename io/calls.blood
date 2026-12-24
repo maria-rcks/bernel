@@ -212,10 +212,13 @@ fn spot_of(fd: u64, at: u64) -> Spot needs { Hw } fails { Errno } {
         fail e
     } }
     if from != 0 { file_drop(from) }
+    // Who changes names counts like who has a file open for writing, or the disk could be made read-only in the middle.
+    mount_writer(dir.mount, 1)
     Spot { dir, name: last, slash, frame }
 }
 
 fn spot_free(s: Spot) needs { Hw } {
+    mount_writer(s.dir.mount, NONE)
     place_let_go(s.dir)
     frame_free(s.frame)
 }
@@ -239,6 +242,14 @@ fn place_or_file(fd: u64, at: u64, flags: u64, mut file: u64) -> Place needs { H
         }
     }
     place_of(fd, at, if flags & AT_NOFOLLOW != 0 { 0 } else { WALK_FOLLOW })?
+}
+
+/// The place an open file was opened at, held. Without a name for what never had one.
+fn place_of_file(f: u64) -> Place needs { Hw } {
+    let o = open_of(f)
+    let p = if o == 0 { Place { mount: 0, name: 0 } } else { Place { mount: Hw.r64(o + OP_MOUNT), name: Hw.r64(o + OP_NAME) } }
+    if p.name != 0 { place_hold(p) }
+    p
 }
 
 /// The working directory, held.
@@ -334,7 +345,9 @@ fn open_or_make(from: u64, path: Bytes, again: Bytes, follow: u64, flags: u64, m
         // The name is known not to exist, and so is its directory: a link on the way led here.
         let dir = Place { mount: p.mount, name: Hw.r64(p.name + NM_PARENT) }
         let made = false
+        mount_writer(p.mount, 1)
         let r: Result<u64, Errno> = try { open_make(dir, name_text(p.name), flags, mode, mut made)? }
+        mount_writer(p.mount, NONE)
         place_let_go(p)
         return unpack(r)?
     }
@@ -437,7 +450,19 @@ fn call_symlink(target: u64, fd: u64, at: u64) -> u64 needs { Hw } fails { Errno
 
 fn call_link(from: u64, at: u64, fd: u64, to: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     if flags & ((AT_FOLLOW | AT_EMPTY_PATH) ^ NONE) != 0 { fail EINVAL }
-    let p = place_of(from, at, if flags & AT_FOLLOW != 0 { WALK_FOLLOW } else { 0 })?
+    // Here a link itself is meant unless it says otherwise.
+    let f: u64 = 0
+    let p = place_or_file(from, at, (flags & AT_EMPTY_PATH) | (if flags & AT_FOLLOW != 0 { 0 } else { AT_NOFOLLOW }), mut f)?
+    if f != 0 {
+        p = place_of_file(f)
+        file_drop(f)
+        if p.name == 0 { fail EXDEV }
+        // Whoever was only handed the open file gets no name for it.
+        if file_uid() != 0 && !owns(node_of(p)) {
+            place_let_go(p)
+            fail ENOENT
+        }
+    }
     let r: Result<u64, Errno> = try {
         let s = spot_of(fd, to)?
         let r: Result<u64, Errno> = try { link_make(p, s)?; 0 }
@@ -852,7 +877,7 @@ fn call_stat(fd: u64, at: u64, to: u64, flags: u64) -> u64 needs { Hw } fails { 
     let f: u64 = 0
     let p = place_or_bare(fd, at, flags, mut f)?
     if f != 0 {
-        let r: Result<u64, Errno> = try { stat_out(file_node(f), f, to)?; 0 }
+        let r: Result<u64, Errno> = try { stat_out(file_named(f), f, to)?; 0 }
         file_drop(f)
         return unpack(r)?
     }
@@ -925,7 +950,7 @@ fn statx_fill(s: u64, n: u64) needs { Hw } {
 }
 
 fn call_access(fd: u64, at: u64, want: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
-    if want > 7 { fail EINVAL }
+    if want > 7 || flags & ((AT_EFFECTIVE | AT_NOFOLLOW | AT_EMPTY_PATH) ^ NONE) != 0 { fail EINVAL }
     if flags & AT_EFFECTIVE != 0 { return access_ask(fd, at, want, flags)? }
     let was = asks_real()
     let r = try access_ask(fd, at, want, flags)
@@ -934,7 +959,14 @@ fn call_access(fd: u64, at: u64, want: u64, flags: u64) -> u64 needs { Hw } fail
 }
 
 fn access_ask(fd: u64, at: u64, want: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
-    let p = place_of(fd, at, if flags & AT_NOFOLLOW != 0 { 0 } else { WALK_FOLLOW })?
+    let f: u64 = 0
+    let p = place_or_file(fd, at, flags, mut f)?
+    if f != 0 {
+        p = place_of_file(f)
+        file_drop(f)
+        // A pipe or a socket belongs to who made it.
+        if p.name == 0 { return 0 }
+    }
     let n = node_of(p)
     let ok = may(n, want)
     let still = want & MAY_WRITE != 0 && mount_reads_only(p.mount) && node_kind(n) != S_IFCHR && node_kind(n) != S_IFBLK
@@ -952,7 +984,18 @@ const CHANGE_TIMES: u64 = 3
 
 /// Mode, owner and group, or times, as a program asked. All ones leave one as it is.
 fn attributes(m: u64, n: u64, what: u64, x: u64, y: u64) needs { Hw } fails { Errno } {
-    if m != 0 && mount_reads_only(m) { fail EROFS }
+    if m == 0 { return attributes_set(n, what, x, y)? }
+    mount_writer(m, 1)
+    let r: Result<u64, Errno> = try {
+        if mount_reads_only(m) { fail EROFS }
+        attributes_set(n, what, x, y)?
+        0
+    }
+    mount_writer(m, NONE)
+    let _ = unpack(r)?
+}
+
+fn attributes_set(n: u64, what: u64, x: u64, y: u64) needs { Hw } fails { Errno } {
     mutex_lock(n + N_LOCK)
     let r: Result<u64, Errno> = try {
         match what {
@@ -1074,10 +1117,15 @@ fn call_truncate(at: u64, size: u64) -> u64 needs { Hw } fails { Errno } {
     let p = place_of(AT_HERE, at, WALK_FOLLOW)?
     let r: Result<u64, Errno> = try {
         if !may(node_of(p), MAY_WRITE) { fail EACCES }
-        if mount_reads_only(p.mount) { fail EROFS }
-        write_begin(node_of(p))?
-        let r: Result<u64, Errno> = try { resize(node_of(p), size)? }
-        write_end(node_of(p))
+        mount_writer(p.mount, 1)
+        let r: Result<u64, Errno> = try {
+            if mount_reads_only(p.mount) { fail EROFS }
+            write_begin(node_of(p))?
+            let r: Result<u64, Errno> = try { resize(node_of(p), size)? }
+            write_end(node_of(p))
+            unpack(r)?
+        }
+        mount_writer(p.mount, NONE)
         if r is .Ok(_) { told_name(p.name, node_of(p), IN_MODIFY) }
         unpack(r)?
     }
@@ -1164,9 +1212,9 @@ fn list_names(f: u64, to: u64, room: u64) -> u64 needs { Hw } fails { Errno } {
     if page == 0 { fail ENOMEM }
     let done: u64 = 0
     let r = try {
-        while done < room {
+        while true {
             let at = Hw.r64(f + O_POSITION)
-            let l = Listing { at: DIRECT + page, used: 0, room: smaller(PAGE, room - done) }
+            let l = Listing { at: DIRECT + page, used: 0, room: smaller(PAGE, room - done), full: false }
             mutex_lock(dir + N_LOCK)
             let r: Result<u64, Errno> = try {
                 if node_flags(dir) & NODE_GONE != 0 { fail ENOENT }
@@ -1177,13 +1225,15 @@ fn list_names(f: u64, to: u64, room: u64) -> u64 needs { Hw } fails { Errno } {
             }
             mutex_unlock(dir + N_LOCK)
             let _ = unpack(r)?
-            if l.used == 0 { break }
+            if l.used == 0 {
+                // Not even one name fits.
+                if l.full && done == 0 { fail EINVAL }
+                break
+            }
             copy_out(to + done, l.at, l.used)?
             done += l.used
             Hw.w64(f + O_POSITION, at)
         }
-        // Not even one name fits.
-        if done == 0 && room < 24 { fail EINVAL }
         done
     } catch { e => {
         frame_free(page)
@@ -1304,10 +1354,11 @@ pub fn everything_sync() needs { Hw } {
     mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
     let fs = fs_first()
     while fs != 0 {
-        let _ = try { fs_sync(fs)?; true } catch { Errno { .. } => false }
+        if !fs_is_ending(fs) { let _ = try { fs_sync(fs)?; true } catch { Errno { .. } => false } }
         fs = fs_after(fs)
     }
     mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)
+    endings_wait()
 }
 
 fn call_syncfs(fd: u64) -> u64 needs { Hw } fails { Errno } {

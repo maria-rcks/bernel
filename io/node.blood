@@ -591,6 +591,7 @@ pub fn node_zero_tail(n: u64, size: u64) needs { Hw } fails { Errno } {
 /// Change the size. What is cut off is gone; what is added is zero. The caller holds `N_LOCK`.
 pub fn node_resize(n: u64, size: u64) needs { Hw } fails { Errno } {
     if size > fs_size_most(n) { fail EFBIG }
+    fs_may_resize(n)?
     let was = Hw.r64(n + N_SIZE)
     if size >= was {
         node_zero_tail(n, was)?

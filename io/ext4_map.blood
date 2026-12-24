@@ -627,7 +627,7 @@ const NEW_MOST: u64 = 170
 /// has was written before. With `times` false, new times alone are left for later.
 pub fn ext4_write_back(n: u64, from: u64, last: u64, times: bool) needs { Hw } {
     let fs = x4(n)
-    if Hw.r64(fs + FS_READ_ONLY) != 0 || journal_of(fs) == 0 { return }
+    if journal_of(fs) == 0 || journal_broken(fs) { return }
     mutex_lock(n + N_WRITING)
     let changed = node_unset(n, NODE_CHANGED) & NODE_CHANGED != 0
     // Read before looking for dirty pages: those the size covers were dirty before it grew.

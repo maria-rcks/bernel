@@ -41,6 +41,7 @@ pub fn root_start() needs { Hw } fails { Errno } {
     let fs = if disk != 0 { ext4_mount(disk, read_only)? } else { memory_new(0x1ed)? }
     place_hold(at)
     places_start(mount_add(fs, Hw.r64(fs + FS_ROOT), at, if read_only { MOUNT_READ_ONLY } else { 0 })?)?
+    if disk != 0 { fs_end(fs) }
     if disk == 0 {
         archive_unpack()?
         return

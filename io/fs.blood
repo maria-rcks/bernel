@@ -50,22 +50,49 @@ pub const FS_FORMATS: u64 = 104
 /// A mount of this file system is gone, and all of it is written back. After the last one, let go of it.
 pub fn fs_end(fs: u64) needs { Hw } {
     if Hw.vr64(fs + FS_MOUNTS) == 1 { watches_unmounted(fs) }
-    if Hw.add64(fs + FS_MOUNTS, NONE) != 1 { return }
+    // With the list held, so whoever finds it there either comes before or sees that it ends.
+    mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
+    let last = Hw.add64(fs + FS_MOUNTS, NONE) == 1
+    if last && Hw.r64(fs + FS_KIND) == FS_EXT4 { Hw.w64(fs + X4_ENDING, 1) }
+    mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)
+    if !last { return }
     // Its rules go with its last mount.
     if fs == formats_files() { formats_forget() }
     if fs == global(V_DEVICE_FILES) || fs == global(V_PTY_FILES) || Hw.r64(fs + FS_KIND) == FS_PROC { return }
-    // Out of the list first, so nobody writes it back meanwhile.
+    // A disk stays in the list until all of it is written, so nobody mounts it before that.
+    if Hw.r64(fs + FS_KIND) == FS_EXT4 { ext4_end(fs) }
     mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
     fs_list_remove(fs)
     mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)
-    if Hw.r64(fs + FS_KIND) == FS_EXT4 { ext4_end(fs) } else {
+    if Hw.r64(fs + FS_KIND) != FS_EXT4 {
         memory_end(fs)
         names_forget(fs)
     }
     retire(K_FS, fs)
 }
 
-/// Make a file system read-only, or let it be written again.
+/// Whether its last mount is gone, and somebody writes back what is left. Others keep their hands off it.
+pub fn fs_is_ending(fs: u64) -> bool needs { Hw } { Hw.r64(fs + FS_KIND) == FS_EXT4 && Hw.vr64(fs + X4_ENDING) != 0 }
+
+/// Wait until those are done.
+pub fn endings_wait() needs { Hw } {
+    while true {
+        mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
+        let fs = fs_first()
+        while fs != 0 && !fs_is_ending(fs) { fs = fs_after(fs) }
+        mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)
+        if fs == 0 { return }
+        a_moment()
+    }
+}
+
+pub fn a_moment() needs { Hw } {
+    sleep_prepare()
+    sleep_until(nanos() + 1_000_000)
+}
+
+/// Make a file system read-only, or let it be written again. The caller holds the mutex of the list, so nobody else
+/// writes everything back meanwhile.
 pub fn fs_remount(fs: u64, read_only: bool) needs { Hw } fails { Errno } {
     if Hw.r64(fs + FS_KIND) == FS_EXT4 { ext4_remount(fs, read_only)? }
 }
@@ -75,7 +102,7 @@ pub fn disks_rest() needs { Hw } {
     mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
     let fs = fs_first()
     while fs != 0 {
-        let _ = try { fs_remount(fs, true)?; true } catch { Errno { .. } => false }
+        if !fs_is_ending(fs) { let _ = try { fs_remount(fs, true)?; true } catch { Errno { .. } => false } }
         fs = fs_after(fs)
     }
     mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)
@@ -209,10 +236,16 @@ pub fn fs_unpromise(n: u64, count: u64) needs { Hw } { ext4_unpromise(n, count) 
 pub fn fs_write_back(n: u64, from: u64, last: u64, times: bool) needs { Hw } {
     match kind_of(n) {
         FS_DISKS => disk_write_back(n, from, last),
-        FS_EXT4 => ext4_write_back(n, from, last, times),
+        FS_EXT4 => if sync_begin(Hw.r64(n + N_FS)) {
+            ext4_write_back(n, from, last, times)
+            sync_end(Hw.r64(n + N_FS))
+        }
         _ => {}
     }
 }
+
+/// Files of ext3's kind can only be read.
+pub fn fs_may_resize(n: u64) needs { Hw } fails { Errno } { if kind_of(n) == FS_EXT4 && Hw.r64(n + E4_FLAGS) & EXTENTS_FLAG == 0 { fail EROFS } }
 
 /// `N_SIZE` was changed from `was`, and the pages past a smaller size are gone: free what is behind them.
 pub fn fs_resized(n: u64, was: u64) needs { Hw } fails { Errno } {
@@ -286,12 +319,15 @@ pub fn fs_room(fs: u64) -> Room needs { Hw } {
 
 /// `struct linux_dirent64` entries in a frame.
 @derive(Copy)
-pub struct Listing { at: u64, used: u64, room: u64 }
+pub struct Listing { at: u64, used: u64, room: u64, full: bool }
 
 /// Add one name. `next` is the place after it. False when it doesn't fit any more.
 pub fn listing_add(mut l: Listing, number: u64, kind: u64, next: u64, t: Bytes) -> bool needs { Hw } {
     let size = round_up(19 + t.len + 1, 8)
-    if size > l.room - l.used { return false }
+    if size > l.room - l.used {
+        l.full = true
+        return false
+    }
     let e = l.at + l.used
     Hw.w64(e + size - 8, 0)
     Hw.w64(e, number)
@@ -349,7 +385,7 @@ fn writer_run() needs { Hw } {
         let fs = fs_first()
         while fs != 0 {
             // Errors stay with their files, for `fsync` to report.
-            if Hw.r64(fs + FS_KIND) == FS_EXT4 { let _ = try { ext4_sync(fs, if many || now < WRITE_AFTER { now } else { now - WRITE_AFTER })?; true } catch { Errno { .. } => false } }
+            if Hw.r64(fs + FS_KIND) == FS_EXT4 && !fs_is_ending(fs) { let _ = try { ext4_sync(fs, if many || now < WRITE_AFTER { now } else { now - WRITE_AFTER })?; true } catch { Errno { .. } => false } }
             fs = fs_after(fs)
         }
         mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)

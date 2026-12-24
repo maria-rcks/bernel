@@ -48,6 +48,11 @@ pub const X4_FIRST_META: u64 = FS_OWN + 256
 pub const X4_CLAIMED: u64 = FS_OWN + 264
 /// A mutex: held while files are taken from the list of those that wait, until they are written.
 const X4_WRITER: u64 = FS_OWN + 272
+/// Set when its last mount is gone, see [[fs_is_ending]].
+pub const X4_ENDING: u64 = FS_OWN + 320
+/// How many write something back or wait for the journal now, and set when nobody may begin with that any more.
+const X4_SYNCS: u64 = FS_OWN + 328
+const X4_STOPPED: u64 = FS_OWN + 336
 
 const COMPAT_JOURNAL: u64 = 4
 pub const COMPAT_INDEX: u64 = 0x20
@@ -162,15 +167,32 @@ pub fn node_seed(n: u64) -> u64 needs { Hw } { crc_number(crc_number(Hw.r64(x4(n
 
 // ---- mounting
 
-/// The file system on `disk`, in use from now on.
+/// A mutex: held by who opens a disk, so no two do that with the same one.
+const V_OPENS_DISK: u64 = 1776
+
+/// The file system on `disk`. It counts as mounted once for the caller, who gives that back with [[fs_end]].
 pub fn ext4_mount(disk: u64, read_only: bool) -> u64 needs { Hw } fails { Errno } {
+    mutex_lock(Hw.at_k_vars() + V_OPENS_DISK)
+    let r = try ext4_mount_one(disk, read_only)
+    mutex_unlock(Hw.at_k_vars() + V_OPENS_DISK)
+    unpack(r)?
+}
+
+fn ext4_mount_one(disk: u64, read_only: bool) -> u64 needs { Hw } fails { Errno } {
     // The same disk may be mounted in two places, but there is only one file system on it.
-    mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
-    let fs = fs_first()
-    while fs != 0 && !(Hw.r64(fs + FS_KIND) == FS_EXT4 && Hw.r64(fs + X4_DISK) == disk) { fs = fs_after(fs) }
-    mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)
-    if fs != 0 { return fs }
-    fs = fs_new(FS_EXT4)?
+    while true {
+        mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
+        let fs = fs_first()
+        while fs != 0 && !(Hw.r64(fs + FS_KIND) == FS_EXT4 && Hw.r64(fs + X4_DISK) == disk) { fs = fs_after(fs) }
+        let ends = fs != 0 && fs_is_ending(fs)
+        if fs != 0 && !ends { let _ = Hw.add64(fs + FS_MOUNTS, 1) }
+        mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)
+        if fs == 0 { break }
+        if !ends { return fs }
+        a_moment()
+    }
+    let fs = fs_new(FS_EXT4)?
+    Hw.w64(fs + FS_MOUNTS, 1)
     Hw.w64(fs + X4_DISK, disk)
     let r: Result<u64, Errno> = try { ext4_open(fs, disk, read_only || Hw.r64(disk + DISK_READ_ONLY) != 0)?; 0 }
     if r is .Err(e) {
@@ -333,19 +355,31 @@ pub fn ext4_remount(fs: u64, read_only: bool) needs { Hw } fails { Errno } {
     if read_only {
         if !writes { return }
         if fs_is_written(fs) { fail EBUSY }
-        // From here on nobody new starts to write. What was written goes to the disk.
         ext4_sync(fs, nanos())?
+        // From here on nobody new starts to change anything. Whoever has started is counted.
         Hw.store_rel64(fs + FS_READ_ONLY, 1)
         everyone_gave_way()
-        if fs_is_written(fs) || journal_broken(fs) {
+        // A deleted file that is still open changes the disk when it is closed.
+        if fs_is_written(fs) || journal_broken(fs) || Hw.vr64(fs + X4_ORPHAN_FIRST) != 0 {
             Hw.store_rel64(fs + FS_READ_ONLY, if journal_broken(fs) { 1 } else { 0 })
             fail EBUSY
         }
-        Hw.w64(fs + FS_READ_ONLY, 0)
-        ext4_sync(fs, nanos())?
-        Hw.w64(fs + FS_READ_ONLY, 1)
-        journal_empty(fs)?
-        super_end(fs)?
+        let r: Result<u64, Errno> = try {
+            ext4_sync(fs, NEVER)?
+            // All is written. Who only wants to wait for that needn't any more, and the others finish.
+            Hw.store_rel64(fs + X4_STOPPED, 1)
+            Hw.fence()
+            while Hw.vr64(fs + X4_SYNCS) != 0 { a_moment() }
+            journal_empty(fs)?
+            super_end(fs)?
+            0
+        }
+        if r is .Err(_) {
+            journal_break(fs, "it can't be left clean")
+            Hw.store_rel64(fs + X4_STOPPED, 0)
+        }
+        let _ = unpack(r)?
+        everyone_gave_way()
         journal_free(fs)
         return
     }
@@ -363,6 +397,7 @@ pub fn ext4_remount(fs: u64, read_only: bool) needs { Hw } fails { Errno } {
         let allowed = Hw.r64(fs + FS_READ_ONLY) == 0 && Hw.r64(fs + X4_COMPATIBLE) & COMPAT_JOURNAL != 0
         if !allowed { fail EROFS }
         journal_open(fs, le32(DIRECT + page + 1024 + 224))?
+        Hw.store_rel64(fs + X4_STOPPED, 0)
         journal_claim(fs)?
         super_begin(fs)?
         orphans_end(fs)
@@ -380,7 +415,7 @@ pub fn ext4_remount(fs: u64, read_only: bool) needs { Hw } fails { Errno } {
 pub fn ext4_end(fs: u64) needs { Hw } {
     if Hw.r64(fs + FS_READ_ONLY) == 0 {
         let _ = try {
-            fs_sync(fs)?
+            ext4_sync(fs, nanos())?
             journal_empty(fs)?
             super_end(fs)?
             true
@@ -740,9 +775,26 @@ fn orphans_end(fs: u64) needs { Hw } {
 
 // ---- keeping what is written
 
+/// Somebody writes back or waits for the journal, which must stay until [[sync_end]]. False when there is nothing left
+/// to write, because the disk was made read-only.
+pub fn sync_begin(fs: u64) -> bool needs { Hw } {
+    let _ = Hw.add64(fs + X4_SYNCS, 1)
+    if Hw.vr64(fs + X4_STOPPED) == 0 && journal_of(fs) != 0 { return true }
+    sync_end(fs)
+    false
+}
+
+pub fn sync_end(fs: u64) needs { Hw } { let _ = Hw.add64(fs + X4_SYNCS, NONE) }
+
 pub fn ext4_sync_node(n: u64, only_data: bool) needs { Hw } fails { Errno } {
     let fs = x4(n)
-    if journal_of(fs) == 0 { return }
+    if !sync_begin(fs) { return }
+    let r: Result<u64, Errno> = try { node_sync4(n, fs, only_data)?; 0 }
+    sync_end(fs)
+    let _ = unpack(r)?
+}
+
+fn node_sync4(n: u64, fs: u64, only_data: bool) needs { Hw } fails { Errno } {
     ext4_write_back(n, 0, NONE, !only_data)
     if journal_broken(fs) { fail EIO }
     let number = Hw.r64(n + E4_CHANGED_IN)
@@ -752,7 +804,13 @@ pub fn ext4_sync_node(n: u64, only_data: bool) needs { Hw } fails { Errno } {
 
 /// Write back every file that is waiting since `before`, and save the running transaction.
 pub fn ext4_sync(fs: u64, before: u64) needs { Hw } fails { Errno } {
-    if journal_of(fs) == 0 { return }
+    if !sync_begin(fs) { return }
+    let r: Result<u64, Errno> = try { all_sync4(fs, before)?; 0 }
+    sync_end(fs)
+    let _ = unpack(r)?
+}
+
+fn all_sync4(fs: u64, before: u64) needs { Hw } fails { Errno } {
     // One at a time: a file somebody else took is in no list, and may not be written yet.
     mutex_lock(fs + X4_WRITER)
     while true {

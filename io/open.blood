@@ -57,7 +57,8 @@ fn open_place(at: Place, asked: u64, made: bool) -> u64 needs { Hw } fails { Err
         let want: u64 = match access { 0 => MAY_READ, 1 => MAY_WRITE, _ => MAY_READ | MAY_WRITE }
         if !may(n, want | (if flags & O_TRUNC != 0 { MAY_WRITE } else { 0 })) { fail EACCES }
     }
-    if access != 0 && (what == S_IFREG || what == S_IFDIR) && mount_reads_only(at.mount) { fail EROFS }
+    // Cutting it is writing, too.
+    if (access != 0 || (flags & O_TRUNC != 0 && !made)) && (what == S_IFREG || what == S_IFDIR) && mount_reads_only(at.mount) { fail EROFS }
     match what {
         S_IFREG if proc => proc_open(at, n, flags)?,
         S_IFREG => {
@@ -65,7 +66,9 @@ fn open_place(at: Place, asked: u64, made: bool) -> u64 needs { Hw } fails { Err
             if flags & O_TRUNC != 0 && !made { Hw.w64(file_data(f) + OP_CUT, 1) }
             if flags & O_TRUNC != 0 && Hw.vr64(n + N_SIZE) != 0 {
                 // Also one that is only opened for reading is cut, and that counts as writing.
+                mount_writer(at.mount, 1)
                 let r: Result<u64, Errno> = try {
+                    if mount_reads_only(at.mount) { fail EROFS }
                     write_begin(n)?
                     mutex_lock(n + N_LOCK)
                     let r: Result<u64, Errno> = try { node_resize(n, 0)?; 0 }
@@ -73,6 +76,7 @@ fn open_place(at: Place, asked: u64, made: bool) -> u64 needs { Hw } fails { Err
                     write_end(n)
                     unpack(r)?
                 }
+                mount_writer(at.mount, NONE)
                 if r is .Err(e) {
                     // The caller still has its references to the place.
                     place_hold(at)
