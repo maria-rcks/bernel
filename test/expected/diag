@@ -1,0 +1,156 @@
+a socket for it: 3 
+as datagrams: 4 
+no such family: -1 Protocol not supported
+== tcp, all: 6, strangers 1
+joined: family 2, state 1, timer 0, 127.0.0.1  0 to 127.0.0.1 7001, queues 0 0, shut 0
+listens: family 2, state 10, timer 0, 127.0.0.1 7001 to 0.0.0.0 0, device 0, queues 0 5, user 0, shut 0
+shut one side: family 2, state 5, timer 0, 127.0.0.1  0 to 127.0.0.1 7001, queues 0 0, shut 2
+still waits: family 2, state 8, timer 0, 127.0.0.1  0 to 127.0.0.1 7001, queues 1 0, shut 1
+taken: family 2, state 1, timer 0, 127.0.0.1 7001 to 127.0.0.1 0, device 0, queues 100 0, user 0, shut 0
+the other of it: family 2, state 8, timer 0, 127.0.0.1 7001 to 127.0.0.1 0, device 0, queues 1 0, user 0, shut 1
+== tcp, listening: 1, strangers 0
+listens: family 2, state 10, timer 0, 127.0.0.1 7001 to 0.0.0.0 0, device 0, queues 0 5, user 0, shut 0
+== tcp, open: 2, strangers 0
+joined: family 2, state 1, timer 0, 127.0.0.1  0 to 127.0.0.1 7001, queues 0 0, shut 0
+taken: family 2, state 1, timer 0, 127.0.0.1 7001 to 127.0.0.1 0, device 0, queues 100 0, user 0, shut 0
+== tcp, everything told: 3, strangers 0
+joined: family 2, state 1, timer 0, 127.0.0.1  0 to 127.0.0.1 7001, queues 0 0, shut 0, tos 0, memory 16, memory 36, info of state 1, by somebody
+listens: family 2, state 10, timer 0, 127.0.0.1 7001 to 0.0.0.0 0, device 0, queues 0 5, user 0, shut 0, tos 0, memory 16, memory 36, info of state 10, by somebody
+taken: family 2, state 1, timer 0, 127.0.0.1 7001 to 127.0.0.1 0, device 0, queues 100 0, user 0, shut 0, tos 0, memory 16, memory 36, info of state 1, by somebody
+== tcp on 6: 1, strangers 0
+listens on 6: family 10, state 10, timer 0, :: 7002 to :: 0, device 0, queues 0 7, user 0, shut 0, only6 1, memory 36
+== udp: 2, strangers 0
+aimed: family 2, state 1, timer 0, 127.0.0.1  0 to 127.0.0.1 7003, queues 0 0, shut 0
+datagrams: family 2, state 7, timer 0, 127.0.0.1 7003 to 0.0.0.0 0, device 0, queues 0 0, user 0, shut 0
+== udp on 6: 1, strangers 0
+datagrams on 6: family 10, state 7, timer 0, :: 7004 to :: 0, device 0, queues 0 0, user 0, shut 0, only6 0
+== raw: 0, strangers 0
+== no such protocol: 0, strangers 0
+answer: Invalid argument
+== no such family: 0, strangers 0
+== unix, all: 9, strangers 0
+left: type 5, state 1, with right, queues 0 none, memory 36, shut 2, user 0
+right: type 5, state 1, with left, queues 0 none, memory 36, shut 1, user 0
+unix aimed: type 2, state 1, with unix datagrams, queues 0 ?, memory 36, shut 0, user 0
+unix datagrams: type 2, state 1, name 7 @hidden, queues 20 ?, memory 36, shut 0, user 0
+unix joined: type 1, state 1, with unix taken, queues 0 some, memory 36, shut 0, user 0
+unix listens: type 1, state 10, name 10 /tmp/here, waiting 1, queues 1 room, memory 36, shut 0, user 0
+unix new: type 1, state 7, queues 0 none, memory 36, shut 0, user 0
+unix taken: type 1, state 1, name 10 /tmp/here, with unix joined, queues 50 none, memory 36, shut 0, user 0
+unix waits: type 1, state 1, with a stranger, queues 0 none, memory 36, shut 0, user 0
+== unix, listening: 1, strangers 0
+unix listens: type 1, state 10, name 10 /tmp/here, shut 0
+== unix, joined: 7, strangers 0
+left: type 5, state 1, shut 2
+right: type 5, state 1, shut 1
+unix aimed: type 2, state 1, shut 0
+unix datagrams: type 2, state 1, shut 0
+unix joined: type 1, state 1, shut 0
+unix taken: type 1, state 1, shut 0
+unix waits: type 1, state 1, shut 0
+== unix, a file: 1, strangers 0
+unix listens: type 1, state 10, a file 1, shut 0
+== from one port: 3, strangers 1
+listens: family 2, state 10, timer 0, 127.0.0.1 7001 to 0.0.0.0 0, device 0, queues 0 5, user 0, shut 0
+taken: family 2, state 1, timer 0, 127.0.0.1 7001 to 127.0.0.1 0, device 0, queues 100 0, user 0, shut 0
+the other of it: family 2, state 8, timer 0, 127.0.0.1 7001 to 127.0.0.1 0, device 0, queues 1 0, user 0, shut 1
+== to one port: 3, strangers 0
+joined: family 2, state 1, timer 0, 127.0.0.1  0 to 127.0.0.1 7001, queues 0 0, shut 0
+shut one side: family 2, state 5, timer 0, 127.0.0.1  0 to 127.0.0.1 7001, queues 0 0, shut 2
+still waits: family 2, state 8, timer 0, 127.0.0.1  0 to 127.0.0.1 7001, queues 1 0, shut 1
+== just the one: 1, strangers 0
+listens: family 2, state 10, timer 0, 127.0.0.1 7001 to 0.0.0.0 0, device 0, queues 0 5, user 0, shut 0
+answer: No such file or directory
+answer: Invalid argument
+== one of unix: 1, strangers 0
+unix listens: type 1, state 10, name 10 /tmp/here, queues 1 room, shut 0
+answer: No such file or directory
+answer: Invalid argument
+/proc/net leads to self/net
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode                                                     
+== /proc/net/tcp: 6, strangers 1
+joined: 0100007F:any 0100007F:1B59 01 00000000:00000000 00:00000000 00000000 0
+listens: 0100007F:1B59 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0
+shut one side: 0100007F:any 0100007F:1B59 05 00000000:00000000 00:00000000 00000000 0
+still waits: 0100007F:any 0100007F:1B59 08 00000000:00000001 00:00000000 00000000 0
+taken: 0100007F:1B59 0100007F:any 01 00000000:00000064 00:00000000 00000000 0
+the other of it: 0100007F:1B59 0100007F:any 08 00000000:00000001 00:00000000 00000000 0
+  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+== /proc/net/tcp6: 1, strangers 0
+listens on 6: 00000000000000000000000000000000:1B5A 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 0
+   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops            
+== /proc/net/udp: 2, strangers 0
+aimed: 0100007F:any 0100007F:1B5B 01 00000000:00000000 00:00000000 00000000 0
+datagrams: 0100007F:1B5B 00000000:0000 07 00000000:00000000 00:00000000 00000000 0
+  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+== /proc/net/udp6: 1, strangers 0
+datagrams on 6: 00000000000000000000000000000000:1B5C 00000000000000000000000000000000:0000 07 00000000:00000000 00:00000000 00000000 0
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+== /proc/net/raw: 0, strangers 0
+Num       RefCount Protocol Flags    Type St Inode Path
+== /proc/net/unix: 9, strangers 1
+left: 0 0 5 3 
+right: 0 0 5 3 
+unix aimed: 0 0 2 3 
+unix datagrams: 0 0 2 3 @hidden
+unix joined: 0 0 1 3 
+unix listens: 0 10000 1 1 /tmp/here
+unix new: 0 0 1 1 
+unix taken: 0 0 1 3 /tmp/here
+unix waits: 0 0 1 3 
+== as a user: 1, strangers 0
+listens: family 2, state 10, timer 0, 127.0.0.1 7001 to 0.0.0.0 0, device 0, queues 0 5, user 0, shut 0
+a socket
+not tied: 0 
+  0 bytes, 
+tie it: 0 
+tied: 0 
+  3 bytes, lo
+by number: 0 
+  1
+no room: -1 Invalid argument
+no such card: -1 No such device
+without the zero: 0 
+still: 0 
+  3 bytes, lo
+let go: 0 
+let go: 0 
+  0 bytes, 
+by number: 0 
+tied: 0 
+  3 bytes, lo
+no such number: 0 
+below zero: -1 Invalid argument
+a user can't let go: -1 Operation not permitted
+nor from nowhere: -1 Bad address
+a unix socket
+not tied: 0 
+  0 bytes, 
+tie it: 0 
+tied: 0 
+  3 bytes, lo
+by number: 0 
+  1
+no room: -1 Invalid argument
+no such card: -1 No such device
+without the zero: 0 
+still: 0 
+  3 bytes, lo
+let go: 0 
+let go: 0 
+  0 bytes, 
+by number: 0 
+tied: 0 
+  3 bytes, lo
+no such number: 0 
+below zero: -1 Invalid argument
+a user can't let go: -1 Operation not permitted
+nor from nowhere: -1 Bad address
+a user ties its own: 0 
+but only once: -1 Operation not permitted
+a socket: the link says its number, through it 0, the same 1, type 140000, the link itself 120700, statx 0, the same 1
+a unix socket: the link says its number, through it 0, the same 1, type 140000, the link itself 120700, statx 0, the same 1
+a pipe: the link says its number, through it 0, the same 1, type 10000, the link itself 120500, statx 0, the same 1
+an event: the link anon_inode:[eventfd], through it 0, the same 1, type 0, the link itself 120700, statx 0, the same 1
+both ends have one number 1, two pipes two 1
+done

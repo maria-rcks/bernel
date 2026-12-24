@@ -292,6 +292,7 @@ pub fn io_start() needs { Hw } {
     wall_start()
     nodes_start()
     names_start()
+    sockets_start()
     unix_start()
     inet_start()
     locks_start()

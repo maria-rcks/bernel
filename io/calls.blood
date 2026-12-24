@@ -776,6 +776,32 @@ fn call_fchdir(fd: u64) -> u64 needs { Hw } fails { Errno } {
 // ---- what a file is
 
 /// `struct stat` in a frame, then to the program.
+/// What `stat` says about a file without a path: a pipe, a socket, or the console the kernel opened itself. The rest are
+/// files that only wait: they have rights, but no type.
+@derive(Copy)
+struct Bare { device: u64, number: u64, mode: u64, stands_for: u64 }
+
+fn bare_of(f: u64) -> Bare needs { Hw } {
+    match file_kind(f) {
+        KIND_PIPE => Bare { device: 14, number: pipe_number(file_data(f)), mode: 0x1180, stands_for: 0 },
+        KIND_SOCKET => Bare { device: 8, number: Hw.r64(file_data(f) + S_NUMBER), mode: 0xc1ff, stands_for: 0 },
+        KIND_TERMINAL => Bare { device: 14, number: 1, mode: 0x2190, stands_for: 0x501 },
+        _ => Bare { device: 14, number: 1, mode: 0x180, stands_for: 0 },
+    }
+}
+
+/// [[place_or_file]] for who only wants to know about it: a link in `/proc` to a file without a path leads to that file.
+fn place_or_bare(fd: u64, at: u64, flags: u64, mut file: u64) -> Place needs { Hw } fails { Errno } {
+    let p = place_or_file(fd, at, flags, mut file)?
+    if file != 0 || flags & AT_NOFOLLOW != 0 { return p }
+    // The walk ends at such a link itself.
+    let bare = try proc_bare(node_of(p))
+    if bare is .Ok(f) && f == 0 { return p }
+    place_let_go(p)
+    file = unpack(bare)?
+    Place { mount: 0, name: 0 }
+}
+
 fn stat_out(n: u64, f: u64, to: u64) needs { Hw } fails { Errno } {
     let page = frame_try()
     if page == 0 { fail ENOMEM }
@@ -795,16 +821,12 @@ fn stat_out(n: u64, f: u64, to: u64) needs { Hw } fails { Errno } {
         stat_time(s + 88, Hw.vr64(n + N_MODIFIED))
         stat_time(s + 104, Hw.vr64(n + N_CHANGED))
     } else {
-        // A pipe, a socket, or the console the kernel opened itself.
-        let pipe = file_kind(f) == KIND_PIPE
-        let socket = file_kind(f) == KIND_SOCKET
-        Hw.w64(s, if socket { 8 } else { 14 })
-        Hw.w64(s + 8, if pipe { file_data(f) & 0xffff_ffff } else { if socket { Hw.r64(file_data(f) + S_NUMBER) } else { 1 } })
+        let b = bare_of(f)
+        Hw.w64(s, b.device)
+        Hw.w64(s + 8, b.number)
         Hw.w64(s + 16, 1)
-        // The rest are files that only wait: they have rights, but no type.
-        let console = file_kind(f) == KIND_TERMINAL
-        Hw.w32(s + 24, if pipe { 0x1180 } else { if socket { 0xc1ff } else { if console { 0x2190 } else { 0x180 } } })
-        Hw.w64(s + 40, if console { 0x501 } else { 0 })
+        Hw.w32(s + 24, b.mode.to_u32())
+        Hw.w64(s + 40, b.stands_for)
         Hw.w64(s + 56, PAGE)
     }
     let r: Result<u64, Errno> = try { copy_out(to, s, 144)?; 0 }
@@ -828,7 +850,7 @@ fn stat_time(at: u64, t: u64) needs { Hw } {
 fn call_stat(fd: u64, at: u64, to: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     if flags & ((AT_NOFOLLOW | AT_EMPTY_PATH | 0x800) ^ NONE) != 0 { fail EINVAL }
     let f: u64 = 0
-    let p = place_or_file(fd, at, flags, mut f)?
+    let p = place_or_bare(fd, at, flags, mut f)?
     if f != 0 {
         let r: Result<u64, Errno> = try { stat_out(file_node(f), f, to)?; 0 }
         file_drop(f)
@@ -854,13 +876,23 @@ fn file_named(f: u64) -> u64 needs { Hw } {
 
 fn call_statx(fd: u64, at: u64, flags: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
     let f: u64 = 0
-    let p = place_or_file(fd, at, flags, mut f)?
+    let p = place_or_bare(fd, at, flags, mut f)?
     let page = frame_try()
     let r: Result<u64, Errno> = try {
         if page == 0 { fail ENOMEM }
         let n = if f != 0 { file_named(f) } else { node_of(p) }
-        if n == 0 { fail ENOSYS }
-        statx_fill(DIRECT + page, n)
+        if n != 0 { statx_fill(DIRECT + page, n) } else {
+            let s = DIRECT + page
+            let b = bare_of(f)
+            Hw.w32(s, 0x7ff)
+            Hw.w32(s + 4, 4096)
+            Hw.w32(s + 16, 1)
+            Hw.w16(s + 28, b.mode.to_u16())
+            Hw.w64(s + 32, b.number)
+            Hw.w32(s + 128, (b.stands_for >> 8).to_u32())
+            Hw.w32(s + 132, (b.stands_for & 0xff).to_u32())
+            Hw.w32(s + 140, b.device.to_u32())
+        }
         copy_out(to, DIRECT + page, 256)?
         0
     }

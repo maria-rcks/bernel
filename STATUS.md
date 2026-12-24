@@ -47,6 +47,7 @@
 - Unix sockets: streams, datagrams and sequenced packets, names in the file system and abstract ones, passing descriptors and credentials, time limits. Sockets that only hold each other in messages are found and freed
 - UDP and TCP over IPv4 and IPv6 within the machine: ports, `SO_REUSEPORT`, lost packets sent again with selective acknowledgment, half-closed connections, keepalive, time limits
 - virtio network cards, with ARP, IPv4, answers to `ping`, UDP and TCP to other machines, and addresses and routes by the old calls (`ifconfig`, `route`)
+- lists of sockets for `ss` and `lsof`: netlink's `SOCK_DIAG` with its filters, and `tcp`, `udp`, `raw`, `unix` and `sockstat` in `/proc/net`
 - netlink for links, addresses, routes and neighbors, so `ip` and `getifaddrs` work; packet sockets and raw IPv4 sockets, so a DHCP client and `ping` do
 - a program that runs can't be written to, nor one run that is open for writing
 - locks on files: records of a process and of an open file, `flock`, waiting with a look for circles
@@ -143,7 +144,7 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 - TCP has no timestamps, congestion control only as in RFC 5681, and no urgent data. A flood of half-open connections is only limited, without cookies.
 - Over a card: IPv4 only, and no datagrams longer than a packet, in or out. With Intel's cards it is untested. What was sent last keeps its memory until something else is sent or comes in.
 - The options for multicast, for the largest packet on a path, and for errors of a UDP socket are missing or do nothing.
-- Netlink doesn't tell of changes by itself: groups are accepted, but nothing is sent to them. `SO_BINDTODEVICE` only says yes, and filters on packet sockets do nothing, so a program gets more than it asked for.
+- Netlink doesn't tell of changes by itself: groups are accepted, but nothing is sent to them. `SO_BINDTODEVICE` is kept and shown, but packets of other cards still arrive, and filters on packet sockets do nothing, so a program gets more than it asked for.
 - A socket has no `SO_PEERPIDFD`, `SO_ATTACH_FILTER` or out-of-band bytes.
 - Renames of folders, and from one folder to another, happen one at a time in the whole system.
 - Files in `tmpfs` share half of the memory. `size=` is ignored, and names and empty files don't count.

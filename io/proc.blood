@@ -76,6 +76,17 @@ const E_P_UID_MAP: u64 = 75
 const E_P_GID_MAP: u64 = 76
 const E_P_SETGROUPS: u64 = 77
 const E_FD_INFO: u64 = 78
+// The network.
+const E_NET: u64 = 79
+const E_N_TCP: u64 = 80
+const E_N_TCP6: u64 = 81
+const E_N_UDP: u64 = 82
+const E_N_UDP6: u64 = 83
+const E_N_RAW: u64 = 84
+const E_N_RAW6: u64 = 85
+const E_N_UNIX: u64 = 86
+const E_NET_LINK: u64 = 87
+const E_N_STAT: u64 = 88
 // Settings.
 const E_S_HOSTNAME: u64 = 90
 const E_S_DOMAINNAME: u64 = 91
@@ -150,6 +161,15 @@ fn proc_entry_name(what: u64) -> str {
         E_P_MOUNTINFO => "mountinfo",
         E_P_MOUNTS => "mounts",
         E_P_OOM_SCORE => "oom_score",
+        E_NET | E_NET_LINK => "net",
+        E_N_TCP => "tcp",
+        E_N_TCP6 => "tcp6",
+        E_N_UDP => "udp",
+        E_N_UDP6 => "udp6",
+        E_N_RAW => "raw",
+        E_N_RAW6 => "raw6",
+        E_N_UNIX => "unix",
+        E_N_STAT => "sockstat",
         E_P_OOM_ADJ => "oom_score_adj",
         E_PROCESS_ROOT => "root",
         E_P_SESSIONID => "sessionid",
@@ -207,6 +227,7 @@ fn root_entry(i: u64) -> u64 {
         13 => proc_entry(E_SYS, DIR),
         14 => proc_entry(E_UPTIME, FILE),
         15 => proc_entry(E_VERSION, FILE),
+        16 => proc_entry(E_NET_LINK, LINK),
         _ => 0,
     }
 }
@@ -237,10 +258,13 @@ fn process_entry(i: u64) -> u64 {
         20 => proc_entry(E_P_STATM, FILE),
         21 => proc_entry(E_P_STATUS, FILE),
         22 => proc_entry(E_P_UID_MAP, FILE),
-        23 => proc_entry(E_TASKS, DIR),
+        23 => proc_entry(E_NET, DIR),
+        24 => proc_entry(E_TASKS, DIR),
         _ => 0,
     }
 }
+
+fn net_entry(i: u64) -> u64 { if i < 7 { proc_entry(E_N_TCP + i, FILE) } else { if i == 7 { proc_entry(E_N_STAT, FILE) } else { 0 } } }
 
 fn sys_entry(what: u64, i: u64) -> u64 {
     match what * 32 + i {
@@ -282,7 +306,8 @@ fn entry_of(dir: u64, i: u64) -> u64 {
         E_ROOT => root_entry(i),
         E_PROCESS => process_entry(i),
         // A thread has no threads of its own.
-        E_THREAD => if i == 23 { 0 } else { process_entry(i) },
+        E_NET => net_entry(i),
+        E_THREAD => if i == 24 { 0 } else { process_entry(i) },
         E_SYS | E_SYS_KERNEL | E_SYS_RANDOM | E_SYS_FS | E_SYS_VM | E_SYSFS | E_SYSFS_FS => sys_entry(dir, i),
         _ => 0,
     }
@@ -570,6 +595,17 @@ fn target_of(n: u64) -> Target needs { Hw } fails { Errno } {
     Target { f: 0, place: p, is_place: true }
 }
 
+/// The file that link `n` of a descriptor leads to, held, if it has no path; or 0.
+pub fn proc_bare(n: u64) -> u64 needs { Hw } fails { Errno } {
+    if Hw.r64(Hw.r64(n + N_FS) + FS_KIND) != FS_PROC || proc_what(n) != E_FD { return 0 }
+    let t = target_of(n)?
+    if t.is_place {
+        place_let_go(t.place)
+        return 0
+    }
+    t.f
+}
+
 /// Follow a link of this file system: true, with a place held in `to`, when it leads straight to an open file or a
 /// directory. False when its text says where to go. A file without a place can't be walked to: [[proc_reopen]].
 pub fn proc_jump(n: u64, mut to: Place, mut ends: bool) -> bool needs { Hw } fails { Errno } {
@@ -594,6 +630,7 @@ pub fn proc_link(n: u64, page: u64) -> Bytes needs { Hw } fails { Errno } {
             return Bytes { at: page, len: b.len + c.len }
         }
         E_MOUNTS_LINK => return text_add(Bytes { at: page, len: 0 }, "self/mounts"),
+        E_NET_LINK => return text_add(Bytes { at: page, len: 0 }, "self/net"),
         _ => {}
     }
     let t = target_of(n)?
@@ -639,7 +676,7 @@ fn file_text(f: u64, page: u64) -> Bytes needs { Hw } {
     match file_kind(f) {
         KIND_PIPE => {
             let a = text_add(empty, "pipe:[")
-            let b = number_text(page + a.len, file_data(f) & 0xffff_ffff)
+            let b = number_text(page + a.len, pipe_number(file_data(f)))
             text_add(Bytes { at: page, len: a.len + b.len }, "]")
         }
         KIND_TERMINAL => text_add(empty, "/dev/console"),
@@ -650,7 +687,7 @@ fn file_text(f: u64, page: u64) -> Bytes needs { Hw } {
         KIND_PIDFD => text_add(empty, "anon_inode:[pidfd]"),
         _ => {
             let a = text_add(empty, "socket:[")
-            let b = number_text(page + a.len, file_data(f) & 0xffff_ffff)
+            let b = number_text(page + a.len, Hw.r64(file_data(f) + S_NUMBER))
             text_add(Bytes { at: page, len: a.len + b.len }, "]")
         }
     }
@@ -1243,6 +1280,14 @@ fn process_text(x: u64, n: u64) needs { Hw } fails { Errno } {
             E_P_UID_MAP | E_P_GID_MAP => say(x, "         0          0 4294967295\n"),
             E_P_SETGROUPS => say(x, "allow\n"),
             E_FD_INFO => fd_info(x, n)?,
+            E_N_TCP => sockets_text(x, SOCK_STREAM, AF_INET),
+            E_N_TCP6 => sockets_text(x, SOCK_STREAM, AF_INET6),
+            E_N_UDP => sockets_text(x, SOCK_DGRAM, AF_INET),
+            E_N_UDP6 => sockets_text(x, SOCK_DGRAM, AF_INET6),
+            E_N_RAW => sockets_text(x, SOCK_RAW, AF_INET),
+            E_N_RAW6 => sockets_text(x, SOCK_RAW, AF_INET6),
+            E_N_UNIX => unix_text(x),
+            E_N_STAT => sockstat_text(x),
             _ => fail EIO,
         }
         0u64

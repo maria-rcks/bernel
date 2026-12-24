@@ -2177,6 +2177,49 @@ pub fn tcp_info(t: u64, w: u64) -> u64 needs { Hw } {
 }
 
 /// The state, as `TCP_INFO` numbers it.
+/// What a list of sockets says about a connection, see [[io/diag.blood]].
+pub fn tcp_told(x: Told) -> Told needs { Hw } {
+    let t = x.s
+    let s = tcp_state_told(t)
+    if s == 10 { return Told { state: s, inside: Hw.vr64(t + U_MESSAGES), underway: Hw.vr64(t + TC_WAIT_MOST), ..x } }
+    let again = Hw.vr64(t + TC_AGAIN_AT)
+    let alive = Hw.vr64(t + TC_ALIVE_AT)
+    let now = nanos()
+    let timer: u64 = if again != 0 { 1 } else { if alive != 0 { 2 } else { 0 } }
+    let at = if again != 0 { again } else { alive }
+    // The end of the other side counts as a byte until somebody read that far.
+    let end: u64 = if Hw.vr64(t + TC_END_IN) != 0 && state(t) >= ST_OPEN { 1 } else { 0 }
+    Told { state: s, inside: (if state(t) < ST_OPEN { 0 } else { tcp_unread_in(t) }) + end, underway: tcp_unread(t), timer, tries: if timer == 1 { Hw.vr64(t + TC_TRIES) } else { 0 }, shut: x.shut | end, ends: if at > now { (at - now) / MILLISECOND } else { 0 }, ..x }
+}
+
+/// Whether no program has it any more.
+pub fn tcp_orphan(t: u64) -> bool needs { Hw } { has(t, O_ALONE) }
+
+/// The next memory of a connection that ended: number `n` of processor `cpu`. False behind the last.
+pub fn old_told(mut cpu: u64, mut n: u64, mut x: Told) -> bool needs { Hw } {
+    while cpu < global(V_CPUS) {
+        let list = mine_of(cpu) + L_OLD
+        let flags = lock(list)
+        let o = Hw.r64(list + 16)
+        for _ in 0..n { if o != 0 { o = Hw.r64(o + OLD_NEXT) } }
+        if o != 0 {
+            let e = o + OLD_ENTRY
+            let here = Peer { addr: addr_at(e + EN_HERE), port: Hw.r64(e + EN_PORTS) & 0xffff, given: true }
+            let there = Peer { addr: addr_at(e + EN_THERE), port: Hw.r64(e + EN_PORTS) >> 16, given: true }
+            let age = (nanos() - Hw.r64(o + OLD_SINCE)) / MILLISECOND
+            x = Told { family: if is_four(here.addr) { AF_INET } else { AF_INET6 }, here, there, ends: if age < REST_FOR / MILLISECOND { REST_FOR / MILLISECOND - age } else { 0 }, ..told_nothing() }
+        }
+        unlock(list, flags)
+        if o != 0 {
+            n += 1
+            return true
+        }
+        cpu += 1
+        n = 0
+    }
+    false
+}
+
 fn tcp_state_told(t: u64) -> u64 needs { Hw } { match state(t) { ST_LISTENS => 10, ST_ASKED => 2, ST_ANSWERED => 3, ST_OPEN => 1, ST_ENDING => 4, ST_ENDED => 5, ST_LEFT => 8, ST_LAST => 9, ST_BOTH => 11, _ => 7 } }
 
 /// At the end of a run: let go of everything that only waits for time to pass.

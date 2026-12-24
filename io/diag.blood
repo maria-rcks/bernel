@@ -1,0 +1,555 @@
+/// Lists of the machine's sockets: `NETLINK_SOCK_DIAG`, which `ss` asks, and the files in `/proc/net`, which `lsof` and
+/// `netstat` read.
+///
+/// Every socket hangs in one of 256 lists from its beginning to its end. Who goes through one holds the socket it is at,
+/// so that stays in its list, and looks at it without its own locks: the answer is a moment's, as everywhere.
+namespace bernel
+
+const V_SOCKET_LISTS: u64 = 1760
+const LISTS: u64 = 256
+/// Its neighbours in the list.
+const S_ALL_NEXT: u64 = 152
+const S_ALL_BEFORE: u64 = 160
+/// Every kind counts its users there.
+const S_USERS_COUNT: u64 = 256
+
+fn sockets_start() needs { Hw } {
+    let at = frames_run(LISTS * 32 / PAGE)
+    if at == 0 { panic("no memory for the lists of sockets") }
+    Hw.zero(DIRECT + at, LISTS * 32)
+    set_global(V_SOCKET_LISTS, DIRECT + at)
+}
+
+/// A lock and the first.
+fn list_of(s: u64) -> u64 needs { Hw } { global(V_SOCKET_LISTS) + Hw.r64(s + S_NUMBER) % LISTS * 32 }
+
+fn socket_list(s: u64) needs { Hw } {
+    let list = list_of(s)
+    let flags = lock(list)
+    let next = Hw.r64(list + 16)
+    Hw.w64(s + S_ALL_NEXT, next)
+    Hw.w64(s + S_ALL_BEFORE, 0)
+    if next != 0 { Hw.w64(next + S_ALL_BEFORE, s) }
+    Hw.w64(list + 16, s)
+    unlock(list, flags)
+}
+
+/// Before the memory of a socket without users goes.
+pub fn socket_unlist(s: u64) needs { Hw } {
+    let list = list_of(s)
+    let flags = lock(list)
+    let next = Hw.r64(s + S_ALL_NEXT)
+    let before = Hw.r64(s + S_ALL_BEFORE)
+    Hw.w64(if before == 0 { list + 16 } else { before + S_ALL_NEXT }, next)
+    if next != 0 { Hw.w64(next + S_ALL_BEFORE, before) }
+    unlock(list, flags)
+}
+
+/// The next socket in list `i` behind `s`, or its first for 0, held; or 0. `s` is let go of.
+fn socket_after(i: u64, s: u64) -> u64 needs { Hw } {
+    let list = global(V_SOCKET_LISTS) + i * 32
+    let flags = lock(list)
+    let at = Hw.r64(if s == 0 { list + 16 } else { s + S_ALL_NEXT })
+    while at != 0 {
+        // One without users is about to go.
+        let n = Hw.vr64(at + S_USERS_COUNT)
+        while n != 0 {
+            let was = Hw.cas64(at + S_USERS_COUNT, n, n + 1)
+            if was == n { break }
+            n = was
+        }
+        if n != 0 { break }
+        at = Hw.r64(at + S_ALL_NEXT)
+    }
+    unlock(list, flags)
+    if s != 0 { socket_let_go(s) }
+    at
+}
+
+fn socket_let_go(s: u64) needs { Hw } { if is_unix(s) { unix_drop(s) } else { inet_drop(s) } }
+
+// ---- what is told about one, with Linux's numbers
+
+const D_OPEN: u64 = 1
+const D_RESTS: u64 = 6
+const D_CLOSED: u64 = 7
+const D_LISTENS: u64 = 10
+
+/// One of the internet's. Times are milliseconds from now. `s` is 0 for the memory of a connection that ended.
+@derive(Copy)
+struct Told { s: u64, family: u64, protocol: u64, state: u64, here: Peer, there: Peer, inside: u64, underway: u64, timer: u64, tries: u64, ends: u64, user: u64, number: u64, shut: u64 }
+
+fn told_of(s: u64) -> Told needs { Hw } {
+    let family = Hw.r64(s + S_FAMILY)
+    let raw = Hw.r64(s + S_TYPE) == SOCK_RAW
+    let here = Peer { addr: addr_at(s + I_HERE), port: if raw { Hw.r64(s + S_PROTOCOL) } else { Hw.vr64(s + I_PORT) }, given: true }
+    let there = Peer { addr: addr_at(s + I_THERE), port: Hw.vr64(s + I_ITS_PORT), given: true }
+    let t = Told {
+        s, family, protocol: Hw.r64(s + S_PROTOCOL), state: if flag(s, F_JOINED) { D_OPEN } else { D_CLOSED }, here, there, inside: Hw.vr64(s + U_BYTES), underway: 0,
+        timer: 0, tries: 0, ends: 0, user: Hw.vr64(s + I_USER), number: Hw.r64(s + S_NUMBER), shut: Hw.vr64(s + S_SHUT)
+    }
+    if is_tcp(s) { tcp_told(t) } else { t }
+}
+
+/// One that nobody bound or joined isn't in Linux's tables.
+fn in_table(t: Told, kind: u64) -> bool { kind == SOCK_RAW || (t.here.port != 0 && !(kind == SOCK_STREAM && t.state == D_CLOSED)) }
+
+/// Whether it is a socket of that kind: TCP's and UDP's by their protocol, all raw ones together.
+fn is_kind(s: u64, kind: u64) -> bool needs { Hw } { is_inet(s) && Hw.r64(s + S_TYPE) == kind }
+
+// ---- netlink
+
+const DIAG_ASK: u64 = 20
+/// The fixed part of a request about the internet's, and about Unix sockets.
+const ASK_INET: u64 = 56
+const ASK_UNIX: u64 = 24
+const NONE32: u64 = 0xffff_ffff
+
+/// One request at `m`. Unlike the network's own lists, anybody may see all of this.
+fn diag_tell(mut o: Out, m: u64, len: u64, all: bool) needs { Hw } fails { Errno } {
+    if le16(m + 4) != DIAG_ASK { fail EINVAL }
+    if len < NL_HEAD + 2 { fail EINVAL }
+    let family = Hw.r8(m + 16).to_u64()
+    let protocol = Hw.r8(m + 17).to_u64()
+    match family {
+        AF_UNIX => {
+            if len < NL_HEAD + ASK_UNIX { fail EINVAL }
+            unix_list_tell(mut o, m, all)?
+        }
+        AF_INET | AF_INET6 => {
+            if len < NL_HEAD + ASK_INET { fail EINVAL }
+            if protocol != IPPROTO_TCP && protocol != IPPROTO_UDP && protocol != IPPROTO_RAW { if all { return } else { fail ENOENT } }
+            inet_list_tell(mut o, m, len, family, protocol, all)?
+        }
+        _ => fail if family < 46 { ENOENT } else { EINVAL },
+    }
+}
+
+fn inet_list_tell(mut o: Out, m: u64, len: u64, family: u64, protocol: u64, all: bool) needs { Hw } fails { Errno } {
+    let kind = match protocol { IPPROTO_TCP => SOCK_STREAM, IPPROTO_UDP => SOCK_DGRAM, _ => SOCK_RAW }
+    let states = if all { le32(m + 20) } else { NONE32 }
+    let extras = Hw.r8(m + 18).to_u64()
+    let found = false
+    for i in 0..LISTS {
+        let s = socket_after(i, 0)
+        while s != 0 {
+            let r: Result<u64, Errno> = try {
+                if is_kind(s, kind) {
+                    let t = told_of(s)
+                    let meant = if all { ports_meant(t, m) && rules_say(t, m, len) } else { just_that(t, m) }
+                    if meant && t.family == family && in_table(t, kind) && (states >> t.state) & 1 == 1 {
+                        inet_one_tell(mut o, t, extras, all)?
+                        found = true
+                    }
+                }
+                0
+            }
+            if r is .Err(e) {
+                socket_let_go(s)
+                fail e
+            }
+            if found && !all {
+                socket_let_go(s)
+                return
+            }
+            s = socket_after(i, s)
+        }
+        give_way()
+    }
+    if kind == SOCK_STREAM && (states >> D_RESTS) & 1 == 1 {
+        let cpu: u64 = 0
+        let n: u64 = 0
+        let t = Told { ..told_nothing() }
+        while old_told(mut cpu, mut n, mut t) {
+            let meant = if all { ports_meant(t, m) && rules_say(t, m, len) } else { just_that(t, m) }
+            if meant && t.family == family {
+                inet_one_tell(mut o, t, 0, all)?
+                if !all { return }
+            }
+        }
+    }
+    if !all { fail ENOENT }
+}
+
+pub fn told_nothing() -> Told { Told { s: 0, family: 0, protocol: IPPROTO_TCP, state: D_RESTS, here: NOBODY, there: NOBODY, inside: 0, underway: 0, timer: 3, tries: 0, ends: 0, user: 0, number: 0, shut: 0 } }
+
+/// The two ports of the request, where they are given.
+fn ports_meant(t: Told, m: u64) -> bool needs { Hw } {
+    let own = turn16(le16(m + 24))
+    let its = turn16(le16(m + 26))
+    (own == 0 || own == t.here.port) && (its == 0 || its == t.there.port)
+}
+
+/// Whether a request for one means this one: a connection by both sides, and one that listens by its own.
+fn just_that(t: Told, m: u64) -> bool needs { Hw } {
+    if turn16(le16(m + 24)) != t.here.port || turn16(le16(m + 26)) != t.there.port { return false }
+    let cookie = le32(m + 64)
+    if cookie != NONE32 && cookie != t.number & NONE32 { return false }
+    let own = asked_address(t.family, m + 28)
+    let its = asked_address(t.family, m + 44)
+    (addr_same(own, t.here.addr) || is_any(t.here.addr)) && addr_same(if is_any(its) { ANY4 } else { its }, if is_any(t.there.addr) { ANY4 } else { t.there.addr })
+}
+
+fn asked_address(family: u64, at: u64) -> Addr needs { Hw } { if family == AF_INET { addr4(le32(at)) } else { Addr { hi: Hw.r64(at), lo: Hw.r64(at + 8) } } }
+
+fn address_put(at: u64, a: Addr, family: u64) needs { Hw } {
+    if family == AF_INET { put32(at, a.lo >> 32) } else { if !is_any(a) {
+        Hw.w64(at, a.hi)
+        Hw.w64(at + 8, a.lo)
+    } }
+}
+
+fn inet_one_tell(mut o: Out, t: Told, extras: u64, all: bool) needs { Hw } fails { Errno } {
+    out_begin(mut o, DIAG_ASK, if all { NL_MULTI } else { 0 }, 72)?
+    let b = o.at + o.len - 72
+    Hw.w32(b, (t.family | (t.state << 8) | (t.timer << 16) | (smaller(t.tries, 255) << 24)).to_u32())
+    put16(b + 4, turn16(t.here.port))
+    put16(b + 6, turn16(t.there.port))
+    address_put(b + 8, t.here.addr, t.family)
+    address_put(b + 24, t.there.addr, t.family)
+    if t.s != 0 { put32(b + 40, Hw.r64(t.s + S_LINK)) }
+    put32(b + 44, t.number & NONE32)
+    put32(b + 48, t.number >> 32)
+    put32(b + 52, smaller(t.ends, NONE32))
+    put32(b + 56, smaller(t.inside, NONE32))
+    put32(b + 60, smaller(t.underway, NONE32))
+    put32(b + 64, t.user)
+    put32(b + 68, t.number)
+    if t.s != 0 {
+        Hw.w8(out_attribute(mut o, 8, 1), t.shut.to_u8())
+        if extras & 0x10 != 0 { Hw.w8(out_attribute(mut o, 5, 1), Hw.r64(t.s + I_TOS).to_u8()) }
+        if t.family == AF_INET6 {
+            if extras & 0x20 != 0 { Hw.w8(out_attribute(mut o, 6, 1), Hw.r64(t.s + I_TOS).to_u8()) }
+            if t.state == D_LISTENS || t.state == D_CLOSED { Hw.w8(out_attribute(mut o, 11, 1), if flag(t.s, F_ONLY6) { 1 } else { 0 }) }
+        }
+        if extras & 1 != 0 {
+            let w = out_attribute(mut o, 1, 16)
+            put32(w, t.inside)
+            put32(w + 4, t.underway)
+            put32(w + 12, t.underway)
+        }
+        if extras & 0x40 != 0 { memory_put(out_attribute(mut o, 7, 36), t.s, t.inside, t.underway) }
+        if t.protocol == IPPROTO_TCP && is_tcp(t.s) {
+            if extras & 2 != 0 { let _ = tcp_info(t.s, out_attribute(mut o, 2, 104)) }
+            if extras & 8 != 0 { put32(out_attribute(mut o, 4, 5), 0x6f6e_6572) }
+        }
+    }
+    out_end(mut o)
+}
+
+/// Nine numbers about memory. Those that mean something here: bytes to read and the room for them, and the same for
+/// what is on its way out.
+fn memory_put(w: u64, s: u64, inside: u64, underway: u64) needs { Hw } {
+    put32(w, inside)
+    put32(w + 4, Hw.r64(s + S_READ_ROOM))
+    put32(w + 8, underway)
+    put32(w + 12, Hw.r64(s + S_SEND_ROOM))
+    put32(w + 20, underway)
+}
+
+/// A filter that came along, as `ss` makes them from its command line: steps of four bytes, each with how far to go when
+/// it is true and when it isn't. Who gets exactly to the end is wanted. One that can't be understood wants nobody.
+fn rules_say(t: Told, m: u64, len: u64) -> bool needs { Hw } {
+    let at = attribute(m, len, ASK_INET, 1, 4)
+    if at == 0 { return true }
+    let left = le16(at - 4) - 4
+    while left >= 4 {
+        let what = Hw.r8(at).to_u64()
+        let next = if left >= 8 { le16(at + 6) } else { 0 }
+        let holds = match what {
+            0 => true,
+            1 => false,
+            2 => t.here.port >= next,
+            3 => t.here.port <= next,
+            4 => t.there.port >= next,
+            5 => t.there.port <= next,
+            6 => t.s != 0 && !flag(t.s, F_CHOSE_PORT),
+            7 => rule_fits(at + 4, t.here, left - 4),
+            8 => rule_fits(at + 4, t.there, left - 4),
+            9 => left >= 8 && t.s != 0 && le32(at + 4) == Hw.r64(t.s + S_LINK),
+            11 => t.here.port == next,
+            12 => t.there.port == next,
+            _ => return false,
+        }
+        let go = if holds { Hw.r8(at + 1).to_u64() } else { le16(at + 2) }
+        // Only forward, so this ends.
+        if go < 4 || go & 3 != 0 { return false }
+        if go > left { return false }
+        left -= go
+        at += go
+    }
+    left == 0
+}
+
+/// `struct inet_diag_hostcond`: a family, how many bits count, a port or -1, and an address.
+fn rule_fits(at: u64, p: Peer, room: u64) -> bool needs { Hw } {
+    if room < 8 { return false }
+    let family = Hw.r8(at).to_u64()
+    let bits = Hw.r8(at + 1).to_u64()
+    let port = le32(at + 4)
+    if port != NONE32 && port != p.port { return false }
+    if bits == 0 { return true }
+    if family == AF_INET { return room >= 12 && bits <= 32 && is_four(p.addr) && (turn32(le32(at + 8)) ^ turn32(p.addr.lo >> 32)) >> (32 - bits) == 0 }
+    if family != AF_INET6 || bits > 128 || room < 24 { return false }
+    for i in 0..4 {
+        let have = if i < 2 { p.addr.hi >> (i * 32) } else { p.addr.lo >> ((i - 2) * 32) } & NONE32
+        if bits <= i * 32 { return true }
+        if (turn32(le32(at + 8 + i * 4)) ^ turn32(have)) >> (32 - smaller(bits - i * 32, 32)) != 0 { return false }
+    }
+    true
+}
+
+fn turn32(v: u64) -> u64 { (turn16(v & 0xffff) << 16) | turn16((v >> 16) & 0xffff) }
+
+fn unix_list_tell(mut o: Out, m: u64, all: bool) needs { Hw } fails { Errno } {
+    let states = if all { le32(m + 20) } else { NONE32 }
+    let number = le32(m + 24)
+    let show = le32(m + 28)
+    let cookie = le32(m + 32)
+    for i in 0..LISTS {
+        // All with one number are in one list.
+        if !all && i != number % LISTS { continue }
+        let s = socket_after(i, 0)
+        while s != 0 {
+            let r: Result<u64, Errno> = try {
+                if is_unix(s) && unix_shown(s) && (states >> unix_state_told(s)) & 1 == 1 && (all || Hw.r64(s + S_NUMBER) & NONE32 == number) {
+                    if !all && cookie != NONE32 && cookie != Hw.r64(s + S_NUMBER) & NONE32 { fail ESTALE }
+                    unix_one_tell(mut o, s, show, all)?
+                    1
+                } else { 0 }
+            }
+            if r is .Err(e) {
+                socket_let_go(s)
+                fail e
+            }
+            if r is .Ok(n) && n == 1 && !all {
+                socket_let_go(s)
+                return
+            }
+            s = socket_after(i, s)
+        }
+        give_way()
+    }
+    if !all { fail ENOENT }
+}
+
+fn unix_one_tell(mut o: Out, s: u64, show: u64, all: bool) needs { Hw } fails { Errno } {
+    let state = unix_state_told(s)
+    out_begin(mut o, DIAG_ASK, if all { NL_MULTI } else { 0 }, 16)?
+    let b = o.at + o.len - 16
+    let number = Hw.r64(s + S_NUMBER)
+    Hw.w32(b, (AF_UNIX | (Hw.r64(s + S_TYPE) << 8) | (state << 16)).to_u32())
+    put32(b + 4, number)
+    put32(b + 8, number)
+    put32(b + 12, number >> 32)
+    if show & 1 != 0 {
+        let n = unix_name_len(s)
+        if n != 0 { Hw.copy(out_attribute(mut o, 0, n), unix_name_at(s), n) }
+    }
+    if show & 2 != 0 {
+        let (inode, device) = unix_file_of(s)
+        if inode != 0 {
+            let w = out_attribute(mut o, 1, 8)
+            put32(w, inode & NONE32)
+            put32(w + 4, device)
+        }
+    }
+    if show & 4 != 0 {
+        let other = unix_other_number(s)
+        if other != 0 { put32(out_attribute(mut o, 2, 4), other & NONE32) }
+    }
+    if show & 8 != 0 && state == D_LISTENS {
+        // As many as there is room for in a message.
+        let page = frame_try()
+        if page == 0 { fail ENOMEM }
+        let n = unix_waiters(s, DIRECT + page, 128)
+        if n != 0 { Hw.copy(out_attribute(mut o, 3, n * 4), DIRECT + page, n * 4) }
+        frame_free(page)
+    }
+    let (inside, underway) = unix_queues(s)
+    if show & 0x10 != 0 {
+        let w = out_attribute(mut o, 4, 8)
+        put32(w, smaller(inside, NONE32))
+        put32(w + 4, smaller(underway, NONE32))
+    }
+    if show & 0x20 != 0 { memory_put(out_attribute(mut o, 5, 36), s, if state == D_LISTENS { 0 } else { inside }, if state == D_LISTENS { 0 } else { underway }) }
+    Hw.w8(out_attribute(mut o, 6, 1), unix_shut_told(s).to_u8())
+    if show & 0x40 != 0 { put32(out_attribute(mut o, 7, 4), unix_user(s)) }
+    out_end(mut o)
+}
+
+// ---- /proc/net
+
+/// The lines of `tcp`, `udp` and `raw`, for one family.
+fn sockets_text(x: u64, kind: u64, family: u64) needs { Hw } {
+    let long = family == AF_INET6
+    if kind == SOCK_STREAM && !long { say_padded(x, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode", 149) }
+    if kind == SOCK_STREAM && long { say(x, "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n") }
+    if kind == SOCK_DGRAM && !long { say_padded(x, "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops", 127) }
+    if kind == SOCK_RAW && !long { say(x, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n") }
+    if kind != SOCK_STREAM && long { say(x, "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n") }
+    let line: u64 = 0
+    for i in 0..LISTS {
+        let s = socket_after(i, 0)
+        while s != 0 {
+            if is_kind(s, kind) {
+                let t = told_of(s)
+                if t.family == family && in_table(t, kind) {
+                    socket_line(x, line, t, kind)
+                    line += 1
+                }
+            }
+            s = socket_after(i, s)
+        }
+        give_way()
+    }
+    if kind != SOCK_STREAM { return }
+    let cpu: u64 = 0
+    let n: u64 = 0
+    let t = Told { ..told_nothing() }
+    while old_told(mut cpu, mut n, mut t) {
+        if t.family == family {
+            socket_line(x, line, t, kind)
+            line += 1
+        }
+    }
+}
+
+fn say_padded(x: u64, text: str, wide: u64) needs { Hw } {
+    let from = Hw.r64(x + TX_LEN)
+    say(x, text)
+    pad_line(x, from, wide)
+}
+
+fn pad_line(x: u64, from: u64, wide: u64) needs { Hw } {
+    while Hw.r64(x + TX_LEN) - from < wide && Hw.r64(x + TX_FULL) == 0 { out(x, 32) }
+    out(x, 10)
+}
+
+/// Letters are large in these files.
+fn say_large(x: u64, v: u64, places: u64) needs { Hw } {
+    for i in 0..places {
+        let d = ((v >> ((places - 1 - i) * 4)) & 15).to_u8()
+        out(x, if d < 10 { d + 48 } else { d + 55 })
+    }
+}
+
+fn say_side(x: u64, p: Peer, family: u64) needs { Hw } {
+    if family == AF_INET { say_large(x, p.addr.lo >> 32, 8) } else {
+        let a = if is_any(p.addr) { ANY6 } else { p.addr }
+        say_large(x, a.hi & NONE32, 8)
+        say_large(x, a.hi >> 32, 8)
+        say_large(x, a.lo & NONE32, 8)
+        say_large(x, a.lo >> 32, 8)
+    }
+    out(x, ':')
+    say_large(x, p.port, 4)
+}
+
+fn socket_line(x: u64, line: u64, t: Told, kind: u64) needs { Hw } {
+    let from = Hw.r64(x + TX_LEN)
+    say_right(x, line, if kind == SOCK_DGRAM && t.family == AF_INET { 5 } else { 4 })
+    say(x, ": ")
+    say_side(x, t.here, t.family)
+    out(x, 32)
+    say_side(x, t.there, t.family)
+    out(x, 32)
+    say_large(x, t.state, 2)
+    out(x, 32)
+    // The limit of one that listens isn't a queue here.
+    say_large(x, if t.state == D_LISTENS { 0 } else { t.underway }, 8)
+    out(x, ':')
+    say_large(x, t.inside, 8)
+    out(x, 32)
+    say_large(x, t.timer, 2)
+    out(x, ':')
+    say_large(x, t.ends / 10, 8)
+    out(x, 32)
+    say_large(x, t.tries, 8)
+    out(x, 32)
+    say_right(x, t.user, 5)
+    out(x, 32)
+    say_right(x, 0, 8)
+    out(x, 32)
+    say_dec(x, t.number)
+    // Users, an address nobody may know, and for the others how many packets were dropped.
+    say(x, if t.s == 0 { " 3 0000000000000000" } else { if kind == SOCK_STREAM { " 1 0000000000000000 100 0 0 10 0" } else { " 2 0000000000000000 0" } })
+    if t.family == AF_INET && kind != SOCK_RAW { pad_line(x, from, if kind == SOCK_STREAM { 149 } else { 127 }) } else { out(x, 10) }
+}
+
+/// How many there are of each kind. What Linux says about memory in pages isn't counted here, and said to be 0.
+fn sockstat_text(x: u64) needs { Hw } {
+    let all: u64 = 0
+    let some: [u64; 3] = [0, 0, 0]
+    let alone: u64 = 0
+    for i in 0..LISTS {
+        let s = socket_after(i, 0)
+        while s != 0 {
+            all += 1
+            if is_inet(s) && Hw.r64(s + S_FAMILY) == AF_INET {
+                let t = told_of(s)
+                let kind = Hw.r64(s + S_TYPE)
+                let k: u64 = match kind { SOCK_STREAM => 0, SOCK_DGRAM => 1, _ => 2 }
+                if in_table(t, kind) { some[k] = some[k] + 1 }
+                if k == 0 && tcp_orphan(s) { alone += 1 }
+            }
+            s = socket_after(i, s)
+        }
+        give_way()
+    }
+    let rests: u64 = 0
+    let cpu: u64 = 0
+    let n: u64 = 0
+    let t = Told { ..told_nothing() }
+    while old_told(mut cpu, mut n, mut t) { rests += 1 }
+    say(x, "sockets: used ")
+    say_line(x, all)
+    say(x, "TCP: inuse ")
+    say_dec(x, some[0])
+    say(x, " orphan ")
+    say_dec(x, alone)
+    say(x, " tw ")
+    say_dec(x, rests)
+    say(x, " alloc ")
+    say_dec(x, some[0] + alone)
+    say(x, " mem 0\nUDP: inuse ")
+    say_dec(x, some[1])
+    say(x, " mem 0\nUDPLITE: inuse 0\nRAW: inuse ")
+    say_dec(x, some[2])
+    say(x, "\nFRAG: inuse 0 memory 0\n")
+}
+
+fn unix_text(x: u64) needs { Hw } {
+    say(x, "Num       RefCount Protocol Flags    Type St Inode Path\n")
+    for i in 0..LISTS {
+        let s = socket_after(i, 0)
+        while s != 0 {
+            if is_unix(s) && (unix_shown(s) || unix_state_told(s) != D_CLOSED) {
+                let state = unix_state_told(s)
+                say(x, "0000000000000000: ")
+                say_large(x, if state == D_CLOSED { 2 } else { 3 }, 8)
+                say(x, " 00000000 ")
+                say_large(x, if state == D_LISTENS { 0x1_0000 } else { 0 }, 8)
+                out(x, 32)
+                say_large(x, Hw.r64(s + S_TYPE), 4)
+                out(x, 32)
+                say_large(x, if state == D_OPEN { 3 } else { 1 }, 2)
+                out(x, 32)
+                say_right(x, Hw.r64(s + S_NUMBER), 5)
+                let n = unix_name_len(s)
+                if n != 0 {
+                    out(x, 32)
+                    for k in 0..n {
+                        let c = Hw.r8(unix_name_at(s) + k)
+                        // A path ends in a zero that isn't a part of it. In the other names it is.
+                        if c == 0 && k == n - 1 && Hw.r8(unix_name_at(s)) != 0 { break }
+                        out(x, if c == 0 { '@' } else { c })
+                    }
+                }
+                out(x, 10)
+            }
+            s = socket_after(i, s)
+        }
+        give_way()
+    }
+}

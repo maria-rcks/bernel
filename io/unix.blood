@@ -108,7 +108,95 @@ fn unix_owner(s: u64) needs { Hw } {
 
 fn unix_keep(s: u64) needs { Hw } { let _ = Hw.add64(s + U_COUNT, 1) }
 
-fn unix_drop(s: u64) needs { Hw } { if Hw.add64(s + U_COUNT, NONE) == 1 { retire(K_UNIX, s) } }
+pub fn unix_drop(s: u64) needs { Hw } {
+    if Hw.add64(s + U_COUNT, NONE) != 1 { return }
+    socket_unlist(s)
+    retire(K_UNIX, s)
+}
+
+// ---- for lists of sockets, see [[io/diag.blood]]
+
+/// Whether a program has it. The end that was made for one that waits to be accepted isn't in anybody's list.
+pub fn unix_shown(s: u64) -> bool needs { Hw } { Hw.vr64(s + U_FILE) != 0 }
+
+pub fn unix_user(s: u64) -> u64 needs { Hw } { Hw.vr64(s + U_UID) }
+
+/// Its state by Linux's numbers: open, closed or listening. Datagram sockets are open once one of them is aimed at the
+/// other.
+pub fn unix_state_told(s: u64) -> u64 needs { Hw } {
+    match Hw.vr64(s + U_STATE) {
+        LISTENS => 10,
+        JOINED => 1,
+        _ => if Hw.r64(s + S_TYPE) == SOCK_DGRAM && Hw.vr64(s + U_OTHER) | Hw.vr64(s + U_FOLLOWERS) != 0 { 1 } else { 7 },
+    }
+}
+
+/// Its name without the family in front.
+pub fn unix_name_at(s: u64) -> u64 { s + U_NAME + 2 }
+
+pub fn unix_name_len(s: u64) -> u64 needs { Hw } {
+    let n = Hw.vr64(s + U_NAME_LEN)
+    if n < 2 { 0 } else { smaller(n - 2, 108) }
+}
+
+/// The number of the file that is its name, and of the device that is on.
+pub fn unix_file_of(s: u64) -> (u64, u64) needs { Hw } {
+    mutex_lock(s + U_MUTEX)
+    let nm = Hw.r64(s + U_PLACE_NAME)
+    let n: u64 = if nm == 0 { 0 } else { Hw.r64(nm + NM_NODE) }
+    let r: (u64, u64) = if n == 0 { (0, 0) } else { (Hw.r64(n + N_NUMBER), Hw.r64(Hw.r64(n + N_FS) + FS_DEVICE)) }
+    mutex_unlock(s + U_MUTEX)
+    r
+}
+
+/// The number of the socket at the other end, or 0. It can't go while the queue is locked.
+pub fn unix_other_number(s: u64) -> u64 needs { Hw } {
+    let flags = lock(s + U_QUEUE)
+    let o = Hw.r64(s + U_OTHER)
+    let n: u64 = if o == 0 { 0 } else { Hw.r64(o + S_NUMBER) }
+    unlock(s + U_QUEUE, flags)
+    n
+}
+
+/// Bytes to read and bytes the other end hasn't read; or connections that wait, and how many may.
+pub fn unix_queues(s: u64) -> (u64, u64) needs { Hw } {
+    if unix_listens(s) { return (Hw.vr64(s + U_MESSAGES), Hw.vr64(s + U_WAITING_MOST)) }
+    let flags = lock(s + U_QUEUE)
+    let o = Hw.r64(s + U_OTHER)
+    let there: u64 = if o == 0 || Hw.r64(s + S_TYPE) == SOCK_DGRAM { 0 } else { Hw.vr64(o + U_BYTES) }
+    unlock(s + U_QUEUE, flags)
+    (Hw.vr64(s + U_BYTES), there)
+}
+
+/// Which directions are over: shut here, or at the other end, or because that is gone.
+pub fn unix_shut_told(s: u64) -> u64 needs { Hw } {
+    let own = Hw.vr64(s + S_SHUT)
+    if Hw.vr64(s + U_STATE) != JOINED { return own }
+    let flags = lock(s + U_QUEUE)
+    let o = Hw.r64(s + U_OTHER)
+    let its: u64 = if o == 0 { 3 } else { Hw.vr64(o + S_SHUT) }
+    unlock(s + U_QUEUE, flags)
+    // What it no longer writes is no longer read here, and the other way round.
+    own | (its >> 1) | ((its & 1) << 1)
+}
+
+/// The numbers of the first `most` that wait to be accepted, 32 bits each at `to`. Returns how many.
+pub fn unix_waiters(s: u64, to: u64, most: u64) -> u64 needs { Hw } {
+    let n: u64 = 0
+    let flags = lock(s + U_QUEUE)
+    if unix_listens(s) {
+        let w = Hw.r64(s + U_FIRST)
+        while w != 0 && n < most {
+            // The one that wants in, not the end that was made for it.
+            let c = Hw.vr64(w + U_OTHER)
+            Hw.w32(to + n * 4, (if c == 0 { 0 } else { Hw.r64(c + S_NUMBER) & 0xffff_ffff }).to_u32())
+            n += 1
+            w = Hw.r64(w + U_NEXT_WAITING)
+        }
+    }
+    unlock(s + U_QUEUE, flags)
+    n
+}
 
 pub fn unix_has_file(s: u64, f: u64) needs { Hw } { Hw.w64(s + U_FILE, f) }
 

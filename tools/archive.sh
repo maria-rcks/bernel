@@ -7,7 +7,7 @@ mkdir -p out
 to=$(mktemp -d); trap 'rm -rf "$to"' EXIT
 # These run in the background, where a failure would go unnoticed.
 cc() { musl-gcc -static -O2 -w "$@" || touch "$to.failed"; }
-for p in hello groups memory files paths copies names mounts locks notify unix inet wire terminal events honest truth users limits clone pidfd sched timers select holes pressure disk exchange fsbench process threads maps fuzz bench gs; do cc -o "$to"/$p test/programs/$p.c & done
+for p in hello groups memory files paths copies names mounts locks notify unix inet wire terminal events honest truth users limits clone pidfd sched timers select holes diag pressure disk exchange fsbench process threads maps fuzz bench gs; do cc -o "$to"/$p test/programs/$p.c & done
 cc -o "$to"/proc-test test/programs/proc.c &
 # It needs the interface headers of the kernel, which musl leaves to the system.
 cc -idirafter /usr/include -idirafter /usr/include/x86_64-linux-gnu -o "$to"/netlink test/programs/netlink.c &
@@ -36,6 +36,8 @@ if busybox=$(command -v busybox) && file -L "$busybox" | grep -q 'static'; then
   cp test/first.sh "$to"/first.sh
   chmod +x "$to"/script.sh "$to"/first.sh
 fi
+# What Ubuntu's Linux needs for test/programs/diag.c and has in modules: inet_diag, tcp_diag, udp_diag, raw_diag, unix_diag.
+if [ -d out/modules ]; then cp -r out/modules "$to"/modules; fi
 (cd "$to" && find . -mindepth 1 | sed 's/^..//' | cpio --quiet -o -H newc) > "$to.cpio"
 mv "$to.cpio" out/programs.cpio
 ls "$to" | tr '\n' ' '; echo

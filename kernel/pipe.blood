@@ -25,6 +25,8 @@ const P_RUN: u64 = 288
 const P_LIMIT: u64 = 296
 /// For a larger ring, the frame that lists its frames in place of `P_FRAMES`, or 0.
 const P_TABLE: u64 = 304
+/// Its number, as `stat` shows it.
+const P_NUMBER: u64 = 312
 /// As many as one frame can list.
 const P_LARGEST: u64 = 0x20_0000
 /// The most a program without rights may ask for.
@@ -51,6 +53,7 @@ pub fn pipe_new(flags: u64) -> (u64, u64) needs { Hw } fails { Errno } {
 pub fn pipe_bare() -> u64 needs { Hw } fails { Errno } {
     let p = object_new(K_PIPE)?
     Hw.w64(p + P_LIMIT, P_SIZE)
+    Hw.w64(p + P_NUMBER, socket_number())
     p
 }
 
@@ -216,6 +219,8 @@ pub fn pipe_waiting(p: u64) -> u64 needs { Hw } {
     let out = Hw.load_acq64(p + P_OUT)
     Hw.load_acq64(p + P_IN) - out
 }
+
+pub fn pipe_number(p: u64) -> u64 needs { Hw } { Hw.r64(p + P_NUMBER) }
 
 /// How many bytes fit into a pipe.
 pub fn pipe_limit(p: u64) -> u64 needs { Hw } { Hw.vr64(p + P_LIMIT) }

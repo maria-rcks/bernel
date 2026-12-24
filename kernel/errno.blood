@@ -71,3 +71,4 @@ pub const EISCONN: Errno = Errno { code: 106 }
 pub const ENOTCONN: Errno = Errno { code: 107 }
 pub const ETOOMANYREFS: Errno = Errno { code: 109 }
 pub const ECONNREFUSED: Errno = Errno { code: 111 }
+pub const ESTALE: Errno = Errno { code: 116 }

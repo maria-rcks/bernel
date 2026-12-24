@@ -11,6 +11,9 @@ pub const AF_NETLINK: u64 = 16
 /// The socket's own number, where other sockets keep their port.
 const NL_NUMBER: u64 = I_PORT
 
+/// The protocol for lists of sockets, see [[io/diag.blood]].
+const NL_DIAG: u64 = 4
+
 const NL_HEAD: u64 = 16
 const NL_ACK: u64 = 4
 const NL_DUMP: u64 = 0x300
@@ -24,7 +27,7 @@ const NL_MOST: u64 = 16384
 
 pub fn netlink_new(kind: u64, protocol: u64) -> u64 needs { Hw } fails { Errno } {
     if kind != SOCK_DGRAM && kind != SOCK_RAW { fail ESOCKTNOSUPPORT }
-    if protocol != 0 { fail EPROTONOSUPPORT }
+    if protocol != 0 && protocol != NL_DIAG { fail EPROTONOSUPPORT }
     let s = object_new(K_UDP)?
     socket_begin(s, AF_NETLINK, kind, protocol)
     Hw.w64(s + I_COUNT, 1)
@@ -106,13 +109,14 @@ fn netlink_serve(s: u64, c: u64, n: u64) needs { Hw } fails { Errno } {
 fn netlink_one(s: u64, m: u64, len: u64) needs { Hw } fails { Errno } {
     let what = le16(m + 4)
     let flags = le16(m + 6)
+    let diag = Hw.r64(s + S_PROTOCOL) == NL_DIAG
     let page = frame_try()
     if page == 0 { fail ENOMEM }
     let o = Out { s, at: DIRECT + page, len: 0, number: le32(m + 8), start: 0 }
     let done: Result<u64, Errno> = try {
         // Everybody may ask, only root may change.
-        if what & 3 != 2 && my_uid() != 0 { fail EPERM }
-        match what {
+        if !diag && what & 3 != 2 && my_uid() != 0 { fail EPERM }
+        if diag { diag_tell(mut o, m, len, flags & NL_DUMP == NL_DUMP)? } else { match what {
             RTM_GETLINK => links_tell(mut o, m, len, flags & NL_DUMP == NL_DUMP)?,
             RTM_GETADDR => addresses_tell(mut o, m, len)?,
             RTM_GETROUTE => routes_tell(mut o, m, len, flags & NL_DUMP == NL_DUMP)?,
@@ -123,11 +127,11 @@ fn netlink_one(s: u64, m: u64, len: u64) needs { Hw } fails { Errno } {
             RTM_NEWROUTE => route_change(m, len, true, flags & NL_EXCL != 0)?,
             RTM_DELROUTE => route_change(m, len, false, false)?,
             _ => fail ENOTSUP,
-        }
+        } }
         0
     }
     let r: Result<u64, Errno> = try {
-        if done is .Ok(_) && what & 3 == 2 && flags & NL_DUMP == NL_DUMP {
+        if done is .Ok(_) && (diag || what & 3 == 2) && flags & NL_DUMP == NL_DUMP {
             out_begin(mut o, NL_DONE, NL_MULTI, 4)?
             put32(o.at + o.len - 4, 0)
             out_end(mut o)

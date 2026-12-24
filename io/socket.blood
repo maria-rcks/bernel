@@ -21,6 +21,8 @@ pub const S_READERS: u64 = 80
 pub const S_WRITERS: u64 = 112
 /// The two directions that were shut: [[SHUT_READ]], [[SHUT_WRITE]].
 pub const S_SHUT: u64 = 144
+/// The number of the link it is tied to, or 0. 152 and 160 belong to [[io/diag.blood]].
+pub const S_LINK: u64 = 168
 
 pub const AF_UNIX: u64 = 1
 pub const SOCK_STREAM: u64 = 1
@@ -52,14 +54,18 @@ const MSG_WAITFORONE: u64 = 0x1_0000
 pub const MSG_MORE: u64 = 0x8000
 pub const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000
 
+/// A number for the next socket or pipe.
+pub fn socket_number() -> u64 needs { Hw } { Hw.add64(Hw.at_k_vars() + V_SOCKETS, 1) + 1 }
+
 /// Fill in the part all kinds share.
 pub fn socket_begin(s: u64, family: u64, kind: u64, protocol: u64) needs { Hw } {
     Hw.w64(s + S_FAMILY, family)
     Hw.w64(s + S_TYPE, kind)
     Hw.w64(s + S_PROTOCOL, protocol)
-    Hw.w64(s + S_NUMBER, Hw.add64(Hw.at_k_vars() + V_SOCKETS, 1) + 1)
+    Hw.w64(s + S_NUMBER, socket_number())
     Hw.w64(s + S_SEND_ROOM, ROOM_FIRST)
     Hw.w64(s + S_READ_ROOM, ROOM_FIRST)
+    socket_list(s)
 }
 
 /// Whether it is one of the internet's. What is neither that nor a Unix socket is one of `io/netlink.blood` or `io/tap.blood`.
@@ -747,6 +753,12 @@ pub fn call_setsockopt(fd: u64, level: u64, what: u64, at: u64, len: u64) -> u64
             file_drop(f)
             return 0
         }
+        // SO_BINDTODEVICE has a name and no number.
+        if what & 0xffff_ffff == 25 {
+            socket_tie_named(s, at, len & 0xffff_ffff)?
+            file_drop(f)
+            return 0
+        }
         if len & 0xffff_ffff < 4 { fail EINVAL }
         let v = get_user32(at)?.to_u64()
         match what & 0xffff_ffff {
@@ -767,13 +779,11 @@ pub fn call_setsockopt(fd: u64, level: u64, what: u64, at: u64, len: u64) -> u64
                 if n == 9 && !is_unix(s) && is_tcp(s) { tcp_alive_begin(s) }
             }
             12 => {}
-            // SO_BINDTODEVICE: only what goes to everyone asks for it so far. SO_ATTACH_FILTER: whoever has one must be able to
-            // do without, because packets may come before it is in place.
-            25 => {
-                let word = if v == 0 { 0 } else { get_user32(at)?.to_u64() & 0xffff_ffff }
-                if len & 0xffff_ffff > 4 { word = word | ((get_user32(at + 4)?.to_u64()) << 32) }
-                if !is_inet(s) || word != 0 && link_named(word, 0) == 0 { fail ENODEV }
-                Hw.w64(s + I_LINK, if word == 0 { 0 } else { link_number(link_named(word, 0)) })
+            // SO_ATTACH_FILTER: whoever has one must be able to do without, because packets may come before it is in place.
+            // SO_BINDTOIFINDEX
+            62 => {
+                if v >= 0x8000_0000 { fail EINVAL }
+                socket_tie(s, v)?
             }
             26 | 27 => {}
             // SO_LINGER: whether, and for how many seconds.
@@ -788,6 +798,30 @@ pub fn call_setsockopt(fd: u64, level: u64, what: u64, at: u64, len: u64) -> u64
     }
     file_drop(f)
     unpack(r)?
+}
+
+/// The same by the link's name, or to none for an empty one.
+fn socket_tie_named(s: u64, at: u64, len: u64) needs { Hw } fails { Errno } {
+    if len >= 1 << 31 { fail EINVAL }
+    let page = frame_try()
+    if page == 0 { fail ENOMEM }
+    let name = DIRECT + page
+    let r: Result<u64, Errno> = try { copy_in(name, at, smaller(len, 15))?; 0 }
+    // What follows its end means nothing.
+    let n: u64 = 0
+    while Hw.r8(name + n) != 0 { n += 1 }
+    Hw.zero(name + n, 16 - n)
+    let l: u64 = if n == 0 { 0 } else { link_named(Hw.r64(name), Hw.r64(name + 8)) }
+    frame_free(page)
+    let _ = unpack(r)?
+    if n != 0 && l == 0 { fail ENODEV }
+    socket_tie(s, if l == 0 { 0 } else { link_number(l) })?
+}
+
+/// Tie a socket to link `n`, or to none. Once it is, only root changes that.
+fn socket_tie(s: u64, n: u64) needs { Hw } fails { Errno } {
+    if Hw.vr64(s + S_LINK) != 0 && my_uid() != 0 { fail EPERM }
+    Hw.vw64(s + S_LINK, n)
 }
 
 pub fn call_getsockopt(fd: u64, level: u64, what: u64, at: u64, len_at: u64) -> u64 needs { Hw } fails { Errno } {
@@ -838,6 +872,20 @@ pub fn call_getsockopt(fd: u64, level: u64, what: u64, at: u64, len_at: u64) -> 
                 low = t / 1_000_000_000
                 high = t % 1_000_000_000 / 1000
             }
+            // SO_BINDTODEVICE: a name, or nothing.
+            25 => {
+                let n = Hw.vr64(s + S_LINK)
+                size = 0
+                if n != 0 {
+                    if room < 16 { fail EINVAL }
+                    if n > links_count() { fail ENODEV }
+                    // Names of links have at most eight letters here.
+                    low = Hw.r64(link_at(n - 1) + LK_NAME)
+                    while size < 8 && (low >> (size * 8)) & 0xff != 0 { size += 1 }
+                    size += 1
+                }
+            }
+            62 => low = Hw.vr64(s + S_LINK),
             30 => low = if is_unix(s) && unix_listens(s) || !is_unix(s) && Hw.r64(s + S_TYPE) == SOCK_STREAM && tcp_listens(s) { 1 } else { 0 },
             38 => low = Hw.r64(s + S_PROTOCOL),
             39 => low = Hw.r64(s + S_FAMILY),
