@@ -185,6 +185,32 @@ pub fn address_add(l: u64, a: Addr, bits: u64) needs { Hw } fails { Errno } {
     let _ = unpack(r)?
 }
 
+/// Change how many bits of an address name its network, and its route. All others stay. False when it isn't there.
+pub fn address_bits(l: u64, a: Addr, bits: u64) -> bool needs { Hw } fails { Errno } {
+    if bits > 128 { fail EINVAL }
+    mutex_lock(links_mutex())
+    let found = false
+    let r: Result<u64, Errno> = try {
+        for i in 0..ADDRESSES_MAX {
+            let e = address_at(i)
+            if Hw.r64(e + AD_LINK) != link_number(l) || !addr_same(addr_at(e), a) { continue }
+            found = true
+            let was = Hw.r64(e + AD_BITS)
+            if was == bits { break }
+            if Hw.r64(l + LK_KIND) != LINK_LOOP && bits < 128 { route_put(addr_masked(a, bits), bits, ANY6, l, a)? }
+            Hw.vw64(e + AD_BITS, bits)
+            for k in 0..ROUTES_MAX {
+                let r = route_at(k)
+                if Hw.r64(r + RT_LINK) == link_number(l) && Hw.r64(r + RT_BITS) == was && addr_same(addr_at(r), addr_masked(a, was)) && addr_same(addr_at(r + RT_FROM), a) && is_any(addr_at(r + RT_NEXT)) { Hw.store_rel64(r + RT_LINK, 0) }
+            }
+        }
+        0
+    }
+    mutex_unlock(links_mutex())
+    let _ = unpack(r)?
+    found
+}
+
 /// Take an address away, with the routes that need it.
 pub fn address_remove(l: u64, a: Addr) needs { Hw } fails { Errno } {
     mutex_lock(links_mutex())
@@ -432,12 +458,12 @@ fn route_ioctl(at: u64, add: bool) needs { Hw } fails { Errno } {
     }
     let gateway = flags & 2 != 0
     if gateway && l == 0 { l = way_to(addr4(next))?.link }
-    route_set(addr4(to), bits, if gateway { Peer { addr: addr4(next), port: 0, given: true } } else { NOBODY }, l, NOBODY, add)?
+    route_set(addr4(to), bits, if gateway { Peer { addr: addr4(next), port: 0, given: true } } else { NOBODY }, l, NOBODY, add, false)?
 }
 
 /// Add a route or take one away: where to, how many bits of that count, the next machine if any, the link, and the address
 /// to use if not the link's first.
-pub fn route_set(to: Addr, bits: u64, next: Peer, l: u64, from: Peer, add: bool) needs { Hw } fails { Errno } {
+pub fn route_set(to: Addr, bits: u64, next: Peer, l: u64, from: Peer, add: bool, replace: bool) needs { Hw } fails { Errno } {
     mutex_lock(links_mutex())
     let r: Result<u64, Errno> = try {
         let place: u64 = 0
@@ -446,11 +472,13 @@ pub fn route_set(to: Addr, bits: u64, next: Peer, l: u64, from: Peer, add: bool)
             if Hw.r64(r + RT_LINK) != 0 && is_four(addr_at(r)) == is_four(to) && Hw.r64(r + RT_BITS) == bits && addr_same(addr_at(r), addr_masked(to, bits)) && (add || !next.given || addr_same(addr_at(r + RT_NEXT), next.addr)) { place = r }
         }
         if add {
-            if place != 0 { fail EEXIST }
+            if place != 0 && !replace { fail EEXIST }
             if l == 0 { fail ENODEV }
             let own = link_address(l, is_four(to))
             let none = if is_four(to) { ANY4 } else { ANY6 }
             route_put(addr_masked(to, bits), bits, if next.given { next.addr } else { ANY6 }, l, if from.given { from.addr } else { if own == 0 { none } else { addr_at(own) } })?
+            // The new one is there first, so nothing sent meanwhile is without a way.
+            if place != 0 { Hw.store_rel64(place + RT_LINK, 0) }
         } else {
             if place == 0 { fail ESRCH }
             Hw.store_rel64(place + RT_LINK, 0)

@@ -127,6 +127,7 @@ pub fn unix_state_told(s: u64) -> u64 needs { Hw } {
     match Hw.vr64(s + U_STATE) {
         LISTENS => 10,
         JOINED => 1,
+        CLOSED => 7,
         _ => if Hw.r64(s + S_TYPE) == SOCK_DGRAM && Hw.vr64(s + U_OTHER) | Hw.vr64(s + U_FOLLOWERS) != 0 { 1 } else { 7 },
     }
 }
@@ -385,7 +386,9 @@ fn unix_unname(s: u64) needs { Hw } {
     while Hw.r64(at) != 0 && Hw.r64(at) != s { at = Hw.r64(at) + U_NAME_NEXT }
     if Hw.r64(at) == s { Hw.w64(at, Hw.r64(s + U_NAME_NEXT)) }
     unlock(chain, flags)
-    if node != 0 { place_let_go(Place { mount: Hw.r64(s + U_PLACE_MOUNT), name: Hw.r64(s + U_PLACE_NAME) }) }
+    let place = Place { mount: Hw.r64(s + U_PLACE_MOUNT), name: Hw.r64(s + U_PLACE_NAME) }
+    Hw.vw64(s + U_PLACE_NAME, 0)
+    if node != 0 { place_let_go(place) }
 }
 
 pub fn unix_name_out(s: u64, other: bool, at: u64, len_at: u64) needs { Hw } fails { Errno } {
@@ -1027,6 +1030,8 @@ pub fn unix_close(s: u64) needs { Hw } {
     let o = Hw.r64(s + U_OTHER)
     if unread && o != 0 { Hw.w64(o + S_ERROR, ECONNRESET.code) }
     Hw.store_rel64(s + U_STATE, CLOSED)
+    // Others may still be aimed at it, but no list shows it any more.
+    Hw.vw64(s + U_FILE, 0)
     shut(s, SHUT_READ | SHUT_WRITE)
     unix_unname(s)
     if o != 0 && Hw.r64(s + S_TYPE) == SOCK_DGRAM { unfollow(s, o) }

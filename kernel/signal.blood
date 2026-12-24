@@ -78,9 +78,12 @@ pub fn signal_post(r: u64, to: u64, sig: u64, code: u64, who: u64, value: u64) n
         unlock(r + R_LOCK, flags)
         return
     }
+    let went_on = false
     if sig == SIGCONT || sig == SIGKILL {
         let _ = Hw.and64(r + R_PENDING, STOPS ^ 0xffff_ffff_ffff_ffff)
+        Hw.vw64(r + R_GOES_ON, Hw.r64(r + R_GOES_ON) + 1)
         if Hw.r64(r + R_STOPPED) != 0 {
+            went_on = sig == SIGCONT
             Hw.w64(r + R_STOPPED, 0)
             Hw.w64(r + R_NEWS, 1)
             threads_alert(r)
@@ -93,10 +96,14 @@ pub fn signal_post(r: u64, to: u64, sig: u64, code: u64, who: u64, value: u64) n
     let dropped = (handler == IGNORE || (handler == 0 && bit(sig) & QUIET != 0)) && !blocked_somewhere(r, sig)
     if !dropped {
         let news = news_at(r, sig)
-        Hw.w64(news + N_CODE, code)
-        Hw.w64(news + N_WHO, who)
-        Hw.w64(news + N_VALUE, value)
-        let _ = Hw.or64(if to != 0 { to + T_PENDING } else { r + R_PENDING }, bit(sig))
+        let at = if to != 0 { to + T_PENDING } else { r + R_PENDING }
+        // Of two that are the same the first one counts, up to 31. Those above should wait in a row, which they don't here.
+        if sig > 31 || Hw.vr64(at) & bit(sig) == 0 {
+            Hw.w64(news + N_CODE, code)
+            Hw.w64(news + N_WHO, who)
+            Hw.w64(news + N_VALUE, value)
+        }
+        let _ = Hw.or64(at, bit(sig))
         if to != 0 { thread_alert(to) } else {
             // One that waits for it takes it before anybody's handler. Otherwise, one that doesn't block it will do.
             let t = Hw.r64(r + R_THREAD)
@@ -114,7 +121,21 @@ pub fn signal_post(r: u64, to: u64, sig: u64, code: u64, who: u64, value: u64) n
         wake(Hw.r64(r + R_SIGNAL_QUEUE), IN, EVERYONE)
     }
     unlock(r + R_LOCK, flags)
+    if went_on { parent_told(r, 6, SIGCONT) }
 }
+
+/// Process `r` stopped or goes on: its parent gets SIGCHLD, unless it doesn't want to hear of that. With the family locked.
+fn parent_told(r: u64, code: u64, status: u64) needs { Hw } {
+    let parent = Hw.r64(r + R_PARENT)
+    if parent == 0 { return }
+    let flags = lock(parent + R_LOCK)
+    let told = Hw.r64(parent + R_SIGNALS) != 0 && Hw.r64(handler_at(parent, SIGCHLD) + H_FLAGS) & SA_NOCLDSTOP == 0
+    unlock(parent + R_LOCK, flags)
+    if told { signal_post(parent, 0, SIGCHLD, code, signer(r), status) }
+}
+
+/// Who a signal comes from, as its description has it: the number of the process, and above it its user.
+pub fn signer(r: u64) -> u64 needs { Hw } { Hw.r64(r + R_ID) | ((Hw.r64(r + R_UID) & 0xffff_ffff) << 32) }
 
 fn blocked_somewhere(r: u64, sig: u64) -> bool needs { Hw } {
     let t = Hw.r64(r + R_THREAD)
@@ -199,7 +220,7 @@ fn post_to_group(group: u64, sig: u64, code: u64, asks: bool, mut refused: bool)
         if Hw.r64(r + R_GROUP) == group {
             if !asks || may_signal(r, sig) {
                 if sig != 0 {
-                    signal_post(r, 0, sig, code, if asks { Hw.r64(this_process() + R_ID) } else { 0 }, 0)
+                    signal_post(r, 0, sig, code, if asks { signer(this_process()) } else { 0 }, 0)
                     signal_noted(r, sig)
                 }
                 sent = true
@@ -217,7 +238,7 @@ fn post_to_group(group: u64, sig: u64, code: u64, asks: bool, mut refused: bool)
 pub fn signal_kill(who: u64, sig: u64) needs { Hw } fails { Errno } {
     if sig > 64 { fail EINVAL }
     let me = this_process()
-    let my_id = Hw.r64(me + R_ID)
+    let my_id = signer(me)
     let flags = family_lock()
     let n: u64 = 0
     let refused = false
@@ -251,7 +272,7 @@ pub fn signal_kill(who: u64, sig: u64) needs { Hw } fails { Errno } {
 /// `tgkill` and `tkill`; `group` 0 takes a thread of any process.
 pub fn signal_thread(group: u64, id: u64, sig: u64) needs { Hw } fails { Errno } {
     if sig > 64 || id == 0 || id >> 31 != 0 { fail EINVAL }
-    let my_id = Hw.r64(this_process() + R_ID)
+    let my_id = signer(this_process())
     let flags = family_lock()
     let t = thread_find(id)
     let ok = t != 0 && (group == 0 || Hw.r64(Hw.r64(t + T_PROCESS) + R_ID) == group)
@@ -291,13 +312,14 @@ pub fn signals_serve(frame: u64) needs { Hw } {
         let news = news_at(r, sig)
         let what = News { sig, code: Hw.r64(news + N_CODE), who: Hw.r64(news + N_WHO), value: Hw.r64(news + N_VALUE) }
         let h = handler_take(r, sig)
+        let goes_on = Hw.r64(r + R_GOES_ON)
         unlock(r + R_LOCK, flags)
         if what.code == FROM_TIMER { what = timer_heard(r, what) }
         if h.at == IGNORE || (h.at == 0 && bit(sig) & QUIET != 0) { continue }
         if h.at == 0 {
             if bit(sig) & STOPS == 0 { process_exit(sig) }
             // Nobody could make an orphaned group go on, so a terminal doesn't stop it.
-            if sig == SIGSTOP || !group_orphaned(Hw.vr64(r + R_GROUP)) { process_stop(r, sig) }
+            if sig == SIGSTOP || !group_orphaned(Hw.vr64(r + R_GROUP)) { process_stop(r, sig, goes_on) }
             continue
         }
         signal_enter(frame, h, what)
@@ -356,18 +378,21 @@ fn handler_take(r: u64, sig: u64) -> Handler needs { Hw } {
     h
 }
 
-fn process_stop(r: u64, sig: u64) needs { Hw } {
+/// `goes_on` is what [[R_GOES_ON]] was when the signal was taken.
+fn process_stop(r: u64, sig: u64, goes_on: u64) needs { Hw } {
     let flags = family_lock()
-    Hw.w64(r + R_STOPPED, sig)
-    Hw.w64(r + R_NEWS, 1)
-    threads_alert(r)
-    let parent = Hw.r64(r + R_PARENT)
-    if parent != 0 {
-        let inner = lock(parent + R_LOCK)
-        let told = Hw.r64(parent + R_SIGNALS) != 0 && Hw.r64(handler_at(parent, SIGCHLD) + H_FLAGS) & SA_NOCLDSTOP == 0
-        unlock(parent + R_LOCK, inner)
-        if told { signal_post(parent, 0, SIGCHLD, 5, Hw.r64(r + R_ID), sig << 8) }
-        wake(parent + R_CHILD_QUEUE, IN, EVERYONE)
+    let own = lock(r + R_LOCK)
+    // SIGCONT or SIGKILL may have come since, and found nothing that was stopped.
+    let late = Hw.r64(r + R_GOES_ON) != goes_on || Hw.r64(r + R_ENDING) != 0
+    if !late { Hw.w64(r + R_STOPPED, sig) }
+    unlock(r + R_LOCK, own)
+    if !late {
+        set_global(V_ANY_STOPPED, 1)
+        Hw.w64(r + R_NEWS, 1)
+        threads_alert(r)
+        parent_told(r, 5, sig << 8)
+        let parent = Hw.r64(r + R_PARENT)
+        if parent != 0 { wake(parent + R_CHILD_QUEUE, IN, EVERYONE) }
     }
     family_unlock(flags)
 }

@@ -12,6 +12,7 @@ cc -o "$to"/proc-test test/programs/proc.c &
 # These need the interface headers of the kernel, which musl leaves to the system.
 cc -idirafter /usr/include -idirafter /usr/include/x86_64-linux-gnu -o "$to"/netlink test/programs/netlink.c &
 cc -idirafter /usr/include -idirafter /usr/include/x86_64-linux-gnu -o "$to"/harm test/programs/harm.c &
+cc -idirafter /usr/include -idirafter /usr/include/x86_64-linux-gnu -o "$to"/edges test/programs/edges.c &
 cc -DSTEP -o "$to"/step test/programs/gs.c &
 cc -static-pie -fPIE -o "$to"/pie test/programs/hello.c &
 clang -static -O2 -o "$to"/glibc test/programs/hello.c &

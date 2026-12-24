@@ -288,7 +288,9 @@ fn neighbor_look(l: u64, a: Addr) -> u64 needs { Hw } {
         if now - smaller(Hw.vr64(e + NB_HEARD), now) > NEIGHBOR_FRESH && now - smaller(Hw.vr64(e + NB_ASKED), now) > NEIGHBOR_AGAIN {
             Hw.vw64(e + NB_ASKED, now)
             let own = link_address(l, true)
-            if own != 0 { arp_send(l, mac, 1, addr_at(own), 0, a) }
+            // First only the card we know. If that stays silent, another one may have the address now.
+            let silent = now - smaller(Hw.vr64(e + NB_HEARD), now) > NEIGHBOR_FRESH + NEIGHBOR_AGAIN * 4
+            if own != 0 { arp_send(l, if silent { EVERY_CARD } else { mac }, 1, addr_at(own), 0, a) }
         }
         return mac
     }
@@ -486,7 +488,10 @@ fn frame_read(l: u64, c: u64, off: u64, len: u64, checked: bool) needs { Hw } {
         // For us, for everyone, or for a group.
         if to == Hw.r64(l + LK_ADDRESS) || to & 1 != 0 {
             match turn16(le16(h + 12)) {
-                TYPE_ARP => arp_in(l, h + ETHERNET, row - ETHERNET),
+                TYPE_ARP => {
+                    arp_in(l, h + ETHERNET, row - ETHERNET)
+                    taken = true
+                }
                 TYPE_IP4 => taken = ip4_in(l, c, off + ETHERNET, h + ETHERNET, row - ETHERNET, len - ETHERNET, checked, to & 1 != 0),
                 TYPE_IP6 => taken = ip6_in(l, c, off + ETHERNET, h + ETHERNET, row - ETHERNET, len - ETHERNET, checked),
                 _ => {}
@@ -533,13 +538,14 @@ fn ip6_in(l: u64, c: u64, off: u64, h: u64, row: u64, len: u64, checked: bool) -
 
 /// Behind the header of IP, which begins at `h` and is `head` long.
 fn rest_in(l: u64, c: u64, r: Rest, h: u64, head: u64) -> bool needs { Hw } {
-    if is_four(r.to) { raws_see(r.protocol, r.from, r.to, r.ttl, c, r.off - head, head + r.len) }
-    match r.protocol {
+    let seen = is_four(r.to) && raws_see(r.protocol, r.from, r.to, r.ttl, c, r.off - head, head + r.len)
+    let taken = match r.protocol {
         IPPROTO_TCP => if r.everyone { false } else { tcp_in(c, r) },
         IPPROTO_UDP => udp_in(l, c, r, h, head),
         IPPROTO_ICMP => is_four(r.to) && icmp_in(c, r),
         _ => false,
     }
+    taken || seen
 }
 
 fn sum_is_right(c: u64, r: Rest, len: u64) -> bool needs { Hw } { r.checked || sum_fold(sum_chunk(sum_ends(r.from, r.to, r.protocol, len), c, r.off, len)) == 0xffff }

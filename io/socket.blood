@@ -51,6 +51,8 @@ const MSG_EOR: u64 = 0x80
 const MSG_WAITALL: u64 = 0x100
 const MSG_NOSIGNAL: u64 = 0x4000
 const MSG_WAITFORONE: u64 = 0x1_0000
+/// To read errors that were put in a queue. There is none here, so it is always empty.
+const MSG_ERRQUEUE: u64 = 0x2000
 pub const MSG_MORE: u64 = 0x8000
 pub const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000
 
@@ -193,8 +195,11 @@ fn send_all(f: u64, mut a: Ask) -> u64 needs { Hw } fails { Errno } {
                 if a.v.left == 0 { return done }
             }
             .Err(e) => {
-                if done != 0 { return done }
-                if e.code == EPIPE.code && a.flags & MSG_NOSIGNAL == 0 && Hw.r64(a.s + S_TYPE) != SOCK_DGRAM { signal_post(this_process(), this_thread(), SIGPIPE, 0, Hw.r64(this_process() + R_ID), 0) }
+                if done != 0 {
+                    error_kept(a.s, e)
+                    return done
+                }
+                if e.code == EPIPE.code && a.flags & MSG_NOSIGNAL == 0 && Hw.r64(a.s + S_TYPE) != SOCK_DGRAM { signal_post(this_process(), this_thread(), SIGPIPE, 0, signer(this_process()), 0) }
                 fail e
             }
         }
@@ -205,11 +210,18 @@ fn send_all(f: u64, mut a: Ask) -> u64 needs { Hw } fails { Errno } {
     done
 }
 
+/// Something was moved before this went wrong, and that is what the call says. The next one says why it ended.
+fn error_kept(s: u64, e: Errno) needs { Hw } { if e.code == ECONNRESET.code || e.code == ETIMEDOUT.code || e.code == ENETUNREACH.code { Hw.vw64(s + S_ERROR, e.code) } }
+
 fn receive_all(f: u64, mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    if a.flags & MSG_ERRQUEUE != 0 && is_inet(a.s) { fail EAGAIN }
     let done = ask_do(f, mut a)?
     if a.flags & MSG_WAITALL == 0 || a.flags & MSG_PEEK != 0 || Hw.r64(a.s + S_TYPE) != SOCK_STREAM { return done }
     while a.v.left != 0 && done != 0 && a.files == 0 {
-        let n = try { ask_do(f, mut a)? } catch { Errno { .. } => 0 }
+        let n = try { ask_do(f, mut a)? } catch { e => {
+            error_kept(a.s, e)
+            0
+        } }
         if n == 0 { break }
         done += n
     }
@@ -406,7 +418,8 @@ pub fn call_accept(fd: u64, at: u64, len_at: u64, flags: u64) -> u64 needs { Hw 
         let a = ask_new(ASK_ACCEPT, socket_of(f)?, pieces_of(Buf { at: 0, left: 0, user: false }), 0)
         let new = ask_do(f, mut a)?
         let x = socket_file(new, flags)?
-        let told: Result<u64, Errno> = try { socket_name_out(new, true, at, len_at)?; 0 }
+        // Also of one that was broken off meanwhile, which only reading it will tell.
+        let told: Result<u64, Errno> = try { if is_inet(new) { peer_name_out(new, inet_there(new), at, len_at)? } else { socket_name_out(new, true, at, len_at)? }; 0 }
         if told is .Err(e) {
             fd_close(x)
             fail e

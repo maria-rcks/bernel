@@ -133,7 +133,7 @@ pub fn limit_file(at: u64, len: u64) -> u64 needs { Hw } fails { Errno } {
     if most == NO_LIMIT || len == 0 { return len }
     if at >= most {
         let flags = family_lock()
-        signal_post(this_process(), this_thread(), SIGXFSZ, 0, Hw.r64(this_process() + R_ID), 0)
+        signal_post(this_process(), this_thread(), SIGXFSZ, 0, signer(this_process()), 0)
         family_unlock(flags)
         fail EFBIG
     }

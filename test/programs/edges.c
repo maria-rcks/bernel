@@ -1,0 +1,137 @@
+// Corners of calls that a reader of the kernel found wrong, each once. Prints the same on bernel and Linux.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <arpa/inet.h>
+#include <linux/futex.h>
+#include <linux/inet_diag.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <linux/sock_diag.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/mount.h>
+#include <sys/resource.h>
+#include <sys/time.h>
+#include <sys/signalfd.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+static void say(const char *what, long r) { if (r < 0) printf("%-58s %s\n", what, strerror(errno)); else printf("%-58s %ld\n", what, r); }
+
+static void names(void) {
+    char p[200], b[200]; mkdir("/e", 0755), mkdir("/e/d", 0755);
+    for (int i = 0; i < 3; i++) sprintf(p, "/e/d/%d%099d", i, 0), close(open(p, O_CREAT | O_WRONLY, 0644));
+    int d = open("/e/d", O_RDONLY);
+    say("names, with room for none", syscall(SYS_getdents64, d, b, 10)), say("room for the dots", syscall(SYS_getdents64, d, b, 64)), say("no room for the next", syscall(SYS_getdents64, d, b, 64));
+    long n = 0, r; while ((r = syscall(SYS_getdents64, d, b, 130)) > 0) n++;
+    printf("one by one: %ld, then %ld\n", n, r), say("room for none at the end", syscall(SYS_getdents64, d, b, 0)), close(d);
+}
+static void nameless(void) {
+    int f = open("/e/f", O_CREAT | O_RDWR, 0640), z = open("/dev/zero", O_RDONLY), p[2]; pipe(p);
+    say("link of an open file", linkat(f, "", AT_FDCWD, "/e/g", AT_EMPTY_PATH)), say("link of a pipe", linkat(p[0], "", AT_FDCWD, "/e/h", AT_EMPTY_PATH)), say("without the flag", linkat(f, "", AT_FDCWD, "/e/h", 0));
+    struct stat a, b; fstat(f, &a), stat("/e/g", &b), printf("the same file: %d, names %ld\n", a.st_ino == b.st_ino, (long)b.st_nlink);
+    say("access of an open file", syscall(SYS_faccessat2, f, "", R_OK, AT_EMPTY_PATH)), say("of a pipe", syscall(SYS_faccessat2, p[0], "", R_OK, AT_EMPTY_PATH)), say("with a flag that isn't one", syscall(SYS_faccessat2, f, "", R_OK, 0x40));
+    if (!fork()) { setgid(1000), setuid(1000), say("by somebody else", syscall(SYS_faccessat2, f, "", R_OK, AT_EMPTY_PATH)), exit(0); } wait(0);
+    fstat(z, &a), fstatat(z, "", &b, AT_EMPTY_PATH), printf("a device asked both ways: %u:%u %u:%u, same number %d\n", major(a.st_rdev), minor(a.st_rdev), major(b.st_rdev), minor(b.st_rdev), a.st_ino == b.st_ino);
+}
+// ---- signals, and starting programs
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static siginfo_t last; static volatile int came;
+static void heard(int s, siginfo_t *i, void *u) { last = *i, came++; }
+static void hears(int sig, int flags) { struct sigaction a = {.sa_sigaction = heard, .sa_flags = SA_SIGINFO | flags}; sigaction(sig, &a, 0); }
+static void waits(int n) { for (int i = 0; i < 1000 && came < n; i++) usleep(1000); }
+static char state_of(int pid) { char p[40], b[200]; sprintf(p, "/proc/%d/stat", pid); int f = open(p, O_RDONLY); if (f < 0) return '-'; int n = read(f, b, 199); close(f); b[n > 0 ? n : 0] = 0; char *c = strrchr(b, ')'); return c ? c[2] : '-'; }
+static void descriptions(void) {
+    int st, p; hears(SIGUSR1, 0), came = 0;
+    if (!(p = fork())) { setgid(1000), setuid(1000), kill(getpid(), SIGUSR1), waits(1), printf("signal of user 1000: code %d, user %d, from itself %d\n", last.si_code, last.si_uid, last.si_pid == getpid()), exit(0); } wait(0);
+    sigset_t s; sigemptyset(&s), sigaddset(&s, SIGCHLD), sigprocmask(SIG_BLOCK, &s, 0);
+    int a = fork(); if (!a) _exit(3); usleep(30000); int b = fork(); if (!b) { setuid(7); _exit(4); } usleep(30000);
+    siginfo_t i; sigwaitinfo(&s, &i), printf("two children ended: told of the %s, status %d\n", i.si_pid == a ? "first" : "second", i.si_status); while (wait(0) > 0);
+    int f = signalfd(-1, &s, 0); struct signalfd_siginfo g; if (!fork()) { setuid(7); _exit(4); } read(f, &g, sizeof g), printf("read from a descriptor: user %d, status %d\n", g.ssi_uid, g.ssi_status), wait(0), close(f);
+    sigprocmask(SIG_UNBLOCK, &s, 0), hears(SIGCHLD, 0), came = 0; if (!(p = fork())) for (;;) pause();
+    usleep(10000), kill(p, SIGSTOP), waits(1), printf("stopped: %d, code %d status %d\n", came, last.si_code, last.si_status), kill(p, SIGCONT), waits(2), printf("goes on: %d, code %d status %d\n", came, last.si_code, last.si_status);
+    signal(SIGCHLD, SIG_DFL), kill(p, 9), waitpid(p, &st, 0);
+}
+static void quiet(int s) {}
+static void times(void) {
+    struct sigaction a = {.sa_handler = quiet, .sa_flags = SA_RESTART}; sigaction(SIGALRM, &a, 0); struct itimerval e = {{0, 100000}, {0, 100000}}, off = {0}; int word = 0; struct timespec half = {0, 500000000}; double t = now(); setitimer(ITIMER_REAL, &e, 0);
+    long r = syscall(SYS_futex, &word, FUTEX_WAIT, 0, &half, 0, 0); int err = errno; setitimer(ITIMER_REAL, &off, 0); printf("a wait with a time and a handler: %s, soon %d\n", r ? strerror(err) : "fine", now() - t < 0.45);
+}
+static void jobs(void) {
+    // The maker of a group ends while somebody in it is stopped.
+    int p[2]; pipe(p); int m = fork(); if (!m) { int c = fork(); if (!c) { setpgid(0, 0), write(p[1], &(int){getpid()}, 4); for (;;) pause(); } setpgid(c, c), usleep(20000), kill(c, SIGSTOP), usleep(20000), _exit(0); }
+    int c; read(p[0], &c, 4), waitpid(m, 0, 0), usleep(30000); char s = state_of(c); printf("stopped in a group nobody looks after: %s\n", s == '-' || s == 'Z' ? "gone" : "still there"); kill(c, 9); while (waitpid(-1, 0, WNOHANG) > 0);
+    // Killed while its child has its memory.
+    m = fork(); if (!m) { if (!vfork()) { struct timespec t = {2}; nanosleep(&t, 0); _exit(0); } _exit(0); } usleep(20000); double t = now(); kill(m, 9), waitpid(m, 0, 0), printf("killed in vfork: soon %d\n", now() - t < 1);
+    int bad = 0; for (int i = 0; i < 300; i++) { int st; m = fork(); if (!m) for (;;) pause(); kill(m, SIGSTOP), kill(m, i % 2 ? SIGKILL : SIGCONT); if (i % 2) waitpid(m, &st, 0); else { usleep(300); bad += state_of(m) == 'T', kill(m, 9), waitpid(m, &st, 0); } } printf("a stop and then something else: %d stayed stopped\n", bad);
+}
+static char *const none[] = {0};
+static void *starts(void *a) { if (a) pthread_barrier_wait(a); execl("/edges", "edges", "numbers", (char *)0); return 0; }
+static void script(const char *line) { int f = open("/e/script", O_CREAT | O_WRONLY | O_TRUNC, 0755); write(f, line, strlen(line)), close(f); fflush(stdout); if (!fork()) { execl("/e/script", "script", "more", (char *)0); printf("%s\n", strerror(errno)), exit(0); } wait(0); }
+static void programs(void) {
+    int st; fflush(stdout);
+    if (!fork()) { say("words from nowhere", execve("/edges", (char **)-1, none)), exit(0); } wait(0);
+    if (!fork()) { pthread_t t; pthread_create(&t, 0, starts, 0); pause(); } wait(0);
+    int ended = 0; for (int i = 0; i < 40; i++) { int p = fork(); if (!p) { dup2(open("/dev/null", O_WRONLY), 1); pthread_barrier_t b; pthread_barrier_init(&b, 0, 3); pthread_t t; pthread_create(&t, 0, starts, &b), pthread_create(&t, 0, starts, &b), pthread_barrier_wait(&b); for (;;) pause(); } for (int k = 0; k < 2000; k++) { if (waitpid(p, &st, WNOHANG) == p) { ended += WIFEXITED(st) && WEXITSTATUS(st) == 0, p = 0; break; } usleep(1000); } if (p) kill(p, 9); }
+    printf("two threads start a program at once: %d of 40 fine\n", ended);
+    script("#!/edges\targs\n"), script("#!/edges args  \n"), script("#! \t/edges  a b \t\n");
+    // Many words and little room for a stack.
+    static char big[4][30001]; char *v[8] = {"edges", "quiet"}; for (int i = 0; i < 4; i++) memset(big[i], 'x', 30000), v[2 + i] = big[i];
+    if (!fork()) { struct rlimit l = {256 << 10, 256 << 10}; setrlimit(RLIMIT_STACK, &l), execve("/edges", v, none), say("120 KB of words", -1), exit(0); } wait(&st); printf("120 KB of words, little stack: %s %d\n", WIFEXITED(st) ? "ended" : "killed", WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st));
+    char *w[12] = {"edges", "quiet"}; for (int i = 0; i < 8; i++) w[2 + i] = big[i % 4];
+    if (!fork()) { struct rlimit l = {256 << 10, 256 << 10}; setrlimit(RLIMIT_STACK, &l), say("240 KB", execve("/edges", w, none)), exit(0); } wait(0);
+}
+
+// ---- sockets
+// Ubuntu's Linux keeps lists of them in modules, see test/programs/diag.c.
+static void modules(void) { static const char *m[] = {"inet_diag", "tcp_diag", "udp_diag", "raw_diag", "unix_diag"}; char p[60]; for (int i = 0; i < 5; i++) { sprintf(p, "/modules/%s.ko", m[i]); int f = open(p, O_RDONLY); if (f >= 0) syscall(313, f, "", 0), close(f); } }
+static struct sockaddr_in at(const char *to, int port) { struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)}; inet_pton(AF_INET, to, &a.sin_addr); return a; }
+static int pair(int port, int *l, int *c, int accepts) { struct sockaddr_in a = at("127.0.0.1", port); int one = 1; *l = socket(AF_INET, SOCK_STREAM, 0), setsockopt(*l, SOL_SOCKET, SO_REUSEADDR, &one, 4), bind(*l, (void *)&a, sizeof a), listen(*l, 9), *c = socket(AF_INET, SOCK_STREAM, 0), connect(*c, (void *)&a, sizeof a); return accepts ? accept(*l, 0, 0) : -1; }
+static void breaks(int s) { struct linger g = {1, 0}; setsockopt(s, SOL_SOCKET, SO_LINGER, &g, sizeof g), close(s); }
+static void patience(int s, int ms) { struct timeval t = {ms / 1000, ms % 1000 * 1000}; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t); }
+static int asks(int s, int type, int flags, const char *to, int bits, const char *next) {
+    struct { struct nlmsghdr h; struct rtmsg r; struct rtattr a; struct in_addr to; struct rtattr b; int link; struct rtattr c; struct in_addr from; } q = {.r = {.rtm_family = AF_INET, .rtm_dst_len = bits, .rtm_table = RT_TABLE_MAIN, .rtm_protocol = RTPROT_STATIC, .rtm_scope = RT_SCOPE_LINK, .rtm_type = RTN_UNICAST}, .a = {8, RTA_DST}, .b = {8, RTA_OIF}, .link = 1, .c = {8, RTA_PREFSRC}};
+    inet_pton(AF_INET, to, &q.to), inet_pton(AF_INET, next, &q.from), q.h = (struct nlmsghdr){sizeof q, type, NLM_F_REQUEST | NLM_F_ACK | flags}; send(s, &q, sizeof q, 0); struct { struct nlmsghdr h; struct nlmsgerr e; char more[200]; } r; recv(s, &r, sizeof r, 0); return errno = -r.e.error, r.e.error ? -1 : 0;
+}
+static void sockets(void) {
+    modules();
+    int l, c, a, one = 1; char b[200]; struct sockaddr_in n = {0}; socklen_t len = sizeof n; ioctl(socket(AF_INET, SOCK_DGRAM, 0), 0x8914, &(struct { char name[16]; short flags, rest[11]; }){"lo", 1});
+    pair(7201, &l, &c, 0), usleep(20000), breaks(c), usleep(20000), a = accept(l, (void *)&n, &len), printf("a connection broken off before accept: %s, from %s\n", a >= 0 ? "handed out" : strerror(errno), inet_ntoa(n.sin_addr)), say("reading it", recv(a, b, 9, 0)), close(a), close(l);
+    a = pair(7202, &l, &c, 1), send(a, "hello", 5, 0); if (!fork()) { usleep(50000), breaks(a), exit(0); } close(a), say("all of 100 bytes, and then it breaks", recv(c, b, 100, MSG_WAITALL)), say("the next read says why", recv(c, b, 100, 0)), wait(0), close(c), close(l);
+    a = pair(7203, &l, &c, 1), patience(a, 2000); double t = now(); send(c, "x", 1, MSG_MORE); long r = recv(a, b, 9, 0); t = now() - t; printf("more to come, but nothing does: %ld byte, %s\n", r, t > 0.15 && t < 0.6 ? "after a moment" : "at another time"); if (t <= 0.15 || t >= 0.6) printf("  %.3f\n", t);
+    setsockopt(c, IPPROTO_TCP, TCP_CORK, &one, 4), t = now(), send(c, "yz", 2, 0), r = recv(a, b, 9, 0), t = now() - t, printf("corked: %ld bytes, %s\n", r, t > 0.15 && t < 0.6 ? "after a moment" : "at another time"), close(a), close(c), close(l);
+    struct sockaddr_in u = at("127.0.0.1", 7204); a = socket(AF_INET, SOCK_DGRAM, 0), bind(a, (void *)&u, sizeof u), sendto(a, "four", 4, 0, (void *)&u, sizeof u), patience(a, 300); struct iovec v = {b, 200}; struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1};
+    say("errors of a socket that has none", recvmsg(a, &m, MSG_ERRQUEUE)), say("its datagram is still there", recv(a, b, 9, 0)), close(a);
+    struct sockaddr_in two = at("127.0.0.2", 0), here = at("127.0.0.1", 0); a = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP), bind(a, (void *)&two, sizeof two), connect(a, (void *)&here, sizeof here), len = sizeof n, getsockname(a, (void *)&n, &len), printf("a raw socket keeps its address: %s\n", inet_ntoa(n.sin_addr)), close(a);
+    // A list longer than the room for it.
+    int many[300]; for (int i = 0; i < 300; i++) many[i] = socket(AF_INET, SOCK_DGRAM, 0), u.sin_port = 0, bind(many[i], (void *)&u, sizeof u);
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_SOCK_DIAG), small = 8192; setsockopt(s, SOL_SOCKET, SO_RCVBUF, &small, 4), patience(s, 500); struct { struct nlmsghdr h; struct inet_diag_req_v2 q; } q = {{sizeof q, SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP}, {.sdiag_family = AF_INET, .sdiag_protocol = IPPROTO_UDP, .idiag_states = -1}}; send(s, &q, sizeof q, 0);
+    static char big[1 << 16]; int told = 0, done = 0; while (!done && (r = recv(s, big, sizeof big, 0)) > 0) for (struct nlmsghdr *h = (void *)big; NLMSG_OK(h, r); h = NLMSG_NEXT(h, r)) if (h->nlmsg_type == NLMSG_DONE) done = 1; else told++;
+    printf("a long list: %s, its end %d\n", told >= 300 ? "whole" : "cut", done), close(s); for (int i = 0; i < 300; i++) close(many[i]);
+    s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE); say("a route", asks(s, RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, "10.9.0.0", 16, "127.0.0.1")), say("the same again", asks(s, RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, "10.9.0.0", 16, "127.0.0.1")), say("in its place", asks(s, RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE, "10.9.0.0", 16, "127.0.0.1")), say("away", asks(s, RTM_DELROUTE, 0, "10.9.0.0", 16, "127.0.0.1")), say("again", asks(s, RTM_DELROUTE, 0, "10.9.0.0", 16, "127.0.0.1")), close(s);
+    // Closed, while somebody is still aimed at it.
+    struct sockaddr_un w = {AF_UNIX, "/e/gone"}; a = socket(AF_UNIX, SOCK_DGRAM, 0), bind(a, (void *)&w, sizeof w), c = socket(AF_UNIX, SOCK_DGRAM, 0), connect(c, (void *)&w, sizeof w), close(a), unlink("/e/gone"); int f = open("/proc/net/unix", O_RDONLY); r = 0; for (long k; (k = read(f, big + r, sizeof big - 1 - r)) > 0;) r += k; big[r] = 0; printf("a closed one in the list: %d\n", strstr(big, "/e/gone") != 0), close(f), close(c);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "quiet")) return 5;
+    if (argc > 1 && !strcmp(argv[1], "numbers")) { printf("started by a thread: the same number %d\n", (long)getpid() == syscall(SYS_gettid) && syscall(SYS_tgkill, getpid(), getpid(), 0) == 0); return 0; }
+    if (argc > 1) { printf("a script gives"); for (int i = 1; i < argc; i++) printf(" [%s]", argv[i]); puts(""); return 0; }
+    mkdir("/proc", 0755), mount("proc", "/proc", "proc", 0, 0);
+    setvbuf(stdout, 0, _IOLBF, 0), mkdir("/dev", 0755), mount("dev", "/dev", "devtmpfs", 0, 0);
+    names(), nameless(), descriptions(), times(), jobs(), programs(), sockets();
+    puts("edges end"), tcdrain(1);
+}

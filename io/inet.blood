@@ -403,6 +403,7 @@ pub fn inet_bind(s: u64, name: Bytes) needs { Hw } fails { Errno } {
         addr_put(s + I_HERE, p.addr)
         // It has a protocol there and no port.
         if is_raw(s) {
+            if !is_any(p.addr) { flag_set(s, F_CHOSE_HERE) }
             mutex_unlock(s + I_MUTEX)
             return
         }
@@ -421,6 +422,9 @@ pub fn inet_name(s: u64, other: bool) -> Peer needs { Hw } fails { Errno } {
     if !flag(s, F_JOINED) || is_tcp(s) && !tcp_joined(s) { fail ENOTCONN }
     Peer { addr: addr_at(s + I_THERE), port: Hw.vr64(s + I_ITS_PORT), given: true }
 }
+
+/// The other side, also when there is no connection to it any more.
+pub fn inet_there(s: u64) -> Peer needs { Hw } { Peer { addr: addr_at(s + I_THERE), port: Hw.vr64(s + I_ITS_PORT), given: true } }
 
 // ---- options of IP
 

@@ -17,7 +17,6 @@ const NL_DIAG: u64 = 4
 const NL_HEAD: u64 = 16
 const NL_ACK: u64 = 4
 const NL_DUMP: u64 = 0x300
-const NL_EXCL: u64 = 0x200
 const NL_REPLACE: u64 = 0x100
 const NL_MULTI: u64 = 2
 const NL_ERROR: u64 = 2
@@ -71,6 +70,7 @@ pub fn netlink_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
 }
 
 pub fn netlink_receive(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
+    socket_error(a.s)?
     mutex_lock(a.s + U_TAKING)
     let r: Result<u64, Errno> = try {
         if Hw.load_acq64(a.s + U_FIRST) == 0 { fail EAGAIN }
@@ -107,6 +107,11 @@ fn netlink_serve(s: u64, c: u64, n: u64) needs { Hw } fails { Errno } {
 }
 
 fn netlink_one(s: u64, m: u64, len: u64) needs { Hw } fails { Errno } {
+    // A program that asks and asks without reading hears of it with its next read, as on Linux.
+    if Hw.vr64(s + U_BYTES) > Hw.r64(s + S_READ_ROOM) {
+        Hw.vw64(s + S_ERROR, ENOBUFS.code)
+        return
+    }
     let what = le16(m + 4)
     let flags = le16(m + 6)
     let diag = Hw.r64(s + S_PROTOCOL) == NL_DIAG
@@ -124,7 +129,7 @@ fn netlink_one(s: u64, m: u64, len: u64) needs { Hw } fails { Errno } {
             RTM_NEWLINK | RTM_SETLINK => link_change(m, len)?,
             RTM_NEWADDR => address_change(m, len, true, flags & NL_REPLACE != 0)?,
             RTM_DELADDR => address_change(m, len, false, false)?,
-            RTM_NEWROUTE => route_change(m, len, true, flags & NL_EXCL != 0)?,
+            RTM_NEWROUTE => route_change(m, len, true, flags & NL_REPLACE != 0)?,
             RTM_DELROUTE => route_change(m, len, false, false)?,
             _ => fail ENOTSUP,
         } }
@@ -206,14 +211,9 @@ fn out_text(mut o: Out, what: u64, word: u64) needs { Hw } {
     for i in 0..n { Hw.w8(to + i, ((word >> (i * 8)) & 0xff).to_u8()) }
 }
 
-/// Into the socket's queue. When that is full the program hears so with its next read, as on Linux.
+/// Into the socket's queue. A list isn't cut in the middle: whether there is room was asked before it began.
 fn out_flush(mut o: Out) needs { Hw } fails { Errno } {
     if o.len == 0 { return }
-    if Hw.vr64(o.s + U_BYTES) > Hw.r64(o.s + S_READ_ROOM) {
-        Hw.vw64(o.s + S_ERROR, ENOBUFS.code)
-        o.len = 0
-        return
-    }
     let m = message_make(o.len)?
     let off: u64 = 0
     while off < o.len {
@@ -398,7 +398,7 @@ fn address_change(m: u64, len: u64, add: bool, replace: bool) needs { Hw } fails
         return
     }
     if is_any(own.addr) || is_multi(own.addr) { fail EINVAL }
-    if replace { let _ = try { address_remove(link_at(n - 1), own.addr)?; true } catch { Errno { .. } => false } }
+    if replace && address_bits(link_at(n - 1), own.addr, bits)? { return }
     address_add(link_at(n - 1), own.addr, bits)?
 }
 
@@ -455,7 +455,7 @@ fn route_tell(mut o: Out, to: Addr, bits: u64, next: Addr, l: u64, from: Addr, l
     out_end(mut o)
 }
 
-fn route_change(m: u64, len: u64, add: bool, new: bool) needs { Hw } fails { Errno } {
+fn route_change(m: u64, len: u64, add: bool, replace: bool) needs { Hw } fails { Errno } {
     if len < NL_HEAD + ROUTE_PART { fail EINVAL }
     let family = Hw.r8(m + NL_HEAD).to_u64()
     family_right(family)?
@@ -475,7 +475,7 @@ fn route_change(m: u64, len: u64, add: bool, new: bool) needs { Hw } fails { Err
         l = link_at(n - 1)
     }
     if l == 0 && next.given && add { l = way_to(next.addr)?.link }
-    route_set(to.addr, bits, next, l, from, add)?
+    route_set(to.addr, bits, next, l, from, add, replace)?
 }
 
 // ---- neighbors: a family, the link at 4, a state at 8

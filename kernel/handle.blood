@@ -107,7 +107,7 @@ pub fn pidfd_signal(fd: u64, sig: u64, info: u64, how: u64) needs { Hw } fails {
         let flags = family_lock()
         let p = handle_process(file_data(f))
         let refused = p != 0 && !may_signal(p, sig)
-        if p != 0 && !refused && sig != 0 { signal_post(p, 0, sig, 0, Hw.r64(this_process() + R_ID), 0) }
+        if p != 0 && !refused && sig != 0 { signal_post(p, 0, sig, 0, signer(this_process()), 0) }
         family_unlock(flags)
         if p == 0 { fail ESRCH }
         if refused { fail EPERM }

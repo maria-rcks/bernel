@@ -93,6 +93,8 @@ pub const R_PERSONA: u64 = 608
 pub const R_HIDDEN: u64 = 616
 /// The [[T_LOGIN]] of its last thread, once that has ended.
 pub const R_LOGIN: u64 = 624
+/// How often SIGCONT or SIGKILL came. With the process locked.
+pub const R_GOES_ON: u64 = 632
 /// Real and effective user and group.
 pub const R_UID: u64 = 280
 pub const R_EUID: u64 = 288
@@ -445,7 +447,17 @@ pub fn process_clone(frame: u64, flags: u64, stack: u64, parent_tid: u64, child_
     if flags & CLONE_VFORK != 0 {
         while Hw.load_acq64(me + T_VFORK_DONE) == 0 {
             sleep_prepare()
-            if Hw.load_acq64(me + T_VFORK_DONE) == 0 { sleep_until(NEVER) } else { sleep_cancel() }
+            let ends = signal_waits_kill() || Hw.vr64(mine + R_ENDING) != 0 || Hw.vr64(me + T_ENDING) != 0
+            if Hw.load_acq64(me + T_VFORK_DONE) == 0 && !ends { sleep_until(NEVER) } else { sleep_cancel() }
+            // Whoever must end doesn't wait for the child. As long as it hasn't said it is done, it is there: it says so
+            // before it leaves the family. If it is just about to, the next round sees it.
+            if ends {
+                let family = family_lock()
+                let left = Hw.load_acq64(me + T_VFORK_DONE) == 0 && Hw.cas64(r + R_VFORK, me, 0) == me
+                family_unlock(family)
+                if left { break }
+                Hw.pause()
+            }
         }
     }
     id
@@ -534,6 +546,56 @@ pub fn thread_exit(status: u64) needs { Hw } {
     thread_end()
 }
 
+/// 1 once any process was stopped.
+const V_ANY_STOPPED: u64 = 1824
+
+/// Process `r` ends, and its children go to `heir`. A group that loses the last parent who could look after it, and in
+/// which somebody is stopped, gets SIGHUP and SIGCONT, or it would stay stopped for ever. With the family locked.
+fn stopped_left(r: u64, heir: u64) needs { Hw } {
+    if global(V_ANY_STOPPED) == 0 { return }
+    let p = process_first()
+    while p != 0 {
+        let g = Hw.r64(p + R_GROUP)
+        if p != r && Hw.vr64(p + R_STOPPED) != 0 && Hw.r64(p + R_SESSION) == Hw.r64(r + R_SESSION) && looks_after(r, g) && !looked_after(g, r, heir) {
+            for sig in [SIGHUP, SIGCONT] {
+                let q = process_first()
+                while q != 0 {
+                    if q != r && Hw.r64(q + R_GROUP) == g { signal_post(q, 0, sig, 0x80, 0, 0) }
+                    q = process_after(q)
+                }
+            }
+        }
+        p = process_after(p)
+    }
+}
+
+/// Whether `r` is one of those who look after group `g`: a parent outside of it, or a child of one.
+fn looks_after(r: u64, g: u64) -> bool needs { Hw } {
+    if Hw.r64(r + R_GROUP) == g { return is_outside(Hw.r64(r + R_PARENT), r, g) }
+    let c = Hw.r64(r + R_CHILD)
+    while c != 0 {
+        if Hw.r64(c + R_GROUP) == g && Hw.r64(c + R_ZOMBIE) == 0 { return true }
+        c = Hw.r64(c + R_SIBLING_NEXT)
+    }
+    false
+}
+
+/// The first process looks after nobody.
+fn is_outside(parent: u64, child: u64, g: u64) -> bool needs { Hw } { parent != 0 && Hw.r64(parent + R_ID) != 1 && Hw.r64(parent + R_GROUP) != g && Hw.r64(parent + R_SESSION) == Hw.r64(child + R_SESSION) }
+
+/// Whether somebody still does once `r` is gone and its children have `heir`.
+fn looked_after(g: u64, r: u64, heir: u64) -> bool needs { Hw } {
+    let p = process_first()
+    while p != 0 {
+        if p != r && Hw.r64(p + R_GROUP) == g && Hw.r64(p + R_ZOMBIE) == 0 {
+            let parent = Hw.r64(p + R_PARENT)
+            if is_outside(if parent == r { heir } else { parent }, p, g) { return true }
+        }
+        p = process_after(p)
+    }
+    false
+}
+
 fn process_end(r: u64) needs { Hw } {
     vfork_done(r)
     process_empty(r)
@@ -552,6 +614,7 @@ fn process_end(r: u64) needs { Hw } {
     while heir != 0 && (Hw.r64(heir + R_ADOPTS) == 0 || Hw.r64(heir + R_ENDING) != 0) { heir = Hw.r64(heir + R_PARENT) }
     let first = process_find(1)
     if heir == 0 && first != r && first != 0 && Hw.r64(first + R_ZOMBIE) == 0 && Hw.r64(first + R_THREAD_COUNT) != 0 { heir = first }
+    stopped_left(r, heir)
     let c = Hw.r64(r + R_CHILD)
     Hw.w64(r + R_CHILD, 0)
     let news = false
@@ -562,7 +625,7 @@ fn process_end(r: u64) needs { Hw } {
         Hw.w64(c + R_EXIT_SIGNAL, SIGCHLD)
         Hw.vw64(c + R_PARENT_ID, if heir == 0 { 0 } else { Hw.r64(heir + R_ID) })
         let over = Hw.r64(c + R_ZOMBIE) == 1
-        if !over && Hw.r64(c + R_DEATH_SIGNAL) != 0 { signal_post(c, 0, Hw.r64(c + R_DEATH_SIGNAL), 0, id, 0) }
+        if !over && Hw.r64(c + R_DEATH_SIGNAL) != 0 { signal_post(c, 0, Hw.r64(c + R_DEATH_SIGNAL), 0, signer(r), 0) }
         if heir != 0 {
             child_add(heir, c)
             if over { news = true }
@@ -583,7 +646,7 @@ fn process_end(r: u64) needs { Hw } {
     handle_over(r)
     if parent == 0 || (told == SIGCHLD && signal_unwanted_child(parent)) { process_forget(r) } else { Hw.w64(r + R_ZOMBIE, 1) }
     if parent != 0 {
-        if told != 0 { signal_post(parent, 0, told, if status & 0x7f == 0 { 1 } else { 2 }, id, status) }
+        if told != 0 { signal_post(parent, 0, told, if status & 0x7f == 0 { 1 } else { 2 }, signer(r), status) }
         wake(parent + R_CHILD_QUEUE, IN, EVERYONE)
     }
     family_unlock(flags)
@@ -764,8 +827,7 @@ pub fn group_orphaned(group: u64) -> bool needs { Hw } {
     let alone = true
     let p = process_first()
     while p != 0 {
-        let parent = Hw.r64(p + R_PARENT)
-        if Hw.r64(p + R_GROUP) == group && Hw.r64(p + R_ZOMBIE) == 0 && parent != 0 && Hw.r64(parent + R_GROUP) != group && Hw.r64(parent + R_SESSION) == Hw.r64(p + R_SESSION) { alone = false }
+        if Hw.r64(p + R_GROUP) == group && Hw.r64(p + R_ZOMBIE) == 0 && is_outside(Hw.r64(p + R_PARENT), p, group) { alone = false }
         p = process_after(p)
     }
     family_unlock(flags)
@@ -862,13 +924,18 @@ pub fn process_clone_list(frame: u64, at: u64, size: u64) -> u64 needs { Hw } fa
 fn process_become(file: u64, name: Bytes, words: u64, start: Start) needs { Hw } fails { Errno } {
     let t = this_thread()
     let r = this_process()
+    if words_room(name, words) > words_most() { fail E2BIG }
     let space = space_new()?
     let mapped = try elf_map(space, file)
     if mapped is .Err(e) {
         space_drop(space)
         fail e
     }
-    others_end(r)
+    // Two threads may start a program at once. Then one of them ends like all others, before anything is lost.
+    if !others_end(r) {
+        space_drop(space)
+        fail RESTART
+    }
     robust_end(t)
     thread_leaves(t, r)
     // Past this point the old program is gone, so a failure ends the process.
@@ -925,9 +992,14 @@ fn process_become(file: u64, name: Bytes, words: u64, start: Start) needs { Hw }
 }
 
 /// End the other threads of this process and wait until they are gone.
-fn others_end(r: u64) needs { Hw } {
+/// False when this one has to end itself.
+fn others_end(r: u64) -> bool needs { Hw } {
     let me = this_thread()
     let flags = family_lock()
+    if Hw.r64(me + T_ENDING) != 0 || Hw.vr64(r + R_ENDING) != 0 {
+        family_unlock(flags)
+        return false
+    }
     let t = Hw.r64(r + R_THREAD)
     while t != 0 {
         if t != me {
@@ -937,7 +1009,21 @@ fn others_end(r: u64) needs { Hw } {
         t = Hw.r64(t + T_SIBLING_NEXT)
     }
     family_unlock(flags)
-    while Hw.vr64(r + R_THREAD_COUNT) > 1 { thread_yield() }
+    while Hw.vr64(r + R_THREAD_COUNT) > 1 {
+        if Hw.vr64(r + R_ENDING) != 0 || signal_waits_kill() { return false }
+        thread_yield()
+    }
+    // The one that is left goes by the number of the process, whichever it was.
+    let id = Hw.r64(r + R_ID)
+    let was = Hw.r64(me + T_ID)
+    if was != id {
+        flags = family_lock()
+        Hw.w64(global(V_IDS) + was * 16, 0)
+        Hw.w64(global(V_IDS) + id * 16, me)
+        Hw.vw64(me + T_ID, id)
+        family_unlock(flags)
+    }
+    true
 }
 
 /// The last part of the path, at most 15 bytes.
@@ -951,6 +1037,7 @@ fn command_name(r: u64, path: Bytes) needs { Hw } {
 
 /// `execve(path, argv, envp)`.
 pub fn process_exec(path: u64, args: u64, env: u64) needs { Hw } fails { Errno } {
+    if args == FROM_LINE { fail EFAULT }
     let name = path_in(path)?
     let words = try words_new()
     let r: Result<u64, Errno> = match words {
@@ -1083,20 +1170,23 @@ fn front_add(w: u64, t: Bytes) needs { Hw } {
 
 fn front_drop(w: u64) needs { Hw } { Hw.w64(w + FRONT_COUNT, Hw.r64(w + FRONT_COUNT) - 1) }
 
+fn is_blank(c: u8) -> bool { c == 32 || c == 9 }
+
 /// The interpreter a script's first line names, of which `len` bytes are at `line`, and in `extra` the one argument it may
 /// give. Both are copied to `to`.
 fn script_line(len: u64, line: u64, to: u64, mut extra: Bytes) -> Bytes needs { Hw } fails { Errno } {
     let most = smaller(len, FIRST_BYTES - 1)
     let at: u64 = 2
-    while at < most && Hw.r8(line + at) == 32 { at += 1 }
+    while at < most && is_blank(Hw.r8(line + at)) { at += 1 }
     let end = at
-    while end < most && Hw.r8(line + end) != 32 && Hw.r8(line + end) != 10 { end += 1 }
+    while end < most && !is_blank(Hw.r8(line + end)) && Hw.r8(line + end) != 10 { end += 1 }
     if end == at { fail ENOEXEC }
     Hw.copy(to, line + at, end - at)
     let path = Bytes { at: to, len: end - at }
-    while end < most && Hw.r8(line + end) == 32 { end += 1 }
+    while end < most && is_blank(Hw.r8(line + end)) { end += 1 }
     let stop = end
     while stop < most && Hw.r8(line + stop) != 10 { stop += 1 }
+    while stop > end && is_blank(Hw.r8(line + stop - 1)) { stop -= 1 }
     Hw.copy(to + 2048, line + end, stop - end)
     extra = Bytes { at: to + 2048, len: stop - end }
     path

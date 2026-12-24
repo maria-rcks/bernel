@@ -32,17 +32,19 @@ pub fn raw_leave(s: u64) needs { Hw } {
 }
 
 /// A packet for this machine: a copy for each socket that wants its protocol. `len` bytes of a chunk from its header on.
-pub fn raws_see(protocol: u64, from: Addr, to: Addr, ttl: u64, c: u64, off: u64, len: u64) needs { Hw } {
+pub fn raws_see(protocol: u64, from: Addr, to: Addr, ttl: u64, c: u64, off: u64, len: u64) -> bool needs { Hw } {
+    let seen = false
     let s = Hw.load_acq64(raws())
     while s != 0 {
         let here = addr_at(s + I_HERE)
         let wanted = Hw.r64(s + RW_PROTOCOL) == protocol && protocol != IPPROTO_RAW && (is_any(here) || addr_same(here, to)) && (!flag(s, F_JOINED) || addr_same(addr_at(s + I_THERE), from))
         if wanted && Hw.vr64(s + U_BYTES) + Hw.vr64(s + U_MESSAGES) * 768 <= Hw.r64(s + S_READ_ROOM) {
             let m = udp_message(c, off, len, Peer { addr: from, port: 0, given: true }, Peer { addr: to, port: 0, given: true }, ttl)
-            if m != 0 { if message_hang(s, m) { wake(s + S_READERS, IN, 1) } else { message_free(m) } }
+            if m != 0 { if message_hang(s, m) { seen = true; wake(s + S_READERS, IN, 1) } else { message_free(m) } }
         }
         s = Hw.load_acq64(s + I_NEXT)
     }
+    seen
 }
 
 pub fn raw_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {

@@ -185,7 +185,7 @@ pub fn udp_connect(s: u64, name: Bytes) needs { Hw } fails { Errno } {
             let to = addr_aim(p.addr)
             let from = addr_from(to)?
             if !flag(s, F_CHOSE_HERE) { addr_put(s + I_HERE, from) }
-            if Hw.r64(s + I_PORT) == 0 { port_take(s, 0)? }
+            if Hw.r64(s + I_PORT) == 0 && !is_raw(s) { port_take(s, 0)? }
             addr_put(s + I_THERE, to)
             Hw.vw64(s + I_ITS_PORT, p.port)
             Hw.fence()

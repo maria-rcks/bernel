@@ -1,0 +1,48 @@
+names, with room for none                                  Invalid argument
+room for the dots                                          48
+no room for the next                                       Invalid argument
+one by one: 3, then 0
+room for none at the end                                   0
+link of an open file                                       0
+link of a pipe                                             Cross-device link
+without the flag                                           No such file or directory
+the same file: 1, names 2
+access of an open file                                     0
+of a pipe                                                  0
+with a flag that isn't one                                 Invalid argument
+by somebody else                                           Permission denied
+a device asked both ways: 1:5 1:5, same number 1
+signal of user 1000: code 0, user 1000, from itself 1
+two children ended: told of the first, status 3
+read from a descriptor: user 7, status 4
+stopped: 1, code 5 status 19
+goes on: 2, code 6 status 18
+a wait with a time and a handler: Interrupted system call, soon 1
+stopped in a group nobody looks after: gone
+killed in vfork: soon 1
+a stop and then something else: 0 stayed stopped
+words from nowhere                                         Bad address
+started by a thread: the same number 1
+two threads start a program at once: 40 of 40 fine
+a script gives [args] [/e/script] [more]
+a script gives [args] [/e/script] [more]
+a script gives [a b] [/e/script] [more]
+120 KB of words, little stack: ended 5
+240 KB                                                     Argument list too long
+a connection broken off before accept: handed out, from 127.0.0.1
+reading it                                                 Connection reset by peer
+all of 100 bytes, and then it breaks                       5
+the next read says why                                     Connection reset by peer
+more to come, but nothing does: 1 byte, after a moment
+corked: 2 bytes, after a moment
+errors of a socket that has none                           Resource temporarily unavailable
+its datagram is still there                                4
+a raw socket keeps its address: 127.0.0.2
+a long list: whole, its end 1
+a route                                                    0
+the same again                                             File exists
+in its place                                               0
+away                                                       0
+again                                                      No such process
+a closed one in the list: 0
+edges end

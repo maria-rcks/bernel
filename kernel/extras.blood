@@ -196,7 +196,7 @@ fn may_reach(r: u64) -> bool needs { Hw } {
 pub fn signal_told(group: u64, id: u64, sig: u64, at: u64) needs { Hw } fails { Errno } {
     if !user_range(at, 32) { fail EFAULT }
     let code = get_user32(at + 8)?.to_u64()
-    let who = get_user32(at + 16)?.to_u64()
+    let who = get_user64(at + 16)?
     let value = get_user64(at + 24)?
     if sig > 64 || group >> 31 != 0 || group == 0 || id >> 31 != 0 { fail EINVAL }
     // Only to itself may it say that the kernel sent it, or `kill`.

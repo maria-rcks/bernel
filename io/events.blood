@@ -573,6 +573,7 @@ pub fn signals_read(s: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno } {
                 Hw.w64(at + 48, n.value)
             } else {
                 Hw.w32(at + 12, (n.who & 0xffff_ffff).to_u32())
+                Hw.w32(at + 16, (n.who >> 32).to_u32())
                 if n.code >= 0x8000_0000 {
                     Hw.w32(at + 44, (n.value & 0xffff_ffff).to_u32())
                     Hw.w64(at + 48, n.value)

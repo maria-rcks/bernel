@@ -583,7 +583,7 @@ fn sysinfo(to: u64) needs { Hw } fails { Errno } {
     // Loads in parts of 65536, as they are kept.
     for i in 0..3 { put_user64(to + 8 + i * 8, Hw.vr64(global(V_FIGURES) + FG_LOADS + i * 8))? }
     // Threads are what is counted here, in 16 bits.
-    put_user32(to + 80, (objects_live(K_PROCESS) & 0xffff).to_u32())?
+    put_user32(to + 80, (past(objects_live(K_THREAD), global(V_CPUS)) & 0xffff).to_u32())?
     put_user64(to + 104, 1)?
 }
 
@@ -615,9 +615,13 @@ fn futex(at: u64, op: u64, value: u64, time: u64, second: u64, third: u64) -> u6
             let end = NEVER
             if time != 0 {
                 let t = time_in(time)?
-                end = if what == 0 { nanos() + t } else { if op & FUTEX_REALTIME != 0 { nanos_at_wall(t) } else { t } }
+                end = if what == 0 { wait_end(nanos() + t) } else { if op & FUTEX_REALTIME != 0 { nanos_at_wall(t) } else { t } }
             }
-            futex_wait(at, word, if what == 0 { 0xffff_ffff } else { third & 0xffff_ffff }, end, shared)?
+            futex_wait(at, word, if what == 0 { 0xffff_ffff } else { third & 0xffff_ffff }, end, shared) catch { e => {
+                // With a time that counts from now it doesn't start over after a handler, or it would never be over.
+                if e.code == RESTART.code && what == 0 && time != 0 { fail wait_broken(end) }
+                fail e
+            } }
         }
         1 => futex_wake(at, most, 0xffff_ffff, shared)?,
         10 => futex_wake(at, most, third & 0xffff_ffff, shared)?,
@@ -636,7 +640,6 @@ pub fn time_in(at: u64) -> u64 needs { Hw } fails { Errno } {
     (if seconds > 4_000_000_000 { 4_000_000_000 } else { seconds }) * 1_000_000_000 + part
 }
 
-/// Every processor there is, as a set of bits.
 /// The calls about scheduling. By themselves, so [[serve]] stays small for those that are made often.
 @inline(never)
 fn sched_call(nr: u64, a: u64, b: u64, c: u64, d: u64) -> u64 needs { Hw } fails { Errno } {
@@ -733,7 +736,7 @@ fn write(fd: u64, from: u64, len: u64, at: u64) -> u64 needs { Hw } fails { Errn
     fd_done(f)
     if r is .Err(e) && e.code == EPIPE.code {
         let flags = family_lock()
-        signal_post(this_process(), this_thread(), SIGPIPE, 0, Hw.r64(this_process() + R_ID), 0)
+        signal_post(this_process(), this_thread(), SIGPIPE, 0, signer(this_process()), 0)
         family_unlock(flags)
     }
     unpack(r)?
@@ -870,8 +873,7 @@ fn mremap(at: u64, old: u64, new: u64, flags: u64, to: u64) -> u64 needs { Hw } 
     space_remap(this_space(), at, old, new, flags & 1 != 0, if flags & 2 != 0 { to } else { 0 })?
 }
 
-/// What programs wrote is in the page cache already, and `io/` writes that back with `fsync` and `sync`. So this only has
-/// to find the files.
+/// What programs wrote is in the page cache already. So this finds the files and writes them back like `fsync`.
 fn msync(at: u64, len: u64) -> u64 needs { Hw } fails { Errno } {
     if at & (PAGE - 1) != 0 { fail EINVAL }
     if !user_range(at, len) { fail ENOMEM }

@@ -128,6 +128,9 @@ const O_CORK: u64 = 2
 const O_ALONE: u64 = 4
 const O_IN_TABLE: u64 = 8
 const O_CONNECTS: u64 = 16
+/// The end of what there is waits for more, but not for ever: until TC_AGAIN_AT.
+const O_HELD: u64 = 32
+const HELD_FOR: u64 = 200_000_000
 
 const ST_NEW: u64 = 0
 const ST_LISTENS: u64 = 1
@@ -613,6 +616,13 @@ fn tcp_look(t: u64) needs { Hw } {
 /// Nothing came for too long: everything under way counts as lost.
 fn tcp_timer(t: u64, now: u64) needs { Hw } {
     let s = state(t)
+    if has(t, O_HELD) {
+        option_on(t, O_HELD, false)
+        let nothing = Hw.r64(t + TC_FIRST_OPEN) == Hw.r64(t + TC_NEXT_OUT)
+        Hw.w64(t + TC_AGAIN_AT, if nothing { 0 } else { now + tcp_patience(t) })
+        if nothing { tcp_out(t, true) }
+        return
+    }
     let tries = Hw.r64(t + TC_TRIES) + 1
     Hw.w64(t + TC_TRIES, tries)
     let most: u64 = if s == ST_ASKED || s == ST_ANSWERED { 7 } else { if has(t, O_ALONE) { 9 } else { 16 } }
@@ -811,7 +821,13 @@ fn tcp_out(t: u64, push: bool) needs { Hw } {
                 }
             } else {
                 // The end of what there is: wait for more while something is under way, unless asked not to.
-                if ends == 0 && !push && (has(t, O_CORK) || open != at && !has(t, O_NODELAY)) { return }
+                if ends == 0 && !push && (has(t, O_CORK) || open != at && !has(t, O_NODELAY)) {
+                    if open == at && Hw.r64(t + TC_AGAIN_AT) == 0 {
+                        option_on(t, O_HELD, true)
+                        time_set(t, TC_AGAIN_AT, nanos() + HELD_FOR)
+                    }
+                    return
+                }
             }
         }
         if !tcp_send_at(t, at, n, ACK) { return }

@@ -123,6 +123,11 @@ fn elf_load(space: u64, f: u64, room: u64, second: bool) -> Image needs { Hw } f
     Image { entry: base + entry, from: base, to: base + high, ..image }
 }
 
+/// What a program's name and words take on its stack, and how much of it they may: a quarter, but 128 KiB always.
+pub fn words_room(path: Bytes, words: u64) -> u64 needs { Hw } { path.len + 1 + words_len(words) + (words_args(words) + words_env(words)) * 8 }
+
+pub fn words_most() -> u64 needs { Hw } { larger(limit_stack() / 4, 0x2_0000) }
+
 /// Fill the stack of a program just mapped into the running space, as the ABI describes: the count and pointers of the
 /// arguments, the environment, and the auxiliary values. `path` is what `execve` was given, which the first argument may
 /// not say. `flags` is told as it is, and `given` is a descriptor the program gets, or all ones. Returns the stack pointer.
@@ -145,7 +150,7 @@ pub fn elf_stack(p: Program, path: Bytes, words: u64, note_at: u64, gained: bool
     }
     // The count, both lists with a zero each, and the pairs.
     let sp = round_down(random_at - (1 + args + 1 + words_env(words) + 1 + AUX_PAIRS * 2) * 8, 16)
-    if p.stack - sp > limit_stack() / 4 { fail E2BIG }
+    if p.stack - sp > limit_stack() { fail E2BIG }
     put_user64(sp, args)?
     words_put(words, text, sp + 8)?
     let at = sp + 8 + (args + 1 + words_env(words) + 1) * 8

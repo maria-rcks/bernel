@@ -76,7 +76,7 @@ pub fn call_pieces(fd: u64, list: u64, count: u64, at: u64, flags: u64, write: b
     let r: Result<u64, Errno> = try { pieces_move(f, list, count, at, flags, write)? }
     let socket = file_kind(f) == KIND_SOCKET
     file_drop(f)
-    if r is .Err(e) && e.code == EPIPE.code && !socket { signal_post(this_process(), this_thread(), SIGPIPE, 0, Hw.r64(this_process() + R_ID), 0) }
+    if r is .Err(e) && e.code == EPIPE.code && !socket { signal_post(this_process(), this_thread(), SIGPIPE, 0, signer(this_process()), 0) }
     unpack(r)?
 }
 
