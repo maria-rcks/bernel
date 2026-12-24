@@ -859,7 +859,7 @@ pub fn process_clone_list(frame: u64, at: u64, size: u64) -> u64 needs { Hw } fa
 
 /// `execve`: run the open file `file` in this process, with the arguments gathered in `words`. On success the thread
 /// returns to the new program's start instead of the old one.
-fn process_become(file: u64, name: Bytes, words: u64) needs { Hw } fails { Errno } {
+fn process_become(file: u64, name: Bytes, words: u64, start: Start) needs { Hw } fails { Errno } {
     let t = this_thread()
     let r = this_process()
     let space = space_new()?
@@ -880,15 +880,22 @@ fn process_become(file: u64, name: Bytes, words: u64) needs { Hw } fails { Errno
     space_enter(space)
     if old != 0 { space_drop(old) }
     vfork_done(r)
-    let gained = rights_of_file(r, file)
+    let gained = rights_of_file(r, if start.owner != 0 { start.owner } else { file })
     // Who may run a program but not read it can't read it from its memory either.
-    Hw.vw64(r + R_HIDDEN, if gained || !may(file_node(file), MAY_READ) { 1 } else { 0 })
+    let shown = may(file_node(file), MAY_READ) && (start.open == 0 || may(file_node(start.open), MAY_READ))
+    Hw.vw64(r + R_HIDDEN, if gained || !shown { 1 } else { 0 })
+    fds_exec(r)
+    let given = NONE
+    if start.open != 0 {
+        file_keep(start.open)
+        given = fd_new(start.open, 0, false) ?? NONE
+        if given == NONE { process_exit(SIGKILL) }
+    }
     let sp = match mapped {
-        .Ok(p) => try { elf_stack(p, name, words, r + R_WORDS, gained)? } catch { Errno { .. } => 0 },
+        .Ok(p) => try { elf_stack(p, name, words, r + R_WORDS, gained, start.flags, given)? } catch { Errno { .. } => 0 },
         .Err(_) => 0,
     }
     if sp == 0 { process_exit(SIGKILL) }
-    fds_exec(r)
     Hw.w64(r + R_BARRIERS, 0)
     signals_reset(r)
     timers_end(r)
@@ -958,12 +965,10 @@ pub fn process_exec(path: u64, args: u64, env: u64) needs { Hw } fails { Errno }
     let _ = unpack(r)?
 }
 
-fn exec_with(name: Bytes, words: u64, args: u64, env: u64) needs { Hw } fails { Errno } {
-    let file = path_open(name, 0, 0)?
-    let r = try { exec_file(file, name, words, args, env)?; 0u64 }
-    file_drop(file)
-    let _ = unpack(r)?
-}
+/// What a program is started with besides its name and words: the file whose owner's rights it may get, a file it gets
+/// open or 0, and what the auxiliary value `AT_FLAGS` says.
+@derive(Copy)
+struct Start { owner: u64, open: u64, flags: u64 }
 
 /// In place of a program's list of arguments: the kernel's command line has them.
 const FROM_LINE: u64 = 0xffff_ffff_ffff_ffff
@@ -979,52 +984,122 @@ fn words_rest(words: u64, args: u64, env: u64) needs { Hw } fails { Errno } {
     words_add_list(words, env)?
 }
 
-/// How much of a script's first line counts.
-const FIRST_LINE: u64 = 255
+/// So often one file may be started through another.
+const THROUGH_MOST: u64 = 5
+/// The texts that go in front of the arguments: at most three for each, 16 bytes each.
+const FRONT: u64 = 512
+const FRONT_COUNT: u64 = 1024
+/// A frame for each time, with the path of the program at 0 and the argument a script gives it at 2048.
+const FRONT_FRAMES: u64 = 1032
 
-fn exec_file(file: u64, name: Bytes, words: u64, args: u64, env: u64) needs { Hw } fails { Errno } {
-    file_runs(file)?
-    run_begin(file)?
+/// Start `name`. A script names its interpreter in its first line, `binfmt_misc` has rules for others, and that program
+/// may itself be one of these. Each time the program and the path of what it is to read go in front, in place of the
+/// first argument.
+fn exec_with(name: Bytes, words: u64, args: u64, env: u64) needs { Hw } fails { Errno } {
     let page = frame_try()
     if page == 0 { fail ENOMEM }
-    let line = Bytes { at: DIRECT + page, len: FIRST_LINE }
-    let r = try {
-        let got = file_read(file, Buf { at: line.at, left: line.len, user: false }, 0)?
-        if got > 2 && Hw.r16(line.at) == 0x2123 { exec_script(Bytes { at: line.at, len: got }, name, words, args, env)? } else {
-            if args == FROM_LINE { words_add(words, name)? }
-            words_rest(words, args, env)?
-            process_become(file, name, words)?
+    // The first bytes of the file are at the start.
+    let w = DIRECT + page
+    let file: u64 = 0
+    let start = Start { owner: 0, open: 0, flags: 0 }
+    let r: Result<u64, Errno> = try {
+        file = path_open(name, O_RUNS, 0)?
+        let now = name
+        // Whether the first argument the program was given still counts.
+        let first = true
+        let done = false
+        let depth: u64 = 0
+        while !done {
+            file_runs(file)?
+            run_begin(file)?
+            Hw.zero(w, FIRST_BYTES)
+            let got = file_read(file, Buf { at: w, left: FIRST_BYTES, user: false }, 0)?
+            let rule = Through { path: Bytes { at: 0, len: 0 }, file: 0, flags: 0 }
+            let script = false
+            let extra = Bytes { at: 0, len: 0 }
+            let place: u64 = 0
+            if format_rules() || (got > 2 && Hw.r16(w) == 0x2123) {
+                let f = frame_try()
+                if f == 0 { fail ENOMEM }
+                place = DIRECT + f
+                Hw.w64(w + FRONT_FRAMES + depth * 8, f)
+                rule = format_find(w, now, place)
+                if rule.path.len == 0 && got > 2 && Hw.r16(w) == 0x2123 {
+                    script = true
+                    rule.path = script_line(got, w, place, mut extra)?
+                }
+            }
+            if rule.path.len == 0 { done = true } else {
+                if depth == THROUGH_MOST {
+                    if rule.file != 0 { file_drop(rule.file) }
+                    fail ELOOP
+                }
+                depth += 1
+                // Its first word goes, unless the rule wants it kept.
+                let keeps = !script && rule.flags & KEEPS_FIRST != 0
+                if keeps { start.flags = 1 } else { if Hw.r64(w + FRONT_COUNT) == 0 { first = false } else { front_drop(w) } }
+                front_add(w, now)
+                if extra.len != 0 { front_add(w, extra) }
+                front_add(w, rule.path)
+                if !script && rule.flags & GIVES_OPEN != 0 {
+                    if start.open != 0 { file_drop(start.open) }
+                    file_keep(file)
+                    start.open = file
+                }
+                if !script && rule.flags & TAKES_RIGHTS != 0 {
+                    if start.owner != 0 { file_drop(start.owner) }
+                    file_keep(file)
+                    start.owner = file
+                }
+                let next = if rule.file != 0 { rule.file } else { path_open(rule.path, O_RUNS, 0)? }
+                file_drop(file)
+                file = next
+                now = rule.path
+            }
         }
-        0u64
+        // The last one that went in front is the first word.
+        let n = Hw.r64(w + FRONT_COUNT)
+        for i in 0..n { words_add(words, Bytes { at: Hw.r64(w + FRONT + (n - 1 - i) * 16), len: Hw.r64(w + FRONT + (n - 1 - i) * 16 + 8) })? }
+        if args == FROM_LINE && first { words_add(words, name)? }
+        words_rest(words, if !first && args != FROM_LINE && args != 0 && get_user64(args)? != 0 { args + 8 } else { args }, env)?
+        process_become(file, name, words, start)?
+        0
     }
+    if file != 0 { file_drop(file) }
+    if start.open != 0 { file_drop(start.open) }
+    if start.owner != 0 { file_drop(start.owner) }
+    for i in 0..THROUGH_MOST + 1 { if Hw.r64(w + FRONT_FRAMES + i * 8) != 0 { frame_free(Hw.r64(w + FRONT_FRAMES + i * 8)) } }
     frame_free(page)
     let _ = unpack(r)?
 }
 
-/// A script names its interpreter in the first line: that runs, with the script's path in front of its arguments.
-fn exec_script(line: Bytes, name: Bytes, words: u64, args: u64, env: u64) needs { Hw } fails { Errno } {
+/// The list grows at its end, so the last is the first word. Taking the first word away takes that one.
+fn front_add(w: u64, t: Bytes) needs { Hw } {
+    let n = Hw.r64(w + FRONT_COUNT)
+    Hw.w64(w + FRONT + n * 16, t.at)
+    Hw.w64(w + FRONT + n * 16 + 8, t.len)
+    Hw.w64(w + FRONT_COUNT, n + 1)
+}
+
+fn front_drop(w: u64) needs { Hw } { Hw.w64(w + FRONT_COUNT, Hw.r64(w + FRONT_COUNT) - 1) }
+
+/// The interpreter a script's first line names, of which `len` bytes are at `line`, and in `extra` the one argument it may
+/// give. Both are copied to `to`.
+fn script_line(len: u64, line: u64, to: u64, mut extra: Bytes) -> Bytes needs { Hw } fails { Errno } {
+    let most = smaller(len, FIRST_BYTES - 1)
     let at: u64 = 2
-    while at < line.len && Hw.r8(line.at + at) == 32 { at += 1 }
+    while at < most && Hw.r8(line + at) == 32 { at += 1 }
     let end = at
-    while end < line.len && Hw.r8(line.at + end) != 32 && Hw.r8(line.at + end) != 10 { end += 1 }
+    while end < most && Hw.r8(line + end) != 32 && Hw.r8(line + end) != 10 { end += 1 }
     if end == at { fail ENOEXEC }
-    let interpreter = Bytes { at: line.at + at, len: end - at }
-    words_add(words, interpreter)?
-    while end < line.len && Hw.r8(line.at + end) == 32 { end += 1 }
+    Hw.copy(to, line + at, end - at)
+    let path = Bytes { at: to, len: end - at }
+    while end < most && Hw.r8(line + end) == 32 { end += 1 }
     let stop = end
-    while stop < line.len && Hw.r8(line.at + stop) != 10 { stop += 1 }
-    if stop > end { words_add(words, Bytes { at: line.at + end, len: stop - end })? }
-    words_add(words, name)?
-    let rest: u64 = if args != FROM_LINE && args != 0 && get_user64(args)? != 0 { args + 8 } else { if args == FROM_LINE { args } else { 0 } }
-    words_rest(words, rest, env)?
-    let file = path_open(interpreter, 0, 0)?
-    let r = try {
-        file_runs(file)?
-        process_become(file, name, words)?
-        0u64
-    }
-    file_drop(file)
-    let _ = unpack(r)?
+    while stop < most && Hw.r8(line + stop) != 10 { stop += 1 }
+    Hw.copy(to + 2048, line + end, stop - end)
+    extra = Bytes { at: to + 2048, len: stop - end }
+    path
 }
 
 // ---- the program the kernel starts

@@ -33,22 +33,27 @@ const O_TRUNC: u64 = 0x200
 const O_DIRECTORY: u64 = 0x1_0000
 const O_NOFOLLOW: u64 = 0x2_0000
 const O_PATH: u64 = 0x20_0000
+/// Only for the kernel, out of a program's reach: open a file to run it. That takes the right to run it and not to read it.
+pub const O_RUNS: u64 = 1 << 40
 
-fn open_place(at: Place, flags: u64, made: bool) -> u64 needs { Hw } fails { Errno } {
+fn open_place(at: Place, asked: u64, made: bool) -> u64 needs { Hw } fails { Errno } {
     let n = Hw.r64(at.name + NM_NODE)
     let what = node_kind(n)
+    let runs = asked & O_RUNS != 0
+    let flags = asked & (O_RUNS ^ NONE)
     let access = flags & O_ACCESS
     if flags & O_PATH != 0 { return open_file(KIND_PATH, at, n, flags)? }
     let proc = kind_of(n) == FS_PROC
     if what == S_IFLNK {
         if !proc || flags & O_NOFOLLOW != 0 { fail ELOOP }
-        let f = proc_reopen(n, flags)?
+        let f = proc_reopen(n, asked)?
         place_let_go(at)
         return f
     }
+    if runs && (what != S_IFREG || !may(n, MAY_SEARCH)) { fail EACCES }
     if what == S_IFDIR && access != 0 { fail EISDIR }
     if flags & O_DIRECTORY != 0 && what != S_IFDIR { fail ENOTDIR }
-    if !made {
+    if !made && !runs {
         let want: u64 = match access { 0 => MAY_READ, 1 => MAY_WRITE, _ => MAY_READ | MAY_WRITE }
         if !may(n, want | (if flags & O_TRUNC != 0 { MAY_WRITE } else { 0 })) { fail EACCES }
     }

@@ -1,0 +1,187 @@
+the place for it: 0 
+40555
+there:
+mount: 0 
+type 42494e4d
+there: register 100200 status 100644
+/status: 8
+enabled
+read register: -1 Invalid argument
+before -> Exec format error
+by its first bytes: 25 
+then -> [/interp] [/a.odd] [one] [two] by /interp, told /a.odd, flags 0, user 0
+too short -> Exec format error
+no right -> Permission denied
+no right, a user -> Permission denied
+can't be read -> [/interp] [/hidden] [one] [two] by /interp, told /hidden, flags 0, user 5
+/odd: 66
+enabled
+interpreter /interp
+flags: 
+offset 0
+magic 6f646474657874
+/status: 8
+enabled
+there: odd 100644 register 100200 status 100644
+the same name: -1 File exists
+further on: 29 
+keeps its first word -> [/interp2] [/plain] [first] [one] [two] by /interp2, told /plain, flags 1, user 0
+/further: 62
+enabled
+interpreter /interp2
+flags: P
+offset 2
+magic 41424344
+with a mask: 40 
+masked -> [/interp] [/mask] [one] [two] by /interp, told /mask, flags 0, user 0
+/mask: 70
+enabled
+interpreter /interp
+flags: 
+offset 0
+magic 515070
+mask fff0f0
+zeros: 31 
+zeros -> [/interp] [/zero] [one] [two] by /interp, told /zero, flags 0, user 0
+/zero: 58
+enabled
+interpreter /interp
+flags: 
+offset 0
+magic 000102
+by its name: 22 
+the newest first -> [/interp2] [/a.odd] [one] [two] by /interp2, told /a.odd, flags 0, user 0
+by name -> [/interp2] [/b.odd] [one] [two] by /interp2, told /b.odd, flags 0, user 0
+/ext: 52
+enabled
+interpreter /interp2
+flags: 
+extension .odd
+an open file: 27 
+open -> [/interp] [/b.odd] [one] [two] by /interp, told /b.odd, flags 0, a file with 4 bytes 6e6f, may write 0, user 0
+/open: 67
+enabled
+interpreter /interp
+flags: O
+offset 0
+magic 6e6f7468696e67
+away with it: 2 
+open -> [/interp] [/b.odd] [one] [two] by /interp, told /b.odd, flags 0, a file with 4 bytes 6e6f, may write 0, user 0
+there: further 100644 mask 100644 odd 100644 open 100644 register 100200 status 100644 zero 100644
+its rights: 25 
+with its rights -> [/interp] [/suid] [one] [two] by /interp, told /suid, flags 0, a file with 4 bytes 7375, may write 0, user 7
+/creds: 62
+enabled
+interpreter /interp
+flags: OC
+offset 0
+magic 73756964
+kept open: 25 
+/fixed: 60
+enabled
+interpreter /interp2
+flags: F
+offset 0
+magic 666978
+without its place -> [/interp2] [/fix] [one] [two] by /gone, told /fix, flags 0, user 0
+off: 1 
+/odd: 67
+disabled
+interpreter /interp
+flags: 
+offset 0
+magic 6f646474657874
+off -> Exec format error
+on: 2 
+on -> [/interp] [/a.odd] [one] [two] by /interp, told /a.odd, flags 0, user 0
+nonsense: -1 Invalid argument
+long nonsense: -1 Invalid argument
+nothing: 0 
+all off: 1 
+/status: 9
+disabled
+all off -> Exec format error
+all on: 1 
+all on -> [/interp] [/a.odd] [one] [two] by /interp, told /a.odd, flags 0, user 0
+no end: -1 Invalid argument
+another sign: 20 
+/x2: 58
+enabled
+interpreter /interp
+flags: 
+offset 0
+magic 616263
+a line end: 21 
+no such type: -1 Invalid argument
+no name: -1 Invalid argument
+a path as name: -1 Invalid argument
+a dot: -1 Invalid argument
+two dots: -1 Invalid argument
+no magic: -1 Invalid argument
+no interpreter: -1 Invalid argument
+a wrong place: -1 Invalid argument
+a place too far: -1 Invalid argument
+nearly: 23 
+just over: 24 
+masks of two lengths: -1 Invalid argument
+no such flag: -1 Invalid argument
+all flags: 25 
+/x13: 62
+enabled
+interpreter /interp
+flags: POCF
+offset 0
+magic 616263
+a relative one: 20 
+/x14: 57
+enabled
+interpreter interp
+flags: 
+offset 0
+magic 616263
+a path as end: -1 Invalid argument
+no end of name: -1 Invalid argument
+too little: -1 Invalid argument
+nothing: -1 Invalid argument
+a missing one, kept open: -1 No such file or directory
+a missing one: 20 
+missing -> No such file or directory
+much too long: -1 Invalid argument
+long: -1 Invalid argument
+a program that can't be read -> [nterp] [one] [two] by /interp, told /interp, flags 0, user 5
+a script -> [/interp] [first] [/s1] [one] [two] by /interp, told /s1, flags 0, user 0
+through a script -> [/interp] [first] [/s1] [second] [/s2] [one] [two] by /interp, told /s2, flags 0, user 0
+five deep -> [/interp] [first] [/s1] [second] [/s2] [/s3] [fourth] [/s4] [/s5] [one] [two] by /interp, told /s5, flags 0, user 0
+six deep -> Symbolic link loop
+a folder -> Permission denied
+a pipe -> Permission denied
+one that needs itself: 21 
+round and round -> Symbolic link loop
+a script for one -> [/interp] [/a.odd] [arg] [/script] [one] [two] by /interp, told /script, flags 0, user 0
+before others: 23 
+scripts, too -> [/interp] [/script] [one] [two] by /interp, told /script, flags 0, user 0
+away: 2 
+programs, too: 24 
+a program -> Symbolic link loop
+away: 2 
+all away: 2 
+there: register 100200 status 100644
+/status: 8
+enabled
+after -> Exec format error
+make one: -1 Permission denied
+take one away: -1 Operation not permitted
+again: 25 
+take it away by name: -1 Operation not permitted
+there: odd 100644 register 100200 status 100644
+open: a user: -1 Permission denied
+open: a user's status: -1 Permission denied
+umount: 0 
+there:
+still -> Exec format error
+mount again: 0 
+there: register 100200 status 100644
+then -> Exec format error
+a second place: 0 
+seen there: -1 No such file or directory
+done

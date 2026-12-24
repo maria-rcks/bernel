@@ -229,6 +229,8 @@ fn cg_names(dir: u64, mut at: u64, mut l: Listing) needs { Hw } fails { Errno } 
 
 /// `mkdir`, the only way to make something here.
 pub fn cg_make(dir: u64, t: Bytes, mode: u64) -> u64 needs { Hw } fails { Errno } {
+    // Nobody makes files where `binfmt_misc` has its rules.
+    if proc_what(dir) == E_B_ROOT { fail EACCES }
     if proc_what(dir) != E_G_FOLDER { fail ENOENT }
     if mode & S_IFMT == S_IFREG { fail EACCES }
     if mode & S_IFMT != S_IFDIR { fail EPERM }

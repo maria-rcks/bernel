@@ -202,6 +202,9 @@ fn proc_entry_name(what: u64) -> str {
         E_S_FILE_NR => "file-nr",
         E_S_NR_OPEN => "nr_open",
         E_S_PIPE_MOST => "pipe-max-size",
+        E_S_FORMATS => "binfmt_misc",
+        E_B_REGISTER => "register",
+        E_B_STATUS => "status",
         E_S_MAP_COUNT => "max_map_count",
         E_S_ONE => "overcommit_memory",
         E_S_ZERO => "swappiness",
@@ -291,6 +294,7 @@ fn sys_entry(what: u64, i: u64) -> u64 {
         321 => proc_entry(E_S_FILE_NR, FILE),
         322 => proc_entry(E_S_NR_OPEN, FILE),
         323 => proc_entry(E_S_PIPE_MOST, FILE),
+        324 => proc_entry(E_S_FORMATS, DIR),
         352 => proc_entry(E_S_MAP_COUNT, FILE),
         353 => proc_entry(E_S_ONE, FILE),
         354 => proc_entry(E_S_ZERO, FILE),
@@ -307,6 +311,7 @@ fn entry_of(dir: u64, i: u64) -> u64 {
         E_PROCESS => process_entry(i),
         // A thread has no threads of its own.
         E_NET => net_entry(i),
+        E_B_ROOT => format_entry(i),
         E_THREAD => if i == 24 { 0 } else { process_entry(i) },
         E_SYS | E_SYS_KERNEL | E_SYS_RANDOM | E_SYS_FS | E_SYS_VM | E_SYSFS | E_SYSFS_FS => sys_entry(dir, i),
         _ => 0,
@@ -332,6 +337,7 @@ pub fn proc_start() needs { Hw } fails { Errno } {
     Hw.w64(sys + FS_ROOT, name_new(0, Bytes { at: sys, len: 0 }, proc_node(sys, E_SYSFS, DIR, 0, 0, 0)?)?)
     set_global(V_SYS_FILES, sys)
     cg_start()?
+    formats_start()?
 }
 
 fn proc_node(fs: u64, what: u64, mode: u64, pid: u64, serial: u64, extra: u64) -> u64 needs { Hw } fails { Errno } {
@@ -381,7 +387,7 @@ pub fn proc_name_good(nm: u64) -> bool needs { Hw } {
     if n == 0 { return false }
     if proc_what(n) >= E_G_FOLDER { return cg_name_good(n) }
     let pid = Hw.r64(n + N_PID)
-    if pid == 0 { return true }
+    if pid == 0 { return format_name_good(n) }
     let r = process_find(pid)
     if r == 0 || Hw.vr64(r + R_SERIAL) & 0xffff_ffff != Hw.r64(n + N_SERIAL) { return false }
     proc_owner(n, r)
@@ -431,6 +437,7 @@ pub fn proc_lookup(dir: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
         if bytes_are(t, proc_entry_name(e & 0xff)) { return proc_node(fs, e & 0xff, proc_entry_mode(e), pid, serial, proc_extra(dir))? }
         i += 1
     }
+    if what == E_B_ROOT { return format_lookup(t)? }
     let v = number_in(t)
     if v == NONE { return 0 }
     match what {
@@ -503,6 +510,7 @@ pub fn proc_names(dir: u64, mut at: u64, mut l: Listing) needs { Hw } fails { Er
         if !fits { return }
         at += 1
     }
+    if what == E_B_ROOT { return format_names(2 + count, mut at, mut l)? }
     if what != E_ROOT && what != E_FDS && what != E_FD_INFOS && what != E_TASKS { return }
     let pid = Hw.r64(dir + N_PID)
     let serial = Hw.r64(dir + N_SERIAL)
@@ -897,7 +905,7 @@ fn proc_text(x: u64, n: u64) needs { Hw } fails { Errno } {
         }
         E_CPUINFO => cpuinfo_text(x),
         E_DEVICES => say(x, "Character devices:\n  1 mem\n  4 ttyS\n  5 /dev/tty\n  5 /dev/console\n  5 /dev/ptmx\n136 pts\n\nBlock devices:\n254 virtblk\n"),
-        E_FILESYSTEMS => say(x, "nodev\ttmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tcgroup2\nnodev\tdevtmpfs\nnodev\tdevpts\n\text4\n"),
+        E_FILESYSTEMS => say(x, "nodev\ttmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tcgroup2\nnodev\tbinfmt_misc\nnodev\tdevtmpfs\nnodev\tdevpts\n\text4\n"),
         E_LOADAVG => {
             for i in 0..3 {
                 say_dec(x, load_of(i) / 100)
@@ -960,6 +968,7 @@ fn proc_text(x: u64, n: u64) needs { Hw } fails { Errno } {
         E_S_ENTROPY | E_S_POOL => say_line(x, 256),
         E_S_FILE_MAX => say_line(x, 0x7fff_ffff_ffff_ffff),
         E_S_NR_OPEN => say_line(x, FILES_MAX),
+        E_B_REGISTER | E_B_STATUS | E_B_RULE => format_text(x, proc_what(n), proc_extra(n))?,
         E_S_PIPE_MOST => say_line(x, PIPE_MOST),
         E_S_FILE_NR => {
             say_dec(x, objects_live(K_FILE))
@@ -1578,8 +1587,8 @@ pub fn mount_number(m: u64) -> u64 { (m >> 7) & 0xff_ffff }
 /// Says the kind of a file system. The text goes straight to its use: one that is kept in a name first would count as
 /// owned, and Blood would free it through a heap the kernel doesn't have.
 fn say_kind(x: u64, fs: u64) needs { Hw } {
-    let kind: u64 = if fs == global(V_DEVICE_FILES) { FS_DEVICES } else { if fs == global(V_PTY_FILES) { FS_PTYS } else { if fs == global(V_GROUP_FILES) { FS_GROUPS } else { if fs == global(V_SYS_FILES) { FS_SYS } else { Hw.r64(fs + FS_KIND) } } } }
-    say(x, match kind { FS_DEVICES => "devtmpfs", FS_PTYS => "devpts", FS_EXT4 => "ext4", FS_PROC => "proc", FS_GROUPS => "cgroup2", FS_SYS => "sysfs", _ => "tmpfs" })
+    let kind: u64 = if fs == global(V_DEVICE_FILES) { FS_DEVICES } else { if fs == global(V_PTY_FILES) { FS_PTYS } else { if fs == global(V_GROUP_FILES) { FS_GROUPS } else { if fs == global(V_SYS_FILES) { FS_SYS } else { if fs == formats_files() { FS_FORMATS } else { Hw.r64(fs + FS_KIND) } } } } }
+    say(x, match kind { FS_DEVICES => "devtmpfs", FS_PTYS => "devpts", FS_EXT4 => "ext4", FS_PROC => "proc", FS_GROUPS => "cgroup2", FS_SYS => "sysfs", FS_FORMATS => "binfmt_misc", _ => "tmpfs" })
 }
 
 fn fs_source(x: u64, fs: u64) needs { Hw } {
@@ -1700,6 +1709,7 @@ pub fn proc_write(f: u64, mut b: Buf, from: u64) -> u64 needs { Hw } fails { Err
     let n = file_node(f)
     let len = b.left
     if proc_what(n) == E_P_LOGINUID { return login_write(n, mut b, from)? }
+    if proc_what(n) >= E_B_REGISTER && proc_what(n) <= E_B_RULE { return format_write(n, mut b)? }
     let page = frame_try()
     if page == 0 { fail ENOMEM }
     let at = DIRECT + page

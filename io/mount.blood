@@ -456,6 +456,7 @@ fn kind_named(name: Bytes) -> u64 needs { Hw } {
     if bytes_are(name, "proc") { return FS_PROC }
     if bytes_are(name, "cgroup2") { return FS_GROUPS }
     if bytes_are(name, "sysfs") { return FS_SYS }
+    if bytes_are(name, "binfmt_misc") { return FS_FORMATS }
     0
 }
 
@@ -483,6 +484,7 @@ fn mount_source(source: u64, kind: u64, read_only: bool, data: u64, directory: b
         FS_PROC => global(V_PROC_FILES),
         FS_GROUPS => global(V_GROUP_FILES),
         FS_SYS => global(V_SYS_FILES),
+        FS_FORMATS => formats_files(),
         _ => global(V_DEVICE_FILES),
     }
 }

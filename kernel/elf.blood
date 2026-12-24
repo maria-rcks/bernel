@@ -37,7 +37,7 @@ fn elf_map_with(space: u64, f: u64, room: u64) -> Program needs { Hw } fails { E
     if main.interpreter_len < 2 || main.interpreter_len > PAGE { fail ENOEXEC }
     read_whole(f, room, main.interpreter_len, main.interpreter)?
     if Hw.r8(room + main.interpreter_len - 1) != 0 { fail ENOEXEC }
-    let g = path_open(Bytes { at: room, len: main.interpreter_len - 1 }, 0, 0)?
+    let g = path_open(Bytes { at: room, len: main.interpreter_len - 1 }, O_RUNS, 0)?
     let r = try {
         file_runs(g)?
         elf_load(space, g, room, true)?
@@ -120,8 +120,8 @@ fn elf_load(space: u64, f: u64, room: u64, second: bool) -> Image needs { Hw } f
 
 /// Fill the stack of a program just mapped into the running space, as the ABI describes: the count and pointers of the
 /// arguments, the environment, and the auxiliary values. `path` is what `execve` was given, which the first argument may
-/// not say. Returns the stack pointer.
-pub fn elf_stack(p: Program, path: Bytes, words: u64, note_at: u64, gained: bool) -> u64 needs { Hw } fails { Errno } {
+/// not say. `flags` is told as it is, and `given` is a descriptor the program gets, or all ones. Returns the stack pointer.
+pub fn elf_stack(p: Program, path: Bytes, words: u64, note_at: u64, gained: bool, flags: u64, given: u64) -> u64 needs { Hw } fails { Errno } {
     let path_at = p.stack - 16 - round_up(path.len + 1, 8)
     put_user64(p.stack - 24, 0)?
     copy_out(path_at, path.at, path.len)?
@@ -150,7 +150,7 @@ pub fn elf_stack(p: Program, path: Bytes, words: u64, note_at: u64, gained: bool
     at = put_pair(at, 5, p.header_count)?
     at = put_pair(at, 6, PAGE)?
     at = put_pair(at, 7, p.base)?
-    at = put_pair(at, 8, 0)?
+    at = put_pair(at, 8, flags)?
     at = put_pair(at, 9, p.entry)?
     // Whose it is, and further down whether it has more rights than who started it.
     let r = this_process()
@@ -166,11 +166,12 @@ pub fn elf_stack(p: Program, path: Bytes, words: u64, note_at: u64, gained: bool
     at = put_pair(at, 26, if Hw.cr4() & 0x1_0000 != 0 { 2 } else { 0 })?
     at = put_pair(at, 31, path_at)?
     at = put_pair(at, 33, STACK_END)?
+    if given != NONE { at = put_pair(at, 2, given)? }
     put_pair(at, 0, 0)?
     sp
 }
 
-const AUX_PAIRS: u64 = 19
+const AUX_PAIRS: u64 = 20
 
 pub fn put_word(at: u64, v: u64) -> u64 needs { Hw } fails { Errno } {
     put_user64(at, v)?

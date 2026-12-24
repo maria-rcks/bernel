@@ -47,6 +47,7 @@
 - Unix sockets: streams, datagrams and sequenced packets, names in the file system and abstract ones, passing descriptors and credentials, time limits. Sockets that only hold each other in messages are found and freed
 - UDP and TCP over IPv4 and IPv6 within the machine: ports, `SO_REUSEPORT`, lost packets sent again with selective acknowledgment, half-closed connections, keepalive, time limits
 - virtio network cards, with ARP, IPv4, answers to `ping`, UDP and TCP to other machines, and addresses and routes by the old calls (`ifconfig`, `route`)
+- `binfmt_misc`: files that start through another program by rules, and scripts whose interpreter is a script
 - lists of sockets for `ss` and `lsof`: netlink's `SOCK_DIAG` with its filters, and `tcp`, `udp`, `raw`, `unix` and `sockstat` in `/proc/net`
 - netlink for links, addresses, routes and neighbors, so `ip` and `getifaddrs` work; packet sockets and raw IPv4 sockets, so a DHCP client and `ping` do
 - a program that runs can't be written to, nor one run that is open for writing
