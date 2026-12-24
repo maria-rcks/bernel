@@ -199,6 +199,7 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             ids_change(nr == 119, low(a), low(b), low(c))?
             0
         }
+        122 | 123 => file_id_change(nr == 123, low(a)),
         118 | 120 => {
             ids_out(nr == 120, a, b, c)?
             0

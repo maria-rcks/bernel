@@ -17,13 +17,60 @@ fn ids_of(r: u64, groups: bool) -> Ids needs { Hw } {
 }
 
 fn ids_set(r: u64, groups: bool, i: Ids) needs { Hw } {
-    if i.now != Hw.r64(r + (if groups { R_EGID } else { R_EUID })) { Hw.vw64(r + R_HIDDEN, 1) }
+    // Files are asked for as the effective one again.
+    if i.now != Hw.r64(r + (if groups { R_EGID } else { R_EUID })) || i.now != file_id(this_thread(), groups) { Hw.vw64(r + R_HIDDEN, 1) }
+    file_id_set(groups, 0)
     let flags = lock(r + R_LOCK)
     Hw.vw64(r + (if groups { R_GID } else { R_UID }), i.real)
     Hw.vw64(r + (if groups { R_EGID } else { R_EUID }), i.now)
     Hw.vw64(r + (if groups { R_SGID } else { R_SUID }), i.saved)
     unlock(r + R_LOCK, flags)
 }
+
+/// By thread: the user and group that files are asked for, if `setfsuid` or `setfsgid` made them others than the effective
+/// ones. 32 bits each, the group above, and one more than they are; 0 for the usual case.
+pub const T_ASKS: u64 = 600
+
+pub fn file_uid() -> u64 needs { Hw } { file_id(this_thread(), false) }
+
+pub fn file_gid() -> u64 needs { Hw } { file_id(this_thread(), true) }
+
+/// The same for any thread. One of the kernel is root.
+pub fn file_id(t: u64, groups: bool) -> u64 needs { Hw } {
+    let r: u64 = if t == 0 { 0 } else { Hw.r64(t + T_PROCESS) }
+    if r == 0 { return 0 }
+    let v = Hw.vr64(t + T_ASKS)
+    let own = if groups { v >> 32 } else { v & SAME_ID }
+    if own != 0 { own - 1 } else { Hw.vr64(r + (if groups { R_EGID } else { R_EUID })) & SAME_ID }
+}
+
+/// `id` is one more than the user or group, or 0 for the effective one.
+fn file_id_set(groups: bool, id: u64) needs { Hw } {
+    let at = this_thread() + T_ASKS
+    let v = Hw.r64(at)
+    Hw.vw64(at, if groups { (v & SAME_ID) | (id << 32) } else { (v & (SAME_ID ^ NONE)) | id })
+}
+
+/// `setfsuid` and `setfsgid`. They return the one before, and don't say whether anything changed.
+pub fn file_id_change(groups: bool, id: u64) -> u64 needs { Hw } {
+    let was = file_id(this_thread(), groups)
+    let i = ids_of(this_process(), groups)
+    if id == SAME_ID || id == was || !(is_root() || is_one_of(id, i)) { return was }
+    file_id_set(groups, id + 1)
+    Hw.vw64(this_process() + R_HIDDEN, 1)
+    was
+}
+
+/// For one question about the real user and group, as `access` asks it. Returns what [[asks_back]] wants afterwards.
+pub fn asks_real() -> u64 needs { Hw } {
+    let r = this_process()
+    let at = this_thread() + T_ASKS
+    let was = Hw.r64(at)
+    Hw.vw64(at, (Hw.r64(r + R_UID) + 1) | ((Hw.r64(r + R_GID) + 1) << 32))
+    was
+}
+
+pub fn asks_back(was: u64) needs { Hw } { Hw.vw64(this_thread() + T_ASKS, was) }
 
 pub fn is_root() -> bool needs { Hw } { Hw.vr64(this_process() + R_EUID) == 0 }
 
@@ -44,6 +91,9 @@ pub fn ids_change(groups: bool, real: u64, now: u64, saved: u64) needs { Hw } fa
     let r = this_process()
     let i = ids_of(r, groups)
     let new = Ids { real: chosen(real, i.real), now: chosen(now, i.now), saved: chosen(saved, i.saved) }
+    // Where nothing changes, the one for files stays apart, too, unless the effective one was named.
+    let named = now & SAME_ID != SAME_ID
+    if new.real == i.real && new.now == i.now && new.saved == i.saved && (!named || new.now == file_id(this_thread(), groups)) { return }
     if !is_root() && !(is_one_of(new.real, i) && is_one_of(new.now, i) && is_one_of(new.saved, i)) { fail EPERM }
     ids_set(r, groups, new)
 }
@@ -144,10 +194,10 @@ pub fn groups_copy(r: u64, from: u64) -> bool needs { Hw } {
     true
 }
 
-/// Whether the running program is in a group, by its effective one or a further one.
+/// Whether the running program is in a group, by the one it asks for files as, or a further one.
 pub fn in_group(id: u64) -> bool needs { Hw } {
     let r = this_process()
-    if r == 0 || Hw.vr64(r + R_EGID) == id { return true }
+    if r == 0 || file_gid() == id { return true }
     if Hw.vr64(r + R_GROUPS) == 0 { return false }
     // Another thread may be changing the list.
     let flags = lock(r + R_LOCK)

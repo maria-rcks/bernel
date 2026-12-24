@@ -4,6 +4,8 @@ namespace bernel
 const AT_HERE: u64 = 0xffff_ff9c
 const AT_NOFOLLOW: u64 = 0x100
 const AT_REMOVEDIR: u64 = 0x200
+/// The same bit, for `faccessat2`.
+const AT_EFFECTIVE: u64 = 0x200
 const AT_FOLLOW: u64 = 0x400
 const AT_EMPTY_PATH: u64 = 0x1000
 
@@ -386,7 +388,7 @@ fn call_mknod(fd: u64, at: u64, mode: u64, device: u64) -> u64 needs { Hw } fail
     let what: u64 = if mode & S_IFMT == 0 { S_IFREG } else { mode & S_IFMT }
     if what != S_IFREG && what != S_IFDIR && what != S_IFIFO && what != S_IFSOCK {
         if what != S_IFCHR && what != S_IFBLK { fail EINVAL }
-        if my_uid() != 0 { fail EPERM }
+        if file_uid() != 0 { fail EPERM }
     }
     let s = spot_of(fd, at)?
     let r: Result<u64, Errno> = try { name_make(s, what | (mode & 0xfff & (my_umask() ^ 0xfff)), device, Bytes { at: 0, len: 0 })?; 0 }
@@ -892,6 +894,14 @@ fn statx_fill(s: u64, n: u64) needs { Hw } {
 
 fn call_access(fd: u64, at: u64, want: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     if want > 7 { fail EINVAL }
+    if flags & AT_EFFECTIVE != 0 { return access_ask(fd, at, want, flags)? }
+    let was = asks_real()
+    let r = try access_ask(fd, at, want, flags)
+    asks_back(was)
+    unpack(r)?
+}
+
+fn access_ask(fd: u64, at: u64, want: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     let p = place_of(fd, at, if flags & AT_NOFOLLOW != 0 { 0 } else { WALK_FOLLOW })?
     let n = node_of(p)
     let ok = may(n, want)
@@ -916,10 +926,13 @@ fn attributes(m: u64, n: u64, what: u64, x: u64, y: u64) needs { Hw } fails { Er
         match what {
             CHANGE_MODE => {
                 if !owns(n) { fail EPERM }
-                Hw.w64(n + N_MODE, node_kind(n) | (x & 0xfff))
+                // Nobody makes a program run as a group they aren't in.
+                let taken: u64 = if file_uid() != 0 && !in_group(Hw.r64(n + N_GID)) { 0x400 } else { 0 }
+                Hw.w64(n + N_MODE, node_kind(n) | (x & (0xfff ^ taken)))
             }
             CHANGE_OWNER => {
-                if my_uid() != 0 && (x != NONE || !owns(n) || (y != NONE && y != my_gid())) { fail EPERM }
+                // An owner may name itself, and give a file to any group it is in.
+                if file_uid() != 0 && ((x != NONE && x != Hw.r64(n + N_UID)) || !owns(n) || (y != NONE && y != Hw.r64(n + N_GID) && !in_group(y))) { fail EPERM }
                 if x != NONE { Hw.w64(n + N_UID, x) }
                 if y != NONE { Hw.w64(n + N_GID, y) }
                 // A program that runs as its owner must not do so for the new one.

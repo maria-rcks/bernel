@@ -1143,6 +1143,8 @@ const L_NICE: u64 = 3592
 /// Which processors its thread may run on.
 const L_ALLOWED: u64 = 3552
 const L_LOGIN: u64 = 3544
+/// The user its thread asks for files as, and above it the group.
+const L_ASKS: u64 = 3536
 
 /// Copy process `pid` to `to`, and hold its memory, whose address is then [[R_SPACE]] of the copy. With `thread`, state
 /// and name are that thread's.
@@ -1169,10 +1171,12 @@ fn look_at(pid: u64, serial: u64, thread: u64, to: u64) -> bool needs { Hw } {
         // Running or ready, asleep, stopped, or ended and not waited for.
         let state: u8 = if Hw.r64(r + R_STOPPED) != 0 { 'T' } else { if t == 0 { 'Z' } else { if Hw.vr32(t) == 2 { 'S' } else { 'R' } } }
         Hw.w8(to + L_STATE, state)
+        Hw.w64(to + L_ASKS, Hw.r64(r + R_EUID) | (Hw.r64(r + R_EGID) << 32))
         if t != 0 {
             Hw.w64(to + L_PENDING, Hw.r64(t + T_PENDING))
             Hw.w64(to + L_BLOCKED, Hw.r64(t + T_MASK))
             Hw.w64(to + L_NICE, nice_shown(t))
+            Hw.w64(to + L_ASKS, file_id(t, false) | (file_id(t, true) << 32))
             for i in 0..4 { Hw.w64(to + L_ALLOWED + i * 8, allowed_get(t, i)) }
         }
         Hw.copy(to + L_NAME, if t == 0 { r + R_NAME } else { thread_name(t, false) }, 16)
@@ -1375,7 +1379,8 @@ fn process_status(x: u64, r: u64, space: u64, id: u64) needs { Hw } {
         let real = Hw.r64(r + (if group == 0 { R_UID } else { R_GID }))
         let now = Hw.r64(r + (if group == 0 { R_EUID } else { R_EGID }))
         let saved = Hw.r64(r + (if group == 0 { R_SUID } else { R_SGID }))
-        for v in [real, now, saved, now] {
+        let asks = Hw.r32(r + L_ASKS + group * 4).to_u64()
+        for v in [real, now, saved, asks] {
             out(x, 9)
             say_dec(x, v)
         }

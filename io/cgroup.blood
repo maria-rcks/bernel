@@ -234,7 +234,7 @@ pub fn cg_make(dir: u64, t: Bytes, mode: u64) -> u64 needs { Hw } fails { Errno 
     if mode & S_IFMT != S_IFDIR { fail EPERM }
     for i in 0..t.len { if Hw.r8(t.at + i) == 10 { fail EINVAL } }
     let g = group_new(Hw.r64(dir + N_CGROUP), t)?
-    let own = my_uid() | (my_gid() << 32)
+    let own = file_uid() | (file_gid() << 32)
     for i in 0..4 { Hw.w64(g + G_OWNERS + i * 8, own) }
     let n = try cg_node(Hw.r64(dir + N_FS), g, E_G_FOLDER)
     if n is .Err(_) { let _ = try { group_remove(g)?; true } catch { Errno { .. } => false } } else { node_links(dir, 1) }

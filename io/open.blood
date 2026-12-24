@@ -262,19 +262,23 @@ fn my_id(at: u64) -> u64 needs { Hw } {
 /// run for someone.
 pub fn may(n: u64, want: u64) -> bool needs { Hw } {
     let mode = Hw.vr64(n + N_MODE)
-    if my_uid() == 0 { return want & MAY_SEARCH == 0 || mode & S_IFMT == S_IFDIR || mode & 0x49 != 0 }
-    let bits = if my_uid() == Hw.vr64(n + N_UID) { mode >> 6 } else { if in_group(Hw.vr64(n + N_GID)) { mode >> 3 } else { mode } }
+    let me = file_uid()
+    if me == 0 { return want & MAY_SEARCH == 0 || mode & S_IFMT == S_IFDIR || mode & 0x49 != 0 }
+    let bits = if me == Hw.vr64(n + N_UID) { mode >> 6 } else { if in_group(Hw.vr64(n + N_GID)) { mode >> 3 } else { mode } }
     bits & want == want
 }
 
 /// Whether it may change the mode, owner and times.
-pub fn owns(n: u64) -> bool needs { Hw } { my_uid() == 0 || my_uid() == Hw.vr64(n + N_UID) }
+pub fn owns(n: u64) -> bool needs { Hw } {
+    let me = file_uid()
+    me == 0 || me == Hw.vr64(n + N_UID)
+}
 
 /// A new file is its maker's. In a directory with the set-group bit it has that directory's group.
 pub fn node_owner(dir: u64, n: u64) needs { Hw } {
-    Hw.w64(n + N_UID, my_uid())
+    Hw.w64(n + N_UID, file_uid())
     let inherits = Hw.r64(dir + N_MODE) & 0x400 != 0
-    Hw.w64(n + N_GID, if inherits { Hw.r64(dir + N_GID) } else { my_gid() })
+    Hw.w64(n + N_GID, if inherits { Hw.r64(dir + N_GID) } else { file_gid() })
     if inherits && node_kind(n) == S_IFDIR { Hw.w64(n + N_MODE, Hw.r64(n + N_MODE) | 0x400) }
 }
 

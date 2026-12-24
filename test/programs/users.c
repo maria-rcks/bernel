@@ -47,8 +47,30 @@ static void logins(void) {
     AS(printf("root may be dumped %d", prctl(PR_GET_DUMPABLE)), setresuid(5, 0, 0), printf(", another real user %d", prctl(PR_GET_DUMPABLE)), setgroups(0, 0), printf(", no groups %d", prctl(PR_GET_DUMPABLE)), setresuid(0, 0, 0), printf(", the same %d", prctl(PR_GET_DUMPABLE)), setegid(3), printf(", another group %d\n", prctl(PR_GET_DUMPABLE))); AS(prctl(PR_SET_DUMPABLE, 0, 0, 0, 0); AS(printf("a child of such a one %d\n", prctl(PR_GET_DUMPABLE))); execl("/proc/self/exe", "users", "login", (char *)0)); AS(setuid(9), execl("/as-5", "users", "login", (char *)0));
     umount("/proc");
 }
+// The user and group that files are asked for, apart from the others: setfsuid and setfsgid.
+static long fu(long u) { return syscall(SYS_setfsuid, u); }
+static long fg(long g) { return syscall(SYS_setfsgid, g); }
+static void ids(const char *what) { printf("%s: ", what); FILE *f = fopen("/proc/thread-self/status", "r"); char l[200]; while (f && fgets(l, 200, f)) if (!strncmp(l, "Uid:", 4) || !strncmp(l, "Gid:", 4)) l[strlen(l) - 1] = ' ', printf("%s", l); if (f) fclose(f); long u = fu(-1), g = fg(-1); printf("asks as %ld %ld\n", u, g); }
+static void made(const char *p) { struct stat st; unlink(p); int f = open(p, O_CREAT | O_WRONLY, 0600); if (f < 0) { say("make", f); return; } fstat(f, &st), printf("made by %d %d\n", st.st_uid, st.st_gid), close(f); }
+static void *beside(void *a) { ids("a new thread has its maker's"); fu(8), fg(8), ids("its own"), say("mine as 8", open("/files/five", O_RDONLY)); return 0; }
+static void fsids(void) {
+    mkdir("/proc", 0755), mount("proc", "/proc", "proc", 0, 0), mkdir("/theirs", 0755), chmod("/theirs", 0777); int f = open("/theirs/five", O_CREAT | O_WRONLY, 0600); fchown(f, 5, 5), fchmod(f, 0600), close(f), f = open("/theirs/root", O_CREAT | O_WRONLY, 0600), fchmod(f, 0600), close(f), f = open("/theirs/group", O_CREAT | O_WRONLY, 0640), fchown(f, 0, 6), fchmod(f, 0640), close(f); struct stat st;
+    AS(ids("at first"); long was = fu(1000), now = fu(-1), then = fu(0); printf("%ld %ld %ld\n", was, now, then), was = fg(1000), now = fg(-1), then = fg(0), printf("%ld %ld %ld\n", was, now, then), ids("back again"));
+    AS(fg(5), fu(5), ids("as 5"); who("the others"), say("its file", open("/theirs/five", O_RDWR) > 0), say("root's", open("/theirs/root", O_RDONLY)), made("/theirs/new"), say("give away", chown("/theirs/new", 6, 6)), say("to a group", chown("/theirs/new", -1, 5)), say("another's mode", chmod("/theirs/root", 0644)), say("a device", mknod("/theirs/dev", S_IFCHR | 0600, 0x103)), say("a pipe", mkfifo("/theirs/pipe", 0600)), say("access by the real user", access("/theirs/root", R_OK)), say("by the effective one", faccessat(AT_FDCWD, "/theirs/root", R_OK, AT_EACCESS)), say("still root to kill", kill(1, 0)), say("to set the name", sethostname("x", 1)), say("to mount", mount("t", "/theirs", "tmpfs", MS_REMOUNT, "size=1")), printf("may be dumped %d\n", prctl(PR_GET_DUMPABLE)); if (!fork()) ids("a child"), fflush(stdout), _exit(0); wait(0); execl("/proc/self/exe", "users", "asks", (char *)0));
+    AS(fu(5); ids("only the user"), made("/theirs/new"), say("the group's", open("/theirs/group", O_RDONLY)), fg(6), say("with the group", open("/theirs/group", O_RDONLY) > 0), say("another effective one", seteuid(7)), ids("follows"), fu(0), ids("the real one"), say("root's file", open("/theirs/root", O_RDONLY) > 0), made("/theirs/new"), seteuid(0), ids("back"));
+    AS(fu(5); say("the group", setregid(-1, 9)), ids("only the group follows"), say("the same user", setresuid(-1, 0, -1)), ids("then"), fu(5), say("nothing changes", setresuid(-1, -1, -1)), ids("then"));
+    AS(setresgid(4, 5, 6), setresuid(1, 2, 3), ids("not root"); long was[8]; was[0] = fu(9), was[1] = fu(1), was[2] = fu(3), was[3] = fu(9), was[4] = fu(2), was[5] = fu(0), was[6] = fu(-1); for (int i = 0; i < 7; i++) printf("%ld ", was[i]); puts("the user"); was[0] = fg(9), was[1] = fg(4), was[2] = fg(6), was[3] = fg(9), was[4] = fg(5), was[5] = fg(0), was[6] = fg(-1); for (int i = 0; i < 7; i++) printf("%ld ", was[i]); puts("the group"));
+    AS(setresuid(1, 2, 3), fu(3); setresuid(1, 1, 1), ids("gone with the others"), fu(3), ids("not again")); AS(fu(5), setuid(7), fu(5), ids("root no more"));
+    AS(fu(5), say("setreuid that changes nothing", setreuid(-1, -1)), ids("then"), fu(5), say("setuid to the same", setuid(0)), ids("then"), fu(5), say("setresuid to the same", setresuid(0, 0, 0)), ids("then"), fg(5), say("setresgid to nothing new", setresgid(0, -1, 0)), ids("then"));
+    // The real user counts for access, and a further group is as good as the first.
+    AS(setresgid(7, 0, 0), setresuid(5, 0, 0); say("access as the real user, its own", access("/theirs/five", R_OK | W_OK)), say("root's", access("/theirs/root", R_OK)), say("the real group's", access("/theirs/group", R_OK)), say("by the effective one", faccessat(AT_FDCWD, "/theirs/root", R_OK, AT_EACCESS)), say("but it opens", open("/theirs/root", O_RDONLY) > 0)); mkdir("/theirs/shut", 0700); AS(setresuid(5, 0, 0); say("behind a folder that is root's", access("/theirs/shut/x", F_OK)), say("and by the effective one", faccessat(AT_FDCWD, "/theirs/shut/x", F_OK, AT_EACCESS)));
+    AS(gid_t g[] = {6, 9}; setgroups(2, g), setgid(5), setuid(5), made("/theirs/mine"), say("to a further group", chown("/theirs/mine", -1, 9)), say("to a stranger's", chown("/theirs/mine", -1, 10)), say("to itself", chown("/theirs/mine", 5, -1)), say("set-group, in the group", chmod("/theirs/mine", 02755)), stat("/theirs/mine", &st), printf("%o %d\n", st.st_mode, st.st_gid)); chown("/theirs/mine", 5, 10); AS(setgid(5), setuid(5), say("set-group, not in it", chmod("/theirs/mine", 02755)), stat("/theirs/mine", &st), printf("%o\n", st.st_mode)); AS(say("and by root", chmod("/theirs/mine", 02755)), stat("/theirs/mine", &st), printf("%o\n", st.st_mode));
+    AS(fg(5), fu(5); pthread_t t; pthread_create(&t, 0, beside, 0), pthread_join(t, 0), ids("the thread that made it"), say("its file", open("/theirs/five", O_RDONLY) > 0)); AS(printf("dumped %d", prctl(PR_GET_DUMPABLE)), fu(0), printf(" %d", prctl(PR_GET_DUMPABLE)), fg(3), printf(" %d\n", prctl(PR_GET_DUMPABLE)));
+    AS(say("strange", fu(0x7fffffff)), ids("then"), printf("%ld\n", fu(0xfffffffe)), printf("%ld\n", fu(-1)), say("rubbish above", fu(0x100000005)), printf("%ld\n", fu(-1))); umount("/proc");
+}
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
+    if (argc > 1 && !strcmp(argv[1], "asks")) { ids("after exec"); return 0; }
     if (argc > 1 && !strcmp(argv[1], "login")) { shows("after exec"), printf("may be dumped %d\n", prctl(PR_GET_DUMPABLE)); return 0; }
     if (argc > 1 && !strcmp(argv[1], "sets")) { struct stat st; stat(LOGIN, &st), printf("a user's program, owner %d %d, may be dumped %d\n", st.st_uid, st.st_gid, prctl(PR_GET_DUMPABLE)), shows("at first"), say("nothing", login(LOGIN, "4294967295", 10)), say("sets", login(LOGIN, "5", 1)), shows("then"), say("changes", login(LOGIN, "6", 1)), say("the same", login(LOGIN, "5", 1)), say("leaves", login(LOGIN, "4294967295", 10)), shows("then"); return 0; }
     if (argc > 1) { who(argv[1]), printf("secure %ld, told %ld %ld\n", getauxval(AT_SECURE), getauxval(AT_UID), getauxval(AT_EUID)); return 0; }
@@ -79,6 +101,6 @@ int main(int argc, char **argv) {
     AS(setuid(6), say("a stranger", kill(p, 0)), say("root's", kill(1, SIGTERM)), say("nobody", kill(30000, 0)));
     AS(setuid(5), say("the same user", kill(p, 0)), say("first", kill(1, 0)), say("ends it", kill(p, SIGTERM)));
     int s; waitpid(p, &s, 0), printf("ended by %d\n", WTERMSIG(s));
-    logins(), puts("done"), tcdrain(1);
+    logins(), fsids(), puts("done"), tcdrain(1);
     return 0;
 }

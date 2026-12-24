@@ -400,6 +400,7 @@ pub fn process_clone(frame: u64, flags: u64, stack: u64, parent_tid: u64, child_
     Hw.w64(t + T_MASK, Hw.r64(me + T_MASK))
     sched_inherit(t, me)
     Hw.w64(t + T_LOGIN, Hw.r64(me + T_LOGIN))
+    Hw.w64(t + T_ASKS, Hw.r64(me + T_ASKS))
     if flags & CLONE_VM == 0 || flags & CLONE_VFORK != 0 { Hw.copy(t + T_ALT_SP, me + T_ALT_SP, 24) }
     if flags & CLONE_CHILD_CLEARTID != 0 { Hw.w64(t + T_CLEAR_TID, child_tid) }
     if flags & CLONE_CHILD_SETTID != 0 { Hw.w64(t + T_SET_TID, child_tid) }

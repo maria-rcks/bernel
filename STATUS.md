@@ -18,6 +18,7 @@
 - `epoll`, `eventfd`, `timerfd`, `signalfd`, `rt_sigtimedwait`, `alarm` and `setitimer`, and `prctl` as far as service managers need it
 - `/proc`: processes with their threads, descriptors, memory and mounts, and the figures `ps`, `top` and `free` read
 - users and groups, set-user-id programs, and who may signal whom
+- a user and group for files alone, for each thread (`setfsuid`, `setfsgid`), and `access` for the real user
 - who somebody logged in as, for each thread (`/proc/PID/loginuid`, `sessionid`), and programs that don't let others of their user look into them (`PR_SET_DUMPABLE`)
 - processor time, counted at every tick, and load averages
 - robust futexes

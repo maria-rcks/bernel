@@ -210,4 +210,85 @@ after exec: 4294967295, a session 0
 may be dumped 1
 after exec: 4294967295, a session 0
 may be dumped 0
+at first: Uid:	0	0	0	0 Gid:	0	0	0	0 asks as 0 0
+0 1000 1000
+0 1000 1000
+back again: Uid:	0	0	0	0 Gid:	0	0	0	0 asks as 0 0
+as 5: Uid:	0	0	0	5 Gid:	0	0	0	5 asks as 5 5
+the others: users 0 0 0, groups 0 0 0
+its file: 1 
+root's: -1 Permission denied
+made by 5 5
+give away: -1 Operation not permitted
+to a group: 0 
+another's mode: -1 Operation not permitted
+a device: -1 Operation not permitted
+a pipe: 0 
+access by the real user: 0 
+by the effective one: -1 Permission denied
+still root to kill: 0 
+to set the name: 0 
+to mount: -1 Invalid argument
+may be dumped 0
+a child: Uid:	0	0	0	5 Gid:	0	0	0	5 asks as 5 5
+after exec: Uid:	0	0	0	0 Gid:	0	0	0	0 asks as 0 0
+only the user: Uid:	0	0	0	5 Gid:	0	0	0	0 asks as 5 0
+made by 5 0
+the group's: -1 Permission denied
+with the group: 1 
+another effective one: 0 
+follows: Uid:	0	7	0	7 Gid:	0	0	0	6 asks as 7 6
+the real one: Uid:	0	7	0	0 Gid:	0	0	0	6 asks as 0 6
+root's file: 1 
+made by 0 6
+back: Uid:	0	0	0	0 Gid:	0	0	0	6 asks as 0 6
+the group: 0 
+only the group follows: Uid:	0	0	0	5 Gid:	0	9	9	9 asks as 5 9
+the same user: 0 
+then: Uid:	0	0	0	0 Gid:	0	9	9	9 asks as 0 9
+nothing changes: 0 
+then: Uid:	0	0	0	5 Gid:	0	9	9	9 asks as 5 9
+not root: Uid:	1	2	3	2 Gid:	4	5	6	5 asks as 2 5
+2 2 1 3 3 2 2 the user
+5 5 4 6 6 5 5 the group
+gone with the others: Uid:	1	1	1	1 Gid:	0	0	0	0 asks as 1 0
+not again: Uid:	1	1	1	1 Gid:	0	0	0	0 asks as 1 0
+root no more: Uid:	7	7	7	7 Gid:	0	0	0	0 asks as 7 0
+setreuid that changes nothing: 0 
+then: Uid:	0	0	0	0 Gid:	0	0	0	0 asks as 0 0
+setuid to the same: 0 
+then: Uid:	0	0	0	0 Gid:	0	0	0	0 asks as 0 0
+setresuid to the same: 0 
+then: Uid:	0	0	0	0 Gid:	0	0	0	0 asks as 0 0
+setresgid to nothing new: 0 
+then: Uid:	0	0	0	0 Gid:	0	0	0	5 asks as 0 5
+access as the real user, its own: 0 
+root's: -1 Permission denied
+the real group's: -1 Permission denied
+by the effective one: 0 
+but it opens: 1 
+behind a folder that is root's: -1 Permission denied
+and by the effective one: -1 No such file or directory
+made by 5 5
+to a further group: 0 
+to a stranger's: -1 Operation not permitted
+to itself: 0 
+set-group, in the group: 0 
+102755 9
+set-group, not in it: 0 
+100755
+and by root: 0 
+102755
+a new thread has its maker's: Uid:	0	0	0	5 Gid:	0	0	0	5 asks as 5 5
+its own: Uid:	0	0	0	8 Gid:	0	0	0	8 asks as 8 8
+mine as 8: -1 Not a directory
+the thread that made it: Uid:	0	0	0	5 Gid:	0	0	0	5 asks as 5 5
+its file: 1 
+dumped 1 1 0
+strange: 0 
+then: Uid:	0	0	0	2147483647 Gid:	0	0	0	0 asks as 2147483647 0
+2147483647
+4294967294
+rubbish above: 4294967294 
+5
 done
