@@ -21,7 +21,7 @@ fn table_under(slot: u64) -> u64 needs { Hw } {
 
 /// Map `len` bytes at `va` to `pa` with the largest pages that fit. Nothing may be mapped there yet.
 pub fn map(pml4: u64, va: u64, pa: u64, len: u64, flags: u64) needs { Hw } {
-    let gib = (Hw.cpuid_cd(0x8000_0001, 0) >> 58) & 1 == 1
+    let gib = len >= PAGE_1G && (Hw.cpuid_cd(0x8000_0001, 0) >> 58) & 1 == 1
     let done: u64 = 0
     while done < len {
         let v = va + done
@@ -72,7 +72,7 @@ pub fn reach(pa: u64, len: u64) -> u64 needs { Hw } {
 }
 
 fn map_image(from: u64, to: u64, flags: u64) needs { Hw } {
-    map(global(V_PML4), from, image_pa(from), round_up(to, PAGE_2M) - from, flags | PTE_G)
+    map(global(V_PML4), from, image_pa(from), round_up(to, PAGE) - from, flags | PTE_G)
 }
 
 /// Build the tables from the usable ranges and switch to them.

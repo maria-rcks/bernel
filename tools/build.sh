@@ -11,21 +11,21 @@ for t in blood clang ld.lld llvm-nm llvm-link llvm-objcopy opt llc; do
   command -v $t > /dev/null || { echo "error: $t is not installed"; exit 1; }
 done
 tools/places.sh
-rm -rf out/bc out/bernel; mkdir -p out/bc
+rm -rf out/bc out/bernel out/bernel-boot; mkdir -p out/bc
 CPU=${BERNEL_CPU:-x86-64-v2}
 
 tools/gen-hw.sh blood | cmp -s - kernel/hw.blood || tools/gen-hw.sh blood > kernel/hw.blood
-# Blood has lld join its bitcode to machine code before it goes into the library. So this puts a script in the place of
-# lld that first keeps a copy of all it is given. It is outside of this folder, where Blood wants no links.
+# Keep the separate units so we can omit the hosted runtime. Have lld leave the library in
+# bitcode too, to avoid compiling it to machine code twice. Blood wants no links in the tree.
 llvm=$(dirname "$(readlink -f "$(command -v ld.lld)")"); w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 ln -s "$llvm"/* "$w/"; rm "$w/ld.lld"
 cat > "$w/ld.lld" <<END
 #!/bin/sh
 for a; do case \$a in @*) grep '\.o"*\$' "\${a#@}" | tr -d '"' | xargs -I{} cp {} "$PWD/out/bc/" || exit 1 ;; esac; done
-exec "$llvm/ld.lld" "\$@"
+exec "$llvm/ld.lld" --plugin-opt=emit-llvm "\$@"
 END
 chmod +x "$w/ld.lld"
-BLOOD_LLVM_BIN=$w BLOOD_CPU=generic blood build bernel --emit staticlib --lto full -o out/blood.a
+BLOOD_LLVM_BIN=$w BLOOD_CPU=generic blood build bernel --emit staticlib --opt s --lto full -o out/blood.a
 [ -n "$(ls out/bc)" ] || { echo 'error: Blood gave lld no bitcode'; exit 1; }
 units=
 for f in out/bc/*; do
@@ -36,7 +36,7 @@ tools/gen-hw.sh ir > out/hw.ll
 llvm-link $units out/hw.ll -S -o out/linked.ll 2> out/link.log || { cat out/link.log; exit 1; }
 sed -i -e '/^attributes #/{s/ "frame-pointer"="[a-z-]*"//;s/ { / { noredzone "frame-pointer"="all" /}' \
   -e 's/^target triple = .*/target triple = "x86_64-unknown-none-elf"/' out/linked.ll
-opt -passes='internalize,default<O2>' -mcpu="$CPU" \
+opt -passes='internalize,default<Os>' -mcpu="$CPU" \
   -internalize-public-api-list=bn_main,bn_run,bn_ap_main,bn_ap_run,bn_trap,bn_syscall,bn_thread,bn_blood_trap out/linked.ll -S -o out/kernel.ll
 llc -O2 -mcpu="$CPU" -mattr=-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,-x87,+soft-float \
   -code-model=kernel -relocation-model=static -function-sections out/kernel.ll -o out/kernel.s
@@ -55,3 +55,5 @@ tools/ksyms.sh out/pass1 > out/ksyms.S
 clang -target x86_64-unknown-none-elf -c out/ksyms.S -o out/ksyms.o
 link out/bernel out/ksyms.o
 llvm-size out/bernel
+# Keep the ELF symbols in out/bernel for the profiler. The boot image still has its own table for panics.
+llvm-objcopy --strip-sections out/bernel out/bernel-boot

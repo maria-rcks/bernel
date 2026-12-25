@@ -14,6 +14,7 @@ All but gVisor boot in the same QEMU machine. gVisor has no kernel to boot: it r
 with one layer of virtualization less than the others. Unikraft only loads programs that can lie anywhere, so it gets
 the same source built that way.
 
+KERNELS=bernel,bernel-base,linux-tiny selects builds by name. Extra bernel-* and linux-* images go in out/.
 Every round starts with another kernel, because who follows whom changes some rows. A boot the host took time from is
 done again, up to four times, whatever it said.
 """
@@ -51,32 +52,48 @@ def command(name, dir):
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
             "-kernel", path, "-initrd", archive, "-append", line]
 
-def run(name, dir):
+def run(name, dir, round_number):
     """The middle of each row, or nothing, and how often it was done again."""
     for again in range(5):
         before = stolen()
         try:
-            done = subprocess.run(command(name, dir), stdin=subprocess.DEVNULL, capture_output=True, timeout=60).stdout
+            result = subprocess.run(command(name, dir), stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+            done, error, status = result.stdout, result.stderr, result.returncode
         except subprocess.TimeoutExpired as e:
-            done = e.stdout or b""
-        if stolen() - before <= TAKEN:
+            done, error, status = e.stdout or b"", e.stderr or b"", "timeout"
+        taken = stolen() - before
+        if "KERNELS" in os.environ:
+            print(json.dumps({"round": round_number, "kernel": name, "again": again, "stolen": taken,
+                              "exit": status, "serial": done.decode(errors="replace").splitlines(),
+                              "stderr": error.decode(errors="replace")}), file=sys.stderr, flush=True)
+        if taken <= TAKEN:
             rows = re.findall(r"^bench (.+?) +([\d.]+) +([\d.]+)\s*$", done.decode(errors="replace").replace("\r", ""), re.M)
             return {n: float(middle) for n, _, middle in rows}, again
     return {}, 5
 
 def main():
     rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 5
-    names = [n for n in KERNELS if os.path.exists(os.path.join(OUT, KERNELS[n][0]))]
+    picked = os.environ["KERNELS"].split(",") if "KERNELS" in os.environ else list(KERNELS)
+    for name in picked:
+        if name == "linux-ubuntu":
+            KERNELS[name] = ("vmlinuz", LINUX)
+        elif name.startswith(("bernel-", "linux-")):
+            KERNELS.setdefault(name, (name, LINUX if name.startswith("linux-") else KERNELS["bernel"][1]))
+    names = [n for n in picked if n in KERNELS and os.path.exists(os.path.join(OUT, KERNELS[n][0]))]
+    if names != picked and "KERNELS" in os.environ:
+        sys.exit("missing kernel images: " + ", ".join(n for n in picked if n not in names))
     got = collections.defaultdict(lambda: collections.defaultdict(list))
     with tempfile.TemporaryDirectory() as d:
         os.chmod(d, 0o755)
-        subprocess.run(["cpio", "-id", "--quiet", "bench"], cwd=d, stdin=open(os.path.join(OUT, "programs.cpio"), "rb"), check=True)
-        subprocess.run(["sh", "-c", 'mkdir m && musl-gcc -static-pie -fPIE -O2 -w -o m/bench "$0" && cd m && echo bench | cpio --quiet -o -H newc > ../movable.cpio',
-                        os.path.join(ROOT, "test/programs/bench.c")], cwd=d, check=True)
+        if any(KERNELS[n][0] == "gvisor/runsc" for n in names):
+            subprocess.run(["cpio", "-id", "--quiet", "bench"], cwd=d, stdin=open(os.path.join(OUT, "programs.cpio"), "rb"), check=True)
+        if "Unikraft" in names:
+            subprocess.run(["sh", "-c", 'mkdir m && musl-gcc -static-pie -fPIE -O2 -w -o m/bench "$0" && cd m && echo bench | cpio --quiet -o -H newc > ../movable.cpio',
+                            os.path.join(ROOT, "test/programs/bench.c")], cwd=d, check=True)
         for r in range(rounds):
             for i in range(len(names)):
                 name = names[(r + i) % len(names)]
-                rows, again = run(name, d)
+                rows, again = run(name, d, r + 1)
                 print(f"round {r + 1} {name}: {len(rows)} rows, done again {again} times", file=sys.stderr, flush=True)
                 for row, middle in rows.items():
                     got[row][name].append(middle)

@@ -9,6 +9,8 @@ pub const DIRECT: u64 = 0xffff_8000_0000_0000
 pub const STACKS: u64 = 0xffff_c900_0000_0000
 /// Device registers.
 pub const DEVICES: u64 = 0xffff_c980_0000_0000
+/// Frame owners and payers, indexed by physical frame number. Gaps in RAM need no backing.
+pub const SHARES: u64 = 0xffff_ca00_0000_0000
 /// The kernel image: linked here, loaded at the same offset in physical memory.
 pub const KBASE: u64 = 0xffff_ffff_8000_0000
 
@@ -95,16 +97,15 @@ pub const V_HAS_FSGSBASE: u64 = 4728
 pub const V_NEXT_ID: u64 = 4736
 /// One more than the processor the watchdog found stuck.
 pub const V_STUCK: u64 = 4744
-/// Processors that serve threads, and frames in the kernel's own page tables.
+/// Processors that serve threads, and frames kept for page tables and other permanent uses.
 pub const V_SERVING: u64 = 4752
 pub const V_TABLE_FRAMES: u64 = 4760
 /// Page tables of programs.
 pub const V_PAGE_TABLES: u64 = 1832
 /// Where `main` waits for programs to end.
 pub const V_DONE_QUEUE: u64 = 4800
-/// How many owners each frame has beyond the first, 4 bytes each, and how many frames that covers.
-pub const V_SHARES: u64 = 4832
-pub const V_SHARES_LEN: u64 = 4840
+/// Once the page tables are ready the allocator can extend the owner table itself.
+pub const V_SHARES_READY: u64 = 4832
 /// Who has each number: 16 bytes each, a thread and a process.
 pub const V_IDS: u64 = 4848
 /// All processes, linked.
