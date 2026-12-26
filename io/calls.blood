@@ -689,7 +689,8 @@ fn call_readlink(fd: u64, at: u64, to: u64, room: u64) -> u64 needs { Hw } fails
     let r: Result<u64, Errno> = try {
         let n = node_of(p)
         if node_kind(n) != S_IFLNK { fail EINVAL }
-        if kind_of(n) == FS_PROC { return_link(n, buf_user(to, smaller(room, PAGE))?)? } else { node_read(n, mut buf_user(to, smaller(room, PAGE))?, 0, 0)? }
+        let b = buf_user(to, smaller(room, PAGE))?
+        if kind_of(n) == FS_PROC { return_link(n, b)? } else { node_read(n, mut b, 0, 0)? }
     }
     place_let_go(p)
     unpack(r)?
