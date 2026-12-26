@@ -168,12 +168,17 @@ def main():
             if wrong[n][row]:
                 cells.append(f"wrong ×{wrong[n][row]} ({count})")
                 samples.clear()  # bars.py must not rank the successful subset.
-            elif samples:
+            elif len(samples) == rounds:
                 cells.append(f"{statistics.median(samples):.0f} ({min(samples):.0f} to {max(samples):.0f}, {count})")
+            elif samples:
+                cells.append(f"incomplete ({count})")
             else:
                 cells.append(f"failed ({count})")
         print(f"| {row} | " + " | ".join(cells) + " |")
     with open(os.path.join(OUT, "rivals.json"), "w") as out:
+        # If every kernel missed a round, no list tells bars.py how many were requested.
+        if failed:
+            got["rounds"] = rounds
         json.dump(got, out)
     if failed or any(wrong.values()):
         sys.exit("benchmark failed: incomplete rounds or wrong answers")
