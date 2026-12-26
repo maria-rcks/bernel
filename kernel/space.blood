@@ -62,8 +62,21 @@ const MMAP_LOW: u64 = 0x1_0000
 const SH_COUNT: u64 = 0
 const SH_PAGES: u64 = 8
 const SH_LAST: u64 = 16
-/// Only on the first line, with the space held alone. Whether new areas are locked in memory.
+/// Only on the first line, with the space held alone. Whether new areas are locked in memory,
+/// and the sequential swap-in stream used to prefer reclaiming pages already passed.
 const SH_FUTURE: u64 = 24
+const SH_SEQ_LAST: u64 = 32
+const SH_SEQ_END: u64 = 40
+const SH_SEQ_HAND: u64 = 48
+const SH_SEQ_STATE: u64 = 56
+
+const SEQ_NONE: u64 = 0
+const SEQ_FWD: u64 = 1
+const SEQ_REV: u64 = 2
+const SEQ_GAP: u64 = 64 * PAGE
+const SEQ_MARGIN: u64 = 32 * PAGE
+const SEQ_WINDOW: u64 = 2048 * PAGE
+const SEQ_MIN_STREAK: u64 = 2
 
 @inline
 fn sharer_of(space: u64, cpu: u64) -> u64 needs { Hw } { Hw.r64(space + S_SHARERS) + cpu % 64 * 64 }
@@ -152,7 +165,10 @@ pub fn tlb_all() needs { Hw } {
     program_forgets()
 }
 
-fn space_changed(space: u64) needs { Hw } { Hw.w64(space + S_CHANGES, Hw.r64(space + S_CHANGES) + 1) }
+fn space_changed(space: u64) needs { Hw } {
+    Hw.w64(space + S_CHANGES, Hw.r64(space + S_CHANGES) + 1)
+    Hw.w64(Hw.r64(space + S_SHARERS) + SH_SEQ_STATE, SEQ_NONE)
+}
 
 // ---- spaces
 
@@ -472,7 +488,8 @@ fn can_evict(e: u64) -> bool needs { Hw } {
 
 /// Hold the space alone through the transfer. The disk is dedicated, so this waits only on virtio,
 /// never on a file lock that might already be held by the faulting thread.
-fn page_out(space: u64, at: u64, entry: u64, stop: u64, avoid: u64) -> bool needs { Hw } {
+/// Returns the address after the reclaimed run, or 0 if nothing was reclaimed.
+fn page_out(space: u64, at: u64, entry: u64, stop: u64, avoid: u64, update_hand: bool) -> u64 needs { Hw } {
     let entries: [u64; 32] = [0; 32]
     let n: u64 = 0
     while n < 32 && at + n * PAGE < stop && at + n * PAGE != avoid {
@@ -482,8 +499,9 @@ fn page_out(space: u64, at: u64, entry: u64, stop: u64, avoid: u64) -> bool need
         n += 1
     }
     let (first, count) = swap_take(n)
-    if count == 0 { return false }
-    Hw.w64(space + S_HAND, at + count * PAGE)
+    if count == 0 { return 0 }
+    let next = at + count * PAGE
+    if update_hand { Hw.w64(space + S_HAND, next) }
     for i in 0..count { Hw.store_rel64(entry + i * 8, (first + i) * PAGE | PTE_SWAP) }
     // Even a processor with a cached writable translation must stop before the device reads these frames.
     forget_pages(space, at, count)
@@ -492,17 +510,17 @@ fn page_out(space: u64, at: u64, entry: u64, stop: u64, avoid: u64) -> bool need
             Hw.store_rel64(entry + i * 8, entries[i])
             swap_drop(first + i)
         }
-        return false
+        return 0
     }
     pages_count(space, NONE - count + 1)
     Hw.w64(space + S_SWAPPED, space_swapped(space) + count)
     for i in 0..count { frame_free(entries[i] & PTE_ADDR) }
-    true
+    next
 }
 
-/// Walk once from the last victim, skipping holes, locked memory, shared frames and shared tables.
+/// Walk once from `from` up to `to`, skipping holes, locked memory, shared frames and shared tables.
 /// Only private anonymous pages paid for outside a limited group are eligible.
-fn reclaim_range(space: u64, from: u64, to: u64, avoid: u64) -> bool needs { Hw } {
+fn reclaim_range(space: u64, from: u64, to: u64, avoid: u64, update_hand: bool) -> u64 needs { Hw } {
     let x = area_find(space, from)
     while x != 0 && area_from(x) < to {
         let a = area_read(x)
@@ -524,13 +542,100 @@ fn reclaim_range(space: u64, from: u64, to: u64, avoid: u64) -> bool needs { Hw 
                 let entry = DIRECT + (table & PTE_ADDR) + (at / PAGE % 512) * 8
                 while at < stop {
                     let e = Hw.vr64(entry)
-                    if at != avoid && can_evict(e) { return page_out(space, at, entry, stop, avoid) }
+                    if at != avoid && can_evict(e) { return page_out(space, at, entry, stop, avoid, update_hand) }
                     at += PAGE
                     entry += 8
                 }
             }
             at = next_touched(space, stop, end)
         }
+    }
+    0
+}
+
+/// Record a swap-in under `space_lock` so sequential scans can evict pages they have already passed
+/// instead of letting `S_HAND` evict pages just ahead of the scan.
+fn seq_note(space: u64, at: u64, count: u64) needs { Hw } {
+    let seq = Hw.r64(space + S_SHARERS)
+    let end = at + count * PAGE
+    let last = Hw.r64(seq + SH_SEQ_LAST)
+    let prev_end = Hw.r64(seq + SH_SEQ_END)
+    let state = Hw.r64(seq + SH_SEQ_STATE)
+    let dir = state & 3
+    let streak = state >> 2
+    if prev_end != 0 && at >= prev_end && at - prev_end <= SEQ_GAP {
+        let hand = Hw.r64(seq + SH_SEQ_HAND)
+        if dir == SEQ_FWD {
+            streak = smaller(streak + 1, 255)
+            if at > SEQ_WINDOW && hand < at - SEQ_WINDOW { hand = at - SEQ_WINDOW }
+        } else {
+            dir = SEQ_FWD
+            streak = 2
+            hand = last
+        }
+        Hw.w64(seq + SH_SEQ_HAND, hand)
+        Hw.w64(seq + SH_SEQ_STATE, (streak << 2) | dir)
+    } else if last != 0 && at < last && last - at <= SEQ_GAP {
+        let hand = Hw.r64(seq + SH_SEQ_HAND)
+        if dir == SEQ_REV {
+            streak = smaller(streak + 1, 255)
+            if hand > end + SEQ_WINDOW { hand = end + SEQ_WINDOW }
+        } else {
+            dir = SEQ_REV
+            streak = 2
+            hand = prev_end
+        }
+        Hw.w64(seq + SH_SEQ_HAND, hand)
+        Hw.w64(seq + SH_SEQ_STATE, (streak << 2) | dir)
+    } else {
+        Hw.w64(seq + SH_SEQ_HAND, 0)
+        Hw.w64(seq + SH_SEQ_STATE, SEQ_NONE)
+    }
+    Hw.w64(seq + SH_SEQ_LAST, at)
+    Hw.w64(seq + SH_SEQ_END, end)
+}
+
+/// Bounded preference for eligible pages safely behind an active sequential swap-in stream.
+/// Leaves `S_HAND` untouched and returns false to fall back to the normal sweep when none fit.
+fn reclaim_behind(space: u64, avoid: u64) -> bool needs { Hw } {
+    let seq = Hw.r64(space + S_SHARERS)
+    let state = Hw.r64(seq + SH_SEQ_STATE)
+    let dir = state & 3
+    let streak = state >> 2
+    if streak < SEQ_MIN_STREAK { return false }
+    let last = Hw.r64(seq + SH_SEQ_LAST)
+    let prev_end = Hw.r64(seq + SH_SEQ_END)
+    let hand = Hw.r64(seq + SH_SEQ_HAND)
+    if dir == SEQ_FWD {
+        if avoid < last || avoid > prev_end + SEQ_GAP {
+            Hw.w64(seq + SH_SEQ_STATE, SEQ_NONE)
+            return false
+        }
+        if avoid <= SEQ_MARGIN { return false }
+        let limit = avoid - SEQ_MARGIN
+        let from = if limit > SEQ_WINDOW && hand < limit - SEQ_WINDOW { limit - SEQ_WINDOW } else { hand }
+        if from + 32 * PAGE > limit { return false }
+        let next = reclaim_range(space, from, limit, avoid, false)
+        if next != 0 {
+            Hw.w64(seq + SH_SEQ_HAND, next)
+            return true
+        }
+        Hw.w64(seq + SH_SEQ_HAND, limit)
+        return false
+    }
+    if dir == SEQ_REV {
+        if avoid > prev_end || (last > SEQ_GAP && avoid < last - SEQ_GAP) {
+            Hw.w64(seq + SH_SEQ_STATE, SEQ_NONE)
+            return false
+        }
+        if avoid >= USER_END - SEQ_MARGIN { return false }
+        let from = avoid + SEQ_MARGIN
+        let limit = if hand > from + SEQ_WINDOW { from + SEQ_WINDOW } else { hand }
+        if from + 32 * PAGE > limit { return false }
+        let start = limit - 32 * PAGE
+        let next = reclaim_range(space, start, limit, avoid, false)
+        Hw.w64(seq + SH_SEQ_HAND, start)
+        return next != 0
     }
     false
 }
@@ -539,7 +644,7 @@ fn reclaim_range(space: u64, from: u64, to: u64, avoid: u64) -> bool needs { Hw 
 fn reclaim_one(space: u64, avoid: u64) -> bool needs { Hw } {
     space_lock(space)
     let start = Hw.r64(space + S_HAND)
-    let done = swap_room() && (reclaim_range(space, start, USER_END, avoid) || (start != 0 && reclaim_range(space, 0, start, avoid)))
+    let done = swap_room() && (reclaim_behind(space, avoid) || reclaim_range(space, start, USER_END, avoid, true) != 0 || (start != 0 && reclaim_range(space, 0, start, avoid, true) != 0))
     space_unlock(space)
     done
 }
@@ -555,7 +660,7 @@ fn page_in(space: u64, at: u64, write: bool, exec: bool) -> Fault needs { Hw } {
     if entry == 0 { return .NoMemory }
     let e = Hw.r64(entry)
     if e & PTE_SWAP == 0 { return .Served }
-    let frame = frame_try()
+    let frame = frame_unclean()
     let paid = page_paid(frame)
     if paid != .Served { return paid }
     let block = e / PAGE
@@ -566,7 +671,7 @@ fn page_in(space: u64, at: u64, write: bool, exec: bool) -> Fault needs { Hw } {
     let stop = smaller(a.to, round_down(at, TABLE_SPAN) + TABLE_SPAN)
     if Hw.vr64(Hw.at_k_vars() + V_FRAMES_FREE) >= 768 {
         while count < 32 && at + count * PAGE < stop && Hw.r64(entry + count * 8) == e + count * PAGE {
-            let next = frame_try()
+            let next = frame_unclean()
             if page_paid(next) != .Served { break }
             entries[count] = next
             count += 1
@@ -588,6 +693,7 @@ fn page_in(space: u64, at: u64, write: bool, exec: bool) -> Fault needs { Hw } {
     }
     pages_count(space, count)
     Hw.w64(space + S_SWAPPED, space_swapped(space) - count)
+    seq_note(space, at, count)
     .Served
 }
 
