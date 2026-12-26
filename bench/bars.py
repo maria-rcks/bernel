@@ -63,9 +63,10 @@ def table(rows, *, boots=False):
 def main():
     calls = json.load(open(sys.argv[1]))
     boots = collections.defaultdict(lambda: collections.defaultdict(list))
+    first = "start the machine, to the first program's first line, ms"
     for line in open(sys.argv[2]):
         r = json.loads(line); k = BOOT[r["kernel"]]
-        if r["what"] == "first" and r["first_ms"]: boots["start the machine, to the first program's first line, ms"][k].append(r["first_ms"])
+        if r["what"] == "first" and r["first_ms"]: boots[first][k].append(r["first_ms"])
         if r["what"] == "script" and r["last_ms"]: boots["the same, to the end of a shell script, ms"][k].append(r["last_ms"])
         if r["what"] == "script" and r["used_kb"]: boots["memory in use after it, MiB"][k].append(r["used_kb"] / 1024)
     one, a = table(calls)
@@ -79,7 +80,7 @@ def main():
         text, k = re.subn(rf"(<!-- {mark} -->\n).*?(<!-- end -->)", lambda m: m[1] + "\n".join(lines) + "\n" + m[2], text, flags=re.S)
         assert k == 1, mark
     tests = []
-    rows = [("Start the machine", "ms", next(iter(boots.values()), {}))]
+    rows = [("Start the machine", "ms", boots.get(first, {}))]
     rows += [(title, "ns", calls.get(row, {})) for title, row in CHART]
     for title, unit, by in rows:
         bars = {}
