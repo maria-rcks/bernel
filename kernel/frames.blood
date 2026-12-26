@@ -6,6 +6,8 @@
 namespace bernel
 
 const BATCH: u64 = 32
+/// Low bit of C_FRAMES: the short list is still a contiguous run from the frontier.
+const FRESH: u64 = 1
 /// Whole batches a processor keeps besides its short list.
 const KEEP: u64 = 4
 
@@ -110,10 +112,13 @@ fn refill(cpu: u64) needs { Hw } {
     let flags = lock(vars + V_FRAME_LOCK)
     let head = Hw.r64(vars + V_FRAME_LIST)
     let got = BATCH
-    let new: u64 = 0
     if head != 0 { Hw.w64(vars + V_FRAME_LIST, Hw.r64(DIRECT + head)) } else {
-        new = frontier_take(BATCH * PAGE, PAGE)
-        if new == 0 {
+        let new = frontier_take(BATCH * PAGE, PAGE)
+        if new != 0 {
+            // Writing a list here could fault in a second frame from the host with interrupts off.
+            // Take frames from the high end as usual, without touching the run itself.
+            head = new | FRESH
+        } else {
             // The last ones are scattered.
             got = 0
             while got < BATCH {
@@ -126,10 +131,6 @@ fn refill(cpu: u64) needs { Hw } {
     }
     Hw.w64(vars + V_FRAMES_FREE, Hw.r64(vars + V_FRAMES_FREE) - got)
     unlock(vars + V_FRAME_LOCK, flags)
-    if new != 0 {
-        for i in 1..BATCH { Hw.w64(DIRECT + new + i * 8, new + i * PAGE) }
-        head = new
-    }
     Hw.w64(cpu + C_FRAMES, head)
     Hw.w64(cpu + C_FRAMES_LEN, got)
 }
@@ -152,7 +153,9 @@ pub fn frame_unclean() -> u64 needs { Hw } {
     if n != 0 {
         // The one that holds the list goes last.
         let head = Hw.r64(cpu + C_FRAMES)
-        frame = if n == 1 { head } else { Hw.r64(DIRECT + head + (n - 1) * 8) }
+        frame = if head & FRESH != 0 { head - FRESH + (n - 1) * PAGE } else {
+            if n == 1 { head } else { Hw.r64(DIRECT + head + (n - 1) * 8) }
+        }
         Hw.w64(cpu + C_FRAMES_LEN, n - 1)
     }
     Hw.irq_restore(flags)
@@ -281,7 +284,13 @@ fn frame_release(frame: u64) needs { Hw } {
 @inline
 fn frame_put(cpu: u64, frame: u64) needs { Hw } {
     let n = Hw.r64(cpu + C_FRAMES_LEN)
-    if n == 0 { Hw.w64(cpu + C_FRAMES, frame) } else { Hw.w64(DIRECT + Hw.r64(cpu + C_FRAMES) + n * 8, frame) }
+    let head = Hw.r64(cpu + C_FRAMES)
+    if n == 0 || head & FRESH != 0 {
+        // The returned frame can hold the remaining addresses. Only ordinary lists go on
+        // to frames_whole, even when this is the first frame returned after a refill.
+        for i in 0..n { Hw.w64(DIRECT + frame + (i + 1) * 8, head - FRESH + i * PAGE) }
+        Hw.w64(cpu + C_FRAMES, frame)
+    } else { Hw.w64(DIRECT + head + n * 8, frame) }
     Hw.w64(cpu + C_FRAMES_LEN, n + 1)
     if n + 1 == BATCH { frames_whole(cpu) }
 }
