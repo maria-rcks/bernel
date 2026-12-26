@@ -702,9 +702,13 @@ fn unmap(space: u64, from: u64, len: u64) needs { Hw } fails { Errno } {
     if !page_range(from, len) { fail EINVAL }
     let to = from + round_up(len, PAGE)
     tables_own(space, from, to)?
-    area_split(space, from)?
-    area_split(space, to)?
+    // When a mapping goes away whole, one lookup finds both borders.
     let x = area_find(space, from)
+    if x != 0 && area_from(x) < from {
+        area_split(space, from)?
+        x = area_next(x)
+    }
+    if x != 0 && area_to(x) != to { area_split(space, to)? }
     while x != 0 && area_from(x) < to {
         let next = area_next(x)
         area_remove(space, x)
@@ -796,7 +800,8 @@ fn tables_take(space: u64, from: u64, to: u64, shift: u64) needs { Hw } {
 fn map_at(space: u64, a: Area) needs { Hw } fails { Errno } {
     if !page_range(a.from, a.to - a.from) || a.from < MMAP_LOW { fail EINVAL }
     if !limit_space(space, a.to - a.from, if a.shared == 0 && a.prot & PROT_WRITE != 0 { a.to - a.from } else { 0 }) { fail ENOMEM }
-    unmap(space, a.from, a.to - a.from)?
+    // In a gap there are no pages to drop and no areas to split. Still tell faults that slept.
+    if area_free(space, a.from, a.to) { space_changed(space) } else { unmap(space, a.from, a.to - a.from)? }
     let x = area_add(space, a)?
     if a.file != 0 { file_keep(a.file) }
     area_join(space, x)

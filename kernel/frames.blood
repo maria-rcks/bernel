@@ -77,10 +77,26 @@ fn frontier_take(len: u64, align: u64) -> u64 needs { Hw } {
         let next = round_up(Hw.r64(at), align)
         let end = Hw.r64(at + 8)
         if next < end && end - next >= len {
+            if global(V_SHARES_READY) != 0 {
+                // Boot covered the start of every region. Only crossing into another 2 MiB can need a page.
+                // Take it off the far end, under this same lock. It stays for good and needs no owner entry.
+                let boundary = round_up(next, PAGE_2M)
+                while boundary < next + len {
+                    let va = share_at(boundary)
+                    if !mapped(va) {
+                        end -= PAGE
+                        Hw.w64(at + 8, end)
+                        set_global(V_FRAMES_FREE, global(V_FRAMES_FREE) - 1)
+                        let _ = Hw.add64(Hw.at_k_vars() + V_TABLE_FRAMES, 1)
+                        Hw.zero(DIRECT + end, PAGE)
+                        map(global(V_PML4), va, end, PAGE, PTE_W | PTE_NX | PTE_G)
+                        if end - next < len { break }
+                    }
+                    boundary += PAGE_2M
+                }
+                if end - next < len { continue }
+            }
             Hw.w64(at, next + len)
-            // Whoever gets a frame for the first time is its only owner. Clearing this for all memory at boot would touch
-            // a part of it that nobody may ever need.
-            if global(V_SHARES) != 0 { Hw.zero(share_at(next), len / PAGE * 8) }
             return next
         }
         if len == PAGE { set_global(V_REGION, i + 1) }
@@ -166,32 +182,48 @@ pub fn frame() -> u64 needs { Hw } {
     f
 }
 
-/// Make room to count owners, for all memory up to the highest frame.
+/// One zeroed page counts the owners of 2 MiB of RAM. Map the first such page in each GiB of each
+/// region now. This makes every level of page tables that [[frontier_take]] will need, so mapping
+/// another page there cannot call the allocator while it holds the frame lock.
 pub fn shares_start() needs { Hw } {
-    let top: u64 = 0
     for i in 0..global(V_REGIONS) {
-        let end = Hw.r64(Hw.at_k_vars() + V_REGION_TABLE + i * 16 + 8)
-        if end > top { top = end }
-    }
-    let frames = top / PAGE
-    let bytes = round_up(frames * 8, PAGE)
-    let at = frames_run(bytes / PAGE)
-    if at == 0 { panic("no room to count frame owners") }
-    set_global(V_SHARES, DIRECT + at)
-    set_global(V_SHARES_LEN, frames)
-    // The frames handed out before this table was there, itself included.
-    for i in 0..global(V_REGIONS) {
-        let r = Hw.at_k_vars() + V_REGION_TABLE + i * 16
         let first = Hw.r64(Hw.at_k_vars() + V_REGION_FIRST + i * 8)
-        if Hw.r64(r) > first { Hw.zero(share_at(first), (Hw.r64(r) - first) / PAGE * 8) }
+        let end = Hw.r64(Hw.at_k_vars() + V_REGION_TABLE + i * 16 + 8)
+        let at = round_down(first, PAGE_2M)
+        while at < end {
+            let va = share_at(at)
+            // Two regions can start in the same 2 MiB.
+            if !mapped(va) { map(global(V_PML4), va, frame_for_good(), PAGE, PTE_W | PTE_NX | PTE_G) }
+            at = round_down(at, PAGE_1G) + PAGE_1G
+        }
     }
+    // Count frames already given out, including the ones used here. Making a mapping can advance
+    // any frontier, even one we have passed, so finish with a pass that allocates nothing.
+    let more = true
+    while more {
+        more = false
+        for i in 0..global(V_REGIONS) {
+            let first = Hw.r64(Hw.at_k_vars() + V_REGION_FIRST + i * 8)
+            let next = Hw.r64(Hw.at_k_vars() + V_REGION_TABLE + i * 16)
+            let at = round_down(first, PAGE_2M) + PAGE_2M
+            while at < next {
+                let va = share_at(at)
+                if !mapped(va) {
+                    map(global(V_PML4), va, frame_for_good(), PAGE, PTE_W | PTE_NX | PTE_G)
+                    more = true
+                }
+                at += PAGE_2M
+            }
+        }
+    }
+    set_global(V_SHARES_READY, 1)
 }
 
 /// How many owners a frame has beyond the first, 4 bytes, and which control group pays for it, 4 bytes: its address
 /// among all memory in units of 256 bytes, or 0. Groups lie at multiples of 1024, so two bits are left for what the page
 /// is for.
 @inline
-fn share_at(frame: u64) -> u64 needs { Hw } { global(V_SHARES) + frame / PAGE * 8 }
+fn share_at(frame: u64) -> u64 needs { Hw } { SHARES + frame / PAGE * 8 }
 
 /// Control group `g` pays for a new frame until it is free again.
 pub fn payer_note(frame: u64, g: u64, kind: u64) needs { Hw } { Hw.w32(share_at(frame) + 4, (((g - DIRECT) >> 8) | kind).to_u32()) }

@@ -184,6 +184,8 @@ Needs Blood 0.0.22, clang, LLVM and lld 18, QEMU, and for the test programs `mus
     ARCHIVE=out/programs.cpio CPUS=4 tools/run.sh init=/hello
     test/boot.sh && test/programs.sh
 
+For a smaller image to pass to QEMU, use `out/bernel-boot`. It keeps the names for panic reports. The profiler and tests use `out/bernel`, which also has the ELF symbols.
+
 To compare with Linux, put a kernel image at `out/vmlinuz`. To test blibc too, copy its `out/lib` to `out/blibc/lib` before `tools/archive.sh`.
 
 On the command line: `quiet` prints less, `marks` shows where the boot's time went, `selftest` tests all processors first, `init=NAME` picks the program, ` -- ` at the end starts its arguments, `root=/dev/vda`, `root=/dev/vda1` or `root=PARTUUID=...` takes the root from a disk or a partition, read-only unless there is also `rw`, `runs=N` repeats it, `trace` logs every system call, `everywhere` runs it on every processor, `stay` keeps the machine up, and `die=` with `panic`, `overflow`, `bounds`, `null`, `text`, `data`, `direct`, `stack`, `early`, `twice`, `stuck` or `deaf` ends it that way. `settle` waits at the end until nothing is left and counts what was not given back. `write=` names the disks of a PC that may be written, and `defend=` and `meltdown=` choose the defenses, see [docs/metal.md](docs/metal.md).

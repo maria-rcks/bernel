@@ -26,13 +26,32 @@ def cell(v):
     digits = 1 if v and statistics.median(v) < 20 else 0
     return f"{statistics.median(v):,.{digits}f} ({min(v):,.{digits}f} to {max(v):,.{digits}f})" if v else "-"
 
-def table(rows):
+def table(rows, *, boots=False):
+    """Keep only eligible series in rows so the charts use the same samples."""
+    if boots:
+        rounds = None  # The separate boot.jsonl run can have different coverage.
+    elif "rounds" in rows:
+        rounds = rows.pop("rounds")
+        if type(rounds) is not int or rounds < 1:
+            sys.exit("invalid rival round count")
+    else:
+        # Older files only recorded samples. All calls shared one round count.
+        rounds = max((len(v) for by in rows.values() for v in by.values() if v), default=0)
     count = collections.Counter()
     out = ["| | " + " | ".join(ORDER) + " | bernel |", "|---|" + "--:|" * len(ORDER) + "---|"]
-    for name, by in rows.items():
-        by = {k: v for k, v in by.items() if v}
-        how, best = verdict(by)
-        count[how] += 1
+    for name, samples in rows.items():
+        by = {}
+        for k, v in samples.items():
+            if not v: continue
+            if rounds is not None and len(v) != rounds:
+                print(f"{name}, {k}: excluded n={len(v)}/{rounds}", file=sys.stderr)
+                continue
+            by[k] = v
+        rows[name] = by
+        how = "-"
+        if US in by and len(by) > 1:
+            how, best = verdict(by)
+            count[how] += 1
         # Of the level ones, say who has the better middle.
         if how == "level":
             leads = statistics.median(by[best]) < statistics.median(by[US])
@@ -44,13 +63,14 @@ def table(rows):
 def main():
     calls = json.load(open(sys.argv[1]))
     boots = collections.defaultdict(lambda: collections.defaultdict(list))
+    first = "start the machine, to the first program's first line, ms"
     for line in open(sys.argv[2]):
         r = json.loads(line); k = BOOT[r["kernel"]]
-        if r["what"] == "first" and r["first_ms"]: boots["start the machine, to the first program's first line, ms"][k].append(r["first_ms"])
+        if r["what"] == "first" and r["first_ms"]: boots[first][k].append(r["first_ms"])
         if r["what"] == "script" and r["last_ms"]: boots["the same, to the end of a shell script, ms"][k].append(r["last_ms"])
         if r["what"] == "script" and r["used_kb"]: boots["memory in use after it, MiB"][k].append(r["used_kb"] / 1024)
     one, a = table(calls)
-    two, b = table(boots)
+    two, b = table(boots, boots=True)
     total = a + b
     n = total["fastest"] + total["level"] + total["behind"]
     count = f"Of {n} rows bernel is fastest in {total['fastest']}, level in {total['level']} and behind in {total['behind']}, always against the best of all others. In {total['led']} of the level ones somebody else has the better middle."
@@ -59,14 +79,20 @@ def main():
     for mark, lines in (("count", [count]), ("calls", one), ("boots", two)):
         text, k = re.subn(rf"(<!-- {mark} -->\n).*?(<!-- end -->)", lambda m: m[1] + "\n".join(lines) + "\n" + m[2], text, flags=re.S)
         assert k == 1, mark
-    open(path, "w").write(text)
-    tests = [("Start the machine", "ms", {})] + [(title, "ns", {}) for title, _ in CHART]
-    rows = [list(boots.values())[0]] + [calls[row] for _, row in CHART]
-    for (title, unit, bars), by in zip(tests, rows):
+    tests = []
+    rows = [("Start the machine", "ms", boots.get(first, {}))]
+    rows += [(title, "ns", calls.get(row, {})) for title, row in CHART]
+    for title, unit, by in rows:
+        bars = {}
         for k, v in by.items():
             if k == "same, mitigations off" or not v: continue
             value, name = statistics.median(v), SHORT.get(k, k)
             bars[name] = min(value, bars.get(name, value))
+        if bars:
+            tests.append((title, unit, bars))
+    if not tests:
+        sys.exit("no complete chart samples")
+    open(path, "w").write(text)
     for mode, svg in races.races(US, tests).items():
         open(os.path.join(ROOT, "docs", f"numbers-{mode}.svg"), "w").write(svg)
     print(count)
