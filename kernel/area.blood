@@ -23,9 +23,13 @@ const AR_SPACE: u64 = 104
 const AR_SAME_NEXT: u64 = 112
 const AR_SAME_BEFORE: u64 = 120
 const AR_ROUND: u64 = 128
+const AR_LOCKED: u64 = 136
 pub const AREA_SIZE: u64 = 144
 /// As many as Linux allows by default.
 pub const AREAS_MAX: u64 = 65530
+
+pub fn area_locked(x: u64) -> bool needs { Hw } { Hw.r64(x + AR_LOCKED) != 0 }
+pub fn area_lock_set(x: u64, keep: bool) needs { Hw } { Hw.w64(x + AR_LOCKED, if keep { 1 } else { 0 }) }
 
 /// `from..to` with these rights. The first `len` bytes come from the open file `file`, from its byte `offset` on; the
 /// rest is zero. Without a file, `file` and `len` are 0. `shared` is 1 when others see what is written, and 2 for the
@@ -219,6 +223,7 @@ pub fn area_split(space: u64, at: u64) needs { Hw } fails { Errno } {
         fail e
     }
     if file != 0 { file_keep(file) }
+    if r is .Ok(tail) { area_lock_set(tail, area_locked(x)) }
     Hw.w64(x + AR_LEN, in_head)
 }
 
@@ -247,7 +252,7 @@ pub fn area_join(space: u64, x: u64) needs { Hw } {
 }
 
 fn area_alike(a: u64, b: u64) -> bool needs { Hw } {
-    Hw.r64(a + AR_TO) == Hw.r64(b + AR_FROM) && Hw.r64(a + AR_FILE) == 0 && Hw.r64(b + AR_FILE) == 0
+    area_locked(a) == area_locked(b) && Hw.r64(a + AR_TO) == Hw.r64(b + AR_FROM) && Hw.r64(a + AR_FILE) == 0 && Hw.r64(b + AR_FILE) == 0
         && Hw.r64(a + AR_PROT) == Hw.r64(b + AR_PROT) && Hw.r64(a + AR_SHARED) == 0 && Hw.r64(b + AR_SHARED) == 0
 }
 

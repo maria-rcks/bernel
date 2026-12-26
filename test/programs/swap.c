@@ -1,0 +1,174 @@
+// Run only as init under test/swap.sh. The guest gets a private scratch disk.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/swap.h>
+#include <sys/sysinfo.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define DISK "/dev/vda"
+#define PAGE 4096
+#define PAGES (144 * 256)
+#define CHECK(x) do { if (!(x)) { printf("failed at %d: %s (%s)\n", __LINE__, #x, strerror(errno)); exit(1); } } while (0)
+
+static long field(const char *path, const char *key) {
+    FILE *f = fopen(path, "r");
+    CHECK(f);
+    char line[256], name[64];
+    long value;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "%63s %ld", name, &value) == 2 && !strcmp(name, key)) {
+            fclose(f);
+            return value;
+        }
+    }
+    CHECK(0);
+}
+
+static void wait_ok(pid_t child) {
+    int status;
+    CHECK(child > 0 && waitpid(child, &status, 0) == child && status == 0);
+}
+
+static unsigned char resident[PAGES];
+static uint64_t word(size_t i) { return (i + 1) * UINT64_C(0x9e3779b97f4a7c15); }
+
+// Keep a writable translation hot on another thread as reclaim passes it.
+static atomic_int stop, running;
+static void *change(void *arg) {
+    volatile uint64_t *v = arg;
+    uint64_t n = *v;
+    atomic_store(&running, 1);
+    do {
+        *v = ++n;
+        CHECK(*v == n);
+    } while (!atomic_load(&stop));
+    *v = word(512);
+    return NULL;
+}
+
+static void failed_writes(void) {
+    // Reach the reclaim watermark but leave space for the kernel even if no write succeeds.
+    size_t size = (field("/proc/meminfo", "MemFree:") - 2048) * 1024;
+    uint64_t *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    CHECK(p != MAP_FAILED);
+    for (size_t i = 0; i < size / 8; i++) p[i] = word(i);
+    CHECK(field("/proc/meminfo", "MemFree:") < 4096);
+    CHECK(!field("/proc/vmstat", "pswpout"));
+    CHECK(!field("/proc/self/status", "VmSwap:"));
+    for (size_t i = 0; i < size / 8; i++) CHECK(p[i] == word(i));
+    CHECK(!munmap(p, size));
+}
+
+static void pressure(int reading_error) {
+    size_t size = PAGES * PAGE;
+    uint64_t *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    CHECK(p != MAP_FAILED);
+    CHECK(!mlock(p, PAGE));
+    size_t split = 96 * 1024 * 1024 / 8;
+    for (size_t i = 0; i < split; i++) p[i] = word(i);
+    pthread_t t;
+    if (!reading_error) {
+        CHECK(!pthread_create(&t, NULL, change, p + 512));
+        while (!atomic_load(&running)) sched_yield();
+    }
+    for (size_t i = split; i < size / 8; i++) p[i] = word(i);
+    if (reading_error) {
+        for (size_t i = 0; i < size / 8; i++) CHECK(p[i] == word(i));
+        CHECK(0);
+    }
+    atomic_store(&stop, 1);
+    CHECK(!pthread_join(t, NULL));
+    CHECK(field("/proc/vmstat", "pswpout") > 0);
+    CHECK(field("/proc/self/status", "VmSwap:") > 0);
+    CHECK(field("/proc/meminfo", "SwapFree:") < field("/proc/meminfo", "SwapTotal:"));
+    CHECK(swapoff(DISK) == -1 && errno == EBUSY);
+    CHECK(!mincore(p, size, resident) && resident[0]);
+    size_t cold = 1;
+    while (cold < PAGES && resident[cold]) cold++;
+    CHECK(cold < PAGES);
+    CHECK(!munlock(p, PAGE));
+    void *dest = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(dest != MAP_FAILED);
+    CHECK(mremap(p, size, size, MREMAP_FIXED | MREMAP_MAYMOVE, dest) == dest);
+    p = dest;
+    uint64_t *q = p + cold * (PAGE / 8);
+    CHECK(!mprotect(q, PAGE, PROT_NONE) && !mprotect(q, PAGE, PROT_READ | PROT_WRITE));
+    pid_t child = fork();
+    if (!child) {
+        CHECK(*q == word(q - p));
+        *q = 17;
+        CHECK(p[0] == word(0));
+        p[0] = 23;
+        // Force private copies of shared tables and drop some entries without reading them.
+        CHECK(!madvise(p + 512, 8 * 1024 * 1024, MADV_DONTNEED));
+        CHECK(p[512] == 0);
+        CHECK(!munmap(p, size));
+        _exit(0);
+    }
+    wait_ok(child);
+    CHECK(*q == word(q - p));
+    for (size_t i = size / 8; i; i--) CHECK(p[i - 1] == word(i - 1));
+    CHECK(field("/proc/vmstat", "pswpin") > 0);
+    CHECK(!munmap(p, size));
+}
+
+int main(int argc, char **argv) {
+    setbuf(stdout, NULL);
+    mkdir("/dev", 0755);
+    mkdir("/proc", 0755);
+    CHECK(!mount("dev", "/dev", "devtmpfs", 0, NULL));
+    CHECK(!mount("proc", "/proc", "proc", 0, NULL));
+    if (argc > 1 && !strcmp(argv[1], "bad")) {
+        CHECK(swapon(DISK, 0) == -1 && errno == EINVAL);
+        CHECK(field("/proc/meminfo", "SwapTotal:") == 0);
+        puts("header refused");
+        return 0;
+    }
+    pid_t child = fork();
+    if (!child) {
+        CHECK(!setuid(1000));
+        CHECK(swapon(DISK, 0) == -1 && errno == EPERM);
+        _exit(0);
+    }
+    wait_ok(child);
+    int fd = open(DISK, O_RDONLY);
+    CHECK(fd >= 0 && swapon(DISK, 0) == -1 && errno == EBUSY);
+    close(fd);
+    CHECK(!swapon(DISK, 0));
+    CHECK(swapon(DISK, 0) == -1 && errno == EBUSY);
+    CHECK(open(DISK, O_RDWR) == -1 && errno == EBUSY);
+    CHECK(mount(DISK, "/proc", "ext4", 0, NULL) == -1 && errno == EBUSY);
+    long total = field("/proc/meminfo", "SwapTotal:");
+    struct sysinfo s;
+    CHECK(total > 0 && !sysinfo(&s) && s.totalswap == (unsigned long)total * 1024 && s.freeswap == s.totalswap);
+    CHECK(argc == 2);
+    int read_error = !strcmp(argv[1], "read"), write_error = !strcmp(argv[1], "write");
+    child = fork();
+    if (!child) {
+        if (write_error) failed_writes();
+        else pressure(read_error);
+        _exit(0);
+    }
+    if (read_error) {
+        int status;
+        CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGBUS);
+    } else wait_ok(child);
+    CHECK(field("/proc/meminfo", "SwapFree:") == total);
+    CHECK(!swapoff(DISK));
+    CHECK(field("/proc/meminfo", "SwapTotal:") == 0);
+    CHECK(!swapon(DISK, 0) && !swapoff(DISK));
+    puts(read_error ? "failed read signalled" : write_error ? "failed writes rolled back" : "swap round trip passed");
+    return 0;
+}

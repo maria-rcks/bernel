@@ -298,14 +298,17 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         }
         149 | 150 | 325 => {
             if nr == 325 && low(c) > 1 { fail EINVAL }
-            memory_keep(a, b, nr == 149 || (nr == 325 && low(c) == 0))?
+            memory_keep(a, b, nr != 150, nr == 149 || (nr == 325 && low(c) == 0))?
             0
         }
         151 => {
             memory_keep_all(a & 0xffff_ffff)?
             0
         }
-        152 => 0,
+        152 => {
+            space_keep_all(this_space(), 0)
+            0
+        }
         310 | 311 => memory_of(a, b, c, arg(frame, F_R10), arg(frame, F_R8), arg(frame, F_R9), nr == 311)?,
         324 => barrier(a & 0xffff_ffff, b & 0xffff_ffff)?,
         203 => {
@@ -580,6 +583,9 @@ fn sysinfo(to: u64) needs { Hw } fails { Errno } {
     put_user64(to, nanos() / 1_000_000_000)?
     put_user64(to + 32, global(V_FRAMES_ALL) * PAGE)?
     put_user64(to + 40, frames_free_now() * PAGE)?
+    let (_, total, used) = swap_counts()
+    put_user64(to + 64, total * PAGE)?
+    put_user64(to + 72, (total - used) * PAGE)?
     // Loads in parts of 65536, as they are kept.
     for i in 0..3 { put_user64(to + 8 + i * 8, Hw.vr64(global(V_FIGURES) + FG_LOADS + i * 8))? }
     // Threads are what is counted here, in 16 bits.
@@ -841,6 +847,7 @@ const MAP_SHARED: u64 = 1
 const MAP_PRIVATE: u64 = 2
 const MAP_FIXED: u64 = 0x10
 const MAP_ANONYMOUS: u64 = 0x20
+const MAP_LOCKED: u64 = 0x2000
 const MAP_FIXED_NOREPLACE: u64 = 0x10_0000
 
 fn mmap(at: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> u64 needs { Hw } fails { Errno } {
@@ -853,7 +860,7 @@ fn mmap(at: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> u64 n
     let keep = flags & MAP_FIXED_NOREPLACE != 0
     let shared: u64 = if sharing == MAP_PRIVATE { 0 } else { 1 }
     let a = Area { from: at, to: len, prot: prot & 7, shared, file: 0, offset: 0, len: 0 }
-    if flags & MAP_ANONYMOUS != 0 { return space_mmap(this_space(), a, fixed, keep)? }
+    if flags & MAP_ANONYMOUS != 0 { return space_mmap(this_space(), a, fixed, keep, flags & MAP_LOCKED != 0)? }
     if offset >= 1 << 62 { fail EOVERFLOW }
     let f = fd_file(fd & 0xffff_ffff)?
     let r = try {
@@ -861,7 +868,7 @@ fn mmap(at: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> u64 n
         if mode == O_WRONLY || (shared == 1 && prot & PROT_WRITE != 0 && mode != O_RDWR) { fail EACCES }
         let n = file_node(f)
         if n == 0 || file_kind(f) != KIND_FILE || (node_kind(n) != S_IFREG && node_kind(n) != S_IFBLK) { fail ENODEV }
-        space_mmap(this_space(), Area { file: f, offset, ..a }, fixed, keep)?
+        space_mmap(this_space(), Area { file: f, offset, ..a }, fixed, keep, flags & MAP_LOCKED != 0)?
     }
     file_drop(f)
     unpack(r)?

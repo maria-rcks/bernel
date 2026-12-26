@@ -75,6 +75,7 @@ pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         161 => call_chroot(a)?,
         165 => call_mount(a, b, c, d, e)?,
         166 => call_umount(a, low(b))?,
+        167 | 168 => swap_call(a, nr == 167, low(b))?,
         187 => call_readahead(low(a), b, c)?,
         x if x >= 188 && x <= 199 => fail ENOTSUP,
         217 => call_getdents(low(a), b, low(c))?,

@@ -166,11 +166,14 @@ pub fn piece_put(table: u64, i: u64, pa: u64, len: u64, fill: bool, last: bool) 
 /// Offer a message of `count` pieces. `word` comes back from [[ring_take]] when the device is done with it. Waits
 /// while the ring is full. Fails when the device is broken.
 pub fn ring_offer(g: u64, table: u64, count: u64, word: u64) needs { Hw } fails { Errno } {
+    // A fault during a file or socket copy can already be on that operation's queue.
+    // The mutex waiter is free here, even when the caller holds a mutex.
+    let waiter = this_thread() + T_MUTEX_WAITER
     while !ring_try(g, table, count, word)? {
-        wait_add(g + G_ROOM, thread_waiter(), OUT, this_thread())
+        wait_add(g + G_ROOM, waiter, OUT, this_thread())
         sleep_prepare()
-        if Hw.vr64(g + G_FREE_COUNT) == 0 && Hw.vr64(g + G_BROKEN) == 0 { wait_sleep(thread_waiter(), NEVER) } else { sleep_cancel() }
-        let _ = wait_remove(thread_waiter())
+        if Hw.vr64(g + G_FREE_COUNT) == 0 && Hw.vr64(g + G_BROKEN) == 0 { wait_sleep(waiter, NEVER) } else { sleep_cancel() }
+        let _ = wait_remove(waiter)
     }
 }
 

@@ -1,0 +1,231 @@
+/// One whole virtio disk. A slot belongs to a leaf entry, not to every space that shares its table.
+/// Each transfer holds a reference too, from before the write until the entry is installed, or until
+/// after the read. Thus even the last swapoff can't release storage under a request.
+namespace bernel
+
+const V_SWAP_LOCK: u64 = 1856
+const V_SWAP_DISK: u64 = 1872
+const V_SWAP_REFS: u64 = 1880
+const V_SWAP_SUMS: u64 = 1888
+const V_SWAP_TOTAL: u64 = 1896
+const V_SWAP_USED: u64 = 1904
+const V_SWAP_NEXT: u64 = 1912
+const V_SWAP_LIST: u64 = 1920
+pub const V_SWAP_IN: u64 = 1928
+pub const V_SWAP_OUT: u64 = 1936
+const V_SWAP_TAIL: u64 = 1944
+
+/// Whole disks live for the boot. The partition mutex serializes activation with opens, mounts and rescans.
+pub fn swap_disk(disk: u64) -> bool needs { Hw } { Hw.vr64(Hw.at_k_vars() + V_SWAP_DISK) == disk }
+
+pub fn swap_counts() -> (u64, u64, u64) needs { Hw } {
+    let l = Hw.at_k_vars() + V_SWAP_LOCK
+    let flags = lock(l)
+    let disk = global(V_SWAP_DISK)
+    let total = global(V_SWAP_TOTAL)
+    let used = global(V_SWAP_USED)
+    unlock(l, flags)
+    (disk, total, used)
+}
+
+pub fn swap_room() -> bool needs { Hw } {
+    Hw.vr64(Hw.at_k_vars() + V_SWAP_USED) < Hw.vr64(Hw.at_k_vars() + V_SWAP_TOTAL)
+}
+
+pub fn swap_call(at: u64, on: bool, options: u64) -> u64 needs { Hw } fails { Errno } {
+    if !is_root() { fail EPERM }
+    if on && options != 0 { fail EINVAL }
+    let p = place_of(AT_HERE, at, WALK_FOLLOW)?
+    let n = node_of(p)
+    let block = node_kind(n) == S_IFBLK
+    let device = Hw.r64(n + N_DEVICE)
+    place_let_go(p)
+    if !block { fail ENOTBLK }
+    if device >> 8 != DISK_MAJOR || device % 16 != 0 { fail EINVAL }
+    let disk = disk_at((device & 0xff) / 16)
+    if disk == 0 || Hw.r64(disk + K_DRIVER) != 0 { fail ENODEV }
+    mutex_lock(disk + K_PARTS_LOCK)
+    let r: Result<u64, Errno> = try {
+        if on { swap_start(disk)? } else { swap_stop(disk)? }
+        0
+    }
+    mutex_unlock(disk + K_PARTS_LOCK)
+    unpack(r)?
+}
+
+/// Linux version 1, 4 KiB pages, no bad blocks. Page zero is never available for data.
+fn swap_header(disk: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = frame_try()
+    if f == 0 { fail ENOMEM }
+    let r: Result<u64, Errno> = try {
+        disk_move(disk, false, 0, f, 1)?
+        let h = DIRECT + f
+        if !bytes_are(Bytes { at: h + PAGE - 10, len: 10 }, "SWAPSPACE2") || le32(h + 1024) != 1 || le32(h + 1032) != 0 { fail EINVAL }
+        let last = le32(h + 1028)
+        if last == 0 || last >= Hw.r64(disk + DISK_BLOCKS) { fail EINVAL }
+        if last > 512 * 1024 { fail EFBIG }
+        last
+    }
+    frame_free(f)
+    unpack(r)?
+}
+
+/// A page of pointers to pages of 1024 words. Allocate all bookkeeping before taking the disk.
+fn swap_words(total: u64) -> u64 needs { Hw } {
+    let f = frame_try()
+    if f == 0 { return 0 }
+    let root = DIRECT + f
+    for i in 0..((total + 1023) / 1024) {
+        let page = frame_try()
+        if page == 0 {
+            swap_words_free(root)
+            return 0
+        }
+        Hw.w64(root + i * 8, DIRECT + page)
+    }
+    root
+}
+
+fn swap_words_free(root: u64) needs { Hw } {
+    if root == 0 { return }
+    for i in 0..512 {
+        let p = Hw.r64(root + i * 8)
+        if p == 0 { break }
+        frame_free(p - DIRECT)
+    }
+    frame_free(root - DIRECT)
+}
+
+fn swap_start(disk: u64) needs { Hw } fails { Errno } {
+    if Hw.r64(disk + DISK_READ_ONLY) != 0 { fail EROFS }
+    if Hw.vr64(Hw.at_k_vars() + V_SWAP_DISK) != 0 || disk_is_open(disk) || disk_is_mounted(disk) { fail EBUSY }
+    for i in 0..PARTS_MOST { if Hw.r64(disk + K_PARTS + i * 8) != 0 { fail EBUSY } }
+    let total = swap_header(disk)?
+    let refs = swap_words(total)
+    if refs == 0 { fail ENOMEM }
+    let sums = swap_words(total)
+    let l = Hw.at_k_vars() + V_SWAP_LOCK
+    let flags = lock(l)
+    if sums == 0 || global(V_SWAP_DISK) != 0 {
+        unlock(l, flags)
+        swap_words_free(refs)
+        swap_words_free(sums)
+        if sums == 0 { fail ENOMEM }
+        fail EBUSY
+    }
+    set_global(V_SWAP_REFS, refs)
+    set_global(V_SWAP_SUMS, sums)
+    set_global(V_SWAP_NEXT, 1)
+    set_global(V_SWAP_LIST, 0)
+    set_global(V_SWAP_TOTAL, total)
+    set_global(V_SWAP_DISK, disk)
+    unlock(l, flags)
+}
+
+/// After the last program has gone, release the metadata even if nobody called swapoff.
+/// Leave a busy device intact so the kernel's final accounting catches any leaked references.
+pub fn swap_settle() needs { Hw } {
+    let disk = global(V_SWAP_DISK)
+    if disk != 0 { let _ = try { swap_stop(disk)?; true } catch { Errno { .. } => false } }
+}
+
+fn swap_stop(disk: u64) needs { Hw } fails { Errno } {
+    let l = Hw.at_k_vars() + V_SWAP_LOCK
+    let flags = lock(l)
+    if global(V_SWAP_DISK) != disk {
+        unlock(l, flags)
+        fail EINVAL
+    }
+    if global(V_SWAP_USED) != 0 {
+        unlock(l, flags)
+        fail EBUSY
+    }
+    let refs = global(V_SWAP_REFS)
+    let sums = global(V_SWAP_SUMS)
+    set_global(V_SWAP_TOTAL, 0)
+    set_global(V_SWAP_NEXT, 0)
+    set_global(V_SWAP_LIST, 0)
+    set_global(V_SWAP_TAIL, 0)
+    set_global(V_SWAP_DISK, 0)
+    set_global(V_SWAP_REFS, 0)
+    set_global(V_SWAP_SUMS, 0)
+    unlock(l, flags)
+    swap_words_free(refs)
+    swap_words_free(sums)
+}
+
+fn swap_word(which: u64, slot: u64) -> u64 needs { Hw } {
+    let i = slot - 1
+    Hw.r64(global(which) + i / 1024 * 8) + i % 1024 * 4
+}
+
+/// Reuse returned slots in order. A sequential read frees a run for the next write, even on a full disk.
+pub fn swap_take(want: u64) -> (u64, u64) needs { Hw } {
+    let l = Hw.at_k_vars() + V_SWAP_LOCK
+    let flags = lock(l)
+    let first = global(V_SWAP_LIST)
+    let count: u64 = 0
+    if first != 0 {
+        let slot = first
+        while count < want && slot == first + count {
+            let at = swap_word(V_SWAP_REFS, slot)
+            slot = le32(at)
+            Hw.w32(at, 1)
+            count += 1
+        }
+        set_global(V_SWAP_LIST, slot)
+    } else if global(V_SWAP_NEXT) <= global(V_SWAP_TOTAL) && global(V_SWAP_TOTAL) != 0 {
+        first = global(V_SWAP_NEXT)
+        count = smaller(want, global(V_SWAP_TOTAL) + 1 - first)
+        for i in 0..count { Hw.w32(swap_word(V_SWAP_REFS, first + i), 1) }
+        set_global(V_SWAP_NEXT, first + count)
+    }
+    set_global(V_SWAP_USED, global(V_SWAP_USED) + count)
+    unlock(l, flags)
+    (first, count)
+}
+
+/// Only an owner may share. Like frame counts, bounded by the number of processes.
+pub fn swap_share(slot: u64) needs { Hw } { let _ = Hw.add32(swap_word(V_SWAP_REFS, slot), 1) }
+
+pub fn swap_drop(slot: u64) needs { Hw } {
+    let at = swap_word(V_SWAP_REFS, slot)
+    if Hw.add32(at, 0xffff_ffff) != 1 { return }
+    let l = Hw.at_k_vars() + V_SWAP_LOCK
+    let flags = lock(l)
+    Hw.w32(at, 0)
+    if global(V_SWAP_LIST) == 0 { set_global(V_SWAP_LIST, slot) } else { put32(swap_word(V_SWAP_REFS, global(V_SWAP_TAIL)), slot) }
+    set_global(V_SWAP_TAIL, slot)
+    set_global(V_SWAP_USED, global(V_SWAP_USED) - 1)
+    unlock(l, flags)
+}
+
+/// The frames aren't mapped during I/O. A failed read must never expose incomplete or stale data.
+/// Keep adjacent blocks together up to the device's segment limit.
+pub fn swap_move(first: u64, entries: [u64; 32], count: u64, write: bool) -> bool needs { Hw } {
+    let b = batch_new() ?? 0
+    if b == 0 { return false }
+    let i: u64 = 0
+    while i < count {
+        let r = request_new(global(V_SWAP_DISK), write, first + i, b) ?? 0
+        if r == 0 {
+            let _ = batch_wait(b)
+            return false
+        }
+        while i < count {
+            let frame = entries[i] & PTE_ADDR
+            if !request_add(r, frame, 0) { break }
+            if write { put32(swap_word(V_SWAP_SUMS, first + i), crc(CRC_START, DIRECT + frame, PAGE)) }
+            i += 1
+        }
+        request_send(r)
+    }
+    if !batch_wait(b) { return false }
+    if !write {
+        for j in 0..count {
+            if crc(CRC_START, DIRECT + (entries[j] & PTE_ADDR), PAGE) != le32(swap_word(V_SWAP_SUMS, first + j)) { return false }
+        }
+    }
+    let _ = Hw.add64(Hw.at_k_vars() + (if write { V_SWAP_OUT } else { V_SWAP_IN }), count)
+    true
+}

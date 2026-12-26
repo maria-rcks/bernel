@@ -56,6 +56,7 @@ const E_UPTIME: u64 = 48
 const E_VERSION: u64 = 49
 const E_PARTITIONS: u64 = 50
 const E_CGROUPS: u64 = 51
+const E_VMSTAT: u64 = 52
 // Files about a process.
 const E_P_CGROUP: u64 = 60
 const E_P_CMDLINE: u64 = 61
@@ -141,6 +142,7 @@ fn proc_entry_name(what: u64) -> str {
         E_PARTITIONS => "partitions",
         E_STAT => "stat",
         E_SWAPS => "swaps",
+        E_VMSTAT => "vmstat",
         E_SYS => "sys",
         E_UPTIME => "uptime",
         E_VERSION => "version",
@@ -231,6 +233,7 @@ fn root_entry(i: u64) -> u64 {
         14 => proc_entry(E_UPTIME, FILE),
         15 => proc_entry(E_VERSION, FILE),
         16 => proc_entry(E_NET_LINK, LINK),
+        17 => proc_entry(E_VMSTAT, FILE),
         _ => 0,
     }
 }
@@ -945,7 +948,25 @@ fn proc_text(x: u64, n: u64) needs { Hw } fails { Errno } {
         }
         E_MEMINFO => meminfo_text(x),
         E_STAT => stat_text(x),
-        E_SWAPS => say(x, "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"),
+        E_SWAPS => {
+            say(x, "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n")
+            let (disk, total, used) = swap_counts()
+            if disk != 0 {
+                say(x, "/dev/")
+                say_disk(x, disk)
+                say(x, "\t\t\tpartition\t")
+                say_dec(x, total * PAGE / 1024)
+                out(x, 9)
+                say_dec(x, used * PAGE / 1024)
+                say(x, "\t-2\n")
+            }
+        }
+        E_VMSTAT => {
+            say(x, "pswpin ")
+            say_line(x, Hw.vr64(Hw.at_k_vars() + V_SWAP_IN))
+            say(x, "pswpout ")
+            say_line(x, Hw.vr64(Hw.at_k_vars() + V_SWAP_OUT))
+        }
         E_UPTIME => {
             let idle: u64 = 0
             for i in 0..global(V_CPUS) { idle += Hw.vr64(cpu_at(i) + C_IDLE_TICKS) }
@@ -1046,12 +1067,13 @@ fn meminfo_text(x: u64) needs { Hw } {
     memory_line(x, "Buffers", 0)
     memory_line(x, "Cached", files)
     memory_line(x, "SwapCached", 0)
-    memory_line(x, "SwapTotal", 0)
-    memory_line(x, "SwapFree", 0)
+    let (_, total, used) = swap_counts()
+    memory_line(x, "SwapTotal", total)
+    memory_line(x, "SwapFree", total - used)
     memory_line(x, "Dirty", tally_about(TALLY_DIRTY))
     memory_line(x, "Shmem", kept)
     // Nothing here ever refuses memory for having promised too much. These say what Linux would count.
-    memory_line(x, "CommitLimit", global(V_FRAMES_ALL) / 2)
+    memory_line(x, "CommitLimit", global(V_FRAMES_ALL) / 2 + total)
     memory_line(x, "Committed_AS", promised())
     memory_line(x, "Slab", global(V_OBJECT_FRAMES))
     memory_line(x, "SReclaimable", 0)
@@ -1486,7 +1508,7 @@ fn process_status(x: u64, r: u64, space: u64, id: u64) needs { Hw } {
         kib_field(x, "VmExe", 0)
         kib_field(x, "VmLib", 0)
         kib_field(x, "VmPTE", space_tables(space))
-        kib_field(x, "VmSwap", 0)
+        kib_field(x, "VmSwap", space_swapped(space))
     }
     say_field(x, "Threads", Hw.r64(r + L_THREADS))
     say(x, "SigQ:\t0/0\n")

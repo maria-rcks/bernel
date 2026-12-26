@@ -38,6 +38,10 @@ pub fn disk_find(device: u64) -> u64 needs { Hw } fails { Errno } {
     let whole = if device >> 8 == DISK_MAJOR { disk_at(minor / 16) } else { 0 }
     if whole == 0 { fail ENXIO }
     mutex_lock(whole + K_PARTS_LOCK)
+    if swap_disk(whole) {
+        mutex_unlock(whole + K_PARTS_LOCK)
+        fail EBUSY
+    }
     let disk = partition_at(minor)
     if disk == 0 {
         mutex_unlock(whole + K_PARTS_LOCK)
@@ -72,7 +76,7 @@ pub fn parts_read(disk: u64) needs { Hw } fails { Errno } {
     if Hw.r64(disk + K_WHOLE) != 0 { fail EINVAL }
     mutex_lock(disk + K_PARTS_LOCK)
     let r: Result<u64, Errno> = try {
-        if disk_is_mounted(disk) { fail EBUSY }
+        if swap_disk(disk) || disk_is_mounted(disk) { fail EBUSY }
         for i in 0..PARTS_MOST {
             let p = Hw.r64(disk + K_PARTS + i * 8)
             if p != 0 && (disk_is_open(p) || disk_is_mounted(p)) { fail EBUSY }

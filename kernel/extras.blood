@@ -59,32 +59,20 @@ fn memory_fill(from: u64, to: u64, write_too: bool, refused: Errno) needs { Hw }
     }
 }
 
-/// Whether all of `from..to` is mapped.
-fn memory_there(from: u64, to: u64) -> bool needs { Hw } {
-    let at = from
-    let a = Area { from: 0, to: 0, prot: 0, shared: 0, file: 0, offset: 0, len: 0 }
-    while at < to {
-        if !space_area_after(this_space(), at, mut a) { return false }
-        if a.file != 0 { file_drop(a.file) }
-        if a.from > at { return false }
-        at = a.to
-    }
-    true
-}
-
-/// `mlock`, `mlock2` and `munlock`. Nothing is ever written out to a disk to make room here, so a page of a program's own
-/// stays once it is there. Pages of files may still go when memory is short, and come back.
-pub fn memory_keep(from: u64, len: u64, fill: bool) needs { Hw } fails { Errno } {
+/// Mark the range before touching it, so pressure from the next fault can't evict it again.
+pub fn memory_keep(from: u64, len: u64, keep: bool, fill: bool) needs { Hw } fails { Errno } {
     let start = round_down(from, PAGE)
     if len > NONE - PAGE || start > NONE - PAGE - len { fail EINVAL }
     let to = round_up(from + len, PAGE)
     if to > USER_END { fail ENOMEM }
-    if fill { memory_fill(start, to, false, ENOMEM)? } else { if !memory_there(start, to) { fail ENOMEM } }
+    space_keep_range(this_space(), start, to, keep)?
+    if fill { memory_fill(start, to, false, ENOMEM)? }
 }
 
 /// `mlockall`: all there is now, if `what` asks for that. What is mapped later comes when it is touched.
 pub fn memory_keep_all(what: u64) needs { Hw } fails { Errno } {
     if what == 0 || what > 7 || what == 4 { fail EINVAL }
+    space_keep_all(this_space(), what)
     if what & 1 == 0 || what & 4 != 0 { return }
     let at: u64 = 0
     let a = Area { from: 0, to: 0, prot: 0, shared: 0, file: 0, offset: 0, len: 0 }
