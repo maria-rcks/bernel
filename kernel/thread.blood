@@ -139,7 +139,7 @@ pub fn thread_poke(t: u64) needs { Hw } {
 /// Let a new thread run.
 pub fn thread_start(t: u64) needs { Hw } {
     Hw.w64(t + T_CPU, this_cpu(C_INDEX))
-    ready_add(t)
+    ready_add(t, 0)
 }
 
 @c_fn("bn_thread", signal_safe: true)
@@ -203,9 +203,11 @@ pub fn sleep_until(time: u64) needs { Hw } {
 }
 
 /// Wake a thread that sleeps or is about to. An interrupt handler may call this.
-pub fn thread_wake(t: u64) needs { Hw } {
+pub fn thread_wake(t: u64) needs { Hw } { wake_thread(t, 0) }
+
+fn wake_thread(t: u64, timed: u64) needs { Hw } {
     let was = Hw.cas32(t + T_STATE, DROWSY, RUNNING)
-    if was == ASLEEP && Hw.cas32(t + T_STATE, ASLEEP, RUNNING) == ASLEEP { ready_add(t) }
+    if was == ASLEEP && Hw.cas32(t + T_STATE, ASLEEP, RUNNING) == ASLEEP { ready_add(t, timed) }
 }
 
 fn sleeper_add(t: u64, time: u64) needs { Hw } {
@@ -247,7 +249,7 @@ fn sleepers_wake() needs { Hw } {
     let t = Hw.r64(list + 16)
     while t != 0 {
         let at = Hw.r64(t + T_WAKE_AT)
-        if at <= now { thread_wake(t) } else { if at < soonest { soonest = at } }
+        if at <= now { wake_thread(t, now) } else { if at < soonest { soonest = at } }
         t = Hw.r64(t + T_SLEEP_NEXT)
     }
     Hw.w64(list + 24, soonest)
@@ -256,13 +258,24 @@ fn sleepers_wake() needs { Hw } {
 
 // ---- who runs
 
-fn ready_put(cpu: u64, t: u64) needs { Hw } {
+fn ready_put(cpu: u64, t: u64) needs { Hw } { ready_insert(cpu, t, 0) }
+
+fn ready_insert(cpu: u64, t: u64, timed: u64) needs { Hw } {
     let list = cpu + C_READY
     let flags = lock_irq(list)
-    Hw.w64(t + T_NEXT, 0)
     let last = Hw.r64(list + 24)
-    Hw.w64(if last == 0 { list + 16 } else { last + T_NEXT }, t)
-    Hw.w64(list + 24, t)
+    // The timer already interrupted this processor for the sleeper. Behind another thread it could wait a
+    // whole tick again. Allow one such turn in two tick periods, even with many sleepers.
+    if timed != 0 && last != 0 && cpu == Hw.cpu() && timed >= this_cpu(C_TIMED_FIRST) + 2 * TICK_NANOS && global(V_SHARING) | global(V_NICED) == 0 {
+        set_this_cpu(C_TIMED_FIRST, timed)
+        set_this_cpu(C_TIMED_THREAD, t)
+        Hw.w64(t + T_NEXT, Hw.r64(list + 16))
+        Hw.w64(list + 16, t)
+    } else {
+        Hw.w64(t + T_NEXT, 0)
+        Hw.w64(if last == 0 { list + 16 } else { last + T_NEXT }, t)
+        Hw.w64(list + 24, t)
+    }
     Hw.w64(list + 32, Hw.r64(list + 32) + 1)
     let pinned = Hw.vr32(t + T_PINNED)
     Hw.w32(t + T_COUNTED, pinned)
@@ -364,7 +377,7 @@ fn ready_leave(t: u64) needs { Hw } {
 }
 
 /// Make a thread ready where it last ran, or on a processor that has nothing to do.
-fn ready_add(t: u64) needs { Hw } {
+fn ready_add(t: u64, timed: u64) needs { Hw } {
     if sleeps_soon() && pinned_here(t) {
         ready_leave(t)
         return
@@ -380,7 +393,7 @@ fn ready_add(t: u64) needs { Hw } {
         if other < CPUS_MAX { to = other }
     } }
     let cpu = cpu_at(to)
-    ready_put(cpu, t)
+    ready_insert(cpu, t, timed)
     if to == this_cpu(C_INDEX) { return }
     // The bit is set before that processor looks at its list for the last time, so one of the two is seen.
     if is_idle(to) {
@@ -581,6 +594,9 @@ fn schedule(ready: bool) needs { Hw } {
     set_this_cpu(C_GAVE_WAY, nanos())
     set_this_cpu(C_KEPT, 0)
     if this_cpu(C_WAITS) != 0 { panic("a thread gave way while it waited for a spin lock") }
+    // The sleeper may already have gone to another processor. Only keep its turn if it runs here next.
+    let timed = this_cpu(C_TIMED_THREAD)
+    if timed != 0 { set_this_cpu(C_TIMED_THREAD, 0) }
     let goes_on = ready && old != idle
     // Packets first: they may wake the thread to run next, also the one that is about to sleep here.
     if io_pending() {
@@ -602,6 +618,7 @@ fn schedule(ready: bool) needs { Hw } {
     // Woken again before it got away.
     if new == old { return }
     if goes_on { if moves { set_this_cpu(C_MOVES, old) } else { ready_put(Hw.cpu(), old) } }
+    if timed == new { set_this_cpu(C_TIMED_THREAD, new) }
     switch_to(old, new)
 }
 
@@ -632,7 +649,7 @@ fn after_switch() needs { Hw } {
     let moved = this_cpu(C_MOVES)
     if moved != 0 {
         set_this_cpu(C_MOVES, 0)
-        ready_add(moved)
+        ready_add(moved, 0)
     }
     let dead = this_cpu(C_DEAD)
     if dead == 0 { return }
@@ -673,9 +690,12 @@ pub fn before_user(frame: u64) needs { Hw } {
 
 /// What the tick does for threads.
 pub fn threads_tick() needs { Hw } {
-    if this_cpu(C_THREAD) == 0 { return }
+    let t = this_cpu(C_THREAD)
+    if t == 0 { return }
     sleepers_wake()
-    if Hw.vr64(Hw.cpu() + C_READY + 32) != 0 || io_pending() || !pinned_here(this_cpu(C_THREAD)) { set_this_cpu(C_YIELD, 1) }
+    // The regular tick can follow the sleeper's interrupt almost at once. Let it do a little work first.
+    let short = this_cpu(C_TIMED_THREAD) == t && nanos() < this_cpu(C_TIMED_FIRST) + TICK_NANOS * 3 / 4
+    if (Hw.vr64(Hw.cpu() + C_READY + 32) != 0 && !short) || io_pending() || !pinned_here(t) { set_this_cpu(C_YIELD, 1) }
 }
 
 /// Make what runs now this processor's idle thread, and serve threads for good.

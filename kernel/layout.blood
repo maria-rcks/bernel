@@ -245,6 +245,9 @@ pub const C_LEFT: u64 = 1952
 pub const C_LOOK: u64 = 1960
 /// A thread that just left this processor because it may not run here, see [[after_switch]].
 pub const C_MOVES: u64 = 1840
+/// When a timed sleeper last went ahead of threads waiting here, and which one until it gives way.
+pub const C_TIMED_FIRST: u64 = 1848
+pub const C_TIMED_THREAD: u64 = 1888
 /// The control group this processor paid for in advance, and for how many pages.
 pub const C_PAYER: u64 = 1968
 pub const C_PAID: u64 = 1976
