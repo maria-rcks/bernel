@@ -78,7 +78,6 @@ def main():
     for mark, lines in (("count", [count]), ("calls", one), ("boots", two)):
         text, k = re.subn(rf"(<!-- {mark} -->\n).*?(<!-- end -->)", lambda m: m[1] + "\n".join(lines) + "\n" + m[2], text, flags=re.S)
         assert k == 1, mark
-    open(path, "w").write(text)
     tests = []
     rows = [("Start the machine", "ms", next(iter(boots.values()), {}))]
     rows += [(title, "ns", calls.get(row, {})) for title, row in CHART]
@@ -90,6 +89,9 @@ def main():
             bars[name] = min(value, bars.get(name, value))
         if bars:
             tests.append((title, unit, bars))
+    if not tests:
+        sys.exit("no complete chart samples")
+    open(path, "w").write(text)
     for mode, svg in races.races(US, tests).items():
         open(os.path.join(ROOT, "docs", f"numbers-{mode}.svg"), "w").write(svg)
     print(count)
