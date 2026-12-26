@@ -270,9 +270,15 @@ pub fn ticks() -> u64 needs { Hw } {
     Hw.rdtsc()
 }
 
+/// Bits 60 through 123 of the full tick count times the fixed-point factor.
+priv fn scale(a: u64, b: u64) -> u64 {
+    let product = std.u64.mul_wide(a, b)
+    (product.hi << 4) | (product.lo >> 60)
+}
+
 /// Nanoseconds since the first instruction of Blood code; 0 until the clock is measured. arch/vdso.S does the same
 /// for programs.
-pub fn nanos() -> u64 needs { Hw } { Hw.scale(ticks() - global(V_BOOT_TSC), global(V_NANO_FACTOR)) }
+pub fn nanos() -> u64 needs { Hw } { scale(ticks() - global(V_BOOT_TSC), global(V_NANO_FACTOR)) }
 
 /// The rate is known: 1,000,000 ns for each `khz` ticks, as a factor with 60 bits after the point. It takes clocks from
 /// 62.5 MHz on, and years are off by less than a nanosecond.

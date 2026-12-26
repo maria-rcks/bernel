@@ -63,7 +63,6 @@ for op in pause cli sti hlt lfence wbinvd; do echo "$op||||void|call void asm si
 echo 'sti_hlt||||void|call void asm sideeffect "sti; hlt", "~{memory}"();;ret void'
 echo 'irq_save||u64||i64|%f = call i64 asm sideeffect "pushfq; popq $0; cli", "=r,~{memory}"();;ret i64 %f'
 echo 'irq_restore|flags: u64||i64 %f|void|call void asm sideeffect "pushq $0; popfq", "r,~{memory},~{flags}"(i64 %f);;ret void'
-echo 'scale|a: u64, b: u64|u64|i64 %a, i64 %b|i64|%x = zext i64 %a to i128;;%y = zext i64 %b to i128;;%p = mul nuw i128 %x, %y;;%s = lshr i128 %p, 60;;%v = trunc i128 %s to i64;;ret i64 %v'
 echo 'rdtsc||u64||i64|%r = call { i64, i64 } asm sideeffect "rdtsc", "={ax},={dx}"();;%l = extractvalue { i64, i64 } %r, 0;;%h = extractvalue { i64, i64 } %r, 1;;%s = shl i64 %h, 32;;%v = or i64 %s, %l;;ret i64 %v'
 echo 'rdmsr|id: u32|u64|i32 %i|i64|%r = call { i64, i64 } asm sideeffect "rdmsr", "={ax},={dx},{cx}"(i32 %i);;%l = extractvalue { i64, i64 } %r, 0;;%h = extractvalue { i64, i64 } %r, 1;;%s = shl i64 %h, 32;;%v = or i64 %s, %l;;ret i64 %v'
 echo 'wrmsr|id: u32, v: u64||i32 %i, i64 %v|void|%l = trunc i64 %v to i32;;%s = lshr i64 %v, 32;;%h = trunc i64 %s to i32;;call void asm sideeffect "wrmsr", "{cx},{ax},{dx},~{memory}"(i32 %i, i32 %l, i32 %h);;ret void'

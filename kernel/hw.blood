@@ -68,7 +68,6 @@ pub extern service Hw {
     fn sti_hlt() = "bn_sti_hlt";
     fn irq_save() -> u64 = "bn_irq_save";
     fn irq_restore(flags: u64) = "bn_irq_restore";
-    fn scale(a: u64, b: u64) -> u64 = "bn_scale";
     fn rdtsc() -> u64 = "bn_rdtsc";
     fn rdmsr(id: u32) -> u64 = "bn_rdmsr";
     fn wrmsr(id: u32, v: u64) = "bn_wrmsr";
