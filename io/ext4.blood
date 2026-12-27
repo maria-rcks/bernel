@@ -463,6 +463,9 @@ const E4_ORPHAN_NUMBER: u64 = N_OWN + 200
 pub const E4_LAST: u64 = N_OWN + 176
 /// Pages that have the promise of a block. `stat` counts them, as on Linux.
 pub const E4_PROMISED: u64 = N_OWN + 208
+/// Set only when the inode is known to have no extended attributes.
+/// They cannot change while the node is live.
+pub const E4_NO_XATTRS: u64 = N_OWN + 216
 
 pub const EXTENTS_FLAG: u64 = 0x8_0000
 pub const INDEX_FLAG: u64 = 0x1000
@@ -558,6 +561,21 @@ fn extra_field(fs: u64, at: u64, field: u64) -> u64 needs { Hw } {
     if Hw.r64(fs + X4_INODE_SIZE) > 128 && 128 + le16(at + 128) >= field + 4 { at + field } else { 0 }
 }
 
+/// Inline attributes follow i_extra_isize bytes of extra fields. Accept only
+/// known layouts and an entirely clear tail, even if its magic is missing.
+fn inode_tail_empty(fs: u64, at: u64) -> bool needs { Hw } {
+    let size = Hw.r64(fs + X4_INODE_SIZE)
+    if size == 128 { return true }
+    let extra = le16(at + 128)
+    if extra > 32 || extra % 4 != 0 { return false }
+    let pos = 128 + extra
+    while pos < size {
+        if le32(at + pos) != 0 { return false }
+        pos += 4
+    }
+    true
+}
+
 fn inode_take(fs: u64, n: u64, number: u64, at: u64) needs { Hw } fails { Errno } {
     if has_sums(fs) {
         let sum = le16(at + 124) | (if Hw.r64(fs + X4_INODE_SIZE) > 128 && le16(at + 128) >= 4 { le16(at + 130) << 16 } else { 0 })
@@ -593,6 +611,9 @@ fn inode_take(fs: u64, n: u64, number: u64, at: u64) needs { Hw } fails { Errno 
     Hw.w64(n + E4_FLAGS, flags)
     Hw.w64(n + E4_GENERATION, le32(at + 100))
     Hw.w64(n + E4_ATTRIBUTES, le32(at + 104) | (le16(at + 118) << 32))
+    if what == S_IFREG && Hw.r64(n + E4_ATTRIBUTES) == 0 && inode_tail_empty(fs, at) {
+        Hw.w64(n + E4_NO_XATTRS, 1)
+    }
     Hw.copy(n + E4_TREE, at + 40, 60)
     if what == S_IFCHR || what == S_IFBLK {
         let old = le32(at + 40)
@@ -671,6 +692,7 @@ fn inode_clear(n: u64) needs { Hw } fails { Errno } {
     if r is .Ok(_) {
         let size = Hw.r64(fs + X4_INODE_SIZE)
         Hw.zero(at, size)
+        Hw.w64(n + E4_NO_XATTRS, 1)
         if size > 128 {
             put16(at + 128, 32)
             time_put(at + 144, at + 148, Hw.r64(n + N_BORN))

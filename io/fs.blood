@@ -132,6 +132,15 @@ pub fn fs_after(fs: u64) -> u64 needs { Hw } { Hw.r64(fs + FS_NEXT) }
 @inline
 fn kind_of(n: u64) -> u64 needs { Hw } { Hw.r64(Hw.r64(n + N_FS) + FS_KIND) }
 
+/// Only memory files have no storage for extended attributes at all.
+pub fn fs_no_xattrs(n: u64) -> bool needs { Hw } {
+    match kind_of(n) {
+        FS_MEMORY => true,
+        FS_EXT4 => Hw.r64(n + E4_NO_XATTRS) != 0,
+        _ => false,
+    }
+}
+
 // ---- names. The caller holds the `N_LOCK` of every directory involved
 
 /// The node called `t` in `dir`, with a reference, or 0.

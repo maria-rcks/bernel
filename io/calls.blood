@@ -77,6 +77,7 @@ pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         166 => call_umount(a, low(b))?,
         167 | 168 => swap_call(a, nr == 167, low(b))?,
         187 => call_readahead(low(a), b, c)?,
+        196 => call_flistxattr(low(a))?,
         x if x >= 188 && x <= 199 => fail ENOTSUP,
         217 => call_getdents(low(a), b, low(c))?,
         221 => 0,
@@ -893,6 +894,19 @@ fn call_fstat(fd: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
     let r: Result<u64, Errno> = try { stat_out(file_named(f), f, to)?; 0 }
     file_drop(f)
     unpack(r)?
+}
+
+/// Only an empty list is supported. Both a size query and a read then return
+/// zero without touching the caller's buffer.
+fn call_flistxattr(fd: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let kind = file_kind(f)
+    let n = file_node(f)
+    let empty = kind == KIND_FILE && n != 0 && node_kind(n) == S_IFREG && fs_no_xattrs(n)
+    file_drop(f)
+    if kind == KIND_PATH { fail EBADF }
+    if !empty { fail ENOTSUP }
+    0
 }
 
 /// The node of an open file's name: for a disk, the one in `/dev`.
