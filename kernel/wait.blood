@@ -118,6 +118,9 @@ pub fn mutex_lock(at: u64) needs { Hw } {
     if Hw.cas32(at, 0, 1) != 0 { mutex_wait(at) }
 }
 
+/// A scheduling hint only. A woken thread stays on the queue until it runs.
+pub fn mutex_waiting(at: u64) -> bool needs { Hw } { Hw.vr64(at + M_QUEUE + Q_FIRST) != 0 }
+
 @inline(never)
 fn mutex_wait(at: u64) needs { Hw } {
     let me = this_cpu(C_THREAD)

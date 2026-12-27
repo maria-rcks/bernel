@@ -640,12 +640,20 @@ fn reclaim_behind(space: u64, avoid: u64) -> bool needs { Hw } {
     false
 }
 
+/// A stream of swap faults can take the mutex back before a thread woken by the last
+/// transfer runs. Give it a turn before starting more I/O, with the space unlocked.
+/// This is also a chance to honour a scheduling request from a tick during the transfer.
+fn swap_unlock(space: u64) needs { Hw } {
+    space_unlock(space)
+    if mutex_waiting(space + S_MUTEX) { thread_yield() } else { give_way() }
+}
+
 @inline(never)
 fn reclaim_one(space: u64, avoid: u64) -> bool needs { Hw } {
     space_lock(space)
     let start = Hw.r64(space + S_HAND)
     let done = swap_room() && (reclaim_behind(space, avoid) || reclaim_range(space, start, USER_END, avoid, true) != 0 || (start != 0 && reclaim_range(space, 0, start, avoid, true) != 0))
-    space_unlock(space)
+    swap_unlock(space)
     done
 }
 
@@ -734,7 +742,7 @@ fn fault_once(space: u64, va: u64, write: bool, exec: bool) -> Fault needs { Hw 
             space_unshare(line)
             space_lock(space)
             r = page_in(space, page_at, write, exec)
-            space_unlock(space)
+            swap_unlock(space)
             if r != .Served { return r }
             line = space_share(space)
             continue
