@@ -43,6 +43,7 @@ for p in ${ONLY:-$SAME}; do
   fi
 done
 [ -z "$ONLY" ] || end
+one frames 1 128M 33 'frame batches passed' 'init=/frames'
 if CPUS=2 timeout 50 test/typing.py tools/run.sh init=/bin/sh > "$dir/typing"; then echo 'ok   typing'; else fail typing; tail -20 "$dir/typing"; fi &
 one glibc 2 512M 33 'hello from glibc' init=glibc &
 one threads-glibc 4 1G 33 'busy thread: 9' init=/threads-glibc &
