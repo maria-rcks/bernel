@@ -740,7 +740,6 @@ fn names_first(n: u64, dir: u64) needs { Hw } fails { Errno } {
 
 /// The text of a symbolic link: in the inode when it is short, else in a block of records.
 fn link_text(n: u64, t: Bytes) needs { Hw } fails { Errno } {
-    let fs = x4(n)
     if t.len < 60 {
         Hw.copy(n + E4_TREE, t.at, t.len)
     } else {
