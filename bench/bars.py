@@ -2,7 +2,7 @@
 """Writes what bench/rivals.py and bench/boot.py measured into docs/numbers.md and the two pictures of the README,
 with their words for who can't see them.
 
-Usage: bench/bars.py rivals.json boot.jsonl.
+Usage: bench/bars.py rivals.json boot.jsonl. Use one boot configuration, e.g. bench/boot.py 9 2,4G.
 """
 import collections, json, math, os, re, statistics, sys
 import races
@@ -55,8 +55,14 @@ def main():
                 if type(value) not in (int, float) or not 0 <= value < math.inf:
                     sys.exit(f"Expected a finite nonnegative {metric} measurement for {k}, got {value!r}")
     boots = collections.defaultdict(lambda: collections.defaultdict(list))
+    shape = None
     for number, line in enumerate(open(sys.argv[2]), 1):
         r = json.loads(line)
+        # Older inputs can omit both fields, but must not be pooled with tagged boots.
+        current = (r.get("cpus"), r.get("mem"))
+        if shape is None: shape = current
+        if current != shape:
+            sys.exit(f"Mixed boot configurations (cpus, mem): expected {shape}, got {current} on line {number}")
         k = BOOT.get(r["kernel"])
         if k is None: sys.exit(f"Unknown boot kernel {r['kernel']!r} on line {number}")
         for field in ("first_ms", "last_ms", "used_kb"):
