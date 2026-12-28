@@ -29,6 +29,14 @@ compare requeue wake -1 move 2: -22, then woke 4 here and 0 there
 compare requeue wake 1 move -1: -22, then woke 4 here and 0 there
 compare mismatch wake -2147483648 move 2: -22, then woke 4 here and 0 there
 compare mismatch wake 1 move -2147483648: -22, then woke 4 here and 0 there
+wake count 0 mask 0: 1, remaining bits e
+wake count -1 mask 0: 1, remaining bits e
+wake count 2 mask 0: 2, remaining bits c
+wake bitset count 0 mask a: 1, remaining bits d
+wake bitset count -1 mask a: 1, remaining bits d
+wake bitset count 2 mask a: 2, remaining bits 5
+wake bitset count 0 mask 10: 0, remaining bits f
+wake bitset count -1 mask 0: -22, remaining bits f
 stopped in a group nobody looks after: gone
 killed in vfork: soon 1
 a stop and then something else: 0 stayed stopped

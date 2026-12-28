@@ -75,27 +75,34 @@ static void *sleep_on_word(void *word) {
     struct timespec limit = {5, 0};
     return syscall(SYS_futex, word, FUTEX_WAIT, 0, &limit, 0, 0) == 0 ? NULL : word;
 }
-static void requeue(int op, int wake, int move, int compare) {
-    enum { N = 4 };
-    int start = 0, from = 0, to = 0, ready = 0;
-    pthread_t t[N];
-    for (int i = 0; i < N; i++) if (pthread_create(&t[i], NULL, sleep_on_word, &start)) exit(1);
-    // Move sleepers onto the source queue so we know all four are waiting before the call under test.
-    for (int i = 0; i < 1000 && ready < N; i++) {
-        long n = syscall(SYS_futex, &start, FUTEX_CMP_REQUEUE, 0, N, &from, 0);
-        if (n < 0 || n > N - ready) exit(1);
+// Only count sleepers that the kernel has actually moved onto the queue under test.
+static void queue_sleepers(int *start, int *from, int count) {
+    int ready = 0;
+    for (int i = 0; i < 1000 && ready < count; i++) {
+        long n = syscall(SYS_futex, start, FUTEX_CMP_REQUEUE, 0, count, from, 0);
+        if (n < 0 || n > count - ready) exit(1);
         ready += n;
-        if (ready < N) usleep(1000);
+        if (ready < count) usleep(1000);
     }
-    if (ready != N) exit(1);
-    long r = syscall(SYS_futex, &from, op, wake, move, &to, compare);
-    int error = errno;
-    long left = syscall(SYS_futex, &from, FUTEX_WAKE, N, 0, 0, 0);
-    long moved = syscall(SYS_futex, &to, FUTEX_WAKE, N, 0, 0, 0);
+    if (ready != count) exit(1);
+}
+enum { N = 4 };
+static void join_sleepers(pthread_t *t) {
     for (int i = 0; i < N; i++) {
         void *result;
         if (pthread_join(t[i], &result) || result) exit(1);
     }
+}
+static void requeue(int op, int wake, int move, int compare) {
+    int start = 0, from = 0, to = 0;
+    pthread_t t[N];
+    for (int i = 0; i < N; i++) if (pthread_create(&t[i], NULL, sleep_on_word, &start)) exit(1);
+    queue_sleepers(&start, &from, N);
+    long r = syscall(SYS_futex, &from, op, wake, move, &to, compare);
+    int error = errno;
+    long left = syscall(SYS_futex, &from, FUTEX_WAKE, N, 0, 0, 0);
+    long moved = syscall(SYS_futex, &to, FUTEX_WAKE, N, 0, 0, 0);
+    join_sleepers(t);
     printf("%s wake %d move %d: %ld, then woke %ld here and %ld there\n",
            op == FUTEX_REQUEUE ? "requeue" : compare ? "compare mismatch" : "compare requeue",
            wake, move, r < 0 ? -error : r, left, moved);
@@ -113,6 +120,45 @@ static void requeues(void) {
     // Invalid counts take precedence even when the comparison would fail.
     requeue(FUTEX_CMP_REQUEUE, INT_MIN, 2, 1);
     requeue(FUTEX_CMP_REQUEUE, 1, INT_MIN, 1);
+}
+struct bit_waiter { int word, bit; };
+static void *sleep_on_bit(void *arg) {
+    struct bit_waiter *w = arg;
+    struct timespec limit;
+    if (clock_gettime(CLOCK_MONOTONIC, &limit)) return arg;
+    limit.tv_sec += 5;
+    return syscall(SYS_futex, &w->word, FUTEX_WAIT_BITSET, 0, &limit, 0, w->bit) == 0 ? NULL : arg;
+}
+static void wake_count(int op, int count, int mask) {
+    struct bit_waiter w[N] = {0};
+    pthread_t t[N];
+    int word = 0, left = 0;
+    // Queue in bit order, then probe each bit separately to see who was skipped.
+    for (int i = 0; i < N; i++) {
+        w[i].bit = 1 << i;
+        if (pthread_create(&t[i], NULL, sleep_on_bit, &w[i])) exit(1);
+        queue_sleepers(&w[i].word, &word, 1);
+    }
+    long r = syscall(SYS_futex, &word, op, count, 0, 0, mask);
+    int error = errno;
+    for (int i = 0; i < N; i++) {
+        long n = syscall(SYS_futex, &word, FUTEX_WAKE_BITSET, N, 0, 0, w[i].bit);
+        if (n < 0 || n > 1) exit(1);
+        if (n) left |= w[i].bit;
+    }
+    join_sleepers(t);
+    printf("%s count %d mask %x: %ld, remaining bits %x\n",
+           op == FUTEX_WAKE ? "wake" : "wake bitset", count, mask, r < 0 ? -error : r, left);
+}
+static void wakes(void) {
+    wake_count(FUTEX_WAKE, 0, 0);
+    wake_count(FUTEX_WAKE, -1, 0);
+    wake_count(FUTEX_WAKE, 2, 0);
+    wake_count(FUTEX_WAKE_BITSET, 0, 10);
+    wake_count(FUTEX_WAKE_BITSET, -1, 10);
+    wake_count(FUTEX_WAKE_BITSET, 2, 10);
+    wake_count(FUTEX_WAKE_BITSET, 0, 16);
+    wake_count(FUTEX_WAKE_BITSET, -1, 0);
 }
 static void jobs(void) {
     // The maker of a group ends while somebody in it is stopped.
@@ -176,6 +222,6 @@ int main(int argc, char **argv) {
     if (argc > 1) { printf("a script gives"); for (int i = 1; i < argc; i++) printf(" [%s]", argv[i]); puts(""); return 0; }
     mkdir("/proc", 0755), mount("proc", "/proc", "proc", 0, 0);
     setvbuf(stdout, 0, _IOLBF, 0), mkdir("/dev", 0755), mount("dev", "/dev", "devtmpfs", 0, 0);
-    names(), nameless(), descriptions(), times(), requeues(), jobs(), programs(), sockets();
+    names(), nameless(), descriptions(), times(), requeues(), wakes(), jobs(), programs(), sockets();
     puts("edges end"), tcdrain(1);
 }
