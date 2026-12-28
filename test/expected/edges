@@ -18,6 +18,11 @@ read from a descriptor: user 7, status 4
 stopped: 1, code 5 status 19
 goes on: 2, code 6 status 18
 a wait with a time and a handler: Interrupted system call, soon 1
+requeue wake 1 move 2: 3, then woke 1 here and 2 there
+compare requeue wake 1 move 2: 3, then woke 1 here and 2 there
+requeue wake 0 move 5: 4, then woke 0 here and 4 there
+compare requeue wake 0 move 5: 4, then woke 0 here and 4 there
+compare mismatch wake 1 move 2: -11, then woke 4 here and 0 there
 stopped in a group nobody looks after: gone
 killed in vfork: soon 1
 a stop and then something else: 0 stayed stopped

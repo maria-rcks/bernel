@@ -120,7 +120,7 @@ fn wake_one(b: u64, x: u64) needs { Hw } {
 }
 
 /// Wake `most` sleepers on one word and move up to `moved` of the rest to another. With `check`, only while the word
-/// is still `value`.
+/// is still `value`. Both forms return the total number woken and moved.
 pub fn futex_requeue(from: u64, most: u64, moved: u64, to: u64, check: bool, value: u32, shared: bool) -> u64 needs { Hw } fails { Errno } {
     let a = futex_key(from, shared)?
     let z = futex_key(to, shared)?
@@ -154,7 +154,7 @@ pub fn futex_requeue(from: u64, most: u64, moved: u64, to: u64, check: bool, val
     }
     if second != first { unlock(second, inner) }
     unlock(first, flags)
-    if check { woken + gone } else { woken }
+    woken + gone
 }
 
 // ---- locks of a thread that ended while it held them

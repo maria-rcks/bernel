@@ -70,6 +70,42 @@ static void times(void) {
     struct sigaction a = {.sa_handler = quiet, .sa_flags = SA_RESTART}; sigaction(SIGALRM, &a, 0); struct itimerval e = {{0, 100000}, {0, 100000}}, off = {0}; int word = 0; struct timespec half = {0, 500000000}; double t = now(); setitimer(ITIMER_REAL, &e, 0);
     long r = syscall(SYS_futex, &word, FUTEX_WAIT, 0, &half, 0, 0); int err = errno; setitimer(ITIMER_REAL, &off, 0); printf("a wait with a time and a handler: %s, soon %d\n", r ? strerror(err) : "fine", now() - t < 0.45);
 }
+static void *sleep_on_word(void *word) {
+    struct timespec limit = {5, 0};
+    return syscall(SYS_futex, word, FUTEX_WAIT, 0, &limit, 0, 0) == 0 ? NULL : word;
+}
+static void requeue(int op, int wake, int move, int compare) {
+    enum { N = 4 };
+    int start = 0, from = 0, to = 0, ready = 0;
+    pthread_t t[N];
+    for (int i = 0; i < N; i++) if (pthread_create(&t[i], NULL, sleep_on_word, &start)) exit(1);
+    // Move sleepers onto the source queue so we know all four are waiting before the call under test.
+    for (int i = 0; i < 1000 && ready < N; i++) {
+        long n = syscall(SYS_futex, &start, FUTEX_CMP_REQUEUE, 0, N, &from, 0);
+        if (n < 0 || n > N - ready) exit(1);
+        ready += n;
+        if (ready < N) usleep(1000);
+    }
+    if (ready != N) exit(1);
+    long r = syscall(SYS_futex, &from, op, wake, move, &to, compare);
+    int error = errno;
+    long left = syscall(SYS_futex, &from, FUTEX_WAKE, N, 0, 0, 0);
+    long moved = syscall(SYS_futex, &to, FUTEX_WAKE, N, 0, 0, 0);
+    for (int i = 0; i < N; i++) {
+        void *result;
+        if (pthread_join(t[i], &result) || result) exit(1);
+    }
+    printf("%s wake %d move %d: %ld, then woke %ld here and %ld there\n",
+           op == FUTEX_REQUEUE ? "requeue" : compare ? "compare mismatch" : "compare requeue",
+           wake, move, r < 0 ? -error : r, left, moved);
+}
+static void requeues(void) {
+    requeue(FUTEX_REQUEUE, 1, 2, 0);
+    requeue(FUTEX_CMP_REQUEUE, 1, 2, 0);
+    requeue(FUTEX_REQUEUE, 0, 5, 0);
+    requeue(FUTEX_CMP_REQUEUE, 0, 5, 0);
+    requeue(FUTEX_CMP_REQUEUE, 1, 2, 1);
+}
 static void jobs(void) {
     // The maker of a group ends while somebody in it is stopped.
     int p[2]; pipe(p); int m = fork(); if (!m) { int c = fork(); if (!c) { setpgid(0, 0), write(p[1], &(int){getpid()}, 4); for (;;) pause(); } setpgid(c, c), usleep(20000), kill(c, SIGSTOP), usleep(20000), _exit(0); }
@@ -132,6 +168,6 @@ int main(int argc, char **argv) {
     if (argc > 1) { printf("a script gives"); for (int i = 1; i < argc; i++) printf(" [%s]", argv[i]); puts(""); return 0; }
     mkdir("/proc", 0755), mount("proc", "/proc", "proc", 0, 0);
     setvbuf(stdout, 0, _IOLBF, 0), mkdir("/dev", 0755), mount("dev", "/dev", "devtmpfs", 0, 0);
-    names(), nameless(), descriptions(), times(), jobs(), programs(), sockets();
+    names(), nameless(), descriptions(), times(), requeues(), jobs(), programs(), sockets();
     puts("edges end"), tcdrain(1);
 }
