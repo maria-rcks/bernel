@@ -17,7 +17,7 @@ def number(v, unit):
 def race(x, y, w, us, title, unit, runs, c):
     runs = sorted(runs.items(), key=lambda r: r[1]); values = [v for _, v in runs]
     top = values[-1]
-    if len(values) > 2 and top > 3 * values[-2]: top = values[-2] * 1.25
+    if len(values) > 2 and values[-2] > 0 and top > 3 * values[-2]: top = values[-2] * 1.25
     room = w - NAME - 62; o = [f'<text x="{x}" y="{y + 12}" font-size="15" font-weight="600" fill="{c["ink"]}">{escape(title)}</text>']
     for i, (name, v) in enumerate(runs):
         ty = y + 26 + i * ROW; mine = name == us; b = max(room * min(v / top, 1), 2); r = min(3, b / 2)

@@ -34,6 +34,8 @@ def table(rows):
         by = {k: v for k, v in by.items() if v}
         for k in by:
             if k not in ORDER: sys.exit(f"{name} has measurements for kernel {k!r} with no table column")
+        if US not in by or len(by) < 2:
+            sys.exit(f"{name} requires measurements for {US} and at least one other kernel in the table")
         how, best = verdict(by)
         count[how] += 1
         # Of the level ones, name a leader only when the medians differ.
@@ -79,9 +81,9 @@ def main():
             value = r.get(field)
             if value is not None and (type(value) not in (int, float) or not 0 <= value < math.inf):
                 sys.exit(f"Expected finite nonnegative {field} for {k} on line {number}, got {value!r}")
-        if what == "first" and r.get("first_ms"): boots[FIRST][k].append(r["first_ms"])
-        if what == "script" and r["last_ms"]: boots["the same, to the end of a shell script, ms"][k].append(r["last_ms"])
-        if what == "script" and r["used_kb"]: boots["memory in use after it, MiB"][k].append(r["used_kb"] / 1024)
+        if what == "first" and r.get("first_ms") is not None: boots[FIRST][k].append(r["first_ms"])
+        if what == "script" and r.get("last_ms") is not None: boots["the same, to the end of a shell script, ms"][k].append(r["last_ms"])
+        if what == "script" and r.get("used_kb") is not None: boots["memory in use after it, MiB"][k].append(r["used_kb"] / 1024)
     rows = [("Start the machine", "ms", "first_ms", boots.get(FIRST, {}))]
     rows += [(title, "ns", row, calls.get(row) or {}) for title, row in CHART]
     tests = []
