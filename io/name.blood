@@ -39,7 +39,8 @@ const NAME_USED: u64 = 4
 const NAME_LIVE: u64 = 8
 
 const V_NAME_TABLE: u64 = V_IO + 184
-const NAME_CHAINS: u64 = 16384
+const NAME_LINES: u64 = 8192
+const NAME_CHAINS: u64 = NAME_LINES * CHAINS_PER_LINE
 /// Odd while a directory gets another name. Different after every time.
 const V_RENAMES: u64 = V_IO + 192
 const V_NAMES_MOST: u64 = V_IO + 200
@@ -48,9 +49,9 @@ pub const V_SECRET: u64 = V_IO + 216
 pub const V_RENAME_MUTEX: u64 = V_IO + 256
 
 pub fn names_start() needs { Hw } {
-    let pa = frames_run(NAME_CHAINS * 32 / PAGE)
+    let pa = frames_run(NAME_LINES * 64 / PAGE)
     if pa == 0 { panic("no memory for the table of names") }
-    Hw.zero(DIRECT + pa, NAME_CHAINS * 32)
+    Hw.zero(DIRECT + pa, NAME_LINES * 64)
     set_global(V_NAME_TABLE, DIRECT + pa)
     set_global(V_NAMES_MOST, larger(global(V_FRAMES_FREE) / 2, 1024))
     set_global(V_SECRET, random64())
@@ -73,7 +74,7 @@ fn text_hash(parent: u64, t: Bytes) -> u64 needs { Hw } {
 }
 
 @inline
-fn chain_of(hash: u64) -> u64 needs { Hw } { global(V_NAME_TABLE) + hash % NAME_CHAINS * 32 }
+fn chain_of(hash: u64) -> CacheChain needs { Hw } { cache_chain(global(V_NAME_TABLE), hash % NAME_CHAINS) }
 
 pub fn name_text(nm: u64) -> Bytes needs { Hw } { Bytes { at: Hw.r64(nm + NM_AT), len: Hw.r64(nm + NM_LEN) } }
 
@@ -93,7 +94,7 @@ fn text_same(a: u64, b: u64, len: u64) -> bool needs { Hw } {
 /// The cached name `t` in directory `parent`, or 0. No reference: it may be leaving the cache. Without the chain's lock
 /// a miss means nothing, see [[name_look]].
 fn name_find(parent: u64, t: Bytes, hash: u64) -> u64 needs { Hw } {
-    let nm = Hw.load_acq64(chain_of(hash) + 16)
+    let nm = Hw.load_acq64(chain_of(hash).head)
     while nm != 0 {
         if Hw.vr64(nm + NM_HASH) == hash && Hw.vr64(nm + NM_PARENT) == parent && Hw.vr64(nm + NM_LEN) == t.len {
             let at = Hw.vr64(nm + NM_AT)
@@ -249,24 +250,24 @@ fn name_new(parent: u64, t: Bytes, node: u64) -> u64 needs { Hw } fails { Errno 
 fn chain_add(nm: u64, hash: u64) needs { Hw } {
     let chain = chain_of(hash)
     Hw.w64(nm + NM_HASH, hash)
-    let flags = lock(chain)
-    Hw.w64(nm + NM_CHAIN, Hw.r64(chain + 16))
-    Hw.store_rel64(chain + 16, nm)
-    unlock(chain, flags)
+    let flags = lock(chain.guard)
+    Hw.w64(nm + NM_CHAIN, Hw.r64(chain.head))
+    Hw.store_rel64(chain.head, nm)
+    unlock(chain.guard, flags)
 }
 
 /// Out of its chain. Its own link stays, for who is looking at it now. The chain is locked.
-fn chain_cut(chain: u64, nm: u64) needs { Hw } {
-    let at = chain + 16
+fn chain_cut(chain: CacheChain, nm: u64) needs { Hw } {
+    let at = chain.head
     while Hw.r64(at) != nm { at = Hw.r64(at) + NM_CHAIN }
     Hw.store_rel64(at, Hw.r64(nm + NM_CHAIN))
 }
 
 fn chain_remove(nm: u64) needs { Hw } {
     let chain = chain_of(Hw.r64(nm + NM_HASH))
-    let flags = lock(chain)
+    let flags = lock(chain.guard)
     chain_cut(chain, nm)
-    unlock(chain, flags)
+    unlock(chain.guard, flags)
 }
 
 /// Take up to `want` names nobody used lately out of the cache. Looks at a part of it only, since all of the rest may
@@ -275,11 +276,11 @@ pub fn names_trim(want: u64) needs { Hw } {
     let done: u64 = 0
     for _ in 0..want * 4 {
         if done >= want { return }
-        let chain = global(V_NAME_TABLE) + Hw.add64(Hw.at_k_vars() + V_NAMES_HAND, 1) % NAME_CHAINS * 32
-        if Hw.vr64(chain + 16) == 0 { continue }
+        let chain = chain_of(Hw.add64(Hw.at_k_vars() + V_NAMES_HAND, 1))
+        if Hw.vr64(chain.head) == 0 { continue }
         while true {
-            let flags = lock(chain)
-            let nm = Hw.r64(chain + 16)
+            let flags = lock(chain.guard)
+            let nm = Hw.r64(chain.head)
             let dead: u64 = 0
             while nm != 0 && dead == 0 {
                 if Hw.vr64(nm + NM_COUNT) == 0 {
@@ -290,7 +291,7 @@ pub fn names_trim(want: u64) needs { Hw } {
                 }
                 nm = Hw.r64(nm + NM_CHAIN)
             }
-            unlock(chain, flags)
+            unlock(chain.guard, flags)
             if dead == 0 { break }
             name_free(dead)
             done += 1
@@ -314,16 +315,16 @@ pub fn names_forget(fs: u64) needs { Hw } {
 fn names_let_go(fs: u64) -> bool needs { Hw } {
     let any = false
     for i in 0..NAME_CHAINS {
-        let chain = global(V_NAME_TABLE) + i * 32
-        while Hw.vr64(chain + 16) != 0 {
-            let flags = lock(chain)
-            let nm = Hw.r64(chain + 16)
+        let chain = chain_of(i)
+        while Hw.vr64(chain.head) != 0 {
+            let flags = lock(chain.guard)
+            let nm = Hw.r64(chain.head)
             while nm != 0 && !(name_fs(nm) == fs && Hw.vr64(nm + NM_COUNT) == 0) { nm = Hw.r64(nm + NM_CHAIN) }
             if nm != 0 {
                 Hw.w64(nm + NM_COUNT, NAME_DEAD)
                 chain_cut(chain, nm)
             }
-            unlock(chain, flags)
+            unlock(chain.guard, flags)
             if nm == 0 { break }
             any = true
             // With its last name, a directory can go too, and so on upwards.
@@ -353,10 +354,10 @@ pub fn name_look(parent: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
     while true {
         // With the chain locked, or a rename in some other directory could lead this from one chain into another, past
         // the name. Here a miss is believed: it would make a second name for a file that has one, or call it missing.
-        let flags = lock(chain)
+        let flags = lock(chain.guard)
         let nm = name_find(parent, t, hash)
         let kept = nm != 0 && name_try_keep(nm)
-        unlock(chain, flags)
+        unlock(chain.guard, flags)
         if kept {
             if Hw.vr64(nm + NM_FLAGS) & NAME_LIVE == 0 || proc_name_good(nm) { return nm }
             // It stands for something that is over. Out with it, and with the names below it.

@@ -264,6 +264,28 @@ Each line is old against new, booted in turns on two machines. The factor is the
 8. **A path is copied 128 bytes at a time into a frame that isn't zeroed first.** Every call zeroed 4 KiB and copied up to 4 KiB for a name of a few bytes. With one process on `tmpfs`: `stat` 1.17x and 1.29x (1.03 to 1.79), of a name that isn't there 1.26x and 1.24x (1.09 to 1.90), `open` and `close` 1.10x and 1.18x (0.92 to 2.39).
 9. **Each processor's count of a mount's users has a cache line of its own.** Eight of them shared one, and every `open` and `stat` changes it. It came with the new mounts. With 16 processes on `tmpfs`: `stat` 1.80x and 3.01x (1.57 to 3.84), `open` and `close` 1.83x and 2.92x (1.51 to 3.09).
 
+## Shorter cache chains, one processor
+
+With 100,000 files in both caches, a node chain used to average 24 entries and a name chain six. Each 64-byte line now holds one 16-byte lock and six heads where it held two locks and two heads. That triples the number of chains in the same 128 KiB for nodes and 512 KiB for names. More heads share a lock. The cost of that on several physical cores is still unmeasured.
+
+These are small KVM runs against `476ad2b` on m64. One virtual processor, 1 GiB preallocated, a fresh 512 MiB disk in memory per boot (ext4 with 4 KiB blocks and 131,072 inodes). Six pairs per file system, alternating which kernel ran first. `fsbench KIND 1 8 1 f` ran the folder part alone. All eight processes shared the processor. The first two columns are median ns per operation. The factor is the median of the old time divided by the new time in each pair. The pinned host core lost two ticks on ext4 and one on tmpfs. The eight-processor comparison with Linux in [numbers.md](numbers.md) stands.
+
+~~~text
+                                      old      new     factor     range       faster
+ext4  stat one of 100000 x1          4866.5   5037     0.92x   0.57 to 1.22    2/6
+ext4  stat one of 100000 x8          2982.5   2323     1.23x   0.95 to 1.45    5/6
+tmpfs stat one of 100000 x1          1518     1185.5   1.25x   0.52 to 1.44    5/6
+tmpfs stat one of 100000 x8          1429.5   1158.5   1.21x   1.07 to 1.41    6/6
+tmpfs create 100000 in one folder    3967     2431     1.61x   1.48 to 1.78    6/6
+tmpfs delete 100000 from one folder  3523     2049.5   1.68x   1.50 to 1.86    6/6
+~~~
+
+The single-process ext4 result varied widely. Six more pairs with `fsbench ext4 3 8 1 f` reversed the starting order and gave each timed row 300 ms. This also lets the first process warm more of the cache before the eight start. With one process, `stat` went from 3256 to 2741.5 ns (1.21x, 1.06 to 1.26). With eight it went from 2387.5 to 1724 ns (1.43x, 1.10 to 1.52). Both won all six pairs. The cold listing was slower in five pairs (0.95x, 0.92 to 1.04), compared with 1.02x in the first run. One stolen tick.
+
+Separate samples with `tools/profile.py` during the eight-process row put `node_get` at 21% before and 11% after on ext4 (124 and 126 samples), and `name_find` at 51% and 34% on tmpfs (135 and 128 samples). On ext4, looking through the entries of a directory block in `block_look` still took 17% of samples.
+
+The new lookup does more arithmetic to find a head. In small directories there are few links to skip. In five ext4 pairs at 50 ms per row, one process opening and closing the same file scored 0.76x and `stat` 0.86x. In five more at 100 ms with the starting order reversed they scored 0.99x and 1.01x. With two processes, opening the same file and `stat` five deep both ran slower in eight of the ten pairs (each 0.93x overall). Looking up an absent name with two processes scored 0.96x then 0.90x. These are below the margin for calling a change over both runs. Two stolen ticks across the ten pairs.
+
 ## Tried and undone
 
 - **`tmpfs` names in a tree by number** instead of a list. Listing 100,000 names won as much as with change 2, but `mkdir` and `rmdir` lost 30 to 48% on both machines, surely: an empty folder built and dropped levels of the tree each time.

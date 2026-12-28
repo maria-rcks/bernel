@@ -82,16 +82,16 @@ pub const S_IFLNK: u64 = 0xa000
 pub const S_IFSOCK: u64 = 0xc000
 
 const V_NODE_TABLE: u64 = V_IO + 160
-const NODE_CHAINS: u64 = 4096
+const NODE_LINES: u64 = 2048
 /// Dirty pages from which writers must help. From half of them on, [[writer_run]] starts early.
 const V_DIRTY_MOST: u64 = V_IO + 168
 /// Pages that files in memory may have together.
 pub const V_MEMORY_MOST: u64 = V_IO + 464
 
 pub fn nodes_start() needs { Hw } {
-    let pa = frames_run(NODE_CHAINS * 32 / PAGE)
+    let pa = frames_run(NODE_LINES * 64 / PAGE)
     if pa == 0 { panic("no memory for the table of nodes") }
-    Hw.zero(DIRECT + pa, NODE_CHAINS * 32)
+    Hw.zero(DIRECT + pa, NODE_LINES * 64)
     set_global(V_NODE_TABLE, DIRECT + pa)
     set_global(V_DIRTY_MOST, global(V_FRAMES_FREE) / 5 + 64)
     set_global(V_MEMORY_MOST, global(V_FRAMES_FREE) / 2)
@@ -109,18 +109,33 @@ pub fn node_set(n: u64, bits: u64) -> u64 needs { Hw } { Hw.or64(n + N_FLAGS, bi
 @inline
 pub fn node_unset(n: u64, bits: u64) -> u64 needs { Hw } { Hw.and64(n + N_FLAGS, bits ^ NONE) }
 
+/// The node and name tables put a 16-byte lock and six list heads in each cache line.
+/// No operation holds two chain locks at once, so neighbouring heads can share a lock.
+pub const CHAINS_PER_LINE: u64 = 6
+
+@derive(Copy)
+pub struct CacheChain { guard: u64, head: u64 }
+
+@inline
+pub fn cache_chain(table: u64, index: u64) -> CacheChain {
+    let guard = table + index / CHAINS_PER_LINE * 64
+    CacheChain { guard, head: guard + 16 + index % CHAINS_PER_LINE * 8 }
+}
+
 @overflow(wrap)
-fn node_chain(fs: u64, number: u64) -> u64 needs { Hw } { global(V_NODE_TABLE) + mix(number + fs) % NODE_CHAINS * 32 }
+fn node_chain(fs: u64, number: u64) -> CacheChain needs { Hw } {
+    cache_chain(global(V_NODE_TABLE), mix(number + fs) % (NODE_LINES * CHAINS_PER_LINE))
+}
 
 /// Whether somebody has the node with this number.
 pub fn node_is_there(fs: u64, number: u64) -> bool needs { Hw } {
     let chain = node_chain(fs, number)
     while true {
-        let flags = lock(chain)
-        let n = Hw.r64(chain + 16)
+        let flags = lock(chain.guard)
+        let n = Hw.r64(chain.head)
         while n != 0 && !(Hw.r64(n + N_NUMBER) == number && Hw.r64(n + N_FS) == fs) { n = Hw.r64(n + N_CHAIN) }
         let leaves = n != 0 && Hw.vr64(n + N_COUNT) == NODE_DEAD
-        unlock(chain, flags)
+        unlock(chain.guard, flags)
         if !leaves { return n != 0 }
         thread_yield()
     }
@@ -147,15 +162,15 @@ pub fn node_get(fs: u64, number: u64, mut fresh: bool) -> u64 needs { Hw } fails
     let made: u64 = 0
     fresh = false
     while true {
-        let flags = lock(chain)
-        let n = Hw.r64(chain + 16)
+        let flags = lock(chain.guard)
+        let n = Hw.r64(chain.head)
         while n != 0 && !(Hw.r64(n + N_NUMBER) == number && Hw.r64(n + N_FS) == fs) { n = Hw.r64(n + N_CHAIN) }
         let kept = n != 0 && node_try_keep(n)
         if n == 0 && made != 0 {
-            Hw.w64(made + N_CHAIN, Hw.r64(chain + 16))
-            Hw.w64(chain + 16, made)
+            Hw.w64(made + N_CHAIN, Hw.r64(chain.head))
+            Hw.w64(chain.head, made)
         }
-        unlock(chain, flags)
+        unlock(chain.guard, flags)
         if n == 0 {
             if made != 0 {
                 fresh = true
@@ -215,9 +230,9 @@ pub fn node_drop(n: u64) needs { Hw } {
         c = was
     }
     let chain = node_chain(Hw.r64(n + N_FS), Hw.r64(n + N_NUMBER))
-    let flags = lock(chain)
+    let flags = lock(chain.guard)
     let last = Hw.cas64(n + N_COUNT, 1, NODE_DEAD) == 1
-    unlock(chain, flags)
+    unlock(chain.guard, flags)
     if !last {
         node_drop(n)
         return
@@ -225,11 +240,11 @@ pub fn node_drop(n: u64) needs { Hw } {
     pages_cut(n, 0)
     if node_flags(n) & NODE_BAD == 0 { fs_node_end(n) }
     // Last, so a new file with this number finds nothing left of the old one.
-    flags = lock(chain)
-    let at = chain + 16
+    flags = lock(chain.guard)
+    let at = chain.head
     while Hw.r64(at) != n { at = Hw.r64(at) + N_CHAIN }
     Hw.w64(at, Hw.r64(n + N_CHAIN))
-    unlock(chain, flags)
+    unlock(chain.guard, flags)
     fs_node_free(n)
     retire(K_NODE, n)
 }
