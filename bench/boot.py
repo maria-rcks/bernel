@@ -3,8 +3,10 @@
 
 Boots every kernel in turn, several rounds, and prints one JSON line per boot. The clock starts right before QEMU
 does and reads the serial port, so firmware, loading and unpacking count for everyone alike.
+KERNELS=bernel,bernel-base,linux-tiny,linux-tiny-elf selects builds in out/. Use bench/table.py on the JSON lines.
+For example, linux-tiny and linux-tiny-elf can be the bzImage and PVH vmlinux from the same Linux build.
 """
-import json, os, select, subprocess, sys, time
+import json, os, select, signal, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(HERE, "out")
@@ -55,12 +57,15 @@ def boot(kernel, cpus, mem, script):
                 marks[name] = now
         if "LAST" in marks:
             break
-    p.kill()
-    p.wait()
-    memory = [l for l in seen.decode(errors="replace").splitlines() if l.startswith("memory-free-kb")]
+    os.kill(p.pid, signal.SIGKILL)
+    # Reap this boot alone. Linux reports the peak RSS of the host process in KiB.
+    _, status, usage = os.wait4(p.pid, 0)
+    p.returncode = os.waitstatus_to_exitcode(status)
+    serial = seen.decode(errors="replace").splitlines()
+    memory = [l for l in serial if l.startswith("memory-free-kb")]
     now = host()
     return {"stolen": now[0] - stolen, "ticks": now[1] - ticks, "kernel": kernel, "cpus": cpus, "mem": mem, "what": "script" if script else "first",
-            "first_ms": marks.get("FIRST"), "last_ms": marks.get("LAST"),
+            "peak_rss_kb": usage.ru_maxrss, "serial": serial, "first_ms": marks.get("FIRST"), "last_ms": marks.get("LAST"),
             "used_kb": int(mem[:-1]) * (1 << 20 if mem[-1] == "G" else 1 << 10) - int(memory[0].split()[1]) if memory else None}
 
 def main():
@@ -68,8 +73,11 @@ def main():
     # KERNELS=a,b picks some. bernel-NAME is out/bernel-NAME, to compare two builds.
     picked = os.environ.get("KERNELS", "bernel,linux-ubuntu,linux-small,asterinas,unikraft,gvisor").split(",")
     for k in picked:
-        KERNELS.setdefault(k, (k, "quiet {init}"))
+        line = KERNELS["linux-small" if k.startswith("linux-") else "bernel"][1]
+        KERNELS.setdefault(k, (k, line))
     kernels = [k for k in picked if os.path.exists(os.path.join(OUT, KERNELS[k][0]))]
+    if "KERNELS" in os.environ and kernels != picked:
+        sys.exit("missing kernel images: " + ", ".join(k for k in picked if k not in kernels))
     shapes = [(1, "512M"), (2, "512M"), (16, "512M"), (1, "8G"), (2, "8G"), (16, "8G")]
     if len(sys.argv) > 2:
         shapes = [tuple([int(s.split(",")[0]), s.split(",")[1]]) for s in sys.argv[2:]]
@@ -82,8 +90,10 @@ def main():
                     # A boot the host took time from is done again, judged by that alone and alike for every kernel.
                     for again in range(6):
                         result = boot(kernels[(i + r) % len(kernels)], cpus, mem, script)
+                        result["round"] = r + 1
                         result["again"] = again
-                        if result["stolen"] <= result["ticks"] * TAKEN: break
+                        if result["stolen"] <= result["ticks"] * TAKEN or again == 5: break
+                        print(json.dumps(result), file=sys.stderr, flush=True)
                     print(json.dumps(result), flush=True)
 
 main()
