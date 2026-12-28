@@ -4,7 +4,7 @@ with their words for who can't see them.
 
 Usage: bench/bars.py rivals.json boot.jsonl.
 """
-import collections, json, os, re, statistics, sys
+import collections, json, math, os, re, statistics, sys
 import races
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -49,11 +49,20 @@ def table(rows):
 
 def main():
     calls = json.load(open(sys.argv[1]))
+    for metric, by in calls.items():
+        for k, samples in (by or {}).items():
+            for value in samples or ():
+                if type(value) not in (int, float) or not 0 <= value < math.inf:
+                    sys.exit(f"Expected a finite nonnegative {metric} measurement for {k}, got {value!r}")
     boots = collections.defaultdict(lambda: collections.defaultdict(list))
     for number, line in enumerate(open(sys.argv[2]), 1):
         r = json.loads(line)
         k = BOOT.get(r["kernel"])
         if k is None: sys.exit(f"Unknown boot kernel {r['kernel']!r} on line {number}")
+        for field in ("first_ms", "last_ms", "used_kb"):
+            value = r.get(field)
+            if value is not None and (type(value) not in (int, float) or not 0 <= value < math.inf):
+                sys.exit(f"Expected finite nonnegative {field} for {k} on line {number}, got {value!r}")
         if r["what"] == "first" and r.get("first_ms"): boots[FIRST][k].append(r["first_ms"])
         if r["what"] == "script" and r["last_ms"]: boots["the same, to the end of a shell script, ms"][k].append(r["last_ms"])
         if r["what"] == "script" and r["used_kb"]: boots["memory in use after it, MiB"][k].append(r["used_kb"] / 1024)
