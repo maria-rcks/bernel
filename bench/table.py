@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Reads JSON lines of bench/boot.py and prints the middle and the slowest of each shape."""
-import collections, json, statistics, sys
+import collections, json, math, statistics, sys
 rows = collections.defaultdict(list)
 by_kernel = collections.defaultdict(list)
-for line in open(sys.argv[1]):
+for number, line in enumerate(open(sys.argv[1]), 1):
     r = json.loads(line)
+    for field in ("first_ms", "last_ms", "used_kb"):
+        value = r.get(field)
+        if value is not None and (type(value) not in (int, float) or not 0 <= value < math.inf):
+            sys.exit(f"Expected finite nonnegative {field} for {r['kernel']} on line {number}, got {value!r}")
     by_kernel[r["kernel"]].append(r)
     rows[(r["what"], r["mem"], r["cpus"], r["kernel"])].append(r)
 if any("stolen" in r or "ticks" in r or "again" in r for rs in by_kernel.values() for r in rs):
@@ -22,7 +26,7 @@ if any("stolen" in r or "ticks" in r or "again" in r for rs in by_kernel.values(
     print()
 kernels = sorted(by_kernel, key=lambda k: (k != "bernel", k))
 def cell(rs, key):
-    v = [r[key] for r in rs if r[key] is not None]
+    v = [r[key] for r in rs if r.get(key) is not None]
     missing = len(rs) - len(v)
     return (f"{statistics.median(v):.0f} ({max(v):.0f})" if v else "-") + (f" !{missing}" if missing else "")
 print("| milliseconds from starting the machine | processors | memory | " + " | ".join(kernels) + " |")
