@@ -6,6 +6,8 @@ pub const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102
 
 /// Descriptors, and what [[kernel/signal.blood]] keeps.
 pub const R_LOCK: u64 = 0
+/// 1 once this child has changed programs. Under the family lock, for setpgid.
+const R_EXECED: u64 = 16
 pub const R_ID: u64 = 24
 pub const R_FILES: u64 = 32
 pub const R_SPACE: u64 = 56
@@ -805,15 +807,25 @@ pub fn process_set_group(id: u64, group: u64) needs { Hw } fails { Errno } {
     let flags = family_lock()
     let target = if id == 0 { r } else { process_find(id) }
     let to: u64 = if group == 0 && target != 0 { Hw.r64(target + R_ID) } else { group }
-    let known = false
-    let p = process_first()
-    while p != 0 && target != 0 {
-        if Hw.r64(p + R_GROUP) == to && Hw.r64(p + R_SESSION) == Hw.r64(target + R_SESSION) { known = true }
-        p = process_after(p)
-    }
-    let e: u64 = if target == 0 || (target != r && Hw.r64(target + R_PARENT) != r) { 3 } else {
-        if Hw.r64(target + R_SESSION) != Hw.r64(r + R_SESSION) || Hw.r64(target + R_SESSION) == Hw.r64(target + R_ID) { 1 } else {
-            if !known && to != Hw.r64(target + R_ID) { 1 } else { 0 }
+    let e: u64 = if target == 0 || (target != r && Hw.r64(target + R_PARENT) != r) {
+        ESRCH.code
+    } else if Hw.r64(target + R_SESSION) != Hw.r64(r + R_SESSION) {
+        EPERM.code
+    } else if target != r && Hw.r64(target + R_EXECED) != 0 {
+        EACCES.code
+    } else if Hw.r64(target + R_SESSION) == Hw.r64(target + R_ID) {
+        EPERM.code
+    } else { 0 }
+    // A new job can start its own group. Only joining another needs a member in this session.
+    if e == 0 && to != Hw.r64(target + R_ID) {
+        e = EPERM.code
+        let p = process_first()
+        while p != 0 {
+            if Hw.r64(p + R_GROUP) == to && Hw.r64(p + R_SESSION) == Hw.r64(target + R_SESSION) {
+                e = 0
+                break
+            }
+            p = process_after(p)
         }
     }
     if e == 0 { Hw.w64(target + R_GROUP, to) }
@@ -942,6 +954,7 @@ fn process_become(file: u64, name: Bytes, words: u64, start: Start) needs { Hw }
     let old = Hw.r64(t + T_SPACE)
     let family = family_lock()
     Hw.w64(r + R_SPACE, space)
+    Hw.w64(r + R_EXECED, 1)
     family_unlock(family)
     Hw.w64(t + T_SPACE, space)
     space_enter(space)

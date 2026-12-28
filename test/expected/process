@@ -34,6 +34,10 @@ ends by 9
 new session: 1 
 twice: -1 Operation not permitted
 leads its group 1
+new group after failed exec 1
+parent moves job after exec: -1 Permission denied
+job kept its group 1
+job can move itself 1
 other was started by /process
 ended with 0
 other was started by process

@@ -42,6 +42,26 @@ static void *volatile where;
 static void fault(int s, siginfo_t *i, void *u) { where = i->si_addr, code = i->si_code; siglongjmp(back, s); }
 static int data = 1;
 static int reap(int pid) { int st = -1; if (waitpid(pid, &st, 0) != pid) perror("waitpid"); return st; }
+// Stop on both sides of exec so the parent's setpgid never races it.
+static void job(const char *path) {
+    int st, pid = fork();
+    if (pid < 0) exit(1);
+    if (!pid) {
+        execl("", "missing", (char *)0);
+        if (errno != ENOENT) _exit(1);
+        raise(SIGSTOP);
+        execl(path, path, "job", (char *)0);
+        _exit(1);
+    }
+    if (waitpid(pid, &st, WUNTRACED) != pid || !WIFSTOPPED(st)) exit(1);
+    printf("new group after failed exec %d\n", setpgid(pid, 0) == 0);
+    kill(pid, SIGCONT);
+    if (waitpid(pid, &st, WUNTRACED) != pid || !WIFSTOPPED(st)) exit(1);
+    say("parent moves job after exec", setpgid(pid, getpgrp()));
+    printf("job kept its group %d\n", getpgid(pid) == pid);
+    kill(pid, SIGCONT);
+    printf("job can move itself %d\n", reap(pid) == 0);
+}
 static void set(int s, void (*h)(int), int flags) { struct sigaction a = {0}; a.sa_handler = h, a.sa_flags = flags; sigaction(s, &a, 0); }
 // Whoever waits, is stopped and goes on, waits on as if nothing had been. A handler ends the same calls.
 static void beep(int sig) {}
@@ -94,6 +114,10 @@ static void others(void) { // Another process's memory, signals with a word alon
     say("personality", personality(0xffffffff)), say("no random places", personality(ADDR_NO_RANDOMIZE)), say("now", personality(0xffffffff)); if (!(q = fork())) { say("a child's", personality(0xffffffff)), fflush(stdout), _exit(0); } waitpid(q, &s, 0), say("back", personality(0)); struct timespec t = {9, 0}; say("its turn", syscall(SYS_sched_rr_get_interval, 0, &t)), printf("%d\n", t.tv_sec == 0);
 }
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "job")) {
+        raise(SIGSTOP);
+        return setpgid(0, getpgid(getppid())) != 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "path")) { printf("%s was started by %s\n", argv[0], (char *)getauxval(AT_EXECFN)); return 0; }
     setvbuf(stdout, 0, _IONBF, 0);
     if (argc > 1 && !strcmp(argv[1], "again")) {
@@ -202,6 +226,7 @@ int main(int argc, char **argv) {
     if (!(pid = fork())) { say("new session", setsid() == getpid()); say("twice", setsid()); _exit(getpgrp() == getpid()); }
     printf("leads its group %d\n", WEXITSTATUS(reap(pid)));
 
+    job(argv[0]);
     // A program learns the path it was started by, whatever its first argument says.
     chdir("/"), symlink("/process", "/a-link"); int script = open("/a-script", O_CREAT | O_WRONLY, 0755); write(script, "#!/process path\n", 16), close(script);
     const char *paths[] = {"/process", "process", "./process", "//process", "/a-link", "/a-script", "a-script"}; for (int i = 0; i < 7; i++) { fflush(stdout); if (!(pid = fork())) { execl(paths[i], "other", "path", "x", (char *)0), _exit(1); } printf("ended with %d\n", WEXITSTATUS(reap(pid))); }
