@@ -68,7 +68,13 @@ def main():
     for number, line in enumerate(open(sys.argv[2]), 1):
         r = json.loads(line, object_pairs_hook=lambda pairs: unique_keys(pairs, f"{sys.argv[2]} line {number}"))
         # Older inputs can omit both fields, but must not be pooled with tagged boots.
-        current = (r.get("cpus"), r.get("mem"))
+        cpus, mem = r.get("cpus"), r.get("mem")
+        if "cpus" in r or "mem" in r:
+            if type(cpus) is not int or cpus <= 0:
+                sys.exit(f"Expected positive integer cpus on boot line {number}, got {cpus!r}")
+            if not isinstance(mem, str) or not re.fullmatch(r"0*[1-9][0-9]*[MG]", mem):
+                sys.exit(f"Expected positive mem size such as 512M or 4G on boot line {number}, got {mem!r}")
+        current = (cpus, mem)
         if shape is None: shape = current
         if current != shape:
             sys.exit(f"Mixed boot configurations (cpus, mem): expected {shape}, got {current} on line {number}")
