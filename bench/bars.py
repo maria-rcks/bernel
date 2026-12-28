@@ -58,9 +58,12 @@ def unique_keys(pairs, source):
 
 def main():
     calls = json.load(open(sys.argv[1]), object_pairs_hook=lambda pairs: unique_keys(pairs, sys.argv[1]))
+    if not isinstance(calls, dict): sys.exit(f"Expected an object of call metrics in {sys.argv[1]}")
     for metric, by in calls.items():
-        for k, samples in (by or {}).items():
-            for value in samples or ():
+        if not isinstance(by, dict): sys.exit(f"Expected an object keyed by kernel for {metric}")
+        for k, samples in by.items():
+            if not isinstance(samples, list): sys.exit(f"Expected a list of {metric} measurements for {k}")
+            for value in samples:
                 if type(value) not in (int, float) or not 0 <= value < math.inf:
                     sys.exit(f"Expected a finite nonnegative {metric} measurement for {k}, got {value!r}")
     boots = collections.defaultdict(lambda: collections.defaultdict(list))
