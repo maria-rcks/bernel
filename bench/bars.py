@@ -72,13 +72,16 @@ def main():
             sys.exit(f"Mixed boot configurations (cpus, mem): expected {shape}, got {current} on line {number}")
         k = BOOT.get(r["kernel"])
         if k is None: sys.exit(f"Unknown boot kernel {r['kernel']!r} on line {number}")
+        what = r.get("what")
+        if what not in ("first", "script"):
+            sys.exit(f"Expected boot field 'what' to be 'first' or 'script' on line {number}, got {what!r}")
         for field in ("first_ms", "last_ms", "used_kb"):
             value = r.get(field)
             if value is not None and (type(value) not in (int, float) or not 0 <= value < math.inf):
                 sys.exit(f"Expected finite nonnegative {field} for {k} on line {number}, got {value!r}")
-        if r["what"] == "first" and r.get("first_ms"): boots[FIRST][k].append(r["first_ms"])
-        if r["what"] == "script" and r["last_ms"]: boots["the same, to the end of a shell script, ms"][k].append(r["last_ms"])
-        if r["what"] == "script" and r["used_kb"]: boots["memory in use after it, MiB"][k].append(r["used_kb"] / 1024)
+        if what == "first" and r.get("first_ms"): boots[FIRST][k].append(r["first_ms"])
+        if what == "script" and r["last_ms"]: boots["the same, to the end of a shell script, ms"][k].append(r["last_ms"])
+        if what == "script" and r["used_kb"]: boots["memory in use after it, MiB"][k].append(r["used_kb"] / 1024)
     rows = [("Start the machine", "ms", "first_ms", boots.get(FIRST, {}))]
     rows += [(title, "ns", row, calls.get(row) or {}) for title, row in CHART]
     tests = []
