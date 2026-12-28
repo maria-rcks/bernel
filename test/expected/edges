@@ -23,6 +23,12 @@ compare requeue wake 1 move 2: 3, then woke 1 here and 2 there
 requeue wake 0 move 5: 4, then woke 0 here and 4 there
 compare requeue wake 0 move 5: 4, then woke 0 here and 4 there
 compare mismatch wake 1 move 2: -11, then woke 4 here and 0 there
+requeue wake -1 move 2: -22, then woke 4 here and 0 there
+requeue wake 1 move -1: -22, then woke 4 here and 0 there
+compare requeue wake -1 move 2: -22, then woke 4 here and 0 there
+compare requeue wake 1 move -1: -22, then woke 4 here and 0 there
+compare mismatch wake -2147483648 move 2: -22, then woke 4 here and 0 there
+compare mismatch wake 1 move -2147483648: -22, then woke 4 here and 0 there
 stopped in a group nobody looks after: gone
 killed in vfork: soon 1
 a stop and then something else: 0 stayed stopped

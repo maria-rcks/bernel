@@ -631,8 +631,11 @@ fn futex(at: u64, op: u64, value: u64, time: u64, second: u64, third: u64) -> u6
         }
         1 => futex_wake(at, most, 0xffff_ffff, shared)?,
         10 => futex_wake(at, most, third & 0xffff_ffff, shared)?,
-        3 => futex_requeue(at, most, time & 0x7fff_ffff, second, false, 0, shared)?,
-        4 => futex_requeue(at, most, time & 0x7fff_ffff, second, true, (third & 0xffff_ffff).to_u32(), shared)?,
+        3 | 4 => {
+            // For requeue the fourth argument is another signed count. Check both before comparing the word.
+            if (value | time) & 0x8000_0000 != 0 { fail EINVAL }
+            futex_requeue(at, value, low(time), second, what == 4, third.to_u32(), shared)?
+        }
         _ => fail ENOSYS,
     }
 }

@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -105,6 +106,13 @@ static void requeues(void) {
     requeue(FUTEX_REQUEUE, 0, 5, 0);
     requeue(FUTEX_CMP_REQUEUE, 0, 5, 0);
     requeue(FUTEX_CMP_REQUEUE, 1, 2, 1);
+    requeue(FUTEX_REQUEUE, -1, 2, 0);
+    requeue(FUTEX_REQUEUE, 1, -1, 0);
+    requeue(FUTEX_CMP_REQUEUE, -1, 2, 0);
+    requeue(FUTEX_CMP_REQUEUE, 1, -1, 0);
+    // Invalid counts take precedence even when the comparison would fail.
+    requeue(FUTEX_CMP_REQUEUE, INT_MIN, 2, 1);
+    requeue(FUTEX_CMP_REQUEUE, 1, INT_MIN, 1);
 }
 static void jobs(void) {
     // The maker of a group ends while somebody in it is stopped.
