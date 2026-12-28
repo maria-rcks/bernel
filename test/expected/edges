@@ -50,6 +50,22 @@ compare requeue with realtime                              Function not implemen
 wake with an unknown high bit                              Function not implemented
 requeue with an unknown flag                               Function not implemented
 after invalid flags: woke 4 here and 0 there
+wake op set: 3, word 0, left 1 and 0
+wake op false: 1, word 0, left 1 and 2
+wake op same: 3, word -5, left 1 and 0
+wake op shift: 3, word -2147483646, left 1 and 0
+wake op and not: 3, word 4, left 1 and 0
+wake op xor: 3, word 2, left 1 and 0
+wake op wrap: 3, word -2147483648, left 1 and 0
+wake op bad op: -38, word 7, left 2 and 2
+wake op bad comparison: -38, word 2, left 2 and 2
+wake op private first write                                0
+wake op unaligned                                          Invalid argument
+wake op read only                                          Bad address
+wake op final word 5
+wake op inaccessible first                                 Bad address
+wake op unmapped                                           Bad address
+wake op fork: child 0, private 7, shared 9
 stopped in a group nobody looks after: gone
 killed in vfork: soon 1
 a stop and then something else: 0 stayed stopped

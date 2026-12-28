@@ -20,6 +20,10 @@ fn futex_key(at: u64, shared: bool) -> Key needs { Hw } fails { Errno } {
     if !user_range(at, 4) { fail EFAULT }
     // In memory that isn't shared, both forms are the same futex: the C library waits for a thread's end in the shared form.
     let place: u64 = if shared { space_place(this_space(), at)? } else { 0 }
+    key_at(at, place)
+}
+
+fn key_at(at: u64, place: u64) -> Key needs { Hw } {
     if place != 0 { Key { at: place, space: 0 } } else { Key { at, space: this_space() } }
 }
 
@@ -97,8 +101,14 @@ pub fn futex_wake(at: u64, most: u64, bits: u64, shared: bool) -> u64 needs { Hw
     if bits == 0 { fail EINVAL }
     let key = futex_key(at, shared)?
     let b = bucket(key)
-    let n: u64 = 0
     let flags = lock(b)
+    let n = wake_locked(b, key, most, bits)
+    unlock(b, flags)
+    n
+}
+
+fn wake_locked(b: u64, key: Key, most: u64, bits: u64) -> u64 needs { Hw } {
+    let n: u64 = 0
     let x = Hw.r64(b + B_FIRST)
     while x != 0 && n < most {
         let next = Hw.r64(x + X_NEXT)
@@ -108,7 +118,6 @@ pub fn futex_wake(at: u64, most: u64, bits: u64, shared: bool) -> u64 needs { Hw
         }
         x = next
     }
-    unlock(b, flags)
     n
 }
 
@@ -117,6 +126,72 @@ fn wake_one(b: u64, x: u64) needs { Hw } {
     unlink(b, x)
     Hw.store_rel64(x + X_WOKEN, 1)
     thread_wake(x - T_FUTEX)
+}
+
+/// Sign extend a 12-bit operand to the width of a futex word.
+fn wake_arg(v: u64) -> u32 {
+    let n = (v & 0xfff).to_u32()
+    if n & 0x800 != 0 { n | 0xffff_f000 } else { n }
+}
+
+@overflow(wrap)
+fn wake_value(op: u64, old: u32, arg: u32) -> u32 {
+    match op {
+        0 => arg,
+        1 => old + arg,
+        2 => old | arg,
+        3 => old & (arg ^ 0xffff_ffff),
+        _ => old ^ arg,
+    }
+}
+
+fn wake_matches(cmp: u64, old: u32, arg: u32) -> bool {
+    // Flip the sign bits so an unsigned comparison gives signed order.
+    let a = old ^ 0x8000_0000
+    let b = arg ^ 0x8000_0000
+    match cmp { 0 => a == b, 1 => a != b, 2 => a < b, 3 => a <= b, 4 => a > b, _ => a >= b }
+}
+
+/// Update the second word and wake the first queue, then the second if its old value matched.
+pub fn futex_wake_op(from: u64, most: u64, more: u64, to: u64, how: u64, shared: bool) -> u64 needs { Hw } fails { Errno } {
+    let op = (how >> 28) & 7
+    let cmp = (how >> 24) & 15
+    let arg = if how & 0x8000_0000 != 0 { (1u64 << ((how >> 12) & 31)).to_u32() } else { wake_arg(how >> 12) }
+    let space = this_space()
+    while true {
+        let (left, right, word) = space_futex_lock(space, from, to, shared)?
+        if op > 4 {
+            space_futex_unlock(space)
+            fail ENOSYS
+        }
+        let a = key_at(from, left)
+        let z = key_at(to, right)
+        let ba = bucket(a)
+        let bz = bucket(z)
+        // Same lock order as requeue, taking a shared bucket only once.
+        let first = smaller(ba, bz)
+        let second = larger(ba, bz)
+        let flags = lock(first)
+        let inner: u64 = if second != first { lock(second) } else { 0 }
+        let old = Hw.load_acq32(word)
+        let done = Hw.cas32(word, old, wake_value(op, old, arg)) == old
+        let n: u64 = 0
+        // Linux applies a valid update even if it then rejects the comparison. Neither queue wakes in that case.
+        if done && cmp <= 5 {
+            n = wake_locked(ba, a, most, 0xffff_ffff)
+            if wake_matches(cmp, old, wake_arg(how)) { n += wake_locked(bz, z, more, 0xffff_ffff) }
+        }
+        if second != first { unlock(second, inner) }
+        unlock(first, flags)
+        space_futex_unlock(space)
+        if done {
+            if cmp > 5 { fail ENOSYS }
+            return n
+        }
+        // Another writer won. Never retry with interrupts off.
+        give_way()
+    }
+    0
 }
 
 /// Wake `most` sleepers on one word and move up to `moved` of the rest to another. With `check`, only while the word

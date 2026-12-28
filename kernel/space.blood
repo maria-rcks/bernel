@@ -1500,6 +1500,42 @@ pub fn space_place(space: u64, va: u64) -> u64 needs { Hw } fails { Errno } {
     0
 }
 
+/// Hold both futex mappings still until [[space_futex_unlock]]. Return their shared places (0 for private
+/// keys) and a writable kernel address for the second word. A user fault under the bucket locks could sleep.
+pub fn space_futex_lock(space: u64, from: u64, to: u64, shared: bool) -> (u64, u64, u64) needs { Hw } fails { Errno } {
+    if (from | to) & 3 != 0 { fail EINVAL }
+    if !user_range(from, 4) || !user_range(to, 4) { fail EFAULT }
+    while true {
+        space_lock(space)
+        let a = if shared { area_at(space, from) } else { 0 }
+        let b = area_at(space, to)
+        if (shared && (a == 0 || area_read(a).prot == 0)) || b == 0 || area_read(b).prot & PROT_WRITE == 0 {
+            space_unlock(space)
+            fail EFAULT
+        }
+        let first = if shared { page_slot(space, from, false) } else { 0 }
+        let e = if first != 0 { Hw.r64(first) } else { 0 }
+        let need_first = shared && e & PTE_P == 0
+        // A fork can protect an entire table even though its leaves still look writable.
+        let table = slot_at(space, to, false, 21)
+        let slot = if table != 0 && Hw.r64(table) & PTE_W != 0 { page_slot(space, to, false) } else { 0 }
+        let p = if slot != 0 { Hw.r64(slot) } else { 0 }
+        let rights = PTE_P | PTE_U | PTE_W
+        if !need_first && p & rights == rights {
+            let at = (p & PTE_ADDR) + to % PAGE
+            let left = if shared && area_read(a).shared == 1 { (e & PTE_ADDR) + from % PAGE } else { 0 }
+            let right = if shared && area_read(b).shared == 1 { at } else { 0 }
+            return (left, right, DIRECT + at)
+        }
+        space_unlock(space)
+        // Bring in pages, break copy-on-write and dirty shared files outside all locks, then check again.
+        if space_fault(space, if need_first { from } else { to }, !need_first, false) != .Served { fail EFAULT }
+    }
+    (0, 0, 0)
+}
+
+pub fn space_futex_unlock(space: u64) needs { Hw } { space_unlock(space) }
+
 /// A file was cut to `size`: forget its pages past that.
 pub fn space_cut(space: u64, node: u64, size: u64) needs { Hw } {
     let end = round_up(size, PAGE)

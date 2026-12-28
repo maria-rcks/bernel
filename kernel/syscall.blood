@@ -611,6 +611,9 @@ fn wait(who: u64, status: u64, options: u64, usage: u64) -> u64 needs { Hw } fai
 const FUTEX_PRIVATE: u64 = 128
 const FUTEX_REALTIME: u64 = 256
 
+// Linux checks the signed limit after waking the first matching sleeper.
+fn wake_limit(value: u64) -> u64 { if value == 0 || value > 0x7fff_ffff { 1 } else { value } }
+
 fn futex(at: u64, op: u64, value: u64, time: u64, second: u64, third: u64) -> u64 needs { Hw } fails { Errno } {
     let shared = op & FUTEX_PRIVATE == 0
     let word = (value & 0xffff_ffff).to_u32()
@@ -633,11 +636,8 @@ fn futex(at: u64, op: u64, value: u64, time: u64, second: u64, third: u64) -> u6
                 fail e
             } }
         }
-        1 | 10 => {
-            // Linux checks the signed limit after waking the first matching sleeper.
-            let most: u64 = if value == 0 || value > 0x7fff_ffff { 1 } else { value }
-            futex_wake(at, most, if what == 1 { 0xffff_ffff } else { third }, shared)?
-        }
+        1 | 10 => futex_wake(at, wake_limit(value), if what == 1 { 0xffff_ffff } else { third }, shared)?,
+        5 => futex_wake_op(at, wake_limit(value), wake_limit(low(time)), second, third, shared)?,
         3 | 4 => {
             // For requeue the fourth argument is another signed count. Check both before comparing the word.
             if (value | time) & 0x8000_0000 != 0 { fail EINVAL }

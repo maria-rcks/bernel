@@ -19,6 +19,7 @@
 #include <sys/un.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/time.h>
@@ -188,6 +189,71 @@ static void futex_flags(void) {
     join_sleepers(t);
     printf("after invalid flags: woke %ld here and %ld there\n", left, moved);
 }
+// Start two sleepers on each word. The comparison uses the value before the update.
+static void wake_op(const char *name, int initial, unsigned op, int same, int count) {
+    int words[2] = {0}, *a = words, *b = words + !same;
+    *b = initial;
+    pthread_t t[N];
+    struct bit_waiter w[N] = {0};
+    for (int i = 0; i < N; i++) {
+        w[i].bit = 1 << i;
+        if (pthread_create(t + i, NULL, sleep_on_bit, w + i)) exit(1);
+        queue_sleepers(&w[i].word, i < 2 ? a : b, 1);
+    }
+    long r = syscall(SYS_futex, a, FUTEX_WAKE_OP, count, 2, b, op);
+    int error = errno;
+    // On success the oldest on a must be gone. With one queue the second wake continues in order.
+    if (r > 0 && syscall(SYS_futex, a, FUTEX_WAKE_BITSET, N, 0, 0, same ? 7 : 1)) exit(1);
+    long left = syscall(SYS_futex, a, FUTEX_WAKE, N, 0, 0, 0);
+    long other = syscall(SYS_futex, b, FUTEX_WAKE, N, 0, 0, 0);
+    join_sleepers(t);
+    printf("wake op %s: %ld, word %d, left %ld and %ld\n", name, r < 0 ? -error : r, *b, left, other);
+}
+static void wake_ops(void) {
+    wake_op("set", 7, FUTEX_OP(FUTEX_OP_SET, 0, FUTEX_OP_CMP_EQ, 7), 0, 1);
+    wake_op("false", 7, FUTEX_OP(FUTEX_OP_SET, 0, FUTEX_OP_CMP_EQ, 0), 0, 1);
+    wake_op("same", -2, FUTEX_OP(FUTEX_OP_ADD, -3, FUTEX_OP_CMP_LT, -1), 1, 1);
+    wake_op("shift", 2, FUTEX_OP((FUTEX_OP_OR | (unsigned)FUTEX_OP_OPARG_SHIFT), 31, FUTEX_OP_CMP_GE, 2), 0, 0);
+    wake_op("and not", 7, FUTEX_OP(FUTEX_OP_ANDN, 3, FUTEX_OP_CMP_GT, -1), 0, -1);
+    wake_op("xor", -3, FUTEX_OP(FUTEX_OP_XOR, -1, FUTEX_OP_CMP_LE, -3), 0, 1);
+    wake_op("wrap", INT_MAX, FUTEX_OP(FUTEX_OP_ADD, 1, FUTEX_OP_CMP_NE, -1), 0, 1);
+    wake_op("bad op", 7, FUTEX_OP(5, 2, 0, 7), 0, 1);
+    wake_op("bad comparison", 7, FUTEX_OP(FUTEX_OP_SET, 2, 6, 7), 0, 1);
+    int a = 0, *b = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    if (b == MAP_FAILED) exit(1);
+    unsigned op = FUTEX_OP(FUTEX_OP_ADD, 5, FUTEX_OP_CMP_EQ, 0);
+    say("wake op private first write", syscall(SYS_futex, &a, FUTEX_WAKE_OP_PRIVATE, 1, 1, b, op));
+    say("wake op unaligned", syscall(SYS_futex, &a, FUTEX_WAKE_OP, 1, 1, (char *)b + 1, op));
+    if (mprotect(b, 4096, PROT_READ)) exit(1);
+    say("wake op read only", syscall(SYS_futex, &a, FUTEX_WAKE_OP, 1, 1, b, op));
+    printf("wake op final word %d\n", *b);
+    if (mprotect(b, 4096, PROT_NONE)) exit(1);
+    say("wake op inaccessible first", syscall(SYS_futex, b, FUTEX_WAKE_OP, 1, 1, &a, op));
+    if (munmap(b, 4096)) exit(1);
+    say("wake op unmapped", syscall(SYS_futex, &a, FUTEX_WAKE_OP_PRIVATE, 1, 1, b, op));
+    if (a) exit(1);
+}
+// A fork can share a whole page table. The private update must still get its own page.
+static void wake_op_fork(void) {
+    size_t span = 2 << 20;
+    void *p = mmap(NULL, 2 * span, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    int *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_SHARED, -1, 0);
+    if (p == MAP_FAILED || shared == MAP_FAILED) exit(1);
+    int *own = (int *)(((unsigned long)p + span - 1) & ~(span - 1));
+    *own = 7;
+    *shared = 8;
+    int child = fork(), st;
+    if (child < 0) exit(1);
+    if (!child) {
+        unsigned op = FUTEX_OP(FUTEX_OP_ADD, 1, FUTEX_OP_CMP_EQ, 0);
+        if (syscall(SYS_futex, shared, FUTEX_WAKE_OP, 1, 1, own, op) || *own != 8) _exit(1);
+        if (syscall(SYS_futex, own, FUTEX_WAKE_OP, 1, 1, shared, op) || *shared != 9) _exit(1);
+        _exit(0);
+    }
+    if (waitpid(child, &st, 0) != child || !WIFEXITED(st)) exit(1);
+    printf("wake op fork: child %d, private %d, shared %d\n", WEXITSTATUS(st), *own, *shared);
+    if (munmap(p, 2 * span) || munmap(shared, 4096)) exit(1);
+}
 static void jobs(void) {
     // The maker of a group ends while somebody in it is stopped.
     int p[2]; pipe(p); int m = fork(); if (!m) { int c = fork(); if (!c) { setpgid(0, 0), write(p[1], &(int){getpid()}, 4); for (;;) pause(); } setpgid(c, c), usleep(20000), kill(c, SIGSTOP), usleep(20000), _exit(0); }
@@ -250,6 +316,6 @@ int main(int argc, char **argv) {
     if (argc > 1) { printf("a script gives"); for (int i = 1; i < argc; i++) printf(" [%s]", argv[i]); puts(""); return 0; }
     mkdir("/proc", 0755), mount("proc", "/proc", "proc", 0, 0);
     setvbuf(stdout, 0, _IOLBF, 0), mkdir("/dev", 0755), mount("dev", "/dev", "devtmpfs", 0, 0);
-    names(), nameless(), descriptions(), times(), requeues(), wakes(), futex_flags(), jobs(), programs(), sockets();
+    names(), nameless(), descriptions(), times(), requeues(), wakes(), futex_flags(), wake_ops(), wake_op_fork(), jobs(), programs(), sockets();
     puts("edges end"), tcdrain(1);
 }
