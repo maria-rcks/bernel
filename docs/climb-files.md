@@ -286,6 +286,44 @@ Separate samples with `tools/profile.py` during the eight-process row put `node_
 
 The new lookup does more arithmetic to find a head. In small directories there are few links to skip. In five ext4 pairs at 50 ms per row, one process opening and closing the same file scored 0.76x and `stat` 0.86x. In five more at 100 ms with the starting order reversed they scored 0.99x and 1.01x. With two processes, opening the same file and `stat` five deep both ran slower in eight of the ten pairs (each 0.93x overall). Looking up an absent name with two processes scored 0.96x then 0.90x. These are below the margin for calling a change over both runs. Two stolen ticks across the ten pairs.
 
+## Listing a cold directory and clearing a stat result
+
+Six more ext4 pairs on the same one-processor setup compared `f49f56c` with `476ad2b`. With two processes, opening and closing the same file was slower in five pairs (0.93x), but `stat` five deep split three to three (1.01x). The first listing after remount was slower in five pairs (0.94x). The two sets of runs lost one host tick each.
+
+The profiles and trials below use `f49f56c` as the baseline. Samples came from separate boots. The trials used `fsbench ext4 1 2 1 s` for small files and `fsbench ext4 1 8 1 f` for the directory. Each change ran alone first.
+
+- Splitting the hash before wrapping the line number saved one multiply in `name_find`. It gave 1.00x on opening the same file and 1.06x on `stat` five deep with two processes. Left out.
+- On `stat` five deep, `memset` took 15% of 158 samples with two processes. Clearing just the 144 bytes copied to the caller, including padding, won all six pairs for plain `stat` with one process (1.17x) and two (1.12x). With two processes, `fstat` won all six (1.19x). No stolen ticks across the six rounds of three boots.
+- `block_look` searches for a single name. It took 12% of 277 samples for one process looking up one of 100,000 files and 2% of 301 for the eight that followed, with 600 ms per timed row. A listing uses a different path. It waited for one directory block at a time. Reading up to 128 KiB on a miss, limited to the written extent and the size of the directory, took the first listing from 88.63 to 6.67 ms (13.61x, 11.56 to 15.73, six of six, two stolen ticks). Each block still passes the same owner and checksum checks before use.
+
+With both changes together, six rounds used all six boot orders of three kernels. Same setup, plus `fsbench tmpfs 1 8 1 f`. Two stolen ticks in 54 boots. Times are medians. Each factor compares the new kernel to the given revision within each round, then takes the median. All workers shared one virtual processor. This leaves the Linux comparison unchanged.
+
+~~~text
+                                       476ad2b   f49f56c    both     vs 476ad2b   vs f49f56c
+ext4  list 100000, cold x1               89.76     91.48   6.647 ms     13.65x       13.85x
+ext4  list 100000, again x1               2.662     2.562  2.480 ms      1.08x        1.04x
+ext4  stat one of 100000 x8            2687      2207.5  2075.5  ns      1.28x        1.06x
+tmpfs stat one of 100000 x8            1355      1083    1042.5  ns      1.31x        1.01x
+~~~
+
+The first ext4 listing won all six rounds (12.38 to 16.87x against `f49f56c`). The eight-process ext4 lookup still beat `476ad2b` in all six (1.04 to 1.58x). On tmpfs, creating and deleting 100,000 files still won all six against `476ad2b`. Listing them again ran at 0.92x against `f49f56c` (0.68 to 1.23).
+
+For small files on ext4, two more batches of six rounds used 200 ms per timed row. The first repeated the three kernels in reverse order. The second compared `f49f56c`, the directory change alone, both changes, and both plus skipping the clear of a path copy on `O_CREAT`. Across the 18 pairs of `f49f56c` and both changes, each kernel lost one host tick.
+
+~~~text
+two processes                        f49f56c     both    factor     range       faster
+open+close, one file for all           480.05   458.3 ns  1.02x   0.92 to 1.41   13/18
+stat                                   358.85   314.3 ns  1.12x   0.98 to 1.46   17/18
+stat, 5 deep                           538.8    488.1 ns  1.11x   0.81 to 1.58   15/18
+stat, not there                        208.3    209.25 ns 1.02x   0.84 to 1.22   10/18
+fstat                                  245.25   211.3 ns  1.19x   0.84 to 1.34   17/18
+create                                5251.5   5666   ns  0.93x   0.71 to 1.23    4/18
+rename                                5137     5301.5 ns  0.98x   0.75 to 1.24    8/18
+write a small file                    1811.5   1829   ns  0.95x   0.71 to 1.27    7/18
+~~~
+
+Opening the same file remains unresolved. In the 12 pairs against `476ad2b`, two processes scored 0.97x on that row and 1.02x on `stat` five deep. Writing a small file scored 0.90x against `f49f56c` in the first 12 pairs and 1.06x in the last six. Skipping the extra clear on `O_CREAT` gave 0.96x in those last six compared with keeping it, three pairs each way. That variant also lost all six repeat listings on tmpfs against `f49f56c` (0.80x). Left out.
+
 ## Tried and undone
 
 - **`tmpfs` names in a tree by number** instead of a list. Listing 100,000 names won as much as with change 2, but `mkdir` and `rmdir` lost 30 to 48% on both machines, surely: an empty folder built and dropped levels of the tree each time.

@@ -830,10 +830,14 @@ fn place_or_bare(fd: u64, at: u64, flags: u64, mut file: u64) -> Place needs { H
     Place { mount: 0, name: 0 }
 }
 
+/// The whole stat result, including padding and fields left at zero.
+const STAT_BYTES: u64 = 144
+
 fn stat_out(n: u64, f: u64, to: u64) needs { Hw } fails { Errno } {
-    let page = frame_try()
+    let page = frame_unclean()
     if page == 0 { fail ENOMEM }
     let s = DIRECT + page
+    Hw.zero(s, STAT_BYTES)
     if n != 0 {
         Hw.w64(s, Hw.r64(Hw.r64(n + N_FS) + FS_DEVICE))
         Hw.w64(s + 8, Hw.r64(n + N_NUMBER))
@@ -857,7 +861,7 @@ fn stat_out(n: u64, f: u64, to: u64) needs { Hw } fails { Errno } {
         Hw.w64(s + 40, b.stands_for)
         Hw.w64(s + 56, PAGE)
     }
-    let r: Result<u64, Errno> = try { copy_out(to, s, 144)?; 0 }
+    let r: Result<u64, Errno> = try { copy_out(to, s, STAT_BYTES)?; 0 }
     frame_free(page)
     let _ = unpack(r)?
 }
