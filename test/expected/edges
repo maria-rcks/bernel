@@ -37,6 +37,19 @@ wake bitset count -1 mask a: 1, remaining bits d
 wake bitset count 2 mask a: 2, remaining bits 5
 wake bitset count 0 mask 10: 0, remaining bits f
 wake bitset count -1 mask 0: -22, remaining bits f
+wait with realtime                                         Function not implemented
+private wait with realtime and a bad time                  Invalid argument
+wait with an unknown flag and a bad time                   Function not implemented
+bitset wait with an unknown flag                           Function not implemented
+bitset wait at monotonic deadline                          Operation timed out
+private bitset wait at realtime deadline                   Operation timed out
+wake with realtime                                         Function not implemented
+bitset wake with realtime                                  Function not implemented
+requeue with realtime                                      Function not implemented
+compare requeue with realtime                              Function not implemented
+wake with an unknown high bit                              Function not implemented
+requeue with an unknown flag                               Function not implemented
+after invalid flags: woke 4 here and 0 there
 stopped in a group nobody looks after: gone
 killed in vfork: soon 1
 a stop and then something else: 0 stayed stopped

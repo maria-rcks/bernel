@@ -614,7 +614,12 @@ const FUTEX_REALTIME: u64 = 256
 fn futex(at: u64, op: u64, value: u64, time: u64, second: u64, third: u64) -> u64 needs { Hw } fails { Errno } {
     let shared = op & FUTEX_PRIVATE == 0
     let word = (value & 0xffff_ffff).to_u32()
-    let what = op & 0x7f
+    let what = op & ((FUTEX_PRIVATE | FUTEX_REALTIME) ^ NONE)
+    if op & FUTEX_REALTIME != 0 && what != 9 {
+        // Linux reads a plain wait's timeout before rejecting the clock. Unknown commands have no timeout.
+        if what == 0 && time != 0 { let _ = time_in(time)? }
+        fail ENOSYS
+    }
     match what {
         0 | 9 => {
             let end = NEVER

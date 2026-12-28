@@ -160,6 +160,34 @@ static void wakes(void) {
     wake_count(FUTEX_WAKE_BITSET, 0, 16);
     wake_count(FUTEX_WAKE_BITSET, -1, 0);
 }
+static void futex_flags(void) {
+    int start = 0, word = 0, to = 0;
+    const int rt = FUTEX_CLOCK_REALTIME, unknown = 0x200;
+    struct timespec bad = {0, 1000000000}, now;
+    // The word differs so even a wait that ignores the flag cannot block.
+    say("wait with realtime", syscall(SYS_futex, &word, FUTEX_WAIT | rt, 1, 0, 0, 0));
+    say("private wait with realtime and a bad time", syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE | rt, 1, &bad, 0, 0));
+    say("wait with an unknown flag and a bad time", syscall(SYS_futex, &word, FUTEX_WAIT | unknown, 1, &bad, 0, 0));
+    say("bitset wait with an unknown flag", syscall(SYS_futex, &word, FUTEX_WAIT_BITSET | unknown, 1, 0, 0, 1));
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) exit(1);
+    say("bitset wait at monotonic deadline", syscall(SYS_futex, &word, FUTEX_WAIT_BITSET, 0, &now, 0, 1));
+    if (clock_gettime(CLOCK_REALTIME, &now)) exit(1);
+    say("private bitset wait at realtime deadline", syscall(SYS_futex, &word, FUTEX_WAIT_BITSET_PRIVATE | rt, 0, &now, 0, 1));
+
+    pthread_t t[N];
+    for (int i = 0; i < N; i++) if (pthread_create(&t[i], NULL, sleep_on_word, &start)) exit(1);
+    queue_sleepers(&start, &word, N);
+    say("wake with realtime", syscall(SYS_futex, &word, FUTEX_WAKE | rt, 1, 0, 0, 0));
+    say("bitset wake with realtime", syscall(SYS_futex, &word, FUTEX_WAKE_BITSET | rt, 1, 0, 0, 1));
+    say("requeue with realtime", syscall(SYS_futex, &word, FUTEX_REQUEUE | rt, 0, 1, &to, 0));
+    say("compare requeue with realtime", syscall(SYS_futex, &word, FUTEX_CMP_REQUEUE | rt, 0, 1, &to, 0));
+    say("wake with an unknown high bit", syscall(SYS_futex, &word, FUTEX_WAKE | INT_MIN, 1, 0, 0, 0));
+    say("requeue with an unknown flag", syscall(SYS_futex, &word, FUTEX_REQUEUE | unknown, 0, 1, &to, 0));
+    long left = syscall(SYS_futex, &word, FUTEX_WAKE, N, 0, 0, 0);
+    long moved = syscall(SYS_futex, &to, FUTEX_WAKE, N, 0, 0, 0);
+    join_sleepers(t);
+    printf("after invalid flags: woke %ld here and %ld there\n", left, moved);
+}
 static void jobs(void) {
     // The maker of a group ends while somebody in it is stopped.
     int p[2]; pipe(p); int m = fork(); if (!m) { int c = fork(); if (!c) { setpgid(0, 0), write(p[1], &(int){getpid()}, 4); for (;;) pause(); } setpgid(c, c), usleep(20000), kill(c, SIGSTOP), usleep(20000), _exit(0); }
@@ -222,6 +250,6 @@ int main(int argc, char **argv) {
     if (argc > 1) { printf("a script gives"); for (int i = 1; i < argc; i++) printf(" [%s]", argv[i]); puts(""); return 0; }
     mkdir("/proc", 0755), mount("proc", "/proc", "proc", 0, 0);
     setvbuf(stdout, 0, _IOLBF, 0), mkdir("/dev", 0755), mount("dev", "/dev", "devtmpfs", 0, 0);
-    names(), nameless(), descriptions(), times(), requeues(), wakes(), jobs(), programs(), sockets();
+    names(), nameless(), descriptions(), times(), requeues(), wakes(), futex_flags(), jobs(), programs(), sockets();
     puts("edges end"), tcdrain(1);
 }
