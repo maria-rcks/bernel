@@ -32,6 +32,8 @@ def table(rows):
     out = ["| | " + " | ".join(ORDER) + " | bernel |", "|---|" + "--:|" * len(ORDER) + "---|"]
     for name, by in rows.items():
         by = {k: v for k, v in by.items() if v}
+        for k in by:
+            if k not in ORDER: sys.exit(f"{name} has measurements for kernel {k!r} with no table column")
         how, best = verdict(by)
         count[how] += 1
         # Of the level ones, name a leader only when the medians differ.
@@ -48,8 +50,10 @@ def table(rows):
 def main():
     calls = json.load(open(sys.argv[1]))
     boots = collections.defaultdict(lambda: collections.defaultdict(list))
-    for line in open(sys.argv[2]):
-        r = json.loads(line); k = BOOT[r["kernel"]]
+    for number, line in enumerate(open(sys.argv[2]), 1):
+        r = json.loads(line)
+        k = BOOT.get(r["kernel"])
+        if k is None: sys.exit(f"Unknown boot kernel {r['kernel']!r} on line {number}")
         if r["what"] == "first" and r.get("first_ms"): boots[FIRST][k].append(r["first_ms"])
         if r["what"] == "script" and r["last_ms"]: boots["the same, to the end of a shell script, ms"][k].append(r["last_ms"])
         if r["what"] == "script" and r["used_kb"]: boots["memory in use after it, MiB"][k].append(r["used_kb"] / 1024)
