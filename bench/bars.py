@@ -10,6 +10,7 @@ import races
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 US, ORDER = "bernel", ["bernel", "Ubuntu's Linux", "same, mitigations off", "small Linux", "Asterinas", "Unikraft", "gVisor, systrap", "gVisor, KVM"]
 BOOT = {"bernel": "bernel", "linux-ubuntu": "Ubuntu's Linux", "linux-small": "small Linux", "asterinas": "Asterinas", "unikraft": "Unikraft", "gvisor": "gVisor, KVM"}
+FIRST = "start the machine, to the first program's first line, ms"
 # Rows of the picture: what the README calls them.
 CHART = [("Start a program", "vfork, exec, exit, wait"), ("Fork a process", "fork, exit, wait"), ("Start and join a thread", "thread, start and join"),
          ("Page fault", "page fault, 4 KiB"), ("One byte through a pipe", "pipe, one byte in and out")]
@@ -46,9 +47,12 @@ def main():
     boots = collections.defaultdict(lambda: collections.defaultdict(list))
     for line in open(sys.argv[2]):
         r = json.loads(line); k = BOOT[r["kernel"]]
-        if r["what"] == "first" and r["first_ms"]: boots["start the machine, to the first program's first line, ms"][k].append(r["first_ms"])
+        if r["what"] == "first" and r.get("first_ms"): boots[FIRST][k].append(r["first_ms"])
         if r["what"] == "script" and r["last_ms"]: boots["the same, to the end of a shell script, ms"][k].append(r["last_ms"])
         if r["what"] == "script" and r["used_kb"]: boots["memory in use after it, MiB"][k].append(r["used_kb"] / 1024)
+    first = boots.get(FIRST, {})
+    if US not in first or len(first) < 2:
+        sys.exit("Start the machine requires first_ms measurements for bernel and at least one other kernel")
     one, a = table(calls)
     two, b = table(boots)
     total = a + b
@@ -61,7 +65,7 @@ def main():
         assert k == 1, mark
     open(path, "w").write(text)
     tests = [("Start the machine", "ms", {})] + [(title, "ns", {}) for title, _ in CHART]
-    rows = [list(boots.values())[0]] + [calls[row] for _, row in CHART]
+    rows = [first] + [calls[row] for _, row in CHART]
     for (title, unit, bars), by in zip(tests, rows):
         for k, v in by.items():
             if k == "same, mitigations off" or not v: continue
