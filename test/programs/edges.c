@@ -164,8 +164,9 @@ static void wakes(void) {
     wake_count(FUTEX_WAKE_BITSET, -1, 0);
 
     // Start with bits 1, 2, 4 on the source and 8 on the destination.
+    int from = 0, to = 0;
     for (int mismatch = 1; mismatch >= 0; mismatch--) {
-        int from = 0, to = 0, here = 0, there = 0;
+        int here = 0, there = 0;
         struct bit_waiter w[N] = {0};
         pthread_t t[N];
         w[0].expect_timeout = !mismatch;
@@ -191,6 +192,28 @@ static void wakes(void) {
         printf("bitset requeue %s: %ld, woke bits %x here and %x there, left %ld and %ld\n",
                mismatch ? "mismatch" : "with timeout", r < 0 ? -error : r, here, there, left, moved);
     }
+
+    // Reuse the queues after timeout. Remove the tail (bit 2), append bits 4 and 8
+    // after bit 1, then move all three back to the emptied source.
+    struct bit_waiter w[N] = {0};
+    pthread_t t[N];
+    long tail = 0;
+    for (int i = 0; i < N; i++) {
+        w[i].bit = 1 << i;
+        if (pthread_create(t + i, NULL, sleep_on_bit, w + i)) exit(1);
+        queue_sleepers(&w[i].word, i < 2 ? &to : &from, 1);
+        if (i == 1) tail = syscall(SYS_futex, &to, FUTEX_WAKE_BITSET, 1, 0, 0, w[i].bit);
+    }
+    long moved = syscall(SYS_futex, &from, FUTEX_CMP_REQUEUE, 0, N, &to, 0);
+    long back = syscall(SYS_futex, &to, FUTEX_REQUEUE, 0, N, &from, 0);
+    // Probe immediately after each ordinary wake to check exactly which waiter left.
+    for (int bit = 1; bit <= 8; bit <<= 1) {
+        if (bit == 2) continue;
+        if (syscall(SYS_futex, &from, FUTEX_WAKE, 1, 0, 0, 0) != 1 ||
+            syscall(SYS_futex, &from, FUTEX_WAKE_BITSET, 1, 0, 0, bit)) exit(1);
+    }
+    join_sleepers(t);
+    printf("requeue fifo: woke tail %ld, moved %ld, moved back %ld\n", tail, moved, back);
 }
 static void futex_flags(void) {
     int start = 0, word = 0, to = 0;

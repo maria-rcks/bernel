@@ -2,7 +2,9 @@
 namespace bernel
 
 const BUCKETS: u64 = 128
+// Each 32-byte bucket holds a 16-byte lock and the two ends of its FIFO, both zero when empty.
 const B_FIRST: u64 = 16
+const B_LAST: u64 = 24
 /// The sleeper, inside its thread: its neighbours, what it waits for, which bits, and whether it was woken.
 const X_NEXT: u64 = 0
 const X_BEFORE: u64 = 8
@@ -35,20 +37,15 @@ fn unlink(b: u64, x: u64) needs { Hw } {
     let next = Hw.r64(x + X_NEXT)
     let before = Hw.r64(x + X_BEFORE)
     Hw.w64(if before == 0 { b + B_FIRST } else { before + X_NEXT }, next)
-    if next != 0 { Hw.w64(next + X_BEFORE, before) }
+    Hw.w64(if next == 0 { b + B_LAST } else { next + X_BEFORE }, before)
 }
 
 fn link(b: u64, x: u64) needs { Hw } {
-    // At the end, so who came first is woken first.
-    let last: u64 = 0
-    let at = Hw.r64(b + B_FIRST)
-    while at != 0 {
-        last = at
-        at = Hw.r64(at + X_NEXT)
-    }
+    let last = Hw.r64(b + B_LAST)
     Hw.w64(x + X_NEXT, 0)
     Hw.w64(x + X_BEFORE, last)
     Hw.w64(if last == 0 { b + B_FIRST } else { last + X_NEXT }, x)
+    Hw.w64(b + B_LAST, x)
 }
 
 /// Sleep while the word at `at` is `value`, until woken for one of `bits` or until `time`.

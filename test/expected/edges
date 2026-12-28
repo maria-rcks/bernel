@@ -39,6 +39,7 @@ wake bitset count 0 mask 10: 0, remaining bits f
 wake bitset count -1 mask 0: -22, remaining bits f
 bitset requeue mismatch: -11, woke bits 7 here and 8 there, left 0 and 0
 bitset requeue with timeout: 2, woke bits 4 here and a there, left 0 and 0
+requeue fifo: woke tail 1, moved 2, moved back 3
 wait with realtime                                         Function not implemented
 private wait with realtime and a bad time                  Invalid argument
 wait with an unknown flag and a bad time                   Function not implemented
