@@ -34,11 +34,14 @@ def table(rows):
         by = {k: v for k, v in by.items() if v}
         how, best = verdict(by)
         count[how] += 1
-        # Of the level ones, say who has the better middle.
+        # Of the level ones, name a leader only when the medians differ.
         if how == "level":
-            leads = statistics.median(by[best]) < statistics.median(by[US])
-            if leads: count["led"] += 1
-            how = f"level, {best if leads else US} leads"
+            ours, theirs = statistics.median(by[US]), statistics.median(by[best])
+            if theirs < ours:
+                count["led"] += 1
+                how = f"level, {best} leads"
+            elif ours < theirs:
+                how = f"level, {US} leads"
         out.append(f"| {name} | " + " | ".join(cell(by.get(k)) for k in ORDER) + f" | {'**behind** ' + best if how == 'behind' else how} |")
     return out, count
 
