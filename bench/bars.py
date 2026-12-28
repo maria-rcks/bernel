@@ -47,8 +47,15 @@ def table(rows):
         out.append(f"| {name} | " + " | ".join(cell(by.get(k)) for k in ORDER) + f" | {'**behind** ' + best if how == 'behind' else how} |")
     return out, count
 
+def unique_keys(pairs, source):
+    obj = {}
+    for key, value in pairs:
+        if key in obj: sys.exit(f"Duplicate JSON key {key!r} in {source}")
+        obj[key] = value
+    return obj
+
 def main():
-    calls = json.load(open(sys.argv[1]))
+    calls = json.load(open(sys.argv[1]), object_pairs_hook=lambda pairs: unique_keys(pairs, sys.argv[1]))
     for metric, by in calls.items():
         for k, samples in (by or {}).items():
             for value in samples or ():
@@ -57,7 +64,7 @@ def main():
     boots = collections.defaultdict(lambda: collections.defaultdict(list))
     shape = None
     for number, line in enumerate(open(sys.argv[2]), 1):
-        r = json.loads(line)
+        r = json.loads(line, object_pairs_hook=lambda pairs: unique_keys(pairs, f"{sys.argv[2]} line {number}"))
         # Older inputs can omit both fields, but must not be pooled with tagged boots.
         current = (r.get("cpus"), r.get("mem"))
         if shape is None: shape = current
