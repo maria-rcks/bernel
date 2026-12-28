@@ -50,33 +50,40 @@ def main():
         if r["what"] == "first" and r.get("first_ms"): boots[FIRST][k].append(r["first_ms"])
         if r["what"] == "script" and r["last_ms"]: boots["the same, to the end of a shell script, ms"][k].append(r["last_ms"])
         if r["what"] == "script" and r["used_kb"]: boots["memory in use after it, MiB"][k].append(r["used_kb"] / 1024)
-    first = boots.get(FIRST, {})
-    if US not in first or len(first) < 2:
-        sys.exit("Start the machine requires first_ms measurements for bernel and at least one other kernel")
+    rows = [("Start the machine", "ms", "first_ms", boots.get(FIRST, {}))]
+    rows += [(title, "ns", row, calls.get(row) or {}) for title, row in CHART]
+    tests = []
+    for title, unit, metric, by in rows:
+        bars = {}
+        for k, v in by.items():
+            if k == "same, mitigations off" or not v: continue
+            value, name = statistics.median(v), SHORT.get(k, k)
+            bars[name] = min(value, bars.get(name, value))
+        if US not in bars or len(bars) < 2:
+            sys.exit(f"{title} requires {metric} measurements for {US} and at least one other kernel in the chart")
+        if not any(bars.values()):
+            sys.exit(f"{title} cannot chart all-zero measurements for {metric}")
+        tests.append((title, unit, bars))
+
     one, a = table(calls)
     two, b = table(boots)
     total = a + b
     n = total["fastest"] + total["level"] + total["behind"]
     count = f"Of {n} rows bernel is fastest in {total['fastest']}, level in {total['level']} and behind in {total['behind']}, always against the best of all others. In {total['led']} of the level ones somebody else has the better middle."
-    path = os.path.join(ROOT, "docs", "numbers.md")
-    text = open(path).read()
+    numbers = os.path.join(ROOT, "docs", "numbers.md")
+    text = open(numbers).read()
     for mark, lines in (("count", [count]), ("calls", one), ("boots", two)):
         text, k = re.subn(rf"(<!-- {mark} -->\n).*?(<!-- end -->)", lambda m: m[1] + "\n".join(lines) + "\n" + m[2], text, flags=re.S)
-        assert k == 1, mark
-    open(path, "w").write(text)
-    tests = [("Start the machine", "ms", {})] + [(title, "ns", {}) for title, _ in CHART]
-    rows = [first] + [calls[row] for _, row in CHART]
-    for (title, unit, bars), by in zip(tests, rows):
-        for k, v in by.items():
-            if k == "same, mitigations off" or not v: continue
-            value, name = statistics.median(v), SHORT.get(k, k)
-            bars[name] = min(value, bars.get(name, value))
-    for mode, svg in races.races(US, tests).items():
+        if k != 1: sys.exit(f"Expected one {mark} section in docs/numbers.md")
+    images = races.races(US, tests)
+    readme = os.path.join(ROOT, "README.md")
+    summary, k = re.subn(r'(docs/numbers-light.svg" alt=")[^"]*', lambda m: m[1] + races.words(tests), open(readme).read())
+    if k != 1: sys.exit("Expected one numbers-light.svg image in README.md")
+
+    open(numbers, "w").write(text)
+    for mode, svg in images.items():
         open(os.path.join(ROOT, "docs", f"numbers-{mode}.svg"), "w").write(svg)
+    open(readme, "w").write(summary)
     print(count)
-    path = os.path.join(ROOT, "README.md")
-    text, k = re.subn(r'(docs/numbers-light.svg" alt=")[^"]*', lambda m: m[1] + races.words(tests), open(path).read())
-    assert k == 1
-    open(path, "w").write(text)
 
 main()
