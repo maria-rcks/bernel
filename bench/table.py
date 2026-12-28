@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
 """Reads JSON lines of bench/boot.py and prints the middle and the slowest of each shape."""
 import collections, json, statistics, sys
-rows = collections.defaultdict(list); kernels = []
+rows = collections.defaultdict(list)
+by_kernel = collections.defaultdict(list)
 for line in open(sys.argv[1]):
     r = json.loads(line)
-    if r["kernel"] not in kernels: kernels.append(r["kernel"])
+    by_kernel[r["kernel"]].append(r)
     rows[(r["what"], r["mem"], r["cpus"], r["kernel"])].append(r)
-taken = [r for rs in rows.values() for r in rs if "stolen" in r]
-if taken:
+if any("stolen" in r or "ticks" in r or "again" in r for rs in by_kernel.values() for r in rs):
     # Counted over all processors, also idle ones, so even a small share can hurt.
-    for k in kernels:
-        mine = [r for r in taken if r["kernel"] == k]
-        print(f"{k}: the host took {100 * sum(r['stolen'] for r in mine) / sum(r['ticks'] for r in mine):.2f}% of the time, at worst {max(100 * r['stolen'] / max(r['ticks'], 1) for r in mine):.1f}% of one boot; {sum(r.get('again', 0) for r in mine)} boots done again.")
+    for k, boots in by_kernel.items():
+        measured = [r for r in boots if r.get("stolen") is not None and (r.get("ticks") or 0) > 0]
+        host = "host time unavailable"
+        if measured:
+            share = 100 * sum(r["stolen"] for r in measured) / sum(r["ticks"] for r in measured)
+            worst = max(100 * r["stolen"] / r["ticks"] for r in measured)
+            host = f"the host took {share:.2f}% of the time, at worst {worst:.1f}% of one boot"
+            if len(measured) < len(boots):
+                host += f" ({len(measured)} of {len(boots)} boots measured)"
+        print(f"{k}: {host}; {sum(r.get('again', 0) for r in boots)} boots done again.")
     print()
-kernels.sort(key=lambda k: (k != "bernel", k))
+kernels = sorted(by_kernel, key=lambda k: (k != "bernel", k))
 def cell(rs, key):
     v = [r[key] for r in rs if r[key] is not None]
     missing = len(rs) - len(v)
