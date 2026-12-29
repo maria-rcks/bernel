@@ -324,6 +324,44 @@ write a small file                    1811.5   1829   ns  0.95x   0.71 to 1.27  
 
 Opening the same file remains unresolved. In the 12 pairs against `476ad2b`, two processes scored 0.97x on that row and 1.02x on `stat` five deep. Writing a small file scored 0.90x against `f49f56c` in the first 12 pairs and 1.06x in the last six. Skipping the extra clear on `O_CREAT` gave 0.96x in those last six compared with keeping it, three pairs each way. That variant also lost all six repeat listings on tmpfs against `f49f56c` (0.80x). Left out.
 
+## Creating files on tmpfs
+
+Each memory file gets a new number from one counter on its file system. Its names hold the node directly, including when several names link to the same file. There is no other copy to load by number. Creating one used to search the table of nodes twice, once before allocating a node and once after. The last reference had to search the chain again to remove it. Memory files now stay out of that table. The last reference still marks the node dead, drops its pages and retires it for readers that may still see it.
+
+On m64, `fsbench tmpfs 1 8 1 f` ran with one KVM processor and 1 GiB preallocated. Six rounds in all six orders compared `c884537`, `f49f56c` and `b51a60b`. Creating 100,000 files in one directory took 3045, 1948.5 and 1997.5 ns each. Separate samples up to the first row, which also include boot, put 169 of 585 samples on `b51a60b` in `node_get`, 74 in `name_find` and 13 in `object_new`. With the change, those counts were 0, 66 and 20 of 407. These runs have no matching Linux measurements.
+
+The next 12 pairs alternated which kernel ran first, reversing the first pair after six. Another eight rounds rotated in `f49f56c` and a second copy of `b51a60b`. Times are medians. Factors are the median of the ratios within each pair, using just the first copy of `b51a60b` as the baseline. No stolen ticks in these 20 pairs.
+
+~~~text
+                                       b51a60b      new    factor     range       faster
+create 100000 in one folder x1            2097     1477 ns  1.44x   1.26 to 1.68   20/20
+list 100000, cold x1                    10.405   11.185 ms  0.97x   0.80 to 1.26    8/20
+list 100000, again x1                   10.155   10.400 ms  0.96x   0.78 to 1.20    7/20
+stat one of 100000 x1                     1109     1110 ns  1.00x   0.90 to 1.19   10/20
+stat one of 100000 x8                     1048     1061 ns  0.99x   0.83 to 1.09   10/20
+delete 100000 from one folder x1          1967   1302.5 ns  1.53x   1.28 to 1.68   20/20
+~~~
+
+Between the identical kernels, creating scored 0.97x, listing again 0.97x and deleting 0.96x. Against `f49f56c` the new kernel scored 1.43x, 1.00x and 1.58x on those rows. The whole folder run against `b51a60b` took 0.918 to 0.780 seconds of wall time and 0.882 to 0.747 seconds of CPU time, with peak QEMU memory at 1068 MiB for both.
+
+For small directories, 18 pairs used `fsbench tmpfs 1 2 1 s`, with one stolen tick. Creating scored 1.09x with both one and two processes. Making and removing a directory scored 1.05x and 1.11x. Renaming with two processes scored 0.83x in the first six pairs and 1.00x across all 18. Here are all the small file rows that lost with either number of processes. The last six rounds included a second copy of the baseline, which scored 0.92x on both rename rows against the first copy.
+
+~~~text
+                                      x1       x2
+open+close                         0.992x   0.982x
+open+close, 5 deep                 0.970x   1.053x
+stat                               1.002x   0.980x
+stat, not there                    0.996x   0.987x
+read 4K, cached                    1.012x   0.971x
+write 4K over old                  1.029x   0.986x
+read 100 bytes, cached             0.994x   0.979x
+append 100 bytes                   1.036x   0.992x
+append 4K                          1.005x   0.969x
+rename                             0.973x   0.999x
+~~~
+
+The shared code also ran on ext4 in 12 pairs of `fsbench ext4 1 8 1 f` with fresh 512 MiB disks and no stolen ticks. Creating scored 1.007x and deleting 0.997x. Looking up one file scored 1.011x with one process and 0.973x with eight. The first listing lost nine pairs (0.95x, 0.82 to 1.21), the repeat listing seven (0.98x, 0.78 to 1.15). All processes shared one virtual processor throughout the timings.
+
 ## Tried and undone
 
 - **`tmpfs` names in a tree by number** instead of a list. Listing 100,000 names won as much as with change 2, but `mkdir` and `rmdir` lost 30 to 48% on both machines, surely: an empty folder built and dropped levels of the tree each time.

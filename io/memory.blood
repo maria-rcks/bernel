@@ -14,11 +14,10 @@ pub fn memory_new(mode: u64) -> u64 needs { Hw } fails { Errno } {
 }
 
 fn memory_node(fs: u64, mode: u64, device: u64) -> u64 needs { Hw } fails { Errno } {
+    // Numbers are never reused. The names hold the nodes themselves, so nobody looks one up by
+    // number or can see it being filled in. It needs no place in the table used by node_get.
     let number = Hw.add64(fs + FS_NEXT_NUMBER, 1) + 1
-    let fresh = false
-    let n = node_get(fs, number, mut fresh)?
-    if !fresh { panic("a new file has a number in use") }
-    let _ = node_set(n, NODE_IN_MEMORY)
+    let n = node_new(fs, number, NODE_IN_MEMORY)?
     let now = wall_nanos()
     Hw.w64(n + N_MODE, mode)
     Hw.w64(n + N_LINKS, if mode & S_IFMT == S_IFDIR { 2 } else { 1 })
@@ -29,7 +28,6 @@ fn memory_node(fs: u64, mode: u64, device: u64) -> u64 needs { Hw } fails { Errn
     Hw.w64(n + N_BORN, now)
     // Places 0 and 1 are "." and "..".
     Hw.w64(n + N_NAMES_NEXT, 2)
-    node_loaded(n, true)
     n
 }
 
