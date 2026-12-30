@@ -722,7 +722,7 @@ pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> Fault needs 
 fn fault_once(space: u64, va: u64, write: bool, exec: bool) -> Fault needs { Hw } {
     let page_at = round_down(va, PAGE)
     let line = space_share(space)
-    let r = Fault.Served
+    let r = .Served
     while true {
         let x = area_for_fault(space, line, va)
         if x == 0 {

@@ -35,7 +35,7 @@ fn memory_make(dir: u64, mode: u64, device: u64, target: Bytes) -> u64 needs { H
     let n = memory_node(Hw.r64(dir + N_FS), mode, device)?
     node_owner(dir, n)
     if mode & S_IFMT == S_IFLNK {
-        let put = try {
+        let _ = try {
             let where_to: u64 = 0
             let _ = node_write(n, mut Buf { at: target.at, left: target.len, user: false }, 0, mut where_to)?
             true
