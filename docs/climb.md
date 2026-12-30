@@ -120,7 +120,17 @@ With 2 processors the busiest thread got 3.8 to 6.2 times as much as the least, 
 | set the timer for each thread that a thread wakes | four times as many trips to the host, 6% less work | no: the next tick will do |
 | at each tick take over a thread from a list that is longer by two | even shares for threads that never sleep | yes |
 
-**What is not shown.** The build of `bat` with a 120 Hz program beside it was measured on a host with a load of 15 to 80, where Linux's own 1 in 100 was between 44 and 85 ms. There the host decides, not the kernel.
+On 4 processors the cost is larger: five busy threads, a pair and one that forks got 5% less done in all (4 to 6% in three rounds), for 1,000 round trips a second instead of 360.
+
+**The build of `bat` with a 120 Hz program beside it**, 4 processors, three rounds in turn: before that day's work (`62b180f`), before this change (`5f282b9`), with it and the next section's (`7a8a6fa`), and Linux 6.12. The host had a load of about 30 in the first round and 2 to 12 later.
+
+| | `62b180f` | `5f282b9` | `7a8a6fa` | Linux |
+|---|---|---|---|---|
+| wake-up, middle, µs | 128, 141, 220 | 61, 95, 96 | 137, 68, 83 | 750, 583, 274 |
+| wake-up, 1 in 100, ms | 14.0, 7.1, 8.5 | 0.9, 2.4, 4.1 | 23.1, 0.7, 0.8 | 49.5, 41.8, 70.2 |
+| the latest, ms | 177, 100, 19 | 4.4, 27, 4.2 | 141, 2.1, 2.2 | 382, 122, 264 |
+| late frames of 960 | 76, 55, 70 | 6, 16, 10 | 81, 0, 0 | 162, 102, 55 |
+| build, s | 109.6, 110.9, 113.4 | 106.8, 105.4, 103.6 | 110.9, 104.7, 102.0 | 128.2, 120.2, 111.3 |
 
 ## A rest ends without setting the timer
 
