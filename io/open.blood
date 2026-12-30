@@ -15,6 +15,8 @@ pub const OP_NEXT: u64 = 64
 pub const OP_WRITERS: u64 = 88
 /// 1 for a program that runs.
 const OP_RUNS: u64 = 96
+/// How many more faults of its mappings waited for the disk than found their page, see [[page_around]].
+pub const OP_MISSES: u64 = 112
 /// 1 when opening it also cut it, which who watches hears after the opening.
 pub const OP_CUT: u64 = 104
 

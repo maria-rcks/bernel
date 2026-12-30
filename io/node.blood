@@ -370,6 +370,27 @@ pub fn page_ready(n: u64, index: u64, want: u64, ahead: u64) -> u64 needs { Hw }
     0
 }
 
+/// What a fault of a mapping reads at once, in pages: 128 KiB, which are one request.
+const AROUND: u64 = 32
+/// After so many more misses than hits a mapping counts as read here and there, and its faults read only their page.
+const MISSES_MOST: u64 = 100
+
+/// A program jumps about in its own code, but what it needs next is often near. So if a fault needs page `index` from
+/// the disk, start reading all that is around it. `next` is where someone who reads in order would be: that is for
+/// [[page_ready]]. `misses` counts for the open file; that threads may lose a step of each other doesn't matter.
+pub fn page_around(n: u64, index: u64, next: u64, misses: u64) needs { Hw } {
+    let count = Hw.vr64(misses)
+    if tree_get(n, index) != 0 {
+        if count != 0 { Hw.vw64(misses, count - 1) }
+        return
+    }
+    // In a file that lives in memory, what isn't there is a hole and must not take memory.
+    if index == 0 || index == next || node_flags(n) & NODE_IN_MEMORY != 0 { return }
+    if count >= MISSES_MOST { return }
+    Hw.vw64(misses, count + 1)
+    let _ = page_read(n, index / AROUND * AROUND, AROUND, false, 0)
+}
+
 fn ahead_grow(ahead: u64) -> u64 needs { Hw } {
     let next = smaller(larger(Hw.r64(ahead + 8) * 2, 16), AHEAD_MOST)
     Hw.w64(ahead + 8, next)

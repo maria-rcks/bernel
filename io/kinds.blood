@@ -179,6 +179,7 @@ pub fn kind_page(f: u64, index: u64) -> u64 needs { Hw } fails { Errno } {
     if file_kind(f) != KIND_FILE { fail ENODEV }
     // Whoever goes through a mapping page by page is read ahead for, the same as with `read`.
     let ahead = open_of(f) + OP_AHEAD
+    page_around(file_node(f), index, Hw.r64(ahead), open_of(f) + OP_MISSES)
     let p = page_ready(file_node(f), index, 1, ahead)?
     if p == 0 { fail ENXIO }
     Hw.w64(ahead, index + 1)
