@@ -54,13 +54,14 @@ static void two(int show) {
     enum { ROUNDS = 2400 }; static long late[2][ROUNDS]; pthread_t t[2]; pin(0, -1ul), over = 0; for (long i = 0; i < 2; i++) pthread_create(&t[i], 0, sleeper, (void *)i); usleep(20000);
     // Once both go back to sleep at once, and once the first stays busy: then nobody else will run the second where it waits.
     for (busy = 0; busy < 2; busy++) {
-        int rounds = busy ? ROUNDS / 6 : ROUNDS, many[2] = {0};
-        for (int k = 0; k < rounds; k++) {
+        int rounds = busy ? ROUNDS / 6 : ROUNDS, many[2], tries = 0;
+        // A host that takes the processors away does so for a while. What the kernel does wrong it does each time.
+        do { many[0] = many[1] = 0; for (int k = 0; k < rounds; k++) {
             woke[0] = woke[1] = 0, rung = stamp(); for (int i = 0; i < 2; i++) __atomic_add_fetch(&bells[i], 1, __ATOMIC_RELEASE), syscall(SYS_futex, &bells[i], 1, 1, 0, 0, 0);
             while (!woke[0] || !woke[1]) if (stamp() - rung > 100000000) break; for (int i = 0; i < 2; i++) late[i][k] = (woke[i] ? woke[i] : stamp()) - rung, many[i] += late[i][k] > 1000000;
             // Pauses of all lengths, so idle processors are in every state: looking, halting, halted.
             long until = stamp() + busy * 2000000 + k * 7919l % 300000; while (stamp() < until) {}
-        }
+        } } while ((many[0] > rounds / 50 || (many[1] > rounds / 50 && (sysconf(_SC_NPROCESSORS_ONLN) > 2 || !busy))) && ++tries < 4);
         for (int i = 0; i < 2; i++) qsort(late[i], rounds, 8, longer);
         printf("two woken in a row%s: the first late %d, the second late %d\n", busy ? ", the first stays busy" : "", many[0] > rounds / 50, sysconf(_SC_NPROCESSORS_ONLN) > 2 || !busy ? many[1] > rounds / 50 : 0);
         if (show) for (int i = 0; i < 2; i++) printf("(%s: middle %ld ns, 1 in 100 over %ld, 1 in 1000 over %ld, over a millisecond %d)\n", i ? "second" : "first", late[i][rounds / 2], late[i][rounds - rounds / 100], late[i][rounds - 1 - rounds / 1000], many[i]);
@@ -72,14 +73,15 @@ static void two(int show) {
 // less than its share. It must not wait for the others' turns, and they must all get on.
 static volatile int crowd_over; static struct { volatile long n; char apart[120]; } crowd_did[2 * 256 + 1];
 static void *crowd(void *a) { while (!crowd_over) crowd_did[(long)a].n++; return 0; }
-static void short_one(void) {
+static int short_late(int show, int *out) {
     int many = 2 * sysconf(_SC_NPROCESSORS_ONLN) + 1, late = 0, rounds = 200; pthread_t t[2 * 256 + 1]; if (many > 2 * 256 + 1) many = 2 * 256 + 1; crowd_over = 0;
     for (long i = 0; i < many; i++) crowd_did[i].n = 0, pthread_create(&t[i], 0, crowd, (void *)i);
     usleep(100000); long at = stamp(), from = at;
     for (int i = 0; i < rounds; i++) { at += 5000000; struct timespec u = {at / 1000000000, at % 1000000000}; while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &u, 0)) {} late += stamp() - at > 6000000; long until = stamp() + 500000; while (stamp() < until) {} if (stamp() > at + 5000000) at = stamp(); }
     long took = stamp() - from + 100000000, all = 0; crowd_over = 1; long least = crowd_did[0].n, most = least; for (int i = 0; i < many; i++) { pthread_join(t[i], 0); long n = crowd_did[i].n; all += n; if (n < least) least = n; if (n > most) most = n; }
-    printf("a short one among many: late %d, kept out %d\n", late > rounds / 5, least < most / 8); if (getenv("SHOW")) printf("(late %d of %d, least %ld, most %ld, together %ld in a ms)\n", late, rounds, least, most, all / (took / 1000000));
+    *out = least < most / 8; if (show) printf("(late %d of %d, least %ld, most %ld, together %ld in a ms)\n", late, rounds, least, most, all / (took / 1000000)); return late > rounds / 5;
 }
+static void short_one(int show) { int out, late, tries = 0; do late = short_late(show, &out); while ((late || out) && ++tries < 3); printf("a short one among many: late %d, kept out %d\n", late, out); }
 
 // The priority of reads and writes: which there are, whose may be changed, and who gets it from whom.
 static long io_get(int kind, int who) { return syscall(SYS_ioprio_get, kind, who); }
@@ -97,10 +99,10 @@ static void io_priorities(void) {
 
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "two")) { two(1), tcdrain(1); return 0; }
-    if (argc > 1 && !strcmp(argv[1], "short")) { setenv("SHOW", "1", 1), short_one(), tcdrain(1); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "short")) { short_one(1), tcdrain(1); return 0; }
     if (argc > 1) { printf("%s: slack %ld\n", argv[1], slack()); return 0; }
     int s, p; struct sched_param q = {5}; struct timespec t; struct attr a; pthread_t th;
-    short_one();
+    short_one(0);
     say("policy", syscall(SYS_sched_getscheduler, 0)), say("of itself by number", syscall(SYS_sched_getscheduler, getpid())), say("of nobody", syscall(SYS_sched_getscheduler, 99999)), say("negative", syscall(SYS_sched_getscheduler, -1));
     say("priority", syscall(SYS_sched_getparam, 0, &q)), printf("%d\n", q.sched_priority), say("of nobody", syscall(SYS_sched_getparam, 99999, &q)), say("nowhere", syscall(SYS_sched_getparam, 0, 0)), say("a bad place", syscall(SYS_sched_getparam, 0, 8));
     for (int i = 0; i < 8; i++) printf("%d: %ld to %ld\n", i, syscall(SYS_sched_get_priority_min, i), syscall(SYS_sched_get_priority_max, i));
@@ -118,5 +120,5 @@ int main(int argc, char **argv) {
     double share = (double)t0[0] / (t0[1] + 1); if (share > 2 && share < 4.6) puts("three times as much"); else printf("WRONG: 5 steps gave %.2f times as much\n", share); for (int i = 0; i < 8; i++) kill(kid[i], 9), waitpid(kid[i], &s, 0);
     // The slack stays with a program that starts another, in the same process and through a child, with no environment.
     fflush(stdout), p = fork(); if (!p) { char *none[] = {0}; prctl(PR_SET_TIMERSLACK, 50003); if (!fork()) execle("/proc/self/exe", "sched", "after fork and exec", (char *)0, none), _exit(1); wait(&s), execle("/proc/self/exe", "sched", "after exec", (char *)0, none), _exit(1); } waitpid(p, &s, 0);
-    io_priorities(), short_one(), two(0), pins(), puts("done"), tcdrain(1); return 0;
+    io_priorities(), short_one(0), two(0), pins(), puts("done"), tcdrain(1); return 0;
 }

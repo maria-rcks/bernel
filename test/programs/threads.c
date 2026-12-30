@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -69,14 +70,15 @@ static void all(void *(*f)(void *), int n) {
     for (long i = 0; i < n; i++) if (pthread_create(t + i, 0, f, (void *)i)) bad++;
     for (int i = 0; i < n; i++) pthread_join(t[i], 0);
 }
+// On fewer processors than threads, each gives way after a while, or a round would take two turns.
 // One side has only a compiler's fence, and the other has the kernel put a real one into it. Never may both miss the other.
 static volatile int f_mine, f_its, f_ready, f_done, round_, f_one, f_two;
-static void *f_light(void *a) { int seen = 0; for (;;) { while (round_ == seen) if (f_done) return 0; seen = round_; f_mine = 1; __asm__ volatile("" ::: "memory"); f_one = f_its; __atomic_store_n(&f_ready, seen, __ATOMIC_RELEASE); } }
+static void *f_light(void *a) { int seen = 0; for (;;) { for (int w = 0; round_ == seen; w++) { if (f_done) return 0; if (w > 100000) sched_yield(); } seen = round_; f_mine = 1; __asm__ volatile("" ::: "memory"); f_one = f_its; __atomic_store_n(&f_ready, seen, __ATOMIC_RELEASE); } }
 static void fences(void) {
     #define FENCE(what) syscall(SYS_membarrier, what, 0, 0)
     errno = 0; long early = FENCE(8); printf("asked too early: %ld %d\n", early, errno == EPERM), printf("there are %d\n", (FENCE(0) & 0x7f) == 0x7f), printf("strange ones %ld %ld\n", FENCE(1 << 20), syscall(SYS_membarrier, 0, 5, 0)), printf("say so %ld %ld %ld\n", FENCE(16), FENCE(64), FENCE(4));
     pthread_t l; pthread_create(&l, 0, f_light, 0); int kinds[] = {8, 32, 2}; long both = 0, failed = 0;
-    for (int i = 1; i <= 6000; i++) { f_mine = f_its = 0, __atomic_store_n(&round_, i, __ATOMIC_SEQ_CST); for (volatile int w = 0; w < i % 50; w++); f_its = 1; failed += FENCE(kinds[i % 3]) != 0; f_two = f_mine; while (__atomic_load_n(&f_ready, __ATOMIC_ACQUIRE) != i); both += !f_one && !f_two; }
+    for (int i = 1; i <= 6000; i++) { f_mine = f_its = 0, __atomic_store_n(&round_, i, __ATOMIC_SEQ_CST); for (volatile int w = 0; w < i % 50; w++); f_its = 1; failed += FENCE(kinds[i % 3]) != 0; f_two = f_mine; for (int w = 0; __atomic_load_n(&f_ready, __ATOMIC_ACQUIRE) != i; w++) if (w > 100000) sched_yield(); both += !f_one && !f_two; }
     f_done = 1, pthread_join(l, 0), printf("both missed it %ld, failed %ld, all of them %ld\n", both, failed, FENCE(1));
 }
 int main(void) {

@@ -28,7 +28,9 @@ static void hit(int s) { got[s]++; }
 #define MANY 300
 static volatile int number[MANY]; static char stacks[MANY][8192] __attribute__((aligned(16))); static int gate[2];
 static int run(void *a) { char **v = a; if (v[2] && !strcmp(v[2], "late")) usleep(50000); execve(v[0], v + 1, 0); _exit(77); }
-static long start(int i, char **v) { number[i] = 1; return clone(run, stacks[i + 1], CLONE_VM | CLONE_CHILD_CLEARTID | SIGCHLD, v, 0, 0, (int *)&number[i]); }
+// What `clone` of the library ends up in. From musl 1.2.5 on, `clone` itself refuses CLONE_CHILD_CLEARTID.
+extern int __clone(int (*)(void *), void *, int, void *, ...);
+static long start(int i, char **v) { number[i] = 1; return __clone(run, stacks[i + 1], CLONE_VM | CLONE_CHILD_CLEARTID | SIGCHLD, v, 0, 0, (int *)&number[i]); }
 static int let_go(volatile int *at) { struct timespec t = {5}; int v; while ((v = *at)) if (syscall(SYS_futex, at, 0 /* wait */, v, &t, 0, 0) && errno == ETIMEDOUT) return 0; return 1; }
 static void at_once(void) {
     int s, good = 0, ended = 0; pipe(gate); char *waits[] = {"/clone", "clone", "waits", "x", 0}, *none[] = {"/none", "none", 0}, *quick[] = {"/clone", "clone", "quick", "x", 0}, *late[] = {"/clone", "clone", "late", "x", 0}, c = 0;
