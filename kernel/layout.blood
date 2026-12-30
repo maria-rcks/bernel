@@ -248,6 +248,8 @@ pub const C_MOVES: u64 = 1840
 /// When a timed sleeper last went ahead of threads waiting here, and which one until it gives way.
 pub const C_TIMED_FIRST: u64 = 1848
 pub const C_TIMED_THREAD: u64 = 1888
+/// 1 while this processor is idle and does without most of its ticks, see [[timer_wake]].
+pub const C_QUIET: u64 = 1896
 /// The control group this processor paid for in advance, and for how many pages.
 pub const C_PAYER: u64 = 1968
 pub const C_PAID: u64 = 1976
