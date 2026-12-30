@@ -81,7 +81,7 @@ static int short_late(int show, int *out) {
     long took = stamp() - from + 100000000, all = 0; crowd_over = 1; long least = crowd_did[0].n, most = least; for (int i = 0; i < many; i++) { pthread_join(t[i], 0); long n = crowd_did[i].n; all += n; if (n < least) least = n; if (n > most) most = n; }
     *out = least < most / 8; if (show) printf("(late %d of %d, least %ld, most %ld, together %ld in a ms)\n", late, rounds, least, most, all / (took / 1000000)); return late > rounds / 5;
 }
-static void short_one(int show) { int out, late, tries = 0; do late = short_late(show, &out); while ((late || out) && ++tries < 3); printf("a short one among many: late %d, kept out %d\n", late, out); }
+static void short_one(int show) { int out, late = short_late(show, &out); printf("a short one among many: late %d, kept out %d\n", late, out); }
 
 // The priority of reads and writes: which there are, whose may be changed, and who gets it from whom.
 static long io_get(int kind, int who) { return syscall(SYS_ioprio_get, kind, who); }
