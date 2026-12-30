@@ -37,6 +37,7 @@
 - timers that send signals, to a process or a thread (`timer_create`), with the count of those nobody heard
 - nice values and the policy for idle work, by thread, and what programs ask about their scheduling
 - threads that may only run on some processors (`sched_setaffinity`), and `getcpu`
+- the priority of reads and writes (`ioprio_set`, `ioprio_get`) is kept, passed on to children and told again, but nothing goes by it: requests go to a disk in the order they come
 - `pidfd_open`, `pidfd_send_signal`, a descriptor from `clone`, and `waitid`
 - `membarrier`, `mlock`, `mincore`, and another process's memory with `process_vm_readv` and `process_vm_writev`
 - about 230 system calls

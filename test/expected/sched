@@ -60,6 +60,51 @@ nice in /proc 5
 three times as much
 after fork and exec: slack 50003
 after exec: slack 50003
+io priority: 0 
+of the group: 16388 
+no such kind: -1 Invalid argument
+no such kind: -1 Invalid argument
+nobody: -1 No such process
+no group: -1 No such process
+no user: -1 No such process
+nobody: -1 No such process
+nobody, and no such class: -1 Invalid argument
+io priority 0: 0, then 0, the group 0x4004
+io priority 0x7: -1, then 0x4006, the group 0x4006
+io priority 0x8: 0, then 0x8, the group 0x4004
+io priority 0x2007: 0, then 0x2007, the group 0x2007
+io priority 0x2008: 0, then 0x2008, the group 0x2008
+io priority 0x4000: 0, then 0x4000, the group 0x4000
+io priority 0x400f: 0, then 0x400f, the group 0x400f
+io priority 0x5fff: 0, then 0x5fff, the group 0x5fff
+io priority 0x6000: 0, then 0x6000, the group 0x6000
+io priority 0x6007: 0, then 0x6007, the group 0x6007
+io priority 0x8000: -1, then 0x4006, the group 0x4006
+io priority 0xe000: -1, then 0x4006, the group 0x4006
+io priority 0xffffffff: -1, then 0x4006, the group 0x4006
+io priority 0x14003: 0, then 0x4003, the group 0x4003
+nice 0: 0x4004
+nice 6: 0x4005
+nice 12: 0x4006
+nice 18: 0x4007
+a child's: 16387 
+changed: 24576 
+the best: 16387 
+the parent's: 16387 
+a thread's io priority: 16387 
+set: 0 
+is: 16385 
+still: 16387 
+the group's: 0 
+is: 16389 
+a user's: 16389 
+best effort: 0 
+real time: -1 Operation not permitted
+another's: -1 Operation not permitted
+looks: 1 
+root's: -1 Operation not permitted
+by number: 0 
+is: 16386 
 a short one among many: late 0, kept out 0
 two woken in a row: the first late 0, the second late 0
 two woken in a row, the first stays busy: the first late 0, the second late 0

@@ -316,6 +316,11 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             0
         }
         204 => affinity_get(low(a), low(b), c)?,
+        251 => {
+            io_priority_set(low(a), low(b), low(c))?
+            0
+        }
+        252 => io_priority_get(low(a), low(b))?,
         309 => {
             // The program may be elsewhere by the time it looks. There is one node of memory.
             if a != 0 { put_user32(a, this_cpu(C_INDEX).to_u32())? }

@@ -14,6 +14,8 @@ pub const T_POLICY: u64 = 520
 const T_SLACK: u64 = 528
 const T_SLACK_USUAL: u64 = 536
 pub const T_TIME: u64 = 544
+/// The priority of its reads and writes, as a program set it, or 0. Nothing goes by it: see [[io_priority_set]].
+const T_IO_PRIORITY: u64 = 624
 /// The signals it waits for in `rt_sigtimedwait`.
 pub const T_SIGWAIT: u64 = 552
 
@@ -31,6 +33,7 @@ pub fn sched_inherit(t: u64, from: u64) needs { Hw } {
     Hw.w64(t + T_TIME, Hw.vr64(from + T_TIME))
     allowed_copy(t, from)
     debt_inherit(t, from)
+    Hw.w64(t + T_IO_PRIORITY, Hw.vr64(from + T_IO_PRIORITY))
 }
 
 pub fn slack_get() -> u64 needs { Hw } {
@@ -220,4 +223,69 @@ fn rank_change(t: u64, rank: u64) -> u64 needs { Hw } fails { Errno } {
     Hw.vw64(t + T_NICE, 20 - rank)
     if rank != 20 { set_global(V_NICED, 1) }
     0
+}
+
+// ---- the priority of reads and writes
+
+/// `ioprio_set` for a thread (1), a group (2) or a user (3): a class in the bits from 13 on, and below what it means there.
+/// Requests go to a disk in the order they come, so this is only kept, passed on to children and told again.
+pub fn io_priority_set(kind: u64, who: u64, v: u64) needs { Hw } fails { Errno } {
+    match (v >> 13) & 7 {
+        0 => if v & 7 != 0 { fail EINVAL },
+        1 => if my_uid() != 0 { fail EPERM },
+        2 | 3 => {}
+        _ => fail EINVAL,
+    }
+    let _ = io_priorities(kind, who, true, v & 0xffff)?
+}
+
+/// `ioprio_get`. Of several, the best. A thread by itself tells what was set, and else what follows from its nice value.
+pub fn io_priority_get(kind: u64, who: u64) -> u64 needs { Hw } fails { Errno } { io_priorities(kind, who, false, 0)? }
+
+fn io_priorities(kind: u64, who: u64, change: bool, v: u64) -> u64 needs { Hw } fails { Errno } {
+    if kind < 1 || kind > 3 { fail EINVAL }
+    let me = this_process()
+    let best = NEVER
+    let refused = false
+    let flags = family_lock()
+    if kind == 1 {
+        let t = sched_thread(who)
+        if t != 0 {
+            if change { refused = !io_priority_change(t, v) }
+            best = Hw.vr64(t + T_IO_PRIORITY)
+        }
+    } else {
+        // To change it, user 0 is root, and to ask, it is one's own. Linux has it so.
+        let of = if who != 0 || (kind == 3 && change) { who } else { Hw.r64(me + (if kind == 2 { R_GROUP } else { R_UID })) }
+        let r = process_first()
+        while r != 0 && !refused {
+            if Hw.r64(r + (if kind == 2 { R_GROUP } else { R_UID })) == of {
+                let t = Hw.r64(r + R_THREAD)
+                while t != 0 && !refused {
+                    if change { refused = !io_priority_change(t, v) }
+                    best = smaller(best, io_priority_of(t))
+                    t = Hw.r64(t + T_SIBLING_NEXT)
+                }
+            }
+            r = process_after(r)
+        }
+    }
+    family_unlock(flags)
+    if best == NEVER { fail ESRCH }
+    if refused { fail EPERM }
+    best
+}
+
+fn io_priority_change(t: u64, v: u64) -> bool needs { Hw } {
+    let r = Hw.r64(t + T_PROCESS)
+    let me = this_process()
+    if my_uid() != 0 && (r == 0 || (Hw.r64(r + R_UID) != my_uid() && Hw.r64(r + R_UID) != Hw.r64(me + R_UID))) { return false }
+    Hw.vw64(t + T_IO_PRIORITY, v)
+    true
+}
+
+fn io_priority_of(t: u64) -> u64 needs { Hw } {
+    let v = Hw.vr64(t + T_IO_PRIORITY)
+    if v >> 13 != 0 { return v }
+    ((if Hw.vr64(t + T_POLICY) == POLICY_IDLE { 3 } else { 2 }) << 13) | nice_shown(t) / 5
 }

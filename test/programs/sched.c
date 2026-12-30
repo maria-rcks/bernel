@@ -81,6 +81,20 @@ static void short_one(void) {
     printf("a short one among many: late %d, kept out %d\n", late > rounds / 5, least < most / 8); if (getenv("SHOW")) printf("(late %d of %d, least %ld, most %ld, together %ld in a ms)\n", late, rounds, least, most, all / (took / 1000000));
 }
 
+// The priority of reads and writes: which there are, whose may be changed, and who gets it from whom.
+static long io_get(int kind, int who) { return syscall(SYS_ioprio_get, kind, who); }
+static long io_set(int kind, int who, int v) { return syscall(SYS_ioprio_set, kind, who, v); }
+static void *io_thread(void *a) { say("a thread's io priority", io_get(1, 0)), say("set", io_set(1, 0, 2 << 13 | 1)), say("is", io_get(1, 0)); return 0; }
+static void io_priorities(void) {
+    int s, v[] = {0, 7, 8, 1 << 13 | 7, 1 << 13 | 8, 2 << 13, 2 << 13 | 15, 2 << 13 | 8191, 3 << 13, 3 << 13 | 7, 4 << 13, 7 << 13, -1, 1 << 16 | 2 << 13 | 3}; pthread_t t; setpgid(0, 0);
+    say("io priority", io_get(1, 0)), say("of the group", io_get(2, 0)), say("no such kind", io_get(0, 0)), say("no such kind", io_set(4, 0, 0)), say("nobody", io_get(1, 99999)), say("no group", io_get(2, 99999)), say("no user", io_get(3, 99999)), say("nobody", io_set(1, 99999, 0)), say("nobody, and no such class", io_set(1, 99999, 7 << 13));
+    for (int i = 0; i < sizeof v / 4; i++) { io_set(1, 0, 2 << 13 | 6); long r = io_set(1, 0, v[i]); printf("io priority %#x: %ld, then %#lx, the group %#lx\n", v[i], r, io_get(1, 0), io_get(2, 0)); }
+    io_set(1, 0, 0); for (int n = 0; n < 20; n += 6) setpriority(PRIO_PROCESS, 0, n), printf("nice %d: %#lx\n", n, io_get(2, 0)); setpriority(PRIO_PROCESS, 0, 0);
+    io_set(1, 0, 2 << 13 | 3), fflush(stdout); int p = fork(); if (!p) { say("a child's", io_get(1, 0)), io_set(1, 0, 3 << 13), say("changed", io_get(1, 0)), say("the best", io_get(2, 0)), fflush(stdout), _exit(0); } waitpid(p, &s, 0), say("the parent's", io_get(1, 0));
+    pthread_create(&t, 0, io_thread, 0), pthread_join(t, 0), say("still", io_get(1, 0)), say("the group's", io_set(2, 0, 2 << 13 | 5)), say("is", io_get(1, 0)), fflush(stdout);
+    p = fork(); if (!p) { setuid(1000), say("a user's", io_get(1, 0)), say("best effort", io_set(1, 0, 2 << 13)), say("real time", io_set(1, 0, 1 << 13)), say("another's", io_set(1, 1, 2 << 13)), say("looks", io_get(1, 1) >= 0), say("root's", io_set(3, 0, 2 << 13)), say("by number", io_set(3, 1000, 2 << 13 | 2)), say("is", io_get(3, 0)), fflush(stdout), _exit(0); } waitpid(p, &s, 0), io_set(1, 0, 0);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "two")) { two(1), tcdrain(1); return 0; }
     if (argc > 1 && !strcmp(argv[1], "short")) { setenv("SHOW", "1", 1), short_one(), tcdrain(1); return 0; }
@@ -104,5 +118,5 @@ int main(int argc, char **argv) {
     double share = (double)t0[0] / (t0[1] + 1); if (share > 2 && share < 4.6) puts("three times as much"); else printf("WRONG: 5 steps gave %.2f times as much\n", share); for (int i = 0; i < 8; i++) kill(kid[i], 9), waitpid(kid[i], &s, 0);
     // The slack stays with a program that starts another, in the same process and through a child, with no environment.
     fflush(stdout), p = fork(); if (!p) { char *none[] = {0}; prctl(PR_SET_TIMERSLACK, 50003); if (!fork()) execle("/proc/self/exe", "sched", "after fork and exec", (char *)0, none), _exit(1); wait(&s), execle("/proc/self/exe", "sched", "after exec", (char *)0, none), _exit(1); } waitpid(p, &s, 0);
-    short_one(), two(0), pins(), puts("done"), tcdrain(1); return 0;
+    io_priorities(), short_one(), two(0), pins(), puts("done"), tcdrain(1); return 0;
 }
