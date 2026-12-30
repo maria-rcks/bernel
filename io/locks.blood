@@ -334,12 +334,14 @@ fn lock_ask(w: Want, at: u64) -> u64 needs { Hw } fails { Errno } {
 }
 
 pub fn call_flock(fd: u64, op: u64) -> u64 needs { Hw } fails { Errno } {
+    // Locks that keep others from reading or writing are gone from Linux, which says yes to all who ask for one.
+    if op & 32 != 0 { return 0 }
     let now = op & 4 != 0
     let what = match op & 0xffff_fffb { 1 => SHARED, 2 => ALONE, 8 => 0, _ => fail EINVAL }
     let f = fd_file(fd)?
     let r: Result<u64, Errno> = try {
         if file_kind(f) == KIND_PATH { fail EBADF }
-        let n = file_node(f)
+        let n = flock_node(f)
         if n == 0 { fail EINVAL }
         let w = Want { node: n, owner: f, sort: OF_FLOCK, what, start: 0, end: LAST_BYTE, pid: 0 }
         if !flock_has(w) {
@@ -353,6 +355,9 @@ pub fn call_flock(fd: u64, op: u64) -> u64 needs { Hw } fails { Errno } {
     file_drop(f)
     unpack(r)?
 }
+
+/// What `flock` locks: a node, or a pipe without one, as if its list were a node's. Otherwise 0.
+pub fn flock_node(f: u64) -> u64 needs { Hw } { if file_kind(f) == KIND_PIPE { file_data(f) + P_LOCKS - N_LOCKS } else { file_node(f) } }
 
 /// Whether it has exactly that already.
 fn flock_has(w: Want) -> bool needs { Hw } {

@@ -76,7 +76,12 @@ static void pipes(void) {
     // The other end stays open until all are there: else the first could be done before the last begin, which looks like the end.
     int all_there[2], hold; char one; pipe(all_there), mkfifo("m", 0600), hold = open("m", O_RDWR); for (int i = 0; i < 8; i++) if (!fork()) { int f = open("m", O_WRONLY); close(hold), write(all_there[1], "", 1); char l[101]; memset(l, 'a' + i, 100), l[99] = '\n'; for (int j = 0; j < 500; j++) if (write(f, l, 100) != 100) _exit(1); _exit(0); } int f = open("m", O_RDONLY), bad = 0; for (int i = 0; i < 8; i++) read(all_there[0], &one, 1); close(hold); long all = 0, z, h = 0; while ((z = read(f, b + h, sizeof b - h)) > 0) { all += z, z += h, h = 0; while (z - h >= 100) { for (int j = 1; j < 99; j++) if (b[h + j] != b[h]) { bad++; break; } h += 100; } memmove(b, b + h, z - h), h = z - h; } while (wait(&x) > 0) bad += !!x; printf("from many: %ld, wrong %d\n", all, bad);
 }
+// `flock` on a pipe without a name: both ends are one thing, and another pipe is another. And what Linux no longer looks at.
+static void bare(void) {
+    int p[2], q[2]; pipe(p), pipe(q); say("one end", flock(p[0], LOCK_EX | LOCK_NB)), say("the other", flock(p[1], LOCK_SH | LOCK_NB)), say("another pipe", flock(q[1], LOCK_EX | LOCK_NB)); ELSEWHERE(say("a child has it too", flock(p[0], LOCK_EX | LOCK_NB)));
+    close(p[0]), say("closed", flock(p[1], LOCK_EX | LOCK_NB)), say("let go", flock(p[1], LOCK_UN)), say("mandatory", flock(q[0], 32 | 64)), say("on nothing", flock(99, 32)), say("nothing", flock(99, LOCK_SH)), say("no such", flock(q[0], 16));
+}
 int main(void) {
     setvbuf(stdout, 0, _IOLBF, 0); mkdir("/l", 0755), mount("none", "/l", "tmpfs", 0, 0), chdir("/l");
-    puts("== records"), records(), puts("== open files"), files(), puts("== crowd"), crowd(), puts("== pipes"), pipes(), tcdrain(1); return 0;
+    puts("== records"), records(), puts("== open files"), files(), puts("== crowd"), crowd(), puts("== pipes"), pipes(), puts("== pipes without a name"), bare(), tcdrain(1); return 0;
 }

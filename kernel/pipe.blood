@@ -27,6 +27,8 @@ const P_LIMIT: u64 = 296
 const P_TABLE: u64 = 304
 /// Its number, as `stat` shows it.
 const P_NUMBER: u64 = 312
+/// The locks of `flock` on it, as a node has them.
+pub const P_LOCKS: u64 = 320
 /// As many as one frame can list.
 const P_LARGEST: u64 = 0x20_0000
 /// The most a program without rights may ask for.

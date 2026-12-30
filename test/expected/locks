@@ -121,3 +121,14 @@ nobody is left: -1 No such device or address
 without a name: 1 
 still: 1 
 from many: 400000, wrong 0
+== pipes without a name
+one end: 0 
+the other: -1 Resource temporarily unavailable
+another pipe: 0 
+a child has it too: 0 
+closed: 0 
+let go: 0 
+mandatory: 0 
+on nothing: 0 
+nothing: -1 Bad file descriptor
+no such: -1 Invalid argument

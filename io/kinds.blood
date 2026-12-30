@@ -139,7 +139,10 @@ pub fn kind_poll(f: u64) -> u64 needs { Hw } {
 /// The last reference is gone. Free what is behind the file, not the file.
 pub fn kind_close(f: u64) needs { Hw } {
     match file_kind(f) {
-        KIND_PIPE => pipe_close(file_data(f), file_flags(f) & O_WRONLY != 0),
+        KIND_PIPE => {
+            locks_of_file(f, flock_node(f))
+            pipe_close(file_data(f), file_flags(f) & O_WRONLY != 0)
+        }
         KIND_NOTIFY => notify_close(file_data(f)),
         KIND_FIFO => {
             fifo_close(f)

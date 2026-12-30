@@ -26,7 +26,7 @@ fn object_size(kind: u64) -> u64 {
         K_THREAD => 624,
         K_PROCESS => 640,
         K_FILE => 128,
-        K_PIPE => 320,
+        K_PIPE => 336,
         K_POLL => 64,
         K_SPACE => SPACE_SIZE,
         K_AREA => AREA_SIZE,
