@@ -3,6 +3,9 @@
 /// Each processor has a list of threads ready to run and takes from another's when its own is empty. The kernel itself
 /// isn't interrupted for another thread: a thread gives way when it sleeps, when it leaves the kernel after its time
 /// is up, or in [[give_way]], which long loops call.
+///
+/// Threads take turns of a tick. A thread that wakes and used no more than its share lately doesn't wait for the turns
+/// of others: it goes ahead of them, and the one that runs gives way on its next way out of the kernel. See [[early]].
 namespace bernel
 
 const T_STATE: u64 = 0
@@ -72,6 +75,9 @@ pub const T_FORKS: u64 = 488
 pub const T_SENT: u64 = 496
 /// See [[wait_end]].
 pub const T_UNTIL: u64 = 504
+/// How much longer it ran than its share, in ns, and since when it doesn't run, as far as that is settled. See [[earn]].
+const T_DEBT: u64 = 608
+const T_LEFT: u64 = 616
 
 /// Runs, or is ready to.
 const RUNNING: u32 = 0
@@ -139,7 +145,7 @@ pub fn thread_poke(t: u64) needs { Hw } {
 /// Let a new thread run.
 pub fn thread_start(t: u64) needs { Hw } {
     Hw.w64(t + T_CPU, this_cpu(C_INDEX))
-    ready_add(t, 0)
+    ready_add(t)
 }
 
 @c_fn("bn_thread", signal_safe: true)
@@ -190,24 +196,25 @@ pub fn sleep_until(time: u64) needs { Hw } {
         sleeper_add(t, time)
     }
     let flags = Hw.irq_save()
+    // Before it can be woken: from then on its debt belongs to whoever does that.
+    let now = nanos()
+    charge(t, now)
     if Hw.cas32(t + T_STATE, DROWSY, ASLEEP) == DROWSY {
         let woke = Hw.r64(t + T_WOKE)
         if woke != 0 {
             Hw.w64(t + T_WOKE, 0)
-            slept(t, nanos() < woke + SOON)
+            slept(t, now < woke + SOON)
         }
-        schedule(false)
+        schedule_at(false, now)
     }
     Hw.irq_restore(flags)
     if time != NEVER { sleeper_remove(t) }
 }
 
 /// Wake a thread that sleeps or is about to. An interrupt handler may call this.
-pub fn thread_wake(t: u64) needs { Hw } { wake_thread(t, 0) }
-
-fn wake_thread(t: u64, timed: u64) needs { Hw } {
+pub fn thread_wake(t: u64) needs { Hw } {
     let was = Hw.cas32(t + T_STATE, DROWSY, RUNNING)
-    if was == ASLEEP && Hw.cas32(t + T_STATE, ASLEEP, RUNNING) == ASLEEP { ready_add(t, timed) }
+    if was == ASLEEP && Hw.cas32(t + T_STATE, ASLEEP, RUNNING) == ASLEEP { ready_add(t) }
 }
 
 fn sleeper_add(t: u64, time: u64) needs { Hw } {
@@ -249,7 +256,7 @@ fn sleepers_wake() needs { Hw } {
     let t = Hw.r64(list + 16)
     while t != 0 {
         let at = Hw.r64(t + T_WAKE_AT)
-        if at <= now { wake_thread(t, now) } else { if at < soonest { soonest = at } }
+        if at <= now { thread_wake(t) } else { if at < soonest { soonest = at } }
         t = Hw.r64(t + T_SLEEP_NEXT)
     }
     Hw.w64(list + 24, soonest)
@@ -258,30 +265,211 @@ fn sleepers_wake() needs { Hw } {
 
 // ---- who runs
 
-fn ready_put(cpu: u64, t: u64) needs { Hw } { ready_insert(cpu, t, 0) }
+/// A thread that owes less than this, in ns, is early when it wakes: two turns. A host above this one may stop a processor
+/// for some milliseconds without saying so, and that must not make a thread late the next times.
+const DEBT_EARLY: u64 = 2 * TICK_NANOS
+/// No thread owes more than this, so one that computed for long is soon early again once it mostly sleeps.
+const DEBT_MOST: u64 = 4 * TICK_NANOS
+/// What a thread owes for making another, in ns.
+const DEBT_NEW: u64 = TICK_NANOS / 4
+/// How long an early thread runs before the next early one gets its turn, in ns: enough to finish something short.
+const TURN_EARLY: u64 = TICK_NANOS * 3 / 4
+/// How long any other runs before an early one that a thread woke can take its place ahead of the tick, in ns.
+const TURN_LEAST: u64 = 200_000
+/// Those that wait for their turn get one at least this often, however many go ahead of them, in ns.
+const PASSED_MOST: u64 = 5 * TICK_NANOS
 
-fn ready_insert(cpu: u64, t: u64, timed: u64) needs { Hw } {
+/// Why the running thread should give way: its turn is over, or an early one waits and it goes on right after.
+const YIELD_TURN: u64 = 1
+const YIELD_EARLY: u64 = 2
+
+/// In `C_INTERRUPT` while packets are taken in between two threads: nobody's doing, and no interrupt either.
+const INTERRUPT_NONE: u64 = 2
+/// In the timer's interrupt, which sets the timer anew at its end.
+const INTERRUPT_TIMER: u64 = 3
+
+/// What a list counts a thread as, in `T_COUNTED`.
+const COUNTED_PINNED: u32 = 1
+const COUNTED_EARLY: u32 = 2
+/// An early one that an interrupt woke.
+const COUNTED_URGENT: u32 = 4
+/// One that woke and owes too much to be early yet, see [[owing_look]].
+const COUNTED_OWING: u32 = 8
+
+/// Where in a list a thread goes: behind all, there until it is early, right behind the early ones, or as the last or the
+/// first of those.
+const PLACE_LAST: u64 = 0
+const PLACE_OWING: u64 = 1
+const PLACE_AHEAD: u64 = 2
+const PLACE_EARLY: u64 = 3
+const PLACE_FIRST: u64 = 4
+
+/// Add what the running thread `t` used since its turn began or was last charged, and note that it stops here. What the
+/// host took meanwhile isn't its doing. With nice values, time goes slower for a thread that may have more.
+fn charge(t: u64, now: u64) needs { Hw } {
+    let since = this_cpu(C_TURN)
+    let stolen = steal_time()
+    let lost = stolen - this_cpu(C_TURN_STEAL)
+    set_this_cpu(C_TURN, now)
+    set_this_cpu(C_TURN_STEAL, stolen)
+    Hw.w64(t + T_LEFT, now)
+    if now <= since + lost { return }
+    let ran = smaller(now - since - lost, DEBT_MOST)
+    if global(V_NICED) != 0 { ran = ran * 1024 / weight_of(t) }
+    Hw.w64(t + T_DEBT, smaller(Hw.r64(t + T_DEBT) + ran, DEBT_MOST))
+}
+
+/// Take off its debt what `t` earned while it didn't run, on a processor where `others` want to.
+///
+/// With `n` others there, its share is one part in `n + 1`, so while they run it earns an `n`th of that time. A thread
+/// that keeps within its share never owes much, whatever wakes it and however often. One that wants more does.
+fn earn(t: u64, others: u64, now: u64) needs { Hw } {
+    let debt = Hw.r64(t + T_DEBT)
+    let since = Hw.r64(t + T_LEFT)
+    Hw.w64(t + T_LEFT, now)
+    if debt == 0 || now <= since { return }
+    let earned = (now - since) / larger(others, 1)
+    Hw.w64(t + T_DEBT, if debt > earned { debt - earned } else { 0 })
+}
+
+/// A new thread owes what the one that makes it does. That one pays something for each, or many short threads would get
+/// more than their share together.
+pub fn debt_inherit(t: u64, from: u64) needs { Hw } {
+    let debt = Hw.r64(from + T_DEBT)
+    Hw.w64(t + T_DEBT, debt)
+    Hw.w64(t + T_LEFT, nanos())
+    Hw.w64(from + T_DEBT, smaller(debt + DEBT_NEW, DEBT_MOST))
+}
+
+/// How many threads run or want to on a processor.
+fn wanting(cpu: u64) -> u64 needs { Hw } { Hw.vr64(cpu + C_READY + 32) + (if Hw.vr64(cpu + C_THREAD) == Hw.vr64(cpu + C_IDLE) { 0 } else { 1 }) }
+
+/// Whether a thread that wakes goes ahead of those that wait for their turn on `cpu`. One that owes a turn is behind the
+/// others, as if there were no such rule. Nobody's share gets smaller by it.
+fn early(cpu: u64, t: u64) -> bool needs { Hw } {
+    // The kernel's own, when they start.
+    if Hw.r64(t + T_LEFT) == 0 { return false }
+    earn(t, wanting(cpu), nanos())
+    Hw.r64(t + T_DEBT) < DEBT_EARLY
+}
+
+/// Put a thread at the end of a list.
+fn ready_put(cpu: u64, t: u64) needs { Hw } { ready_insert(cpu, t, PLACE_LAST) }
+
+/// Put a thread that was in a list into one again, with the same right.
+fn ready_again(cpu: u64, t: u64) needs { Hw } {
+    let was = Hw.r32(t + T_COUNTED)
+    ready_insert(cpu, t, if was & COUNTED_EARLY != 0 { PLACE_EARLY } else { if was & COUNTED_OWING != 0 { PLACE_OWING } else { PLACE_LAST } })
+}
+
+/// Where one that wakes goes. Whom an interrupt wakes waited for something outside, and that is over now.
+fn turn_place(first: bool) -> u64 needs { Hw } { if !first { PLACE_OWING } else { if this_cpu(C_INTERRUPT) == 0 { PLACE_EARLY } else { PLACE_FIRST } } }
+
+fn ready_insert(cpu: u64, t: u64, place: u64) needs { Hw } {
+    let flags = lock_irq(cpu + C_READY)
+    ready_link(cpu, t, place)
+    unlock(cpu + C_READY, flags)
+}
+
+/// The same with the list locked.
+fn ready_link(cpu: u64, t: u64, place: u64) needs { Hw } {
     let list = cpu + C_READY
-    let flags = lock_irq(list)
     let last = Hw.r64(list + 24)
-    // The timer already interrupted this processor for the sleeper. Behind another thread it could wait a
-    // whole tick again. Allow one such turn in two tick periods, even with many sleepers.
-    if timed != 0 && last != 0 && cpu == Hw.cpu() && timed >= this_cpu(C_TIMED_FIRST) + 2 * TICK_NANOS && global(V_SHARING) | global(V_NICED) == 0 {
-        set_this_cpu(C_TIMED_FIRST, timed)
-        set_this_cpu(C_TIMED_THREAD, t)
-        Hw.w64(t + T_NEXT, Hw.r64(list + 16))
-        Hw.w64(list + 16, t)
-    } else {
-        Hw.w64(t + T_NEXT, 0)
-        Hw.w64(if last == 0 { list + 16 } else { last + T_NEXT }, t)
-        Hw.w64(list + 24, t)
+    let early_last = Hw.r64(cpu + C_EARLY_LAST)
+    let before = match place { PLACE_LAST | PLACE_OWING => last, PLACE_FIRST => 0, _ => early_last }
+    let next = if before == 0 { Hw.r64(list + 16) } else { Hw.r64(before + T_NEXT) }
+    Hw.w64(t + T_NEXT, next)
+    Hw.w64(if before == 0 { list + 16 } else { before + T_NEXT }, t)
+    if next == 0 { Hw.w64(list + 24, t) }
+    let first = place >= PLACE_EARLY
+    if first { if before == early_last { Hw.vw64(cpu + C_EARLY_LAST, t) } } else {
+        // The first that waits for its turn. It left its processor or was woken just now.
+        if last == early_last { Hw.vw64(cpu + C_PASSED, Hw.r64(t + T_LEFT)) }
     }
     Hw.w64(list + 32, Hw.r64(list + 32) + 1)
-    let pinned = Hw.vr32(t + T_PINNED)
-    Hw.w32(t + T_COUNTED, pinned)
-    if pinned != 0 { Hw.w64(list + 40, Hw.r64(list + 40) + 1) }
-    unlock(list, flags)
+    let pinned = Hw.vr32(t + T_PINNED) != 0
+    let urgent = place == PLACE_FIRST && this_cpu(C_INTERRUPT) != 0
+    Hw.w32(t + T_COUNTED, (if pinned { COUNTED_PINNED } else { 0 }) | (if first { COUNTED_EARLY } else { 0 }) | (if urgent { COUNTED_URGENT } else { 0 }) | (if place == PLACE_OWING { COUNTED_OWING } else { 0 }))
+    if place == PLACE_OWING { Hw.vw64(cpu + C_OWING, 1) }
+    if pinned { Hw.w64(list + 40, Hw.r64(list + 40) + 1) }
 }
+
+/// Take `t` out of a list that is locked. `before` is the one before it, or 0.
+fn ready_remove(cpu: u64, t: u64, before: u64) needs { Hw } {
+    let list = cpu + C_READY
+    let next = Hw.r64(t + T_NEXT)
+    Hw.w64(if before == 0 { list + 16 } else { before + T_NEXT }, next)
+    if next == 0 { Hw.w64(list + 24, before) }
+    if Hw.vr64(cpu + C_EARLY_LAST) == t { Hw.vw64(cpu + C_EARLY_LAST, before) }
+    Hw.w64(list + 32, Hw.r64(list + 32) - 1)
+    if Hw.r32(t + T_COUNTED) & COUNTED_PINNED != 0 { Hw.w64(list + 40, Hw.r64(list + 40) - 1) }
+}
+
+/// When an early thread waits here, have the running one give way: at once if an interrupt woke that one, which has
+/// nothing to do with the thread it came in. One that a thread woke waits while the running one just began, or is early
+/// too: mostly that sleeps soon anyway, and if not, the tick comes. A timer for each such wake-up costs more than it wins.
+fn early_look() needs { Hw } {
+    // [[schedule]] looks for the next one itself.
+    if Hw.vr64(Hw.cpu() + C_EARLY_LAST) == 0 || this_cpu(C_INTERRUPT) == INTERRUPT_NONE || this_cpu(C_YIELD) != 0 || this_cpu(C_THREAD) == this_cpu(C_IDLE) { return }
+    // Without the lock: another processor may take it away just now, but its memory only ever holds threads.
+    let first = Hw.vr64(Hw.cpu() + C_READY + 16)
+    if first == 0 { return }
+    let urgent = Hw.vr32(first + T_COUNTED) & COUNTED_URGENT != 0
+    let from = if urgent { 0 } else { larger(this_cpu(C_KEEPS), this_cpu(C_TURN) + (if this_cpu(C_EARLY) != 0 { TURN_EARLY } else { TURN_LEAST })) }
+    if from <= nanos() { set_this_cpu(C_YIELD, YIELD_EARLY) }
+}
+
+/// One that woke here and wasn't early waits behind the others, but no longer than until it earned what it owed too much.
+/// Then it is early after all. So a thread that wants just about its share gets it in time, and one that wants more
+/// gets its share and is late by the rest. Called from the timer.
+fn owing_look() needs { Hw } {
+    if this_cpu(C_OWING) == 0 { return }
+    let cpu = Hw.cpu()
+    let list = cpu + C_READY
+    let flags = lock_irq(list)
+    let now = nanos()
+    let others = larger(Hw.r64(list + 32), 1)
+    let soonest = NEVER
+    let before: u64 = 0
+    let t = Hw.r64(list + 16)
+    let n: u64 = 0
+    while t != 0 && n < COMPARED {
+        if Hw.r32(t + T_COUNTED) & COUNTED_OWING != 0 {
+            let due = owing_until(t, others)
+            if due <= now {
+                ready_remove(cpu, t, before)
+                earn(t, others, now)
+                ready_link(cpu, t, PLACE_EARLY)
+                // Another one can wait for the next look.
+                soonest = now + TURN_EARLY
+                break
+            }
+            soonest = smaller(soonest, due)
+        }
+        before = t
+        t = Hw.r64(t + T_NEXT)
+        n += 1
+    }
+    unlock(list, flags)
+    if soonest == NEVER { set_this_cpu(C_OWING, 0) } else { early_at(soonest) }
+}
+
+/// When a thread that waits among `others` has earned enough to be early.
+fn owing_until(t: u64, others: u64) -> u64 needs { Hw } {
+    let debt = Hw.r64(t + T_DEBT)
+    Hw.r64(t + T_LEFT) + (if debt < DEBT_EARLY { 0 } else { debt - DEBT_EARLY + 1 }) * others
+}
+
+/// Look again at time `at`, or at the next tick if that comes first or there is no deadline to set.
+fn early_at(at: u64) needs { Hw } {
+    let set = this_cpu(C_EARLY_AT)
+    if !has_deadline() || (set != 0 && set <= at) || at > nanos() + TICK_NANOS { return }
+    set_this_cpu(C_EARLY_AT, at)
+    if this_cpu(C_INTERRUPT) != INTERRUPT_TIMER { timer_set_next() }
+}
+
+/// Another processor put an early thread in this one's list and sent an interrupt.
+pub fn early_called() needs { Hw } { if this_cpu(C_THREAD) != 0 { early_look() } }
 
 /// The first thread of a list that is off its old processor, or that is `old`, which is still on this one. Waiting for
 /// one to get off would hang when that processor waits for `old` in the same way.
@@ -296,13 +484,23 @@ fn ready_take(cpu: u64, old: u64) -> u64 needs { Hw } {
         before = t
         t = Hw.r64(t + T_NEXT)
     }
-    if t != 0 {
-        let next = Hw.r64(t + T_NEXT)
-        Hw.w64(if before == 0 { list + 16 } else { before + T_NEXT }, next)
-        if next == 0 { Hw.w64(list + 24, before) }
-        Hw.w64(list + 32, Hw.r64(list + 32) - 1)
-        if Hw.r32(t + T_COUNTED) != 0 { Hw.w64(list + 40, Hw.r64(list + 40) - 1) }
+    if mine && t != 0 {
+        let behind = Hw.r64(cpu + C_EARLY_LAST)
+        let now = this_cpu(C_GAVE_WAY)
+        if behind == 0 { set_this_cpu(C_PASSED, now) }
+        // Some wait behind the early ones, and have for long. The first gets a turn that only an interrupt breaks off, and
+        // then goes on with it.
+        if behind != 0 && behind != Hw.r64(list + 24) && now > this_cpu(C_PASSED) + PASSED_MOST && Hw.r32(t + T_COUNTED) & COUNTED_URGENT == 0 {
+            let other = Hw.r64(behind + T_NEXT)
+            if other == old || Hw.load_acq32(other + T_BUSY) == 0 {
+                t = other
+                before = behind
+                set_this_cpu(C_PASSED, now)
+                set_this_cpu(C_KEEPS, now + TURN_EARLY)
+            }
+        }
     }
+    if t != 0 { ready_remove(cpu, t, before) }
     unlock(list, flags)
     t
 }
@@ -368,7 +566,7 @@ fn ready_leave(t: u64) needs { Hw } {
     let flags = Hw.irq_save()
     let now = nanos()
     set_this_cpu(C_LEFT, now)
-    ready_put(Hw.cpu(), t)
+    ready_insert(Hw.cpu(), t, turn_place(early(Hw.cpu(), t)))
     if this_cpu(C_LOOK) == 0 {
         set_this_cpu(C_LOOK, now + LOOK_AFTER)
         if has_deadline() { timer_set_next() }
@@ -377,14 +575,14 @@ fn ready_leave(t: u64) needs { Hw } {
 }
 
 /// Make a thread ready where it last ran, or on a processor that has nothing to do.
-fn ready_add(t: u64, timed: u64) needs { Hw } {
+fn ready_add(t: u64) needs { Hw } {
     if sleeps_soon() && pinned_here(t) {
         ready_leave(t)
         return
     }
     let home = Hw.r64(t + T_CPU)
     if this_cpu(C_TAKES) != 0 && home == this_cpu(C_INDEX) && pinned_here(t) && Hw.vr64(Hw.cpu() + C_READY + 32) == 0 {
-        ready_put(Hw.cpu(), t)
+        ready_insert(Hw.cpu(), t, turn_place(early(Hw.cpu(), t)))
         return
     }
     let to = home
@@ -393,8 +591,18 @@ fn ready_add(t: u64, timed: u64) needs { Hw } {
         if other < CPUS_MAX { to = other }
     } }
     let cpu = cpu_at(to)
-    ready_insert(cpu, t, timed)
-    if to == this_cpu(C_INDEX) { return }
+    let first = early(cpu, t)
+    // Not behind another early one if there is a processor without.
+    if Hw.vr32(t + T_PINNED) == 0 && !is_idle(to) && Hw.vr64(cpu + (if first { C_EARLY_LAST } else { C_READY + 32 })) != 0 && !(first && this_cpu(C_INTERRUPT) != 0) {
+        to = place_near(to, first)
+        cpu = cpu_at(to)
+    }
+    ready_insert(cpu, t, turn_place(first))
+    if to == this_cpu(C_INDEX) {
+        // For one that a thread woke, looking at each tick will do.
+        if first { early_look() } else { if this_cpu(C_INTERRUPT) != 0 && this_cpu(C_THREAD) != this_cpu(C_IDLE) { early_at(owing_until(t, wanting(cpu) - 1)) } }
+        return
+    }
     // The bit is set before that processor looks at its list for the last time, so one of the two is seen.
     if is_idle(to) {
         // One that looks by itself sees the list. Or it stops looking, and then looks at the list once more.
@@ -403,7 +611,29 @@ fn ready_add(t: u64, timed: u64) needs { Hw } {
         // What that took doesn't count.
         let me = this_cpu(C_THREAD)
         if me != 0 && this_cpu(C_INTERRUPT) == 0 && Hw.r64(me + T_WOKE) != 0 { Hw.w64(me + T_WOKE, nanos()) }
+        return
     }
+    if first && Hw.vr64(cpu + C_YIELD) == 0 && (this_cpu(C_INTERRUPT) != 0 || Hw.vr64(cpu + C_EARLY_AT) == 0) { apic_send(Hw.r64(cpu + C_APIC), VECTOR_WAKE) }
+}
+
+/// A processor near `home` for which no early thread waits, or, for one that isn't, where fewer wait. Or else `home`.
+fn place_near(home: u64, first: bool) -> u64 needs { Hw } {
+    let n = global(V_CPUS)
+    let best = home
+    let fewest = Hw.vr64(cpu_at(home) + C_READY + 32)
+    for i in 1..smaller(n, 8) {
+        let at = (home + i) % n
+        let cpu = cpu_at(at)
+        if first { if Hw.vr64(cpu + C_EARLY_LAST) == 0 { return at } } else {
+            let waiting = Hw.vr64(cpu + C_READY + 32)
+            // One less isn't worth going away from what the processor remembers of it.
+            if waiting + 1 < fewest {
+                fewest = waiting
+                best = at
+            }
+        }
+    }
+    best
 }
 
 fn is_idle(index: u64) -> bool needs { Hw } {
@@ -420,7 +650,7 @@ fn idle_find() -> u64 needs { Hw } {
 
 // ---- threads that may only run on some processors
 
-/// 1 for such a thread, and whether the list it is in counts it as one. Then a bit for each processor it may run on.
+/// 1 for such a thread, and what the list it is in counts it as. Then a bit for each processor it may run on.
 const T_PINNED: u64 = 8
 const T_COUNTED: u64 = 12
 const T_ALLOWED: u64 = 560
@@ -548,13 +778,7 @@ fn ready_choose(cpu: u64, old: u64, rival: u64, turns: bool, margin: u64) -> u64
         n += 1
     }
     if best != 0 && rival != 0 && !(if turns { !goes_first(rival, best, 0) } else { goes_first(best, rival, margin) }) { best = 0 }
-    if best != 0 {
-        let next = Hw.r64(best + T_NEXT)
-        Hw.w64(if before_best == 0 { list + 16 } else { before_best + T_NEXT }, next)
-        if next == 0 { Hw.w64(list + 24, before_best) }
-        Hw.w64(list + 32, Hw.r64(list + 32) - 1)
-        if Hw.r32(best + T_COUNTED) != 0 { Hw.w64(list + 40, Hw.r64(list + 40) - 1) }
-    }
+    if best != 0 { ready_remove(cpu, best, before_best) }
     unlock(list, flags)
     best
 }
@@ -569,7 +793,7 @@ fn next_shared(old: u64, goes_on: bool) -> u64 needs { Hw } {
     let other = (this_cpu(C_INDEX) + 1 + this_cpu(C_TICKS) % (n - 1)) % n
     let there = ready_choose(cpu_at(other), old, rival, false, TICK_NANOS * 2)
     if there == 0 { return if here != 0 { here } else { old } }
-    if here != 0 { ready_put(Hw.cpu(), here) }
+    if here != 0 { ready_again(Hw.cpu(), here) }
     there
 }
 
@@ -587,21 +811,24 @@ fn next_thread(old: u64, goes_on: bool) -> u64 needs { Hw } {
 
 /// Run something else. `ready` says this thread wants to go on, and not that it sleeps or ended. Its state can't tell:
 /// whoever wakes it may have changed that and put it in a list already. Interrupts must be off, and no spin lock held.
-fn schedule(ready: bool) needs { Hw } {
+fn schedule(ready: bool) needs { Hw } { schedule_at(ready, nanos()) }
+
+fn schedule_at(ready: bool, now: u64) needs { Hw } {
     let old = this_cpu(C_THREAD)
     let idle = this_cpu(C_IDLE)
+    let why = this_cpu(C_YIELD)
     set_this_cpu(C_YIELD, 0)
-    set_this_cpu(C_GAVE_WAY, nanos())
+    set_this_cpu(C_GAVE_WAY, now)
     set_this_cpu(C_KEPT, 0)
     if this_cpu(C_WAITS) != 0 { panic("a thread gave way while it waited for a spin lock") }
-    // The sleeper may already have gone to another processor. Only keep its turn if it runs here next.
-    let timed = this_cpu(C_TIMED_THREAD)
-    if timed != 0 { set_this_cpu(C_TIMED_THREAD, 0) }
     let goes_on = ready && old != idle
+    if goes_on { charge(old, now) }
+    let kept = this_cpu(C_KEEPS) > now
+    set_this_cpu(C_KEEPS, 0)
     // Packets first: they may wake the thread to run next, also the one that is about to sleep here.
     if io_pending() {
         // They have nothing to do with the thread that happens to run, so whom they wake isn't its doing either.
-        set_this_cpu(C_INTERRUPT, 1)
+        set_this_cpu(C_INTERRUPT, INTERRUPT_NONE)
         // With shares to keep, [[next_shared]] decides who is next, and not who gets packets.
         if !goes_on && global(V_SHARING) | global(V_NICED) == 0 { set_this_cpu(C_TAKES, 1) }
         io_work()
@@ -617,8 +844,16 @@ fn schedule(ready: bool) needs { Hw } {
     }
     // Woken again before it got away.
     if new == old { return }
-    if goes_on { if moves { set_this_cpu(C_MOVES, old) } else { ready_put(Hw.cpu(), old) } }
-    if timed == new { set_this_cpu(C_TIMED_THREAD, new) }
+    if goes_on { if moves { set_this_cpu(C_MOVES, old) } else {
+        let more = (this_cpu(C_EARLY) != 0 && Hw.r64(old + T_DEBT) < DEBT_EARLY) || kept
+        ready_insert(Hw.cpu(), old, if why != YIELD_EARLY { PLACE_LAST } else { if more { PLACE_FIRST } else { PLACE_AHEAD } })
+    } }
+    set_this_cpu(C_TURN, now)
+    set_this_cpu(C_TURN_STEAL, steal_time())
+    if new != idle { earn(new, this_cpu(C_READY + 32), now) }
+    set_this_cpu(C_EARLY, if new == idle { 0 } else { (Hw.r32(new + T_COUNTED) & COUNTED_EARLY).to_u64() })
+    // The next early one.
+    if new != idle && Hw.vr64(Hw.cpu() + C_EARLY_LAST) != 0 { early_at(now + TURN_EARLY) }
     switch_to(old, new)
 }
 
@@ -649,7 +884,7 @@ fn after_switch() needs { Hw } {
     let moved = this_cpu(C_MOVES)
     if moved != 0 {
         set_this_cpu(C_MOVES, 0)
-        ready_add(moved, 0)
+        ready_add(moved)
     }
     let dead = this_cpu(C_DEAD)
     if dead == 0 { return }
@@ -688,14 +923,33 @@ pub fn before_user(frame: u64) needs { Hw } {
     }
 }
 
-/// What the tick does for threads.
-pub fn threads_tick() needs { Hw } {
+/// Threads that never sleep stay where they are, so one processor could have many for good and another few. At each tick a
+/// busy one looks at one other and takes a thread over if at least two more wait there than here.
+fn even_out() needs { Hw } {
+    let n = global(V_CPUS)
+    if n < 2 || this_cpu(C_THREAD) == this_cpu(C_IDLE) { return }
+    let other = cpu_at((this_cpu(C_INDEX) + 1 + this_cpu(C_TICKS) % (n - 1)) % n)
+    if Hw.vr64(other + C_READY + 32) < this_cpu(C_READY + 32) + 2 { return }
+    let t = ready_take(other, 0)
+    if t != 0 { ready_again(Hw.cpu(), t) }
+}
+
+/// What the timer does for threads. `tick` is false when it only was time for a sleeper or for a look.
+pub fn threads_tick(tick: bool) needs { Hw } {
     let t = this_cpu(C_THREAD)
     if t == 0 { return }
+    set_this_cpu(C_EARLY_AT, 0)
+    set_this_cpu(C_INTERRUPT, INTERRUPT_TIMER)
     sleepers_wake()
-    // The regular tick can follow the sleeper's interrupt almost at once. Let it do a little work first.
-    let short = this_cpu(C_TIMED_THREAD) == t && nanos() < this_cpu(C_TIMED_FIRST) + TICK_NANOS * 3 / 4
-    if (Hw.vr64(Hw.cpu() + C_READY + 32) != 0 && !short) || io_pending() || !pinned_here(t) { set_this_cpu(C_YIELD, 1) }
+    owing_look()
+    if tick { even_out() }
+    let look = this_cpu(C_LOOK)
+    if Hw.vr64(Hw.cpu() + C_READY + 32) != 0 && (tick || (look != 0 && nanos() >= look)) {
+        // The tick can follow almost at once on the start of an early one, which would then wait for all others.
+        if this_cpu(C_EARLY) == 0 || nanos() >= this_cpu(C_TURN) + TURN_EARLY { set_this_cpu(C_YIELD, YIELD_TURN) }
+    }
+    if io_pending() || !pinned_here(t) { set_this_cpu(C_YIELD, YIELD_TURN) }
+    early_look()
 }
 
 /// Make what runs now this processor's idle thread, and serve threads for good.

@@ -273,6 +273,11 @@ pub fn timer_set_next() needs { Hw } {
         let at = ticks_at(larger(look, now))
         if at < next { next = at }
     }
+    let ends = this_cpu(C_EARLY_AT)
+    if ends != 0 {
+        let at = ticks_at(larger(ends, now))
+        if at < next { next = at }
+    }
     Hw.wrmsr(MSR_DEADLINE, next)
 }
 
@@ -294,7 +299,7 @@ pub fn timer_tick() -> bool needs { Hw } {
         set_this_cpu(C_TICKS, this_cpu(C_TICKS) + 1)
         if has_deadline() { timer_next() }
     }
-    threads_tick()
+    threads_tick(!early)
     ready_look()
     // Who is idle doesn't come by at every tick to see whether a thread waits here, so say it.
     if !early && this_cpu(C_THREAD) != this_cpu(C_IDLE) && Hw.vr64(Hw.cpu() + C_READY + 32) > Hw.vr64(Hw.cpu() + C_READY + 40) { idle_call() }

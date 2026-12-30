@@ -32,6 +32,7 @@ pub fn trap(frame: u64) needs { Hw } {
         } else {
             if vector >= VECTOR_IO && vector < VECTOR_IGNORED { io_interrupt(vector) }
             if vector == VECTOR_FORGET { forget_now() }
+            if vector == VECTOR_WAKE { early_called() }
             if vector < VECTOR_IGNORED { apic_done() }
         }
         set_this_cpu(C_INTERRUPT, 0)

@@ -1,3 +1,4 @@
+a short one among many: late 0, kept out 0
 policy: 0 
 of itself by number: 0 
 of nobody: -1 No such process
@@ -59,6 +60,7 @@ nice in /proc 5
 three times as much
 after fork and exec: slack 50003
 after exec: slack 50003
+a short one among many: late 0, kept out 0
 two woken in a row: the first late 0, the second late 0
 two woken in a row, the first stays busy: the first late 0, the second late 0
 may run everywhere 1

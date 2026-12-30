@@ -171,7 +171,7 @@ pub const C_FPU: u64 = 72
 /// The running thread, and the one that runs when there is nothing else.
 pub const C_THREAD: u64 = 200
 pub const C_IDLE: u64 = 208
-/// Set when the running thread should give way on its way out of the kernel.
+/// Not 0 when the running thread should give way on its way out of the kernel: 1 when its turn is over, 2 for an early one.
 pub const C_YIELD: u64 = 216
 /// A thread that ended here and whose memory the next one frees.
 pub const C_DEAD: u64 = 224
@@ -245,9 +245,19 @@ pub const C_LEFT: u64 = 1952
 pub const C_LOOK: u64 = 1960
 /// A thread that just left this processor because it may not run here, see [[after_switch]].
 pub const C_MOVES: u64 = 1840
-/// When a timed sleeper last went ahead of threads waiting here, and which one until it gives way.
-pub const C_TIMED_FIRST: u64 = 1848
-pub const C_TIMED_THREAD: u64 = 1888
+/// Early threads, see [[early]]: when the running thread's turn began or was last charged, whether it went ahead of others,
+/// the last early one in the list, when to have the running one give way to it, or 0, since when others wait for a turn, and
+/// until when nobody may cut one of theirs short.
+pub const C_TURN: u64 = 1848
+pub const C_EARLY: u64 = 1888
+pub const C_EARLY_LAST: u64 = 1152
+pub const C_EARLY_AT: u64 = 1904
+pub const C_PASSED: u64 = 1912
+pub const C_KEEPS: u64 = 1128
+/// What the host had taken when the turn began.
+pub const C_TURN_STEAL: u64 = 1136
+/// 1 when the list may hold a thread that waits until it is early.
+pub const C_OWING: u64 = 1144
 /// 1 while this processor is idle and does without most of its ticks, see [[timer_wake]].
 pub const C_QUIET: u64 = 1896
 /// The control group this processor paid for in advance, and for how many pages.

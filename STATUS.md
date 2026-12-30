@@ -9,7 +9,7 @@
 - memory map, frame allocator, page tables with 4 KiB, 2 MiB and 1 GiB pages, write or execute but never both
 - exceptions, a 250 Hz timer on every processor, of which an idle one leaves out up to 11 ticks in a row, and a panic that names the source line and the callers
 - queued spin locks, sleeping mutexes, wait queues, timed sleep
-- threads on every processor, with stealing and time slices for programs
+- threads on every processor, with stealing and time slices for programs. One that wakes and keeps within its share doesn't wait for the slices of others
 - descriptors, pipes, and read-only files from the archive the loader passes
 - files and memory together: `mmap` of files, private and shared, `mremap`, `madvise`, and pages that go away when a file is cut
 - up to 65,530 memory areas per program

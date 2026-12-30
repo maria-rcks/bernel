@@ -96,6 +96,32 @@ Looking alone is a loss, because the interrupt then stops a processor that runs.
 | 8 or 30 pauses between two looks | nothing | no |
 | leave a woken thread here only if the one that wakes sleeps within 2 or 4 µs, not 10 | nothing | no |
 
+## Waking beside threads that compute
+
+A sleeper that shares a processor with threads that compute waited for their turns, 4 ms each. A turn at once was allowed only every 8 ms. A program that wakes every 8.33 ms and is late once by 0.33 ms missed the next one, and waited 1 to 12 ms. Tracing one wake-up after another showed it: those at the front of the list ran after some 20 to 30 µs, all long waits were at its end.
+
+Now each thread owes what it ran beyond its share, and one that owes less than two turns goes first when it wakes. [DESIGN.md](../DESIGN.md#running-things) has the rules.
+
+`sched short`: twice as many busy threads as processors and one more, and one that sleeps 5 ms and works 0.5 ms. How often it was more than 6 ms late, of 600, three boots each in turn on two crowded cores of the host (load 46):
+
+| | Before | After | Linux 6.12 |
+|---|---|---|---|
+| 1 processor | 130 | 19 | 40 |
+| 2 processors | 282 | 8 | 54 |
+
+With 2 processors the busiest thread got 3.8 to 6.2 times as much as the least, and now 1.2 to 1.4. Three busy threads, two that pass a byte back and forth, and one that forks, on 2 processors: 60 to 80 round trips a second before and 1,600 to 1,900 after, and forks from about 220 to 270. All work together, weighed by its length, is 2% less: there are four times as many switches.
+
+| Step | What it did | Kept |
+|---|---|---|
+| charge the time on the clock | a host that stops the processor made a thread owe what it never ran, so it was late the next times | no: time the host took is left out, and two turns of debt are allowed for what the host doesn't tell |
+| let early threads alternate every 0.2 ms | wake-ups were quick, but 2 ms of work was cut in pieces and frames were late | no: 3 ms, and only an interrupt's wake-up breaks in |
+| a thread that owes too much waits behind all others | one that wants just about its share was 9 ms late now and then | no: only until it has earned the rest |
+| start a new thread behind all others | half as many forks a second beside threads that wake often | no: it owes what its maker owes, who pays 1 ms for each |
+| set the timer for each thread that a thread wakes | four times as many trips to the host, 6% less work | no: the next tick will do |
+| at each tick take over a thread from a list that is longer by two | even shares for threads that never sleep | yes |
+
+**What is not shown.** The build of `bat` with a 120 Hz program beside it was measured on a host with a load of 15 to 80, where Linux's own 1 in 100 was between 44 and 85 ms. There the host decides, not the kernel.
+
 ## The end of an interrupt
 
 Telling the interrupt controller that an interrupt is over is a trip to the host as well. KVM offers a word in memory instead, in which it says that it needn't hear of it. No row of the kernel's own benchmark moves. Over a network card, 16 boots each in turn, the middle and the range:

@@ -30,6 +30,7 @@ pub fn sched_inherit(t: u64, from: u64) needs { Hw } {
     Hw.w64(t + T_SLACK_USUAL, Hw.r64(from + T_SLACK))
     Hw.w64(t + T_TIME, Hw.vr64(from + T_TIME))
     allowed_copy(t, from)
+    debt_inherit(t, from)
 }
 
 pub fn slack_get() -> u64 needs { Hw } {
