@@ -145,6 +145,16 @@ pub fn group_within(g: u64, top: u64) -> bool needs { Hw } {
     at == top
 }
 
+/// Whether `g` or a group above it has a limit on memory. 0 is nobody's group.
+pub fn group_limited(g: u64) -> bool needs { Hw } {
+    let at = g
+    while at != 0 {
+        if Hw.vr64(at + G_PAGES_MAX) != NO_LIMIT { return true }
+        at = Hw.r64(at + G_PARENT)
+    }
+    false
+}
+
 /// A group below `parent`, with one reference for the caller.
 pub fn group_new(parent: u64, name: Bytes) -> u64 needs { Hw } fails { Errno } {
     if name.len > 255 { fail ENAMETOOLONG }

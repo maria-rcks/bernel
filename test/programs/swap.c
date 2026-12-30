@@ -124,6 +124,31 @@ static void pressure(int reading_error) {
     CHECK(!munmap(p, size));
 }
 
+#define GROUP "/sys/fs/cgroup"
+static void put(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY);
+    CHECK(fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text) && !close(fd));
+}
+
+// Services run in groups. `max` is the limit of the one above the child's own.
+static void enter_group(const char *max) {
+    mkdir("/sys", 0755), mkdir("/sys/fs", 0755), mkdir(GROUP, 0755);
+    CHECK(!mount("cgroup2", GROUP, "cgroup2", 0, NULL));
+    put(GROUP "/cgroup.subtree_control", "+memory");
+    CHECK(!mkdir(GROUP "/a", 0755));
+    put(GROUP "/a/memory.max", max);
+    put(GROUP "/a/cgroup.subtree_control", "+memory");
+    CHECK(!mkdir(GROUP "/a/b", 0755));
+    put(GROUP "/a/b/cgroup.procs", "0");
+}
+
+static long group_bytes(void) {
+    long n = -1;
+    FILE *f = fopen(GROUP "/a/memory.current", "r");
+    CHECK(f && fscanf(f, "%ld", &n) == 1 && !fclose(f));
+    return n;
+}
+
 int main(int argc, char **argv) {
     setbuf(stdout, NULL);
     mkdir("/dev", 0755);
@@ -155,8 +180,10 @@ int main(int argc, char **argv) {
     CHECK(total > 0 && !sysinfo(&s) && s.totalswap == (unsigned long)total * 1024 && s.freeswap == s.totalswap);
     CHECK(argc == 2);
     int read_error = !strcmp(argv[1], "read"), write_error = !strcmp(argv[1], "write");
+    int limited = !strcmp(argv[1], "limited"), group = limited || !strcmp(argv[1], "group");
     child = fork();
     if (!child) {
+        if (group) enter_group(limited ? "67108864" : "max");
         if (write_error) failed_writes();
         else pressure(read_error);
         _exit(0);
@@ -164,11 +191,18 @@ int main(int argc, char **argv) {
     if (read_error) {
         int status;
         CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGBUS);
+    } else if (limited) {
+        // The limit ends it. Going to the disk would only hide what it uses.
+        int status;
+        CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+        CHECK(!field("/proc/vmstat", "pswpout"));
     } else wait_ok(child);
+    // What went to the disk and came back is paid for once, and nothing is left when the program has ended.
+    if (group) CHECK(group_bytes() < 2 * 1024 * 1024);
     CHECK(field("/proc/meminfo", "SwapFree:") == total);
     CHECK(!swapoff(DISK));
     CHECK(field("/proc/meminfo", "SwapTotal:") == 0);
     CHECK(!swapon(DISK, 0) && !swapoff(DISK));
-    puts(read_error ? "failed read signalled" : write_error ? "failed writes rolled back" : "swap round trip passed");
+    puts(read_error ? "failed read signalled" : write_error ? "failed writes rolled back" : limited ? "limit kept" : group ? "group round trip passed" : "swap round trip passed");
     return 0;
 }

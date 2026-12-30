@@ -169,7 +169,7 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 - Shared anonymous memory is filled in whole at the first `fork`: 2.6 GiB of it take 6 to 7 seconds in a VM. Others run meanwhile.
 - Small objects and thread stacks keep the memory they once took.
 - Only root can activate swap. It takes a whole idle, unpartitioned virtio disk with a version 1 `SWAPSPACE2` header, 4 KiB pages, at most 2 GiB of usable space and no bad pages. Only zero flags are accepted. `swapoff` returns `EBUSY` while any slot is in use. Pages are stored unencrypted and may remain on disk after use.
-- Reclaim runs in the faulting address space. It skips locked pages, files, shared pages and tables, and pages charged to a control group. A program can still run out of memory with free swap. `test/swap.sh` exercises this in disposable guests, including disk errors.
+- Reclaim runs in the faulting address space. It skips locked pages, files, shared pages and tables, and pages charged to a control group with a memory limit, its own or one above it, because `memory.swap.max` isn't enforced. A program can still run out of memory with free swap. `test/swap.sh` exercises this in disposable guests, including disk errors.
 - `mlock` brings pages in, and a program's own stay, but pages of files can still go when memory is short. Future locked areas are filled on demand. `personality` is remembered, but changes nothing.
 - On a processor without a deadline timer, timed sleep ends at the next tick, so up to 4 ms late.
 - Every change of what an `epoll` watches takes one lock for the whole system.

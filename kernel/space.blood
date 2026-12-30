@@ -484,8 +484,10 @@ fn leaf_share(e: u64) needs { Hw } {
 
 pub fn space_swapped(space: u64) -> u64 needs { Hw } { Hw.vr64(space + S_SWAPPED) }
 
+/// `memory.swap.max` isn't kept, so a page of a group with a limit stays: on the disk it would no longer count.
+/// Other groups get back what they paid when the frame goes, and pay again in [[page_in]].
 fn can_evict(e: u64) -> bool needs { Hw } {
-    e & PTE_P != 0 && frame_mine(e & PTE_ADDR) && payer_of(e & PTE_ADDR) == 0
+    e & PTE_P != 0 && frame_mine(e & PTE_ADDR) && !group_limited(payer_of(e & PTE_ADDR))
 }
 
 /// Hold the space alone through the transfer. The disk is dedicated, so this waits only on virtio,

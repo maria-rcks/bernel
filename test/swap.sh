@@ -21,6 +21,8 @@ run_guest bad 'header refused'
 chmod 600 "$DISK"
 mkswap -q "$DISK"
 run_guest pressure 'swap round trip passed'
+run_guest group 'group round trip passed'
+run_guest limited 'limit kept'
 # Reject a valid signature with a last page beyond the device.
 truncate -s 64M "$DISK"
 run_guest bad 'header refused'
