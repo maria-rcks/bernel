@@ -395,7 +395,6 @@ fn tcp_rest(t: u64) needs { Hw } {
             Hw.w64(list + 32, n)
             unlock(list, flags)
             if n > OLD_MOST { olds_end(list, NONE, n - OLD_MOST) }
-            looks_begin()
             tcp_kill(t, 0)
             // The port stays in use, see [[old_drop]].
             use_port(Hw.r64(e + EN_PORTS) & 0xffff)
@@ -442,13 +441,15 @@ fn old_packet(o: u64, p: u64) needs { Hw } {
 }
 
 // ---- timers: a wheel of 256 slots of 4 ms, each with a lock, and one thread that turns it. A connection is in it at
-// most once, at the earliest of its times or before. So moving a time further away is only a store
+// most once, at the earliest of its times or before. So moving a time further away is only a store. The thread sleeps
+// until the end of the next slot that holds something: an open connection that is silent costs next to nothing.
 
 const V_WHEEL: u64 = V_IO + 712
 const V_LOOKS_QUEUE: u64 = V_IO + 720
 /// Which pair of rings the next connection begins with.
 const V_PAIR_NEXT: u64 = V_IO + 152
-const V_LOOKS_ON: u64 = V_IO + 752
+/// Until when the thread sleeps if nobody wakes it, or 0 while it is at work: it looks at all slots before it sleeps.
+const V_LOOKS_UNTIL: u64 = V_IO + 752
 const SLOTS: u64 = 256
 const SLOT: u64 = 4 * MILLISECOND
 /// Byte 16 of a slot: its first connection.
@@ -461,12 +462,23 @@ pub fn looks_start() needs { Hw } {
     set_global(V_WHEEL, DIRECT + at)
 }
 
-/// Make sure the thread turns the wheel.
-fn looks_begin() needs { Hw } {
-    // What was just linked must be seen by the thread before this looks whether it sleeps.
+/// Make sure the thread looks by `time`.
+fn looks_begin(time: u64) needs { Hw } {
+    // What was just linked must be seen by the thread before this looks how long it sleeps.
     Hw.fence()
-    if global(V_LOOKS_ON) != 0 || Hw.swap64(Hw.at_k_vars() + V_LOOKS_ON, 1) != 0 { return }
-    wake(Hw.at_k_vars() + V_LOOKS_QUEUE, IN, EVERYONE)
+    let until = Hw.vr64(Hw.at_k_vars() + V_LOOKS_UNTIL)
+    if until <= time { return }
+    // If that fails somebody else wakes it, or it has woken by itself.
+    if Hw.cas64(Hw.at_k_vars() + V_LOOKS_UNTIL, until, 0) == until { wake(Hw.at_k_vars() + V_LOOKS_QUEUE, IN, EVERYONE) }
+}
+
+/// When the first slot from `at` on that holds a connection has passed, but `most` at the latest.
+fn looks_next(at: u64, most: u64) -> u64 needs { Hw } {
+    for i in at..at + SLOTS {
+        if (i + 1) * SLOT >= most { break }
+        if Hw.vr64(global(V_WHEEL) + i % SLOTS * SLOT_SIZE + 16) != 0 { return (i + 1) * SLOT }
+    }
+    most
 }
 
 /// Look at a connection at `time` or a little later. The caller holds it.
@@ -490,7 +502,7 @@ fn look_later(t: u64, time: u64) needs { Hw } {
     if first != 0 { Hw.w64(first + TC_LOOK_BEFORE, t) }
     Hw.w64(slot + 16, t)
     unlock(slot, flags)
-    looks_begin()
+    looks_begin((when / SLOT + 1) * SLOT)
 }
 
 /// Take a connection out of its slot. False when the thread has it already.
@@ -518,41 +530,32 @@ pub fn looks_run() needs { Hw } {
     let _ = Hw.add64(Hw.at_k_vars() + V_THREADS, NONE)
     let at = nanos() / SLOT
     while true {
-        let any = false
+        // Only slots that have passed, so everything in them is due.
         let now = nanos() / SLOT
         // After a long pause of the host one round is enough.
         if now > at + SLOTS { at = now - SLOTS }
-        while at <= now {
+        while at < now {
             look_slot(global(V_WHEEL) + at % SLOTS * SLOT_SIZE)
             at += 1
         }
-        for i in 0..SLOTS { if Hw.vr64(global(V_WHEEL) + i * SLOT_SIZE + 16) != 0 { any = true } }
         let time = nanos()
         for i in 0..global(V_CPUS) {
             let list = mine_of(i) + L_OLD
-            if Hw.vr64(list + 16) != 0 {
-                any = true
-                if time > REST_FOR { olds_end(list, time - REST_FOR, 4096) }
-            }
+            if Hw.vr64(list + 16) != 0 && time > REST_FOR { olds_end(list, time - REST_FOR, 4096) }
         }
-        if any {
-            sleep_prepare()
-            sleep_until(larger(nanos() + MILLISECOND, at * SLOT))
-        } else {
-            // Say so first, then look again: who adds something after that wakes this thread.
-            set_global(V_LOOKS_ON, 0)
-            Hw.fence()
-            wait_add(Hw.at_k_vars() + V_LOOKS_QUEUE, thread_waiter(), IN, this_thread())
-            sleep_prepare()
-            let still = global(V_LOOKS_ON) == 0
-            for i in 0..SLOTS { if Hw.vr64(global(V_WHEEL) + i * SLOT_SIZE + 16) != 0 { still = false } }
-            if still { wait_sleep(thread_waiter(), nanos() + 1_000 * MILLISECOND) } else { sleep_cancel() }
-            let _ = wait_remove(thread_waiter())
-            set_global(V_LOOKS_ON, 1)
-            at = nanos() / SLOT
-            // What came in while nobody turned it may lie behind.
-            at = if at > SLOTS { at - SLOTS + 1 } else { 0 }
-        }
+        // Finished connections are remembered for a minute. A second more does no harm.
+        let until = looks_next(at, time + 1_000 * MILLISECOND)
+        // Say so first, then look again: who adds something earlier after that wakes this thread.
+        set_global(V_LOOKS_UNTIL, until)
+        Hw.fence()
+        wait_add(Hw.at_k_vars() + V_LOOKS_QUEUE, thread_waiter(), IN, this_thread())
+        sleep_prepare()
+        if Hw.vr64(Hw.at_k_vars() + V_LOOKS_UNTIL) == until && looks_next(at, until) == until { wait_sleep(thread_waiter(), until) } else { sleep_cancel() }
+        let _ = wait_remove(thread_waiter())
+        set_global(V_LOOKS_UNTIL, 0)
+        Hw.fence()
+        // Who read the clock just before the thread did may have put something in the slot behind.
+        if at > 0 { at -= 1 }
     }
 }
 
