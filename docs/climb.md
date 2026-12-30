@@ -122,6 +122,12 @@ With 2 processors the busiest thread got 3.8 to 6.2 times as much as the least, 
 
 **What is not shown.** The build of `bat` with a 120 Hz program beside it was measured on a host with a load of 15 to 80, where Linux's own 1 in 100 was between 44 and 85 ms. There the host decides, not the kernel.
 
+## A rest ends without setting the timer
+
+An idle processor does without most of its ticks. When a thread came, the timer was set for the next one first, which in a virtual machine is a trip to the host. But a thread that is alone needs no tick. Now it starts at once, and the ticks come again when a second one waits there, or when the timer goes off, 48 ms later at most. Those left out count for whoever ran.
+
+A thread wakes one on another processor, 4 boots each in turn on two crowded cores of the host, the lowest and highest boot. One in ten was faster than this after a pause of 20 ms: 87 to 99 µs before, 52 to 57 after. The middle after 1 ms: 69 to 98 before, 49 to 64 after. A quarter fewer trips to set the timer.
+
 ## The end of an interrupt
 
 Telling the interrupt controller that an interrupt is over is a trip to the host as well. KVM offers a word in memory instead, in which it says that it needn't hear of it. No row of the kernel's own benchmark moves. Over a network card, 16 boots each in turn, the middle and the range:

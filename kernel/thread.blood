@@ -468,8 +468,14 @@ fn early_at(at: u64) needs { Hw } {
     if this_cpu(C_INTERRUPT) != INTERRUPT_TIMER { timer_set_next() }
 }
 
-/// Another processor put an early thread in this one's list and sent an interrupt.
-pub fn early_called() needs { Hw } { if this_cpu(C_THREAD) != 0 { early_look() } }
+/// Another processor put a thread in this one's list and sent an interrupt, or changed where the running one may be.
+pub fn thread_called() needs { Hw } {
+    let t = this_cpu(C_THREAD)
+    if t == 0 || t == this_cpu(C_IDLE) { return }
+    if this_cpu(C_QUIET) != 0 && Hw.vr64(Hw.cpu() + C_READY + 32) != 0 { timer_wake() }
+    if !pinned_here(t) { set_this_cpu(C_YIELD, YIELD_TURN) }
+    early_look()
+}
 
 /// The first thread of a list that is off its old processor, or that is `old`, which is still on this one. Waiting for
 /// one to get off would hang when that processor waits for `old` in the same way.
@@ -599,6 +605,7 @@ fn ready_add(t: u64) needs { Hw } {
     }
     ready_insert(cpu, t, turn_place(first))
     if to == this_cpu(C_INDEX) {
+        if this_cpu(C_QUIET) != 0 && this_cpu(C_THREAD) != this_cpu(C_IDLE) { timer_wake() }
         // For one that a thread woke, looking at each tick will do.
         if first { early_look() } else { if this_cpu(C_INTERRUPT) != 0 && this_cpu(C_THREAD) != this_cpu(C_IDLE) { early_at(owing_until(t, wanting(cpu) - 1)) } }
         return
@@ -613,7 +620,8 @@ fn ready_add(t: u64) needs { Hw } {
         if me != 0 && this_cpu(C_INTERRUPT) == 0 && Hw.r64(me + T_WOKE) != 0 { Hw.w64(me + T_WOKE, nanos()) }
         return
     }
-    if first && Hw.vr64(cpu + C_YIELD) == 0 && (this_cpu(C_INTERRUPT) != 0 || Hw.vr64(cpu + C_EARLY_AT) == 0) { apic_send(Hw.r64(cpu + C_APIC), VECTOR_WAKE) }
+    // It may also do without ticks, as long as it has one thread.
+    if (first && Hw.vr64(cpu + C_YIELD) == 0 && (this_cpu(C_INTERRUPT) != 0 || Hw.vr64(cpu + C_EARLY_AT) == 0)) || Hw.vr64(cpu + C_QUIET) != 0 { apic_send(Hw.r64(cpu + C_APIC), VECTOR_WAKE) }
 }
 
 /// A processor near `home` for which no early thread waits, or, for one that isn't, where fewer wait. Or else `home`.
@@ -705,7 +713,7 @@ pub fn allowed_copy(t: u64, from: u64) needs { Hw } {
     Hw.w32(t + T_PINNED, Hw.vr32(from + T_PINNED))
 }
 
-/// Change that. False when no processor would be left. A thread that runs on another one leaves it at its next tick.
+/// Change that. False when no processor would be left. A thread that runs on another one leaves it soon: see [[thread_poke]].
 pub fn allowed_set(t: u64, words: [u64; 4]) -> bool needs { Hw } {
     let any: u64 = 0
     let fewer = false
@@ -823,6 +831,8 @@ fn schedule_at(ready: bool, now: u64) needs { Hw } {
     if this_cpu(C_WAITS) != 0 { panic("a thread gave way while it waited for a spin lock") }
     let goes_on = ready && old != idle
     if goes_on { charge(old, now) }
+    // While it is known whose they were.
+    if this_cpu(C_QUIET) != 0 { quiet_count(true) }
     let kept = this_cpu(C_KEEPS) > now
     set_this_cpu(C_KEEPS, 0)
     // Packets first: they may wake the thread to run next, also the one that is about to sleep here.
@@ -854,6 +864,7 @@ fn schedule_at(ready: bool, now: u64) needs { Hw } {
     set_this_cpu(C_EARLY, if new == idle { 0 } else { (Hw.r32(new + T_COUNTED) & COUNTED_EARLY).to_u64() })
     // The next early one.
     if new != idle && Hw.vr64(Hw.cpu() + C_EARLY_LAST) != 0 { early_at(now + TURN_EARLY) }
+    if new != idle && this_cpu(C_QUIET) != 0 && Hw.vr64(Hw.cpu() + C_READY + 32) != 0 { timer_wake() }
     switch_to(old, new)
 }
 

@@ -258,7 +258,8 @@ pub const C_KEEPS: u64 = 1128
 pub const C_TURN_STEAL: u64 = 1136
 /// 1 when the list may hold a thread that waits until it is early.
 pub const C_OWING: u64 = 1144
-/// 1 while this processor is idle and does without most of its ticks, see [[timer_wake]].
+/// 1 while this processor does without most of its ticks: from when it is idle until a second thread wants it, or the timer
+/// goes off. See [[timer_wake]].
 pub const C_QUIET: u64 = 1896
 /// The control group this processor paid for in advance, and for how many pages.
 pub const C_PAYER: u64 = 1968

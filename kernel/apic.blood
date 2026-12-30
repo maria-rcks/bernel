@@ -236,10 +236,9 @@ fn may_be_quiet() -> bool needs { Hw } {
         this_cpu(C_LOOK) == 0 && Hw.vr64(Hw.cpu() + C_READY + 32) == 0 && !io_pending()
 }
 
-/// Count the ticks that were left out until now. With `all`, also one that is due and hasn't come.
-fn quiet_end(all: bool) needs { Hw } {
-    if this_cpu(C_QUIET) == 0 { return }
-    set_this_cpu(C_QUIET, 0)
+/// Count the ticks that were left out until now, for whom this processor has. With `all`, also one that is due and hasn't
+/// come.
+pub fn quiet_count(all: bool) needs { Hw } {
     let period = global(V_TSC_KHZ) * 1000 / HZ
     let due = this_cpu(C_NEXT_TICK)
     let now = Hw.rdtsc()
@@ -247,13 +246,15 @@ fn quiet_end(all: bool) needs { Hw } {
     let n = (now - due) / period + (if all { 1 } else { 0 })
     if n == 0 { return }
     set_this_cpu(C_NEXT_TICK, due + n * period)
-    ticks_idle(n)
+    ticks_missed(n)
 }
 
-/// This processor is no longer idle. Its ticks come again. Interrupts are off.
+/// A thread waits for the one that runs here, so the ticks must come again. Alone it needs none, and mostly sleeps again
+/// before the timer would be worth the trip to the host. Interrupts are off.
 @inline(never)
 pub fn timer_wake() needs { Hw } {
-    quiet_end(true)
+    quiet_count(true)
+    set_this_cpu(C_QUIET, 0)
     timer_set_next()
 }
 
@@ -293,7 +294,10 @@ fn ticks_at(t: u64) -> u64 needs { Hw } {
 
 /// The timer went off. True for a tick, false when it only was time for a sleeper.
 pub fn timer_tick() -> bool needs { Hw } {
-    quiet_end(false)
+    if this_cpu(C_QUIET) != 0 {
+        quiet_count(false)
+        set_this_cpu(C_QUIET, 0)
+    }
     let early = has_deadline() && Hw.rdtsc() < this_cpu(C_NEXT_TICK)
     if !early {
         set_this_cpu(C_TICKS, this_cpu(C_TICKS) + 1)

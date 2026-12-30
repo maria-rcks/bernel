@@ -165,6 +165,7 @@ pub fn affinity_set(id: u64, size: u64, from: u64) needs { Hw } fails { Errno } 
     let t = sched_thread(id & 0xffff_ffff)
     let mine = t != 0 && sched_mine(t)
     let done = mine && allowed_set(t, words)
+    if done { thread_poke(t) }
     family_unlock(flags)
     if t == 0 { fail ESRCH }
     if !mine { fail EPERM }

@@ -199,8 +199,6 @@ pub fn space_enter(space: u64) needs { Hw } {
     let old = this_cpu(C_SPACE)
     let index = this_cpu(C_INDEX)
     let bit: u64 = 1 << (index % 64)
-    // The idle thread has no space, so every program that ends a processor's rest comes by here.
-    if space != 0 && this_cpu(C_QUIET) != 0 { timer_wake() }
     // Set the bit first: who changes a table sees it, or this processor reads the changed table.
     if space != 0 { let _ = Hw.or64(space + S_CPUS + index / 64 * 8, bit) }
     set_this_cpu(C_SPACE, space)

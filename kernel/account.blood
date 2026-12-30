@@ -48,11 +48,21 @@ pub fn account(frame: u64) needs { Hw } {
     if this_cpu(C_INDEX) == 0 && this_cpu(C_TICKS) % LOAD_EVERY == 0 && global(V_FIGURES) != 0 { loads_update() }
 }
 
-/// An idle processor did without `n` ticks. They count as if they had come.
-pub fn ticks_idle(n: u64) needs { Hw } {
+/// This processor did without `n` ticks, all of them idle or with the thread it has. They count as if they had come, for a
+/// program as its own time.
+pub fn ticks_missed(n: u64) needs { Hw } {
     let was = this_cpu(C_TICKS)
     set_this_cpu(C_TICKS, was + n)
-    set_this_cpu(C_IDLE_TICKS, this_cpu(C_IDLE_TICKS) + n)
+    let t = this_cpu(C_THREAD)
+    if t == this_cpu(C_IDLE) { set_this_cpu(C_IDLE_TICKS, this_cpu(C_IDLE_TICKS) + n) } else {
+        set_this_cpu(C_USER_TICKS, this_cpu(C_USER_TICKS) + n)
+        Hw.vw64(t + T_USER, Hw.r64(t + T_USER) + n)
+        for _ in 0..n {
+            cpu_limit_tick(t)
+            share_tick(t)
+            sched_tick(t)
+        }
+    }
     if this_cpu(C_INDEX) == 0 && was / LOAD_EVERY != (was + n) / LOAD_EVERY && global(V_FIGURES) != 0 { loads_update() }
 }
 
@@ -86,6 +96,7 @@ pub struct Used { user: u64, kernel: u64 }
 
 /// What a process used so far. With the family locked.
 pub fn process_used(r: u64) -> Used needs { Hw } {
+    if this_cpu(C_QUIET) != 0 { quiet_count(true) }
     let u = Used { user: Hw.r64(r + R_USER), kernel: Hw.r64(r + R_KERNEL) }
     let t = Hw.r64(r + R_THREAD)
     while t != 0 {
@@ -107,7 +118,12 @@ pub fn my_used(who: u64) -> Used needs { Hw } {
             family_unlock(flags)
             u
         }
-        1 => Used { user: Hw.r64(this_thread() + T_USER), kernel: Hw.r64(this_thread() + T_KERNEL) },
+        1 => {
+            let flags = Hw.irq_save()
+            if this_cpu(C_QUIET) != 0 { quiet_count(true) }
+            Hw.irq_restore(flags)
+            Used { user: Hw.r64(this_thread() + T_USER), kernel: Hw.r64(this_thread() + T_KERNEL) }
+        }
         _ => Used { user: Hw.vr64(r + R_KIDS_USER), kernel: Hw.vr64(r + R_KIDS_KERNEL) },
     }
 }
