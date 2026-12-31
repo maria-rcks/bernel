@@ -138,6 +138,37 @@ An idle processor does without most of its ticks. When a thread came, the timer 
 
 A thread wakes one on another processor, 4 boots each in turn on two crowded cores of the host, the lowest and highest boot. One in ten was faster than this after a pause of 20 ms: 87 to 99 µs before, 52 to 57 after. The middle after 1 ms: 69 to 98 before, 49 to 64 after. A quarter fewer trips to set the timer.
 
+## Making other processors forget
+
+When a mapping changes that threads on other processors may use, those must forget what they know of it before the page is used for something else. bernel sent each an interrupt, a trip to the host apiece, and waited. On 4 processors with five busy threads, a pair on pipes and one that forks, all in one process, 17% of all samples were in that wait.
+
+KVM offers two things for it. One call interrupts many processors. And a processor that the host has paused can be marked, so it forgets everything before it goes on, and nobody waits for it. Five rounds in turn, the middle and the range:
+
+| | before the wake-ups were changed (`5f282b9`) | before this | after |
+|---|---|---|---|
+| work done, weighed by its length | 60,400 (44,500 to 61,100) | 56,100 (53,200 to 57,800) | 60,100 (55,100 to 61,900) |
+| forks a second | 381 | 356 | 437 |
+| trips to the host in 8 s | 221,000 | 222,000 | 188,000 |
+| wake-up, 1 in 100, ms | 5.2 | 4.0 | 3.9 |
+
+So this wins back what the wake-ups had cost. That those cost trips to the host was a guess, and wrong: there were about as many before and after them. Leaving a woken thread on the processor of one that is about to sleep, also when busy threads wait there, changed nothing and isn't kept.
+
+A build of `bat` at a host load of 15 to 20 took 132.0 and 131.4 s before, and 131.6, 122.4 and 127.4 s after.
+
+## Fresh memory, and swapping
+
+In a virtual machine the first touch of a page is a trip to the host. Where the host has no large pages free, that is one for every 4 KiB, and a program that fills much memory waits for each. While one takes fresh memory fast, processors without a thread now touch and clear what comes next, up to 8 MiB ahead. They stop for any thread, and when memory runs short.
+
+A program that swaps waited for each 128 KiB. Now up to 1 MiB goes at once, as several requests side by side, also for one that reads backwards.
+
+A program writes 640 MiB and reads them again, with 512 MiB of memory, 4 processors, a swap disk in the host's memory, and guest memory the host backs with 4 KiB pages. Seconds for both passes, three rounds in turn:
+
+| before | after | Linux 6.12 |
+|---|---|---|
+| 10.2, 11.4, 9.9 | 5.1, 4.7, 4.5 | 13.2, 14.4, 15.2 |
+
+Trips to the host for the first touch are as many as before, 128,000, but split among four processors. Requests for the disk went from 626 waits to 88 for each pass over 80 MiB. With large pages on the host the first touch is quick anyway, and nothing changes. The published probe, 2,304 MiB in 2 GiB, can't be timed on this host: it is short of memory itself and takes the guest's back during the run.
+
 ## The end of an interrupt
 
 Telling the interrupt controller that an interrupt is over is a trip to the host as well. KVM offers a word in memory instead, in which it says that it needn't hear of it. No row of the kernel's own benchmark moves. Over a network card, 16 boots each in turn, the middle and the range:

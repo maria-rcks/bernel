@@ -18,6 +18,7 @@ A PVH loader (`qemu -kernel`) enters `arch/boot.S` in 32-bit mode. That sets up 
 ## Memory
 
 - **Frames.** Boot leaves free memory untouched. A processor allocates from its own list and takes the shared lock once per 32 frames.
+- **Fresh memory ahead.** While a program takes memory nobody has used yet fast, processors without a thread touch and clear the next runs, up to 8 MiB. In a virtual machine that is a trip to the host for each page. They give way to any thread.
 - **Raw access.** Blood can't check it, so it stays in few places: user memory only in `kernel/user.blood` and two loops in `arch/boot.S`, page tables of programs only through `page_slot`.
 - **Kernel objects.** One list of free ones per type and processor. Their frames stay with the type: what a busy hour needed is not given back. An object is a small `Copy` struct around its address, with a function per field, so two processors never overwrite each other's fields through a copied struct.
 - **Address spaces.** Areas say what may be where; pages come on first touch. The areas are in a tree under one mutex, which is never held while a file is asked for a page. A file knows who maps it. *(planned)* A lock per area, so page faults in different areas of one process run in parallel.
