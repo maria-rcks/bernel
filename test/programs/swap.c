@@ -149,6 +149,31 @@ static long group_bytes(void) {
     return n;
 }
 
+// A group near its limit reads swapped pages, going forward. Reading more than it asked for would use up what is left.
+static void near_limit(void) {
+    size_t size = 64 << 20, more = 100 << 20;
+    // The later one lies lower, and goes to the disk first.
+    char *q = mmap(NULL, more, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    uint64_t *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    CHECK(p != MAP_FAILED && q != MAP_FAILED);
+    for (size_t i = 0; i < size / 8; i += 512) p[i] = word(i);
+    memset(q, 1, more);
+    CHECK(!munmap(q, more) && field("/proc/self/status", "VmSwap:") > 16384);
+    CHECK(!mincore(p, size, resident));
+    size_t cold = 0;
+    for (size_t n = 0; n < 1024; cold++) { CHECK(cold < size / PAGE); n = resident[cold] ? 0 : n + 1; }
+    cold -= 1024;
+    char text[32];
+    sprintf(text, "%ld", group_bytes() + 512 * 1024);
+    put(GROUP "/a/memory.max", text);
+    for (size_t i = cold; i < cold + 256; i += 32) CHECK(p[i * 512] == word(i * 512));
+    q = mmap(NULL, 256 * 1024, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    CHECK(q != MAP_FAILED);
+    memset(q, 1, 256 * 1024);
+    put(GROUP "/a/memory.max", "max");
+    for (size_t i = 0; i < size / 8; i += 512) CHECK(p[i] == word(i));
+}
+
 int main(int argc, char **argv) {
     setbuf(stdout, NULL);
     mkdir("/dev", 0755);
@@ -180,11 +205,12 @@ int main(int argc, char **argv) {
     CHECK(total > 0 && !sysinfo(&s) && s.totalswap == (unsigned long)total * 1024 && s.freeswap == s.totalswap);
     CHECK(argc == 2);
     int read_error = !strcmp(argv[1], "read"), write_error = !strcmp(argv[1], "write");
-    int limited = !strcmp(argv[1], "limited"), group = limited || !strcmp(argv[1], "group");
+    int limited = !strcmp(argv[1], "limited"), near = !strcmp(argv[1], "near"), group = limited || near || !strcmp(argv[1], "group");
     child = fork();
     if (!child) {
         if (group) enter_group(limited ? "67108864" : "max");
         if (write_error) failed_writes();
+        else if (near) near_limit();
         else pressure(read_error);
         _exit(0);
     }
@@ -203,6 +229,6 @@ int main(int argc, char **argv) {
     CHECK(!swapoff(DISK));
     CHECK(field("/proc/meminfo", "SwapTotal:") == 0);
     CHECK(!swapon(DISK, 0) && !swapoff(DISK));
-    puts(read_error ? "failed read signalled" : write_error ? "failed writes rolled back" : limited ? "limit kept" : group ? "group round trip passed" : "swap round trip passed");
+    puts(read_error ? "failed read signalled" : write_error ? "failed writes rolled back" : limited ? "limit kept" : near ? "room under a limit kept" : group ? "group round trip passed" : "swap round trip passed");
     return 0;
 }

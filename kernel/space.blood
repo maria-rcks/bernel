@@ -732,7 +732,8 @@ fn page_in(space: u64, at: u64, write: bool, exec: bool) -> Fault needs { Hw } {
     // backwards the page itself is the last one of the run.
     let state = Hw.r64(Hw.r64(space + S_SHARERS) + SH_SEQ_STATE)
     let steady = state >> 2 >= SEQ_MIN_STREAK
-    let most = if steady { SWAP_RUN } else { SWAP_FEW }
+    // A group with a limit pays for every page and can't put one back on the disk, so it gets only what it asked for.
+    let most = if group_limited(payer_of(frame)) { 1 } else { if steady { SWAP_RUN } else { SWAP_FEW } }
     let back: u64 = 0
     let start = larger(a.from, round_down(at, TABLE_SPAN))
     if steady && state & 3 == SEQ_REV {
