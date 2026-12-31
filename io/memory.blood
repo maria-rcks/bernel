@@ -1,11 +1,245 @@
 /// Files that live only in memory: `tmpfs`, the first root, and `/dev`. Their names are the cached names themselves,
 /// held by their directory; their bytes are pages that are never dropped.
+///
+/// Each file system has limits of its own for pages and for files, as Linux has them.
 namespace bernel
 
-/// An empty file system. `mode` is that of its root.
+// ---- how much may be in it
+
+/// Frames with a line of counts for each processor, 64 to a frame.
+const FS_CREDITS: u64 = FS_OWN
+/// The most there may be, or [[NONE]] for no limit, and how many were taken or given to processors as credit. First for
+/// pages, then the same for files.
+const FS_LIMITS: u64 = FS_OWN + 32
+/// What `mount` was told: the mode, the user and the group of the root.
+pub const FS_GIVEN: u64 = FS_OWN + 64
+
+pub const LIMIT_PAGES: u64 = 0
+pub const LIMIT_NODES: u64 = 1
+/// So many are taken for a processor at once. It uses them up without touching what the others use.
+const CREDIT: u64 = 32
+
+/// How many pages, or files, there may be if nobody says anything: as many as half of the memory has pages.
+pub fn memory_usual() -> u64 needs { Hw } { global(V_FRAMES_ALL) / 2 }
+
+fn credit_at(fs: u64, cpu: u64, which: u64) -> u64 needs { Hw } { Hw.r64(fs + FS_CREDITS + cpu / 64 * 8) + cpu % 64 * 64 + which * 8 }
+
+/// Take one of a processor's credit.
+fn credit_use(at: u64) -> bool needs { Hw } {
+    let c = Hw.vr64(at)
+    while c != 0 {
+        let was = Hw.cas64(at, c, c - 1)
+        if was == c { return true }
+        c = was
+    }
+    false
+}
+
+/// Take room for one more. The limit is exact: before this says no, it has looked at what every processor has left.
+pub fn limit_take(fs: u64, which: u64) -> bool needs { Hw } {
+    let limit = fs + FS_LIMITS + which * 16
+    if Hw.vr64(limit) == NONE { return true }
+    let own = credit_at(fs, this_cpu(C_INDEX), which)
+    if credit_use(own) { return true }
+    while true {
+        let most = Hw.vr64(limit)
+        let taken = Hw.vr64(limit + 8)
+        if taken >= most { break }
+        let k = smaller(CREDIT, most - taken)
+        if Hw.cas64(limit + 8, taken, taken + k) == taken {
+            if k > 1 { let _ = Hw.add64(own, k - 1) }
+            return true
+        }
+    }
+    for i in 0..global(V_CPUS) { if credit_use(credit_at(fs, i, which)) { return true } }
+    false
+}
+
+@overflow(wrap)
+pub fn limit_give(fs: u64, which: u64) needs { Hw } {
+    let limit = fs + FS_LIMITS + which * 16
+    if Hw.vr64(limit) == NONE { return }
+    let own = credit_at(fs, this_cpu(C_INDEX), which)
+    let now = Hw.add64(own, 1) + 1
+    if now >= CREDIT * 2 && Hw.cas64(own, now, now - CREDIT) == now { let _ = Hw.add64(limit + 8, 0 - CREDIT) }
+}
+
+/// The limit, and how many are in use.
+pub fn limit_used(fs: u64, which: u64) -> (u64, u64) needs { Hw } {
+    let limit = fs + FS_LIMITS + which * 16
+    let left: u64 = 0
+    for i in 0..global(V_CPUS) { left += Hw.vr64(credit_at(fs, i, which)) }
+    (Hw.vr64(limit), past(Hw.vr64(limit + 8), left))
+}
+
+/// Set another limit. Not below what is in use, and none where there was no limit, because then nobody counted.
+@overflow(wrap)
+fn limit_set(fs: u64, which: u64, most: u64) needs { Hw } fails { Errno } {
+    let limit = fs + FS_LIMITS + which * 16
+    let was = Hw.r64(limit)
+    if most == NONE { Hw.vw64(limit, NONE); return }
+    if was == NONE { fail EINVAL }
+    // First the limit, so nobody takes more by the old one. Then all credit comes back, and what is left is in use.
+    let _ = Hw.swap64(limit, most)
+    for i in 0..global(V_CPUS) { let _ = Hw.add64(limit + 8, 0 - Hw.swap64(credit_at(fs, i, which), 0)) }
+    if Hw.vr64(limit + 8) > most {
+        let _ = Hw.swap64(limit, was)
+        fail EINVAL
+    }
+}
+
+/// Free the counts of a file system that nobody uses.
+pub fn limits_free(fs: u64) needs { Hw } { for i in 0..4 { if Hw.r64(fs + FS_CREDITS + i * 8) != 0 { io_frame_free(Hw.r64(fs + FS_CREDITS + i * 8) - DIRECT) } } }
+
+/// What the options of a mount ask for.
+@derive(Copy)
+pub struct Asked { pages: u64, files: u64, mode: u64, uid: u64, gid: u64, sizes: u64 }
+
+/// Which limits were named, in [[Asked]].
+const ASKED_PAGES: u64 = 1
+const ASKED_FILES: u64 = 2
+
+/// Read the options at user address `data`, which are parted by commas. An unknown one is an error, as on Linux, but not
+/// for `ramfs`, which only knows a mode.
+pub fn memory_asked(data: u64, simple: bool) -> Asked needs { Hw } fails { Errno } {
+    let a = Asked { pages: memory_usual(), files: memory_usual(), mode: 0x3ff, uid: 0, gid: 0, sizes: 0 }
+    if data != 0 {
+        let t = path_take(data)?
+        let r: Result<u64, Errno> = try {
+            let from: u64 = 0
+            while from < t.len {
+                let to = from
+                while to < t.len && Hw.r8(t.at + to) != ',' { to += 1 }
+                if to != from { option_read(mut a, Bytes { at: t.at + from, len: to - from }, simple)? }
+                from = to + 1
+            }
+            0
+        }
+        frame_free(t.at - DIRECT)
+        let _ = unpack(r)?
+    }
+    if simple { a.pages = NONE; a.files = NONE }
+    a
+}
+
+fn option_read(mut a: Asked, t: Bytes, simple: bool) needs { Hw } fails { Errno } {
+    let k: u64 = 0
+    while k < t.len && Hw.r8(t.at + k) != '=' { k += 1 }
+    let name = Bytes { at: t.at, len: k }
+    let v = Bytes { at: t.at + k + 1, len: past(t.len, k + 1) }
+    let given = k < t.len
+    if given && bytes_are(name, "mode") { a.mode = number_plain(v, 8)? & 0xfff; return }
+    if simple { return }
+    if given && bytes_are(name, "size") {
+        // A share of the memory, or bytes.
+        if v.len != 0 && Hw.r8(v.at + v.len - 1) == '%' {
+            let share = number_sized(Bytes { at: v.at, len: v.len - 1 })?
+            if share >= 1 << 20 { fail EINVAL }
+            a.pages = (share * global(V_FRAMES_ALL) * PAGE / 100 + PAGE - 1) / PAGE
+        } else { a.pages = (number_sized(v)? + PAGE - 1) / PAGE }
+        a.sizes = a.sizes | ASKED_PAGES
+    } else { if given && bytes_are(name, "nr_blocks") {
+        a.pages = number_sized(v)?
+        a.sizes = a.sizes | ASKED_PAGES
+    } else { if given && bytes_are(name, "nr_inodes") {
+        a.files = number_sized(v)?
+        if a.files >= 1 << 54 { fail EINVAL }
+        a.sizes = a.sizes | ASKED_FILES
+    } else { if given && bytes_are(name, "uid") { a.uid = number_plain(v, 10)? } else { if given && bytes_are(name, "gid") { a.gid = number_plain(v, 10)? } else {
+        // These change nothing here: numbers of files are always wide, nothing here is swapped or in large pages by itself.
+        let known = if given { bytes_are(name, "huge") || bytes_are(name, "mpol") || bytes_are(name, "source") } else { bytes_are(name, "inode64") || bytes_are(name, "inode32") || bytes_are(name, "noswap") || bytes_are(name, "ro") || bytes_are(name, "rw") }
+        if !known { fail EINVAL }
+    } } } } }
+    // 0 means no limit.
+    if a.pages == 0 { a.pages = NONE }
+    if a.files == 0 { a.files = NONE }
+}
+
+/// A whole number of 32 bits.
+fn number_plain(t: Bytes, base: u64) -> u64 needs { Hw } fails { Errno } {
+    let i: u64 = 0
+    let n = digits(t, base, mut i)?
+    if t.len == 0 || i != t.len || n >= 1 << 32 { fail EINVAL }
+    n
+}
+
+/// A number that may start with `0x` or `0`, and end with one letter for how many times 1024: `k`, `m`, `g`, `t`, `p`, `e`.
+fn number_sized(t: Bytes) -> u64 needs { Hw } fails { Errno } {
+    let i: u64 = 0
+    let base: u64 = 10
+    if t.len > 1 && Hw.r8(t.at) == '0' {
+        base = 8
+        if t.len > 2 && Hw.r8(t.at + 1) | 32 == 'x' { base = 16; i = 2 }
+    }
+    let n = digits(t, base, mut i)?
+    if i < t.len {
+        let shift: u64 = match Hw.r8(t.at + i) | 32 { 'k' => 10, 'm' => 20, 'g' => 30, 't' => 40, 'p' => 50, 'e' => 60, _ => 64 }
+        if shift == 64 || i + 1 != t.len || n >> (63 - shift) != 0 { fail EINVAL }
+        n = n << shift
+    }
+    n
+}
+
+fn digits(t: Bytes, base: u64, mut i: u64) -> u64 needs { Hw } fails { Errno } {
+    let n: u64 = 0
+    while i < t.len {
+        let c = Hw.r8(t.at + i).to_u64()
+        let d: u64 = if c >= 48 && c < 58 { c - 48 } else { if c | 32 >= 97 && c | 32 < 103 { (c | 32) - 87 } else { 99 } }
+        if d >= base { break }
+        if n >= 1 << 58 { fail EINVAL }
+        n = n * base + d
+        i += 1
+    }
+    n
+}
+
+/// `mount` with `remount`: only limits change, and both or none.
+pub fn memory_again(fs: u64, a: Asked) needs { Hw } fails { Errno } {
+    let pages = a.sizes & ASKED_PAGES != 0
+    let files = a.sizes & ASKED_FILES != 0
+    let was = Hw.r64(fs + FS_LIMITS + LIMIT_PAGES * 16)
+    // Taking a limit away can't fail, so that comes after what can.
+    if pages && a.pages != NONE { limit_set(fs, LIMIT_PAGES, a.pages)? }
+    if files {
+        let r: Result<u64, Errno> = try { limit_set(fs, LIMIT_NODES, a.files)?; 0 }
+        if r is .Err(e) {
+            if pages && a.pages != NONE { let _ = Hw.swap64(fs + FS_LIMITS + LIMIT_PAGES * 16, was) }
+            fail e
+        }
+    }
+    if pages && a.pages == NONE { limit_set(fs, LIMIT_PAGES, NONE)? }
+}
+
+// ---- the tree
+
+/// An empty file system of the usual size. `mode` is that of its root.
 pub fn memory_new(mode: u64) -> u64 needs { Hw } fails { Errno } {
+    memory_sized(Asked { pages: memory_usual(), files: memory_usual(), mode, uid: 0, gid: 0, sizes: 0 })?
+}
+
+pub fn memory_sized(a: Asked) -> u64 needs { Hw } fails { Errno } {
     let fs = fs_new(FS_MEMORY)?
-    let root = memory_node(fs, S_IFDIR | mode, 0)?
+    for i in 0..(global(V_CPUS) + 63) / 64 {
+        let f = io_frame_new()
+        if f == 0 {
+            limits_free(fs)
+            object_free(K_FS, fs)
+            fail ENOMEM
+        }
+        Hw.w64(fs + FS_CREDITS + i * 8, DIRECT + f)
+    }
+    Hw.w64(fs + FS_LIMITS + LIMIT_PAGES * 16, a.pages)
+    Hw.w64(fs + FS_LIMITS + LIMIT_NODES * 16, a.files)
+    Hw.w64(fs + FS_GIVEN, a.mode)
+    Hw.w64(fs + FS_GIVEN + 8, a.uid)
+    Hw.w64(fs + FS_GIVEN + 16, a.gid)
+    let root = try { memory_node(fs, S_IFDIR | a.mode, 0)? } catch { e => {
+        limits_free(fs)
+        object_free(K_FS, fs)
+        fail e
+    } }
+    Hw.w64(root + N_UID, a.uid)
+    Hw.w64(root + N_GID, a.gid)
     Hw.w64(root + N_LINKS, 2)
     let nm = name_new(0, Bytes { at: fs, len: 0 }, root)?
     Hw.w64(fs + FS_ROOT, nm)
@@ -17,7 +251,11 @@ fn memory_node(fs: u64, mode: u64, device: u64) -> u64 needs { Hw } fails { Errn
     // Numbers are never reused. The names hold the nodes themselves, so nobody looks one up by
     // number or can see it being filled in. It needs no place in the table used by node_get.
     let number = Hw.add64(fs + FS_NEXT_NUMBER, 1) + 1
-    let n = node_new(fs, number, NODE_IN_MEMORY)?
+    if !limit_take(fs, LIMIT_NODES) { fail ENOSPC }
+    let n = try { node_new(fs, number, NODE_IN_MEMORY)? } catch { e => {
+        limit_give(fs, LIMIT_NODES)
+        fail e
+    } }
     let now = wall_nanos()
     Hw.w64(n + N_MODE, mode)
     Hw.w64(n + N_LINKS, if mode & S_IFMT == S_IFDIR { 2 } else { 1 })
@@ -38,6 +276,10 @@ fn memory_make(dir: u64, mode: u64, device: u64, target: Bytes) -> u64 needs { H
         let put = try {
             let where_to: u64 = 0
             let _ = node_write(n, mut Buf { at: target.at, left: target.len, user: false }, 0, mut where_to)?
+            if link_is_large(n) && !limit_take(Hw.r64(n + N_FS), LIMIT_PAGES) {
+                Hw.w64(n + N_SIZE, 0)
+                fail ENOSPC
+            }
             true
         } catch { e => {
             node_drop(n)
@@ -47,6 +289,21 @@ fn memory_make(dir: u64, mode: u64, device: u64, target: Bytes) -> u64 needs { H
     if mode & S_IFMT == S_IFDIR { node_links(dir, 1) }
     node_touched(dir)
     n
+}
+
+/// Whether a link's text counts as a page. On Linux a short one lies in the node itself.
+pub fn link_is_large(n: u64) -> bool needs { Hw } { Hw.vr64(n + N_SIZE) >= 128 }
+
+/// A page of file `n` comes. [[memory_make]] does this for links, whose size isn't known before.
+pub fn memory_page_comes(n: u64) -> bool needs { Hw } { node_kind(n) == S_IFLNK || limit_take(Hw.r64(n + N_FS), LIMIT_PAGES) }
+
+/// One that came is gone.
+pub fn memory_page_goes(n: u64) needs { Hw } { if node_kind(n) != S_IFLNK || link_is_large(n) { limit_give(Hw.r64(n + N_FS), LIMIT_PAGES) } }
+
+/// Another name for a file, which counts like a file.
+pub fn memory_link(n: u64) needs { Hw } fails { Errno } {
+    if !limit_take(Hw.r64(n + N_FS), LIMIT_NODES) { fail ENOSPC }
+    node_links(n, 1)
 }
 
 /// A name was added to `dir`. The directory holds it.
@@ -81,7 +338,10 @@ fn memory_unlink(dir: u64, n: u64) needs { Hw } fails { Errno } {
         let _ = node_set(n, NODE_GONE)
         Hw.w64(n + N_LINKS, 0)
         node_links(dir, NONE)
-    } else { node_links(n, NONE) }
+    } else {
+        if Hw.r64(n + N_LINKS) > 1 { limit_give(Hw.r64(n + N_FS), LIMIT_NODES) }
+        node_links(n, NONE)
+    }
     node_touched(dir)
 }
 

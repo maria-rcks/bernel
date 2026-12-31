@@ -6,7 +6,11 @@
 #include <sched.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/statfs.h>
+#include <sys/sysinfo.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -18,6 +22,37 @@ static void has(const char *p) { char b[90] = {0}; int f = open(p, O_RDONLY); if
 static void cwd(void) { char b[200]; long r = syscall(SYS_getcwd, b, 200); printf("cwd %s\n", r < 0 ? strerror(errno) : b); }
 static long pivot(const char *a, const char *b) { return syscall(SYS_pivot_root, a, b); }
 static long same(const char *a, const char *b) { struct stat x, y; if (stat(a, &x) || stat(b, &y)) return -1; return x.st_dev == y.st_dev && x.st_ino == y.st_ino; }
+// Each tmpfs has limits of its own, which are exact.
+static void room(const char *what) { struct statfs f; statfs("/t", &f), printf("%s: %ld pages, %ld free, %ld files, %ld free\n", what, (long)f.f_blocks, (long)f.f_bfree, (long)f.f_files, (long)f.f_ffree); }
+static long fill(const char *p, long n) { static char b[4096]; long all = 0, r; int f = open(p, O_CREAT | O_WRONLY | O_APPEND, 0644); if (f < 0) return -1; while (all < n && (r = write(f, b, n - all < 4096 ? n - all : 4096)) > 0) all += r; close(f); return all; }
+static void with(const char *o) { struct statfs f; int r = mount("t", "/t", "tmpfs", 0, o); statfs("/t", &f), printf("'%s': %s, %ld pages, %ld files\n", o, r ? strerror(errno) : "fine", r ? 0 : (long)f.f_blocks, r ? 0 : (long)f.f_files); if (!r) umount("/t"); }
+static void again(const char *o) { int r = mount("t", "/t", 0, MS_REMOUNT, o); printf("again '%s': %s, ", o, r ? strerror(errno) : "fine"), room("now"); }
+static void shown(const char *at) { char b[8192], w[99]; int f = open("/proc/mounts", O_RDONLY), n = 0, r; while ((r = read(f, b + n, 8191 - n)) > 0) n += r; b[n] = 0, close(f), sprintf(w, " %s tmpfs ", at); char *l = strstr(b, w); if (l) printf("shown:%.*s\n", (int)strcspn(l + strlen(w) - 1, "\n"), l + strlen(w) - 1); }
+static void sizes(void) {
+    mkdir("/t", 0755), mkdir("/u", 0755), mkdir("/proc", 0755), mount("proc", "/proc", "proc", 0, 0);
+    struct sysinfo i; struct statfs f; sysinfo(&i); long all = i.totalram * i.mem_unit / 4096;
+    mount("t", "/t", "tmpfs", 0, 0), statfs("/t", &f), printf("half of the memory %d, as many files %d\n", f.f_blocks == all / 2, f.f_files == all / 2), umount("/t");
+    mount("t", "/t", "tmpfs", 0, "size=25%"), statfs("/t", &f), printf("a quarter %d\n", f.f_blocks == (all * 4096 * 25 / 100 + 4095) / 4096), umount("/t");
+    const char *o[] = {"size=4097,nr_inodes=9", "size=1m,nr_inodes=1k", "size=2M,nr_inodes=0x10", "nr_blocks=7,nr_inodes=010", "size=0,nr_inodes=0", ",,size=8k,,nr_inodes=5,", "size=12x", "size=5%%", "size=1kk", "nr_inodes=-1", "mode=9", "uid=x", "size", "what=1", "what", "size=8k,what", "mode=0700,uid=5,gid=6,size=8k,nr_inodes=3", 0};
+    for (int k = 0; o[k]; k++) with(o[k]);
+    // two at once, one full
+    mount("t", "/t", "tmpfs", 0, "size=64k,nr_inodes=6"), mount("u", "/u", "tmpfs", 0, "size=1m,mode=750,uid=3"), shown("/t"), shown("/u"), room("new");
+    say("too much", fill("/t/a", 100000)), room("full"), say("one more", fill("/t/a", 1)), say("another", fill("/t/b", 1)), say("elsewhere", fill("/u/a", 100000)), say("over old", fill("/t/b", 0));
+    say("longer", truncate("/t/a", 1 << 20)), room("a hole is free"), say("shorter", truncate("/t/a", 5000)), room("cut"), say("gone", unlink("/t/a")), room("empty");
+    int g = open("/t/a", O_CREAT | O_RDWR, 0600); fill("/t/a", 20000), unlink("/t/a"), room("open without a name"), close(g), room("closed");
+    // files: a second name counts as one
+    say("name", link("/t/b", "/t/c")), say("folder", mkdir("/t/d", 0755)), say("short link", symlink("x", "/t/e")), room("some"); char l[200]; memset(l, 'l', 199), l[199] = 0;
+    say("long link", symlink(l, "/t/f")), room("all files"), say("file", fill("/t/g", 1)), say("folder", mkdir("/t/g", 0755)), say("name", link("/t/b", "/t/g")), say("rename", rename("/t/b", "/t/d/b")), say("over it", rename("/t/f", "/t/e")), room("one less");
+    say("name off", unlink("/t/c")), say("folder off", unlink("/t/d/b") | rmdir("/t/d")), say("link off", unlink("/t/e")), room("empty");
+    // other limits while in use
+    fill("/t/a", 40000), again("size=128k"), again("size=8k"), again("size=40k"), again("nr_inodes=1"), again("size=1m,nr_inodes=1"), again("nr_inodes=2"), again("what=1"), again("mode=700"), again("size=0"), again("size=1m"), say("more", fill("/t/a", 200000)), shown("/t"), umount("/t");
+    // several programs at once get exactly what there is
+    mount("t", "/t", "tmpfs", 0, "size=2000k,nr_inodes=20"); long sum = 0; int p[2], k; pipe(p); for (k = 0; k < 6; k++) if (!fork()) { char n[9]; sprintf(n, "/t/%d", k); long r = 0, x; for (int j = 0; j < 20; j++) { x = fill(n, 99999999); r = x > 0 ? r + x : r; if (j < 19 && k % 2) unlink(n), r = 0; } write(p[1], &r, 8), _exit(0); }
+    for (k = 0; k < 6; k++) { long r; read(p[0], &r, 8), sum += r; } while (wait(0) > 0) {} sum += fill("/t/rest", 99999999), printf("together %ld\n", sum), room("full");
+    // a mapped page without room
+    int m = open("/t/m", O_CREAT | O_RDWR, 0644); ftruncate(m, 8192); if (!(k = fork())) { char *q = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0); *q = 1, _exit(0); } int x; waitpid(k, &x, 0), printf("mapped: signal %d\n", WTERMSIG(x)), close(m), umount("/t"), umount("/u");
+    mount("t", "/t", "ramfs", 0, "size=4k,what,mode=711"), say("ramfs", fill("/t/a", 50000)), umount("/t");
+}
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
     say("pivot_root on the first root", (mkdir("/n", 0755), mount("n", "/n", "tmpfs", 0, "mode=0751"), mkdir("/n/old", 0755), pivot("/n", "/n/old")));
@@ -57,5 +92,6 @@ int main(int argc, char **argv) {
     char b[20] = {0}; say("read on", read(fd, b, 10)), puts(b), cwd(), say("make there", close(open("late", O_CREAT | O_WRONLY, 0644))), say("find it", access("late", F_OK)), close(fd), chdir("/"), say("not here", access("/to/late", F_OK)), say("not a mount", umount("/to"));
     say("chroot out of the way", chroot("/x")), cwd(), say("up", same("/..", "/")), has("/one"), say("the cwd is outside", access("y", F_OK)), say("in", chdir("/in")), cwd();
     tcdrain(1);
+    sizes(), tcdrain(1);
     return 0;
 }

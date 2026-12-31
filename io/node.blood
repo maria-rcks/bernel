@@ -85,8 +85,6 @@ const V_NODE_TABLE: u64 = V_IO + 160
 const NODE_LINES: u64 = 2048
 /// Dirty pages from which writers must help. From half of them on, [[writer_run]] starts early.
 const V_DIRTY_MOST: u64 = V_IO + 168
-/// Pages that files in memory may have together.
-pub const V_MEMORY_MOST: u64 = V_IO + 464
 
 pub fn nodes_start() needs { Hw } {
     let pa = frames_run(NODE_LINES * 64 / PAGE)
@@ -94,7 +92,6 @@ pub fn nodes_start() needs { Hw } {
     Hw.zero(DIRECT + pa, NODE_LINES * 64)
     set_global(V_NODE_TABLE, DIRECT + pa)
     set_global(V_DIRTY_MOST, global(V_FRAMES_FREE) / 5 + 64)
-    set_global(V_MEMORY_MOST, global(V_FRAMES_FREE) / 2)
 }
 
 @inline
@@ -606,9 +603,9 @@ fn write_page(n: u64, mut b: Buf, place: u64, k: u64, mut fresh: u64) needs { Hw
 fn page_place(n: u64, index: u64, p: u64) needs { Hw } fails { Errno } {
     if page_flags_now(p) & PAGE_PLACED != 0 { return }
     if node_flags(n) & NODE_IN_MEMORY != 0 {
-        // Files in memory get half of it, so programs still have some.
-        if tally_about(TALLY_MEMORY) >= global(V_MEMORY_MOST) { fail ENOSPC }
-        if page_set(p, PAGE_PLACED) & PAGE_PLACED == 0 { tally(TALLY_MEMORY, 1) }
+        if !memory_page_comes(n) { fail ENOSPC }
+        // Someone else may have been faster.
+        if page_set(p, PAGE_PLACED) & PAGE_PLACED == 0 { tally(TALLY_MEMORY, 1) } else { memory_page_goes(n) }
         return
     }
     let promised = fs_place(n, index)?
@@ -618,7 +615,10 @@ fn page_place(n: u64, index: u64, p: u64) needs { Hw } fails { Errno } {
 fn page_give_back(n: u64, p: u64) needs { Hw } {
     let flags = page_flags_now(p)
     if flags & PAGE_PROMISED != 0 { fs_unpromise(n, 1) }
-    if flags & PAGE_PLACED != 0 && node_flags(n) & NODE_IN_MEMORY != 0 { tally(TALLY_MEMORY, NONE) }
+    if flags & PAGE_PLACED != 0 && node_flags(n) & NODE_IN_MEMORY != 0 {
+        tally(TALLY_MEMORY, NONE)
+        memory_page_goes(n)
+    }
 }
 
 /// Zero the rest of the last page after `size`, before the file grows past it. The disk may hold anything there.

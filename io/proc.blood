@@ -1718,13 +1718,34 @@ fn mount_line(x: u64, m: u64, seen: Bytes, info: bool) needs { Hw } {
     }
     say(x, if flags & MOUNT_READ_ONLY != 0 { " ro" } else { " rw" })
     if flags & MOUNT_NO_TIMES != 0 { say(x, ",noatime") } else { say(x, ",relatime") }
+    if !info { memory_said(x, fs) }
     if info {
         say(x, " - ")
         say_kind(x, fs)
         out(x, 32)
         fs_source(x, fs)
-        say(x, if Hw.r64(fs + FS_READ_ONLY) != 0 { " ro\n" } else { " rw\n" })
+        say(x, if Hw.r64(fs + FS_READ_ONLY) != 0 { " ro" } else { " rw" })
+        memory_said(x, fs)
+        out(x, 10)
     } else { say(x, " 0 0\n") }
+}
+
+/// What differs from the usual in a file system in memory, as options.
+fn memory_said(x: u64, fs: u64) needs { Hw } {
+    if Hw.r64(fs + FS_KIND) != FS_MEMORY || fs == global(V_PTY_FILES) { return }
+    let (pages, _) = limit_used(fs, LIMIT_PAGES)
+    let (files, _) = limit_used(fs, LIMIT_NODES)
+    if pages != memory_usual() { say(x, ",size="); say_dec(x, if pages == NONE { 0 } else { pages * 4 }); out(x, 'k') }
+    if files != memory_usual() { say(x, ",nr_inodes="); say_dec(x, if files == NONE { 0 } else { files }) }
+    let mode = Hw.r64(fs + FS_GIVEN)
+    if mode != 0x3ff {
+        say(x, ",mode=")
+        if mode >= 512 { say_dec(x, mode >> 9) }
+        for i in 0..3 { say_dec(x, (mode >> (6 - i * 3)) & 7) }
+    }
+    if Hw.r64(fs + FS_GIVEN + 8) != 0 { say(x, ",uid="); say_dec(x, Hw.r64(fs + FS_GIVEN + 8)) }
+    if Hw.r64(fs + FS_GIVEN + 16) != 0 { say(x, ",gid="); say_dec(x, Hw.r64(fs + FS_GIVEN + 16)) }
+    say(x, ",inode64")
 }
 
 /// The path of name `nm` within its file system, whose top is `top`.

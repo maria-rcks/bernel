@@ -67,6 +67,7 @@ pub fn fs_end(fs: u64) needs { Hw } {
     if Hw.r64(fs + FS_KIND) != FS_EXT4 {
         memory_end(fs)
         names_forget(fs)
+        limits_free(fs)
     }
     retire(K_FS, fs)
 }
@@ -166,7 +167,7 @@ pub fn fs_make(dir: u64, t: Bytes, mode: u64, device: u64, target: Bytes) -> u64
 /// Another name for `n`.
 pub fn fs_link(dir: u64, t: Bytes, n: u64) needs { Hw } fails { Errno } {
     match kind_of(dir) {
-        FS_MEMORY => node_links(n, 1),
+        FS_MEMORY => memory_link(n)?,
         FS_EXT4 => ext4_link(dir, t, n)?,
         _ => fail EPERM,
     }
@@ -301,7 +302,13 @@ pub fn fs_attributes(n: u64) needs { Hw } fails { Errno } {
 pub fn fs_node_end(n: u64) needs { Hw } { if kind_of(n) == FS_EXT4 { ext4_node_end(n) } }
 
 /// Free what the file system hung on a node.
-pub fn fs_node_free(n: u64) needs { Hw } { if kind_of(n) == FS_PROC { cg_node_free(n) } }
+pub fn fs_node_free(n: u64) needs { Hw } {
+    match kind_of(n) {
+        FS_PROC => cg_node_free(n),
+        FS_MEMORY => limit_give(Hw.r64(n + N_FS), LIMIT_NODES),
+        _ => {}
+    }
+}
 
 pub fn node_links(n: u64, change: u64) needs { Hw } {
     let _ = Hw.add64(n + N_LINKS, change)
@@ -317,9 +324,12 @@ pub fn fs_room(fs: u64) -> Room needs { Hw } {
         FS_EXT4 => ext4_room(fs),
         FS_PROC => Room { magic: if fs == global(V_GROUP_FILES) { 0x6367_7270 } else { if fs == global(V_SYS_FILES) { 0x6265_6572 } else { if fs == formats_files() { 0x4249_4e4d } else { 0x9fa0 } } }, blocks: 0, free: 0, usable: 0, files: 0, free_files: 0 },
         _ => {
-            let most = global(V_MEMORY_MOST)
-            let free = most - smaller(tally_about(TALLY_MEMORY), most)
-            Room { magic: 0x0102_1994, blocks: most, free, usable: free, files: most, free_files: free }
+            // Nothing is said about what has no limit.
+            let (pages, used) = limit_used(fs, LIMIT_PAGES)
+            let (files, made) = limit_used(fs, LIMIT_NODES)
+            if pages == NONE { pages = 0 }
+            if files == NONE { files = 0 }
+            Room { magic: 0x0102_1994, blocks: pages, free: past(pages, used), usable: past(pages, used), files, free_files: past(files, made) }
         }
     }
 }

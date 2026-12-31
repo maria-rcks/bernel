@@ -409,7 +409,12 @@ fn call_mount(source: u64, at: u64, kind: u64, given: u64, data: u64) -> u64 nee
             if flags & MS_REMOUNT != 0 {
                 if flags & MS_BIND == 0 {
                     mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
-                    let r: Result<u64, Errno> = try { fs_remount(Hw.r64(to.mount + MT_FS), flags & MS_READ_ONLY != 0)?; 0 }
+                    let r: Result<u64, Errno> = try {
+                        let fs = Hw.r64(to.mount + MT_FS)
+                        if Hw.r64(fs + FS_KIND) == FS_MEMORY && fs != global(V_PTY_FILES) { memory_again(fs, memory_asked(data, false)?)? }
+                        fs_remount(fs, flags & MS_READ_ONLY != 0)?
+                        0
+                    }
                     mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)
                     let _ = unpack(r)?
                 }
@@ -471,20 +476,23 @@ fn kind_named(name: Bytes) -> u64 needs { Hw } {
 fn mount_source(source: u64, kind: u64, read_only: bool, data: u64, directory: bool) -> u64 needs { Hw } fails { Errno } {
     let name = path_take(kind)?
     let which = kind_named(name)
+    let simple = bytes_are(name, "ramfs")
     frame_free(name.at - DIRECT)
     if which == 0 { fail ENODEV }
     if !directory { fail ENOTDIR }
     match which {
         FS_EXT4 => mount_disk(source, read_only)?,
         FS_MEMORY => {
-            let mode = mount_option(data, "mode=", 8, 0x3ff)?
-            let uid = mount_option(data, "uid=", 10, 0)?
-            let gid = mount_option(data, "gid=", 10, 0)?
-            let fs = memory_new(mode & 0xfff)?
-            let root = Hw.r64(Hw.r64(fs + FS_ROOT) + NM_NODE)
-            Hw.w64(root + N_UID, uid)
-            Hw.w64(root + N_GID, gid)
-            fs
+            memory_sized(memory_asked(data, simple)?)?
+        }
+        // Its limits can be set again with every mount.
+        FS_DEVICES => {
+            let fs = global(V_DEVICE_FILES)
+            let a = memory_asked(data, false)?
+            mutex_lock(Hw.at_k_vars() + V_FS_MUTEX)
+            let r: Result<u64, Errno> = try { memory_again(fs, a)?; fs }
+            mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)
+            unpack(r)?
         }
         // There is one `/dev`, and one `/dev/pts`, wherever they are mounted.
         FS_PTYS => global(V_PTY_FILES),
@@ -494,29 +502,6 @@ fn mount_source(source: u64, kind: u64, read_only: bool, data: u64, directory: b
         FS_FORMATS => formats_files(),
         _ => global(V_DEVICE_FILES),
     }
-}
-
-/// The number after `name` in the options at user address `data`, which are parted by commas.
-fn mount_option(data: u64, name: str, base: u64, otherwise: u64) -> u64 needs { Hw } fails { Errno } {
-    if data == 0 { return otherwise }
-    let t = path_take(data)?
-    let found = otherwise
-    let i: u64 = 0
-    while i < t.len {
-        let k: u64 = 0
-        while k < name.len() && i + k < t.len && Hw.r8(t.at + i + k) == name.byte(k) { k += 1 }
-        let good = k == name.len()
-        let v: u64 = 0
-        while i + k < t.len && Hw.r8(t.at + i + k) != ',' {
-            let d = Hw.r8(t.at + i + k).to_u64()
-            if d < 48 || d >= 48 + base || v > 0xffff_ffff { good = false } else { v = v * base + d - 48 }
-            k += 1
-        }
-        if good { found = v }
-        i += k + 1
-    }
-    frame_free(t.at - DIRECT)
-    found
 }
 
 /// The file system on the disk that the path at user address `at` names.

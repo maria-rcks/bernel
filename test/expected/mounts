@@ -102,3 +102,71 @@ up: 1
 the cwd is outside: 0 
 in: 0 
 cwd /in
+half of the memory 1, as many files 1
+a quarter 1
+'size=4097,nr_inodes=9': fine, 2 pages, 9 files
+'size=1m,nr_inodes=1k': fine, 256 pages, 1024 files
+'size=2M,nr_inodes=0x10': fine, 512 pages, 16 files
+'nr_blocks=7,nr_inodes=010': fine, 7 pages, 8 files
+'size=0,nr_inodes=0': fine, 0 pages, 0 files
+',,size=8k,,nr_inodes=5,': fine, 2 pages, 5 files
+'size=12x': Invalid argument, 0 pages, 0 files
+'size=5%%': Invalid argument, 0 pages, 0 files
+'size=1kk': Invalid argument, 0 pages, 0 files
+'nr_inodes=-1': Invalid argument, 0 pages, 0 files
+'mode=9': Invalid argument, 0 pages, 0 files
+'uid=x': Invalid argument, 0 pages, 0 files
+'size': Invalid argument, 0 pages, 0 files
+'what=1': Invalid argument, 0 pages, 0 files
+'what': Invalid argument, 0 pages, 0 files
+'size=8k,what': Invalid argument, 0 pages, 0 files
+'mode=0700,uid=5,gid=6,size=8k,nr_inodes=3': fine, 2 pages, 3 files
+shown: rw,relatime,size=64k,nr_inodes=6,inode64 0 0
+shown: rw,relatime,size=1024k,mode=750,uid=3,inode64 0 0
+new: 16 pages, 16 free, 6 files, 5 free
+too much: 65536 
+full: 16 pages, 0 free, 6 files, 4 free
+one more: 0 
+another: 0 
+elsewhere: 100000 
+over old: 0 
+longer: 0 
+a hole is free: 16 pages, 0 free, 6 files, 3 free
+shorter: 0 
+cut: 16 pages, 14 free, 6 files, 3 free
+gone: 0 
+empty: 16 pages, 16 free, 6 files, 4 free
+open without a name: 16 pages, 11 free, 6 files, 3 free
+closed: 16 pages, 16 free, 6 files, 4 free
+name: 0 
+folder: 0 
+short link: 0 
+some: 16 pages, 16 free, 6 files, 1 free
+long link: 0 
+all files: 16 pages, 15 free, 6 files, 0 free
+file: -1 No space left on device
+folder: -1 No space left on device
+name: -1 No space left on device
+rename: 0 
+over it: 0 
+one less: 16 pages, 15 free, 6 files, 1 free
+name off: 0 
+folder off: 0 
+link off: 0 
+empty: 16 pages, 16 free, 6 files, 5 free
+again 'size=128k': fine, now: 32 pages, 22 free, 6 files, 4 free
+again 'size=8k': Invalid argument, now: 32 pages, 22 free, 6 files, 4 free
+again 'size=40k': fine, now: 10 pages, 0 free, 6 files, 4 free
+again 'nr_inodes=1': Invalid argument, now: 10 pages, 0 free, 6 files, 4 free
+again 'size=1m,nr_inodes=1': Invalid argument, now: 10 pages, 0 free, 6 files, 4 free
+again 'nr_inodes=2': fine, now: 10 pages, 0 free, 2 files, 0 free
+again 'what=1': Invalid argument, now: 10 pages, 0 free, 2 files, 0 free
+again 'mode=700': fine, now: 10 pages, 0 free, 2 files, 0 free
+again 'size=0': fine, now: 0 pages, 0 free, 2 files, 0 free
+again 'size=1m': Invalid argument, now: 0 pages, 0 free, 2 files, 0 free
+more: 200000 
+shown: rw,relatime,size=0k,nr_inodes=2,inode64 0 0
+together 2048000
+full: 500 pages, 0 free, 20 files, 12 free
+mapped: signal 7
+ramfs: 50000 

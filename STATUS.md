@@ -158,7 +158,7 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 - Netlink doesn't tell of changes by itself: groups are accepted, but nothing is sent to them. `SO_BINDTODEVICE` is kept and shown, but packets of other cards still arrive, and filters on packet sockets do nothing, so a program gets more than it asked for.
 - A socket has no `SO_PEERPIDFD`, `SO_ATTACH_FILTER` or out-of-band bytes.
 - Renames of folders, and from one folder to another, happen one at a time in the whole system.
-- Files in `tmpfs` share half of the memory. `size=` is ignored, and names and empty files don't count.
+- Each `tmpfs` has limits of its own, by default half of the memory and as many files as that has pages, and takes `size=`, `nr_blocks=`, `nr_inodes=`, `mode=`, `uid=` and `gid=`, also with `remount`. `huge=`, `mpol=` and `noswap` are accepted and do nothing. `ramfs` has no limits and is shown as `tmpfs`.
 
 - A control group pays for its programs' own memory, cached files, `tmpfs`, page tables, stacks, descriptors and pipes, but not yet for packets that wait in sockets and for small objects of the kernel. `memory.high`, `memory.low`, `memory.min` and `memory.swap.max` are only remembered. `cpu.weight` and `cpu.max` go by ticks of 4 ms, so they are right over some tenths of a second. There is no `io` controller, and groups can't be frozen.
 - Root may do everything and nobody else anything special: there are no single capabilities, and calls that would give one up fail.
