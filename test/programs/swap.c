@@ -13,6 +13,8 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/swap.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -125,6 +127,85 @@ static void pressure(int reading_error) {
     CHECK(!munmap(p, size));
 }
 
+// Pages that were read back and not changed go again without being written. One changed by the program, by the kernel for
+// it, by another process or after a fork must be written, and nobody may see another's or an old page.
+#define MANY (120 * 256)
+static uint32_t turn[MANY];
+static uint64_t mark(size_t i) { return word(i) + turn[i] * UINT64_C(0x100000001b3); }
+static void all_right(const uint64_t *p) {
+    for (size_t i = 0; i < MANY; i++) CHECK(p[i * 512] == mark(i) && p[i * 512 + 511] == ~mark(i));
+}
+static void kept(void) {
+    size_t size = (size_t)MANY * PAGE;
+    uint64_t *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    CHECK(p != MAP_FAILED);
+    for (size_t i = 0; i < MANY; i++) p[i * 512] = mark(i), p[i * 512 + 511] = ~mark(i);
+    // Each page is written once at most, and after some rounds nothing is.
+    long in, out, all = field("/proc/vmstat", "pswpout");
+    int quiet = 0, rounds = 0;
+    while (quiet < 3) {
+        in = field("/proc/vmstat", "pswpin"), out = field("/proc/vmstat", "pswpout");
+        all_right(p);
+        in = field("/proc/vmstat", "pswpin") - in, out = field("/proc/vmstat", "pswpout") - out;
+        quiet = in > 1024 && !out ? quiet + 1 : 0;
+        CHECK(++rounds < 200);
+    }
+    CHECK(field("/proc/meminfo", "SwapCached:") > 0);
+    printf("(after %d rounds nothing is written, %ld pages before, %ld read in the last)\n", rounds, field("/proc/vmstat", "pswpout") - all, in);
+    int pair[2];
+    CHECK(!pipe(pair));
+    for (int round = 0; round < 6; round++) {
+        for (size_t i = round; i < MANY; i += 7 + round) {
+            // Read it first, so that it is one the disk still has.
+            CHECK(p[i * 512] == mark(i));
+            turn[i]++;
+            uint64_t a = mark(i), b = ~a;
+            if (i % 4 == 0) p[i * 512] = a, p[i * 512 + 511] = b;
+            else if (i % 4 == 1) {
+                CHECK(write(pair[1], &a, 8) == 8 && read(pair[0], p + i * 512, 8) == 8);
+                CHECK(write(pair[1], &b, 8) == 8 && read(pair[0], p + i * 512 + 511, 8) == 8);
+            } else if (i % 4 == 2) {
+                struct iovec from[2] = {{&a, 8}, {&b, 8}}, to[2] = {{p + i * 512, 8}, {p + i * 512 + 511, 8}};
+                CHECK(syscall(SYS_process_vm_writev, getpid(), from, 2, to, 2, 0) == 16);
+            } else {
+                // Rights that come and go must not hide a change either.
+                CHECK(!mprotect(p + i * 512, PAGE, PROT_READ) && !mprotect(p + i * 512, PAGE, PROT_READ | PROT_WRITE));
+                p[i * 512] = a, p[i * 512 + 511] = b;
+            }
+        }
+        all_right(p);
+        if (round == 2 || round == 4) {
+            pid_t child = fork();
+            if (!child) {
+                for (size_t i = 0; i < MANY; i += 5) turn[i] += 1000, p[i * 512] = mark(i), p[i * 512 + 511] = ~mark(i);
+                all_right(p);
+                _exit(0);
+            }
+            for (size_t i = 3; i < MANY; i += 9) turn[i]++, p[i * 512] = mark(i), p[i * 512 + 511] = ~mark(i);
+            all_right(p);
+            wait_ok(child);
+            all_right(p);
+        }
+    }
+    // Half goes, and its slots are used by something else.
+    CHECK(!munmap(p + MANY / 2 * 512, size / 2));
+    uint64_t *q = mmap(NULL, size / 2, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    CHECK(q != MAP_FAILED);
+    for (size_t i = 0; i < MANY / 2; i++) { CHECK(!q[i * 512]); q[i * 512] = ~word(i + 7777777); }
+    for (int n = 0; n < 2; n++) for (size_t i = 0; i < MANY / 2; i++) CHECK(p[i * 512] == mark(i) && p[i * 512 + 511] == ~mark(i) && q[i * 512] == ~word(i + 7777777));
+    CHECK(!munmap(q, size / 2));
+    // A few that are in memory and on the disk don't keep the swap disk from being given back.
+    CHECK(!munmap(p + 4096 * 512, size / 2 - 4096 * PAGE));
+    for (int n = 0; n < 2; n++) for (size_t i = 0; i < 4096; i++) CHECK(p[i * 512] == mark(i));
+    for (size_t i = 0; i < MANY; i++) CHECK(turn[i] < 2000);
+    CHECK(field("/proc/self/status", "VmSwap:") == 0 && field("/proc/meminfo", "SwapFree:") < field("/proc/meminfo", "SwapTotal:"));
+    CHECK(!swapoff(DISK));
+    for (size_t i = 0; i < 4096; i++) { CHECK(p[i * 512] == mark(i)); turn[i]++, p[i * 512] = mark(i), p[i * 512 + 511] = ~mark(i); }
+    for (size_t i = 0; i < 4096; i++) CHECK(p[i * 512] == mark(i) && p[i * 512 + 511] == ~mark(i));
+    CHECK(!swapon(DISK, 0) && !munmap(p, 4096 * PAGE) && !close(pair[0]) && !close(pair[1]));
+    puts("unchanged pages stay on the disk");
+}
+
 #define GROUP "/sys/fs/cgroup"
 static void put(const char *path, const char *text) {
     int fd = open(path, O_WRONLY);
@@ -228,6 +309,91 @@ static void squeezed(int processes, int threads, int seconds) {
     for (size_t i = 0; i < n; i++) CHECK(p[i * 512] == word(i));
 }
 
+// ---- copies on the disk of what is in memory too must never keep anybody from memory
+
+#define MOST (135 * 256)
+static uint64_t draw(uint64_t *s) { *s ^= *s << 13; *s ^= *s >> 7; *s ^= *s << 17; return *s; }
+static uint64_t *much(void) {
+    uint64_t *p = mmap(NULL, (size_t)MOST * PAGE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    CHECK(p != MAP_FAILED);
+    for (size_t i = 0; i < MOST; i++) p[i * 512] = word(i), p[i * 512 + 511] = ~word(i);
+    return p;
+}
+// Read at random until many are kept, or on another kernel for a while.
+static int any;
+static void read_much(uint64_t *p) {
+    uint64_t s = 99;
+    for (int n = 0; field("/proc/meminfo", "SwapCached:") < 20480 && !(any && n == 60); n++) {
+        CHECK(n < 400);
+        for (int k = 0; k < 1000; k++) { size_t i = draw(&s) % MOST; CHECK(p[i * 512] == word(i) && p[i * 512 + 511] == ~word(i)); }
+    }
+}
+static void takes(size_t pages) {
+    uint64_t *q = mmap(NULL, pages * PAGE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    CHECK(q != MAP_FAILED);
+    for (size_t i = 0; i < pages; i++) {
+        q[i * 512] = ~word(i);
+        // Calls need memory of the kernel's own meanwhile.
+        if (i % 64 == 0) CHECK(field("/proc/meminfo", "MemFree:") > 0);
+    }
+    for (size_t i = 0; i < pages; i++) CHECK(q[i * 512] == ~word(i));
+    CHECK(!munmap(q, pages * PAGE));
+}
+
+// One process has read much back and sleeps, or needs more itself: what is free, on the disk as well, must do for it.
+static void crowd(void) {
+    uint64_t *p = much();
+    read_much(p);
+    printf("(kept %ld KiB, free %ld and %ld)\n", field("/proc/meminfo", "SwapCached:"), field("/proc/meminfo", "MemFree:"), field("/proc/meminfo", "SwapFree:"));
+    pid_t child = fork();
+    if (!child) { CHECK(!munmap(p, (size_t)MOST * PAGE)); takes(64 * 256); _exit(0); }
+    wait_ok(child);
+    puts("(another had room)");
+    read_much(p);
+    takes(60 * 256);
+    puts("(and itself)");
+    for (size_t i = 0; i < MOST; i++) CHECK(p[i * 512] == word(i) && p[i * 512 + 511] == ~word(i));
+}
+
+// Threads read much and change a little, while others come, take memory and go. So slots are taken from pages all the time.
+static uint64_t *shared_; static uint32_t times[MOST]; static atomic_int over; static atomic_long looks, changes;
+static uint64_t said(size_t i) { return word(i) + times[i] * UINT64_C(0x100000001b3); }
+static void *reads(void *arg) {
+    size_t me = (size_t)arg; uint64_t s = me * 977 + 5;
+    while (!atomic_load(&over)) for (int k = 0; k < 500; k++) {
+        size_t i = draw(&s) % (MOST / 4) * 4 + me; uint64_t *v = shared_ + i * 512;
+        CHECK(v[0] == said(i) && v[511] == ~said(i));
+        looks++;
+        if (draw(&s) % 64 == 0) times[i]++, v[0] = said(i), v[511] = ~said(i), changes++;
+    }
+    return NULL;
+}
+static void contend(int seconds) {
+    pthread_t t[4]; long most = 0; time_t end = time(NULL) + seconds; int n = 0;
+    shared_ = much();
+    for (size_t i = 0; i < 4; i++) CHECK(!pthread_create(&t[i], NULL, reads, (void *)i));
+    for (; time(NULL) < end; n++) {
+        for (int k = 0; k < 10; k++) { usleep(100000); long now = field("/proc/meminfo", "SwapCached:"); if (now > most) most = now; }
+        if (n % 2 == 0) { pid_t child = fork(); if (!child) { atomic_store(&over, 1); CHECK(!munmap(shared_, (size_t)MOST * PAGE)); takes(24 * 256); _exit(0); } wait_ok(child); } else takes(24 * 256);
+    }
+    atomic_store(&over, 1);
+    for (int i = 0; i < 4; i++) CHECK(!pthread_join(t[i], NULL));
+    for (size_t i = 0; i < MOST; i++) CHECK(shared_[i * 512] == said(i) && shared_[i * 512 + 511] == ~said(i));
+    printf("(%d came and went, %ld looks, %ld changes, at most %ld KiB kept)\n", n, atomic_load(&looks), atomic_load(&changes), most);
+    CHECK(any || most > 16384);
+}
+
+// Pages of a group with a limit are never put back, so copies of them would only take up room.
+static void limited_back(void) {
+    uint64_t *p = much();
+    CHECK(field("/proc/self/status", "VmSwap:") > 16384);
+    CHECK(!munmap(p + 80 * 256 * 512, (size_t)(MOST - 80 * 256) * PAGE));
+    put(GROUP "/a/memory.max", "104857600");
+    for (int n = 0; n < 2; n++) for (size_t i = 0; i < 80 * 256; i++) CHECK(p[i * 512] == word(i) && p[i * 512 + 511] == ~word(i));
+    CHECK(!field("/proc/self/status", "VmSwap:") && !field("/proc/meminfo", "SwapCached:"));
+    CHECK(field("/proc/meminfo", "SwapFree:") == field("/proc/meminfo", "SwapTotal:"));
+}
+
 int main(int argc, char **argv) {
     setbuf(stdout, NULL);
     mkdir("/dev", 0755);
@@ -259,7 +425,7 @@ int main(int argc, char **argv) {
     CHECK(total > 0 && !sysinfo(&s) && s.totalswap == (unsigned long)total * 1024 && s.freeswap == s.totalswap);
     CHECK(argc == 2);
     int read_error = !strcmp(argv[1], "read"), write_error = !strcmp(argv[1], "write");
-    int limited = !strcmp(argv[1], "limited"), near = !strcmp(argv[1], "near"), group = limited || near || !strcmp(argv[1], "group");
+    int limited = !strcmp(argv[1], "limited"), near = !strcmp(argv[1], "near"), back = !strcmp(argv[1], "back"), group = limited || near || back || !strcmp(argv[1], "group");
     child = fork();
     if (!child) {
         if (group) enter_group(limited ? "67108864" : "max");
@@ -267,6 +433,11 @@ int main(int argc, char **argv) {
         else if (near) near_limit();
         else if (!strcmp(argv[1], "squeezed")) squeezed(2, 6, 6);
         else if (!strncmp(argv[1], "squeezed", 8)) { int a, b, c; CHECK(sscanf(argv[1] + 8, "%d,%d,%d", &a, &b, &c) == 3); squeezed(a, b, c); }
+        else if (back) limited_back();
+        else if (!strcmp(argv[1], "kept")) kept();
+        else if (!strcmp(argv[1], "crowd")) crowd();
+        else if (!strcmp(argv[1], "crowd-any")) any = 1, crowd();
+        else if (!strncmp(argv[1], "contend", 7)) contend(atoi(argv[1] + 7));
         else pressure(read_error);
         _exit(0);
     }
@@ -285,6 +456,6 @@ int main(int argc, char **argv) {
     CHECK(!swapoff(DISK));
     CHECK(field("/proc/meminfo", "SwapTotal:") == 0);
     CHECK(!swapon(DISK, 0) && !swapoff(DISK));
-    puts(read_error ? "failed read signalled" : write_error ? "failed writes rolled back" : limited ? "limit kept" : near ? "room under a limit kept" : !strncmp(argv[1], "squeezed", 8) ? "six pages at once" : group ? "group round trip passed" : "swap round trip passed");
+    puts(read_error ? "failed read signalled" : write_error ? "failed writes rolled back" : limited ? "limit kept" : near ? "room under a limit kept" : !strncmp(argv[1], "squeezed", 8) ? "six pages at once" : back ? "a group with a limit keeps no copies" : *argv[1] == 'c' ? "copies make room" : group ? "group round trip passed" : "swap round trip passed");
     return 0;
 }

@@ -25,6 +25,15 @@ run_guest group 'group round trip passed'
 run_guest limited 'limit kept'
 run_guest near 'room under a limit kept'
 run_guest squeezed 'six pages at once'
+run_guest back 'a group with a limit keeps no copies'
+run_guest crowd 'copies make room'
+run_guest contend12 'copies make room'
+# Room for a copy of every page, or most would give up theirs.
+truncate -s 256M "$DISK"
+mkswap -q "$DISK"
+run_guest kept 'unchanged pages stay on the disk'
+truncate -s 96M "$DISK"
+mkswap -q "$DISK"
 # Reject a valid signature with a last page beyond the device.
 truncate -s 64M "$DISK"
 run_guest bad 'header refused'

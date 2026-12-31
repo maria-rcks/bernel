@@ -541,6 +541,37 @@ fn can_evict(e: u64) -> bool needs { Hw } {
     e & PTE_P != 0 && frame_mine(e & PTE_ADDR) && !group_limited(payer_of(e & PTE_ADDR))
 }
 
+/// Whether a page is on the disk just as it is in memory. One that may be written to never is.
+fn on_disk(e: u64) -> bool needs { Hw } { e & PTE_W == 0 && swap_is_kept(e & PTE_ADDR) }
+
+/// Give up the frames of pages that are on the disk as well, from `at` on. Returns the address after them, or 0 if there
+/// was none. The space is held alone.
+fn page_rest(space: u64, at: u64, entry: u64, stop: u64, avoid: u64, stay: u64, update_hand: bool) -> u64 needs { Hw } {
+    let list = swap_list()
+    if list == 0 { return 0 }
+    let n: u64 = 0
+    while n < SWAP_RUN && at + n * PAGE < stop && at + n * PAGE != avoid {
+        let e = Hw.vr64(entry + n * 8)
+        if !can_evict(e) || !on_disk(e) || was_fetched(space, at + n * PAGE, stay) { break }
+        // The entry takes over the slot's reference. `swapoff` may have been faster.
+        let slot = swap_kept_take(e & PTE_ADDR)
+        if slot == 0 { break }
+        Hw.store_rel64(entry + n * 8, slot * PAGE | PTE_SWAP)
+        Hw.w64(list + n * 8, e & PTE_ADDR)
+        n += 1
+    }
+    if n != 0 {
+        if update_hand { Hw.w64(space + S_HAND, at + n * PAGE) }
+        // Others may still read them until they have forgotten.
+        forget_pages(space, at, n)
+        pages_count(space, NONE - n + 1)
+        Hw.w64(space + S_SWAPPED, space_swapped(space) + n)
+        for i in 0..n { frame_free(Hw.r64(list + i * 8)) }
+    }
+    swap_list_free(list)
+    if n == 0 { 0 } else { at + n * PAGE }
+}
+
 /// Hold the space alone through the transfer. The disk is dedicated, so this waits only on virtio,
 /// never on a file lock that might already be held by the faulting thread.
 /// Returns the address after the reclaimed run, or 0 if nothing was reclaimed.
@@ -550,7 +581,7 @@ fn page_out(space: u64, at: u64, entry: u64, stop: u64, avoid: u64, stay: u64, u
     let n: u64 = 0
     while n < SWAP_RUN && at + n * PAGE < stop && at + n * PAGE != avoid {
         let e = Hw.vr64(entry + n * 8)
-        if !can_evict(e) || was_fetched(space, at + n * PAGE, stay) { break }
+        if !can_evict(e) || on_disk(e) || was_fetched(space, at + n * PAGE, stay) { break }
         Hw.w64(list + n * 8, e)
         n += 1
     }
@@ -603,7 +634,11 @@ fn reclaim_range(space: u64, from: u64, to: u64, avoid: u64, stay: u64, update_h
                 let entry = DIRECT + (table & PTE_ADDR) + (at / PAGE % 512) * 8
                 while at < stop {
                     let e = Hw.vr64(entry)
-                    if at != avoid && can_evict(e) && !was_fetched(space, at, stay) { return page_out(space, at, entry, stop, avoid, stay, update_hand) }
+                    if at != avoid && can_evict(e) && !was_fetched(space, at, stay) {
+                        // Its slot may be taken from it just then. It is like any other page after that.
+                        let next = if on_disk(e) { page_rest(space, at, entry, stop, avoid, stay, update_hand) } else { 0 }
+                        return if next != 0 { next } else { page_out(space, at, entry, stop, avoid, stay, update_hand) }
+                    }
                     at += PAGE
                     entry += 8
                 }
@@ -806,10 +841,14 @@ fn page_in(space: u64, at: u64, write: bool, exec: bool) -> Fault needs { Hw } {
     }
     let at = at - own * PAGE
     let entry = entry - own * 8
-    // Other spaces still see the immutable disk copy. Each new frame is private even on a read fault.
+    // Other spaces still see the immutable disk copy. Each new frame is private even on a read fault. One that isn't
+    // written to now keeps its slot, and gives no right to write until it lets go of that.
     for i in 0..count {
-        Hw.store_rel64(entry + i * 8, Hw.r64(list + i * 8) | page_flags(a.prot))
-        swap_drop(first + i)
+        let new = Hw.r64(list + i * 8)
+        // A page that a group with a limit pays for is never put back, so a slot would be of no use to it.
+        let keeps = !(write && i == own) && !group_limited(payer_of(new)) && swap_keep(new, first + i)
+        Hw.store_rel64(entry + i * 8, new | (page_flags(a.prot) & (if keeps { PTE_W ^ NONE } else { NONE })))
+        if !keeps { swap_drop(first + i) }
     }
     swap_list_free(list)
     pages_count(space, count)
@@ -975,7 +1014,8 @@ fn copy_on_write(space: u64, va: u64, slot: u64, e: u64, prot: u64) -> Fault nee
     let old = e & PTE_ADDR
     if frame_mine(old) {
         // Others at most remember it as read-only, and come here to find it writable. Nobody can share it anew
-        // meanwhile: a fork has the space alone.
+        // meanwhile: a fork has the space alone. What the disk has is out of date from here on.
+        if frame_marked(old) { swap_let_go(old) }
         let _ = Hw.cas64(slot, e, old | page_flags(prot))
         tlb_page(va)
         return .Served
@@ -1271,7 +1311,7 @@ fn pages_protect(space: u64, a: Area, mut first: u64, mut last: u64) needs { Hw 
         let e = Hw.r64(slot)
         if e != 0 && e & PTE_SWAP == 0 {
             // Writing to a page others have, or to a file's, goes through a fault first.
-            let direct = if a.shared == 1 { a.file == 0 } else { frame_mine(e & PTE_ADDR) }
+            let direct = if a.shared == 1 { a.file == 0 } else { frame_mine(e & PTE_ADDR) && !swap_is_kept(e & PTE_ADDR) }
             let new = (e & PTE_ADDR) | (if direct { flags } else { flags & (PTE_W ^ 0xffff_ffff_ffff_ffff) })
             Hw.w64(slot, new)
             let loses = (e & PTE_P != 0 && new & PTE_P == 0) || (e & PTE_W != 0 && new & PTE_W == 0) || (e & PTE_NX == 0 && new & PTE_NX != 0)

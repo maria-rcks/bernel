@@ -293,23 +293,41 @@ pub fn shares_start() needs { Hw } {
 @inline
 fn share_at(frame: u64) -> u64 needs { Hw } { global(V_SHARES) + frame / PAGE * 8 }
 
+/// In the word of who pays: the frame's contents are also in a slot of the swap disk, see [[swap_keep]]. The bit is free as
+/// long as no group lies above 512 GiB.
+const KEPT_MARK: u64 = 1 << 31
+fn has_marks() -> bool needs { Hw } { global(V_SHARES_LEN) <= 1 << 27 }
+
+/// Mark a frame so. False when this machine has no bit for it. Only its one owner may do this.
+pub fn frame_mark(frame: u64) -> bool needs { Hw } {
+    if !has_marks() { return false }
+    let _ = Hw.or64(share_at(frame), KEPT_MARK << 32)
+    true
+}
+
+/// Whether it was marked. The slot may have been given up since.
+pub fn frame_marked(frame: u64) -> bool needs { Hw } { Hw.vr32(share_at(frame) + 4).to_u64() & KEPT_MARK != 0 && has_marks() }
+
 /// Control group `g` pays for a new frame until it is free again.
 pub fn payer_note(frame: u64, g: u64, kind: u64) needs { Hw } { Hw.w32(share_at(frame) + 4, (((g - DIRECT) >> 8) | kind).to_u32()) }
 
 /// The control group that pays for a frame, or 0. Only for who knows that the frame stays.
 pub fn payer_of(frame: u64) -> u64 needs { Hw } {
-    let v = Hw.r32(share_at(frame) + 4).to_u64()
+    let v = Hw.r32(share_at(frame) + 4).to_u64() & (if has_marks() { KEPT_MARK - 1 } else { 0xffff_ffff })
     if v == 0 { 0 } else { DIRECT + (v >> 2 << 10) }
 }
 
 /// The last owner of a frame leaves. Interrupts are off.
 @inline
 fn frame_ends(at: u64) needs { Hw } {
-    let payer = Hw.r32(at + 4)
-    if payer != 0 {
-        Hw.w32(at + 4, 0)
-        group_paid_back(DIRECT + (payer.to_u64() >> 2 << 10), payer.to_u64() & 3)
+    let payer = Hw.r32(at + 4).to_u64()
+    if payer == 0 { return }
+    Hw.w32(at + 4, 0)
+    if payer & KEPT_MARK != 0 && has_marks() {
+        payer = payer - KEPT_MARK
+        swap_let_go((at - global(V_SHARES)) / 8 * PAGE)
     }
+    if payer != 0 { group_paid_back(DIRECT + (payer >> 2 << 10), payer & 3) }
 }
 
 /// One more owner. Only an owner may do this.

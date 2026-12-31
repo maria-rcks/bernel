@@ -1066,7 +1066,7 @@ fn meminfo_text(x: u64) needs { Hw } {
     memory_line(x, "MemAvailable", free + files - kept)
     memory_line(x, "Buffers", 0)
     memory_line(x, "Cached", files)
-    memory_line(x, "SwapCached", 0)
+    memory_line(x, "SwapCached", Hw.vr64(Hw.at_k_vars() + V_SWAP_KEPT))
     let (_, total, used) = swap_counts()
     memory_line(x, "SwapTotal", total)
     memory_line(x, "SwapFree", total - used)
