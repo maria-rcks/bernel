@@ -155,6 +155,18 @@ So this wins back what the wake-ups had cost. That those cost trips to the host 
 
 A build of `bat` at a host load of 15 to 20 took 132.0 and 131.4 s before, and 131.6, 122.4 and 127.4 s after.
 
+### Not tested yet: a paused processor on real hardware
+
+That a paused processor really forgets isn't shown. The machine this was measured on is itself a virtual machine, and there a fault planted on purpose goes unnoticed: a kernel that skips paused processors without marking them passes every test. Most likely the outer host empties the translations whenever it switches, so nothing old is left to find. What is known is that KVM did what was asked: it emptied translations 26,245 times in a run with the marks and 2,637 times in one without.
+
+A test that means something needs:
+
+- **KVM on bare metal**, not in a virtual machine, once with an Intel and once with an AMD processor. `cat /sys/module/kvm_*/parameters/ept` or `npt` must say that it uses nested page tables, and `systemd-detect-virt` must say `none`.
+- **A host with fewer processors than the guest**, so that some are always paused: 8 or 16 for the guest on 2 of the host's, with `taskset`, and something else that keeps those two busy.
+- **The planted fault first.** In `host_forgets` (`kernel/apic.blood`) return `was & PAUSED != 0` and leave the mark out. `test/programs/threads.c` checks a page that changes hands while other threads read it, and must see an old page with this kernel. If it doesn't within an hour, the machine can't show the fault, and a pass of the real kernel says nothing.
+- **Then the real kernel**, for at least ten times as long as the planted one took to fail, also with swapping.
+- **A look at the host's counters** (`query-stats` over QMP): `tlb_flush` must grow with the marks, or the host didn't offer them.
+
 ## Fresh memory, and swapping
 
 In a virtual machine the first touch of a page is a trip to the host. Where the host has no large pages free, that is one for every 4 KiB, and a program that fills much memory waits for each. While one takes fresh memory fast, processors without a thread now touch and clear what comes next, up to 8 MiB ahead. They stop for any thread, and when memory runs short.
