@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sched.h>
@@ -83,6 +84,27 @@ static int short_late(int show, int *out) {
 }
 static void short_one(int show) { int out, late = short_late(show, &out); printf("a short one among many: late %d, kept out %d\n", late, out); }
 
+// `sched fresh`: a thread that is woken must not go to a busy processor while others are idle, also when those clear memory
+// for a program that fills fresh one. The first woken thread stays busy, and the second is woken meanwhile.
+static int f_bell[2]; static volatile int f_got[2], f_cpu[2], f_let, f_full, f_dirty, f_enough;
+static void *f_wakes(void *a) { long i = (long)a; for (int seen_ = 0;;) { syscall(SYS_futex, &f_bell[i], 0, seen_, 0, 0, 0); int now = __atomic_load_n(&f_bell[i], __ATOMIC_ACQUIRE); if (now == seen_) continue; seen_ = now; if (now < 0) return 0; f_cpu[i] = here(), __atomic_store_n(&f_got[i], now, __ATOMIC_RELEASE); if (!i) while (f_let != now) {} } }
+static void *f_fills(void *a) { size_t size = (size_t)a; volatile long *p = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); for (size_t i = 0; i < size / 8 && !f_enough; i += 512) { if (p[i] | p[i + 200] | p[i + 511]) f_dirty++; p[i] = p[i + 200] = p[i + 511] = -1; } munmap((void *)p, size); f_full = 1; return 0; }
+static void f_rings(int i, int v) { __atomic_store_n(&f_bell[i], v, __ATOMIC_RELEASE), syscall(SYS_futex, &f_bell[i], 1, 1, 0, 0, 0); }
+// Returns in how many rounds at least half of the wake-ups went to the busy one. One alone may have met it as it changed.
+static int f_round(size_t size, int *many) {
+    pthread_t t[3]; int busy_ = 0, k = 0; long end = stamp() + 35000000000; f_full = f_enough = 0, *many = 0; for (long i = 0; i < 2; i++) f_bell[i] = f_got[i] = 0, pthread_create(&t[i], 0, f_wakes, (void *)i); usleep(20000); if (size) pthread_create(&t[2], 0, f_fills, (void *)size);
+    while (size ? !f_full && stamp() < end : k < 100) {
+        int met = 0; f_rings(0, ++k); while (f_got[0] != k) sched_yield();
+        for (int j = 1; j <= 8; j++) { int v = k * 8 + j; f_rings(1, v); while (f_got[1] != v) sched_yield(); met += f_cpu[1] == f_cpu[0]; long until = stamp() + 60000; while (stamp() < until) {} }
+        busy_ += met >= 4, ++*many, f_let = k; long until = stamp() + 100000 + k * 7919l % 300000; while (stamp() < until) {}
+    }
+    f_enough = 1; for (int i = 0; i < 2; i++) f_rings(i, -1), pthread_join(t[i], 0); if (size) pthread_join(t[2], 0); return busy_;
+}
+static void fresh(int show) {
+    int many[2] = {1, 1}, got[2] = {0}; long all = sysconf(_SC_PHYS_PAGES) * 4096l; if (sysconf(_SC_NPROCESSORS_ONLN) > 3) got[0] = f_round(all / 8 * 5, &many[0]), got[1] = f_round(0, &many[1]);
+    printf("woken on a busy processor: beside one that fills memory %d, alone %d, fresh memory wasn't empty %d\n", got[0] > many[0] / 200 + 2, got[1] > many[1] / 200 + 2, f_dirty); if (show) printf("(%d of %d, %d of %d)\n", got[0], many[0], got[1], many[1]);
+}
+
 // The priority of reads and writes: which there are, whose may be changed, and who gets it from whom.
 static long io_get(int kind, int who) { return syscall(SYS_ioprio_get, kind, who); }
 static long io_set(int kind, int who, int v) { return syscall(SYS_ioprio_set, kind, who, v); }
@@ -99,6 +121,7 @@ static void io_priorities(void) {
 
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "two")) { two(1), tcdrain(1); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "fresh")) { fresh(1), tcdrain(1); return 0; }
     if (argc > 1 && !strcmp(argv[1], "short")) { short_one(1), tcdrain(1); return 0; }
     if (argc > 1) { printf("%s: slack %ld\n", argv[1], slack()); return 0; }
     int s, p; struct sched_param q = {5}; struct timespec t; struct attr a; pthread_t th;

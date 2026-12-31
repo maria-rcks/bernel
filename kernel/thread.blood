@@ -985,18 +985,17 @@ pub fn threads_serve() needs { Hw } {
         let _ = Hw.or64(word, bit)
         // Look once more: who added a thread before seeing the bit doesn't send an interrupt.
         if !anything_ready() {
-            let since = nanos()
-            if ahead_lacks() {
-                idle_cleans()
-                continue
+            if ahead_lacks() { idle_cleans() } else {
+                let since = nanos()
+                if !look_around(since) {
+                    Hw.sti_hlt()
+                    Hw.cli()
+                }
+                // The next pause is likely as long as the last ones.
+                set_this_cpu(C_PAUSES, (this_cpu(C_PAUSES) * 3 + smaller(nanos() - since, LOOK_LONGEST * 8)) / 4)
             }
-            if !look_around(since) {
-                Hw.sti_hlt()
-                Hw.cli()
-            }
-            // The next pause is likely as long as the last ones.
-            set_this_cpu(C_PAUSES, (this_cpu(C_PAUSES) * 3 + smaller(nanos() - since, LOOK_LONGEST * 8)) / 4)
         }
+        // Whatever it did, from here on it may get a thread, and must not count as idle then.
         let _ = Hw.and64(word, bit ^ 0xffff_ffff_ffff_ffff)
         // Two may have come before the first was taken. This processor runs one of them.
         if Hw.vr64(Hw.cpu() + C_READY + 32) > 1 { idle_call() }
