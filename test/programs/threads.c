@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -81,6 +82,18 @@ static void fences(void) {
     for (int i = 1; i <= 6000; i++) { f_mine = f_its = 0, __atomic_store_n(&round_, i, __ATOMIC_SEQ_CST); for (volatile int w = 0; w < i % 50; w++); f_its = 1; failed += FENCE(kinds[i % 3]) != 0; f_two = f_mine; for (int w = 0; __atomic_load_n(&f_ready, __ATOMIC_ACQUIRE) != i; w++) if (w > 100000) sched_yield(); both += !f_one && !f_two; }
     f_done = 1, pthread_join(l, 0), printf("both missed it %ld, failed %ld, all of them %ld\n", both, failed, FENCE(1));
 }
+// One page changes hands all the time, and nobody may see an older one than was announced: neither when a processor is asked
+// to forget, nor when the host has paused it, for which this wants more processors than the host has. Many short sleeps
+// beside it have interrupts come everywhere.
+static volatile long *volatile h_page; static long h_told, h_old; static volatile int h_over; static __thread sigjmp_buf h_back; static __thread volatile int h_tries;
+static void h_hit(int s) { if (h_tries) siglongjmp(h_back, 1); _exit(99); }
+static void *h_reads(void *a) { while (!h_over) { long told = __atomic_load_n(&h_told, __ATOMIC_ACQUIRE), v; if (!sigsetjmp(h_back, 1)) { h_tries = 1, v = *h_page, h_tries = 0; if (v < told) __atomic_add_fetch(&h_old, 1, __ATOMIC_RELAXED); } h_tries = 0; } return 0; }
+static void *h_sleeps(void *a) { struct timespec t = {0, 30000}; while (!h_over) nanosleep(&t, 0); return 0; }
+static void hands(void) {
+    int rw = PROT_READ | PROT_WRITE, pa = MAP_PRIVATE | MAP_ANONYMOUS; pthread_t t[8]; long *at = mmap(0, 4096, rw, pa, -1, 0), turns = 0; *at = h_told = 1, h_page = at; signal(SIGSEGV, h_hit); for (int i = 0; i < 8; i++) pthread_create(t + i, 0, i < 4 ? h_reads : h_sleeps, 0);
+    struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a); do { long n = ++turns + 1, *q = mmap(0, 4096, rw, pa, -1, 0); *q = n; if (mprotect(at, 4096, PROT_READ) || mremap(q, 4096, 4096, MREMAP_MAYMOVE | MREMAP_FIXED, at) != at) bad++; __atomic_store_n(&h_told, n, __ATOMIC_RELEASE); clock_gettime(CLOCK_MONOTONIC, &b); } while ((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000 < 1500);
+    h_over = 1; for (int i = 0; i < 8; i++) pthread_join(t[i], 0); signal(SIGSEGV, SIG_DFL); printf("a page that changes hands: often %d, an old one seen %ld, bad %ld\n", turns > 100, h_old, (long)bad);
+}
 int main(void) {
     setvbuf(stdout, 0, _IONBF, 0);
     all(add, N), printf("counter %ld, bad %ld\n", count, (long)bad);
@@ -106,6 +119,7 @@ int main(void) {
     pthread_mutex_lock(&m);
     printf("timed wait: %s\n", strerror(pthread_cond_timedwait(&full, &m, &ts)));
     fences();
+    hands();
     int st, pid = fork();
     if (!pid) { pthread_create(t, 0, watch, (page = malloc(1), *page = 1, (void *)0)); usleep(5000); exit(9); }
     waitpid(pid, &st, 0), printf("exit with a busy thread: %d\n", WEXITSTATUS(st));

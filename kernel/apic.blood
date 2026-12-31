@@ -95,9 +95,12 @@ pub fn apic_send(to: u64, command: u64) needs { Hw } {
         Hw.wrmsr(R_COMMAND, (to << 32) | command)
         return
     }
+    // Two registers: an interrupt in between that sends something itself would change whom this one goes to.
+    let flags = Hw.irq_save()
     Hw.vw32(register(0x831), ((to & 0xff) << 24).to_u32())
     Hw.vw32(register(R_COMMAND), command.to_u32())
     while Hw.vr32(register(R_COMMAND)) & 0x1000 != 0 { Hw.pause() }
+    Hw.irq_restore(flags)
 }
 
 /// Send an NMI to every other processor that can take one. One that is still starting would reset the machine.

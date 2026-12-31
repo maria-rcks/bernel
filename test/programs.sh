@@ -56,6 +56,10 @@ if [ -r out/blibc/lib/libc.a ]; then
   CPU_FLAGS=,-fsgsbase one blibc-arch-prctl 2 512M 33 'hello from /blibc' init=/blibc &
 fi
 CPU_FLAGS=,-fsgsbase one no-fsgsbase 2 512M 33 'busy thread: 9' init=/threads-glibc &
+# Processors that clear memory ahead and are idle all the same, and the older interrupt controller, whose commands are two writes
+# (KVM's one call for several processors would hide that).
+one sched-fresh 6 3G 33 'fills memory 0, alone 0, fresh memory wasn.t empty 0' 'init=/sched -- fresh' &
+CPU_FLAGS=,-x2apic,-kvm-pv-ipi,-kvm-pv-tlb-flush one threads-old-apic 8 1G 33 'often 1, an old one seen 0, bad 0' init=/threads &
 one gs 4 512M 33 'gs program done, 0 bad' 'init=gs everywhere runs=3' &
 one harm-everywhere 8 2G 33 'the kernel is still there' init=/harm &
 one step 4 512M 35 'program killed: debug trap' 'init=step everywhere runs=3' &
