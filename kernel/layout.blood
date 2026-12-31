@@ -105,6 +105,8 @@ pub const V_AHEAD_COUNT: u64 = 4552
 pub const V_AHEAD_MOST: u64 = 4560
 pub const V_AHEAD_LAST: u64 = 4568
 pub const V_AHEAD_BUSY: u64 = 4576
+/// What KVM offers, as its own number of it says: see [[host_helps]].
+pub const V_HOST_HELPS: u64 = 4584
 /// Page tables of programs.
 pub const V_PAGE_TABLES: u64 = 1832
 /// Where `main` waits for programs to end.

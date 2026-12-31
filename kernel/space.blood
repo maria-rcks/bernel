@@ -286,29 +286,73 @@ fn forget_pages(space: u64, from: u64, count: u64) needs { Hw } {
     if few { for i in 0..count { tlb_page(from + i * PAGE) } } else { tlb_all() }
     Hw.fence()
     let what = if few { from | count } else { NONE }
-    // Tell all of them first and wait then, so they do it at the same time.
-    for round in 0..2 {
-        let me = this_cpu(C_INDEX)
+    // Tell all of them first and wait then, so they do it at the same time. One that the host has paused forgets when it
+    // goes on, and nobody waits for that.
+    let me = this_cpu(C_INDEX)
+    let told: [u64; 4] = [0, 0, 0, 0]
+    let least = NEVER
+    let most: u64 = 0
+    let n: u64 = 0
+    for word in 0..4 {
+        let bits = Hw.vr64(space + S_CPUS + word * 8)
+        if word == me / 64 { bits = bits & ((1 << (me % 64)) ^ NONE) }
+        while bits != 0 {
+            let bit = bits & (0xffff_ffff_ffff_ffff - bits + 1)
+            let cpu = cpu_at(word * 64 + lowest(bits))
+            bits = bits & (bits - 1)
+            if host_forgets(cpu) { continue }
+            // Two wishes at once become the wish to forget all.
+            if Hw.cas64(cpu + C_FORGET_WHAT, 0, what) != 0 { let _ = Hw.swap64(cpu + C_FORGET_WHAT, NONE) }
+            let _ = Hw.add64(cpu + C_FORGET, 1)
+            told[word] = told[word] | bit
+            let apic = Hw.r64(cpu + C_APIC)
+            least = smaller(least, apic)
+            most = larger(most, apic)
+            n += 1
+        }
+    }
+    if n == 0 { return }
+    if n == 1 || most - least >= 128 || !forget_send(told, least) {
         for word in 0..4 {
-            let bits = Hw.vr64(space + S_CPUS + word * 8)
-            if word == me / 64 { bits = bits & ((1 << (me % 64)) ^ NONE) }
+            let bits = told[word]
             while bits != 0 {
-                let cpu = cpu_at(word * 64 + lowest(bits))
+                apic_send(Hw.r64(cpu_at(word * 64 + lowest(bits)) + C_APIC), VECTOR_FORGET)
                 bits = bits & (bits - 1)
-                if round == 0 {
-                    // Two wishes at once become the wish to forget all.
-                    if Hw.cas64(cpu + C_FORGET_WHAT, 0, what) != 0 { let _ = Hw.swap64(cpu + C_FORGET_WHAT, NONE) }
-                    let _ = Hw.add64(cpu + C_FORGET, 1)
-                    apic_send(Hw.r64(cpu + C_APIC), VECTOR_FORGET)
-                } else {
-                    // The newest ticket there is ours or a later one. A processor that came into the space since the
-                    // first round read the tables afresh, and waiting for its older ticket does no harm.
-                    let ticket = Hw.load_acq64(cpu + C_FORGET)
-                    while Hw.load_acq64(cpu + C_FORGOTTEN) < ticket { Hw.pause() }
-                }
             }
         }
     }
+    for word in 0..4 {
+        let bits = told[word]
+        while bits != 0 {
+            let cpu = cpu_at(word * 64 + lowest(bits))
+            bits = bits & (bits - 1)
+            // The newest ticket there is ours or a later one. A processor that came into the space since it was told read
+            // the tables afresh, and waiting for its older ticket does no harm.
+            let ticket = Hw.load_acq64(cpu + C_FORGET)
+            let looks: u64 = 0
+            while Hw.load_acq64(cpu + C_FORGOTTEN) < ticket {
+                Hw.pause()
+                looks += 1
+                // The host may have paused it since. Then its interrupt comes later, for nothing.
+                if looks % 256 == 0 && host_forgets(cpu) { break }
+            }
+        }
+    }
+}
+
+/// Interrupt all in `told`, whose numbers begin with `least`, at once.
+fn forget_send(told: [u64; 4], least: u64) -> bool needs { Hw } {
+    let low: u64 = 0
+    let high: u64 = 0
+    for word in 0..4 {
+        let bits = told[word]
+        while bits != 0 {
+            let at = Hw.r64(cpu_at(word * 64 + lowest(bits)) + C_APIC) - least
+            bits = bits & (bits - 1)
+            if at < 64 { low = low | (1 << at) } else { high = high | (1 << (at - 64)) }
+        }
+    }
+    host_sends(low, high, least, VECTOR_FORGET)
 }
 
 /// The interrupt of [[forget_pages]].

@@ -48,6 +48,8 @@ echo 'crc32c|crc: u64, v: u64|u64|i64 %c, i64 %v|i64|%r = call i64 asm "crc32q $
 echo 'crc32c8|crc: u64, v: u8|u64|i64 %c, i8 %v|i64|%r = call i64 asm "crc32b $1, $0", "=r,q,0,~{flags}"(i8 %v, i64 %c);;ret i64 %r'
 # A call to KVM: AMD's instruction and Intel's.
 echo 'vmmcall|what: u64, a: u64, b: u64||i64 %n, i64 %a, i64 %b|void|%r = call i64 asm sideeffect "vmmcall", "={ax},0,{bx},{cx},~{memory}"(i64 %n, i64 %a, i64 %b);;ret void'
+echo 'vmmcall4|what: u64, a: u64, b: u64, c: u64, d: u64|u64|i64 %n, i64 %a, i64 %b, i64 %c, i64 %d|i64|%r = call i64 asm sideeffect "vmmcall", "={ax},0,{bx},{cx},{dx},{si},~{memory}"(i64 %n, i64 %a, i64 %b, i64 %c, i64 %d);;ret i64 %r'
+echo 'vmcall4|what: u64, a: u64, b: u64, c: u64, d: u64|u64|i64 %n, i64 %a, i64 %b, i64 %c, i64 %d|i64|%r = call i64 asm sideeffect "vmcall", "={ax},0,{bx},{cx},{dx},{si},~{memory}"(i64 %n, i64 %a, i64 %b, i64 %c, i64 %d);;ret i64 %r'
 echo 'vmcall|what: u64, a: u64, b: u64||i64 %n, i64 %a, i64 %b|void|%r = call i64 asm sideeffect "vmcall", "={ax},0,{bx},{cx},~{memory}"(i64 %n, i64 %a, i64 %b);;ret void'
 echo 'rdrand||u64||i64|%v = call i64 asm sideeffect "1: rdrand $0; jnc 1b", "=r,~{flags}"();;ret i64 %v'
 echo 'xsetbv|v: u64||i64 %v|void|%l = trunc i64 %v to i32;;%s = lshr i64 %v, 32;;%h = trunc i64 %s to i32;;call void asm sideeffect "xsetbv", "{cx},{ax},{dx}"(i32 0, i32 %l, i32 %h);;ret void'

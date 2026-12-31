@@ -173,11 +173,41 @@ pub fn has_deadline() -> bool needs { Hw } { this_cpu(C_HAS_DEADLINE) == 1 }
 /// Ask KVM to keep account of the time it takes this processor away, if it can.
 pub fn steal_start() needs { Hw } {
     if !on_kvm() { return }
-    if (Hw.cpuid_ab(0x4000_0001, 0) >> 5) & 1 == 0 { return }
+    let offers = Hw.cpuid_ab(0x4000_0001, 0) & 0xffff_ffff
+    if (offers >> 5) & 1 == 0 { return }
+    set_global(V_HOST_HELPS, offers)
     let page = frame_for_good()
     Hw.wrmsr(0x4b56_4d03, page | 1)
     set_this_cpu(C_STEAL, DIRECT + page)
     if (Hw.cpuid_ab(0x4000_0001, 0) >> 6) & 1 == 1 { Hw.wrmsr(0x4b56_4d04, (page + S_QUIET_END) | 1) }
+}
+
+/// Among what KVM offers: it forgets translations for a processor it has paused, and sends an interrupt to many at once.
+const HELPS_FORGET: u64 = 1 << 9
+const HELPS_SEND: u64 = 1 << 11
+/// In the account of stolen time: a byte that says whether the host has paused the processor, and one bit in it that asks to
+/// forget all translations before it goes on.
+const S_PAUSED: u64 = 16
+const PAUSED: u32 = 1
+const PAUSED_FORGET: u32 = 2
+
+/// Have the host forget all translations of a processor before that runs again. False when it runs now, or when the host
+/// can't. The tables must say the new thing already.
+pub fn host_forgets(cpu: u64) -> bool needs { Hw } {
+    if global(V_HOST_HELPS) & HELPS_FORGET == 0 { return false }
+    let at = Hw.vr64(cpu + C_STEAL)
+    if at == 0 { return false }
+    let was = Hw.vr32(at + S_PAUSED)
+    was & PAUSED != 0 && (was & PAUSED_FORGET != 0 || Hw.cas32(at + S_PAUSED, was, was | PAUSED_FORGET) == was)
+}
+
+/// Send interrupt `vector` to the processors with the numbers `least` and up that have a bit in `low` and `high`, in one
+/// trip to the host. False when that can't be done.
+pub fn host_sends(low: u64, high: u64, least: u64, vector: u64) -> bool needs { Hw } {
+    if global(V_HOST_HELPS) & HELPS_SEND == 0 { return false }
+    // It returns how many it reached, or an error, which is a negative number.
+    let n = if global(V_AMD) == 1 { Hw.vmmcall4(10, low, high, least, vector) } else { Hw.vmcall4(10, low, high, least, vector) }
+    n != 0 && n >> 63 == 0
 }
 
 /// Nanoseconds the host kept this processor from running since the start; 0 when it doesn't say.
