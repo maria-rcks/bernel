@@ -805,13 +805,32 @@ fn next_shared(old: u64, goes_on: bool) -> u64 needs { Hw } {
     there
 }
 
+/// Whether a processor without a thread was just given one and is on its way to it. A busy one that only gives way for a
+/// moment must not be faster: the woken thread would push out the running one, and the other processor wake for nothing.
+/// Processors that have nothing to do may take it at any time.
+fn is_coming(cpu: u64) -> bool needs { Hw } {
+    if Hw.vr64(cpu + C_READY + 32) != 1 || Hw.vr64(cpu + C_THREAD) != Hw.vr64(cpu + C_IDLE) { return false }
+    let list = cpu + C_READY
+    let flags = lock_irq(list)
+    let t = Hw.r64(list + 16)
+    // When it was woken, see [[early]].
+    let coming = t != 0 && nanos() < Hw.r64(t + T_LEFT) + COMING_MOST
+    unlock(list, flags)
+    coming
+}
+
+/// How long that may take. After that whoever is first may have the thread: the host may have stopped that processor.
+const COMING_MOST: u64 = TICK_NANOS
+
 fn next_thread(old: u64, goes_on: bool) -> u64 needs { Hw } {
     let t = if global(V_SHARING) | global(V_NICED) == 0 { ready_take(Hw.cpu(), old) } else { next_shared(old, goes_on) }
     if t != 0 { return t }
     let me = this_cpu(C_INDEX)
     let n = global(V_CPUS)
     for i in 1..n {
-        let other = ready_take(cpu_at((me + i) % n), old)
+        let from = cpu_at((me + i) % n)
+        if goes_on && is_coming(from) { continue }
+        let other = ready_take(from, old)
         if other != 0 { return other }
     }
     0
