@@ -1329,11 +1329,23 @@ pub fn programs_run() -> bool needs { Hw } {
 fn everything_back() -> bool needs { Hw } {
     let before = global(V_FRAMES_BEFORE)
     let after = frames_count()
+    // The kernel's own threads may just be moving one from a list to another, and it is counted twice or not at all. So the
+    // number counts when it is right twice in a row. What is lost stays lost.
+    let end = nanos() + 100_000_000
+    let right = after == before
+    let sure = false
+    while !sure && nanos() < end {
+        sleep_prepare()
+        sleep_until(nanos() + 1_000_000)
+        after = frames_count()
+        sure = right && after == before
+        right = after == before
+    }
     let files = objects_live(K_FILE)
     let pipes = objects_live(K_PIPE)
     let processes = objects_live(K_PROCESS)
     let spaces = objects_live(K_SPACE) + objects_live(K_AREA)
-    if before == after && files + pipes + processes + spaces == 0 { return true }
+    if sure && files + pipes + processes + spaces == 0 { return true }
     let flags = log_start()
     put("not given back: frames ")
     put_dec(before)
