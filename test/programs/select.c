@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -26,6 +27,12 @@ static void look(const char *what, int n, const char *r, const char *w, long us)
     for (int i = 3; i < 20; i++) if (FD_ISSET(i, &a)) putchar('a' + i - 3); printf("] ["); for (int i = 3; i < 20; i++) if (FD_ISSET(i, &b)) putchar('a' + i - 3); puts("]");
 }
 static unsigned char out[1 << 21], in[1 << 21];
+// Thousands of descriptors, and sets that aren't given: what was in the kernel's memory before isn't asked for.
+static void many(void) {
+    static unsigned char set[1250], dirt[65536]; struct rlimit l = {10000, 10000}; int p[2], q[2]; struct timeval t = {0, 0}; setrlimit(RLIMIT_NOFILE, &l), pipe(p), dup2(p[0], 9000), memset(dirt, 0xff, sizeof dirt);
+    for (int i = 0; i < 20; i++) { pipe(q); long w = write(q[1], dirt, sizeof dirt); while (w > 0) w -= read(q[0], dirt, w); close(q[0]), close(q[1]); }
+    set[9000 / 8] = 1 << 9000 % 8, say("one of thousands", syscall(SYS_select, 9001, set, 0, 0, &t)), write(p[1], "x", 1), set[9000 / 8] = 1 << 9000 % 8, say("it has something", syscall(SYS_select, 9001, set, 0, 0, &t)), printf("it is that one %d\n", set[9000 / 8] == 1 << 9000 % 8), close(9000), close(p[0]), close(p[1]);
+}
 static void sizes(void) { // How much a pipe holds, and that nothing is lost when that changes.
     int p[2]; signal(SIGPIPE, SIG_IGN), pipe2(p, O_NONBLOCK), say("holds", fcntl(p[0], F_GETPIPE_SZ)); for (long i = 0; i < sizeof out; i++) out[i] = i * 7 + i / 4096;
     long ask[] = {0, 1, 5000, 65537, 1 << 20, (1 << 20) + 1, 0x80000001}; for (int i = 0; i < 7; i++) printf("asked for %ld, ", ask[i]), say("got", fcntl(p[1], F_SETPIPE_SZ, ask[i])), printf("then %d\n", fcntl(p[0], F_GETPIPE_SZ));
@@ -66,6 +73,6 @@ int main(void) {
     mkdir("/dev", 0755), mount("dev", "/dev", "devtmpfs", 0, 0), mkdir("/dev/pts", 0755), mount("pts", "/dev/pts", "devpts", 0, 0);
     int m = open("/dev/ptmx", O_RDWR | O_NOCTTY), zero = 0, no; char name[32]; ioctl(m, TIOCSPTLCK, &zero), ioctl(m, TIOCGPTN, &no), sprintf(name, "/dev/pts/%d", no); int s = open(name, O_RDWR | O_NOCTTY);
     FD_ZERO(&r); FD_SET(s, &r), say("nothing typed", select(s + 1, &r, 0, 0, &tv)), write(m, "li", 2), usleep(20000), FD_SET(s, &r), say("half a line", select(s + 1, &r, 0, 0, &tv)), write(m, "ne\n", 3), usleep(20000), FD_SET(s, &r), say("a line", select(s + 1, &r, 0, 0, &tv));
-    sizes(), puts("done"), tcdrain(1);
+    many(), sizes(), puts("done"), tcdrain(1);
     return 0;
 }

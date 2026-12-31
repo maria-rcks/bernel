@@ -114,7 +114,8 @@ pub fn select(count: u64, read_at: u64, write_at: u64, other_at: u64, end: u64) 
     let asked = try {
         for i in 0..SETS {
             let at = match i { 0 => read_at, 1 => write_at, _ => other_at }
-            if at != 0 { copy_in(s + i * bytes, at, bytes)? }
+            // A run of frames has old bytes in it, and they aren't descriptors.
+            if at != 0 { copy_in(s + i * bytes, at, bytes)? } else { Hw.zero(s + i * bytes, bytes) }
         }
         0u64
     }
