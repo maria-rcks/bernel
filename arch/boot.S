@@ -26,8 +26,15 @@
 pvh_start:
     cli
     cld
-    movl $PHYS(k_boot_stack_top), %esp
     movl %ebx, %ebp
+    // Everything that begins as zero, the stack and the tables below included. Some loaders leave there what was in memory
+    // before: a pattern, or the counters of the kernel that ran last.
+    movl $PHYS(k_bss), %edi
+    movl $PHYS(k_end), %ecx
+    subl %edi, %ecx
+    xorl %eax, %eax
+    rep stosb
+    movl $PHYS(k_boot_stack_top), %esp
 
     // One table of 2 MiB pages covers the first GiB, seen from three places: identity, the direct
     // map, and the kernel image. Blood replaces all of it.

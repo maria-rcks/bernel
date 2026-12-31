@@ -16,6 +16,7 @@ SECTIONS {
   . = ALIGN(0x200000);
   k_data = .;
   .data : AT(ADDR(.data) - KBASE) { *(.data .data.*) } :data
+  k_bss = .;
   .bss : AT(ADDR(.bss) - KBASE) { *(.bss .bss.*) *(COMMON) } :data
   . = ALIGN(4096);
   k_end = .;

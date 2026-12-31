@@ -22,12 +22,7 @@ pub fn main(start_info: u64, metal: u64) -> u64 needs { Hw } {
     set_global(V_QUIET, if has_word("quiet") { 1 } else { 0 })
     if global(V_QUIET) == 0 { put("bernel\n") }
     frames_keep(image_pa(Hw.at_k_text()), image_pa(Hw.at_k_end()))
-    if Hw.r32(info + 12) > 0 {
-        let module = DIRECT + Hw.r64(info + 16)
-        set_global(V_ARCHIVE, DIRECT + Hw.r64(module))
-        set_global(V_ARCHIVE_LEN, Hw.r64(module + 8))
-        frames_keep(Hw.r64(module), Hw.r64(module) + Hw.r64(module + 8))
-    }
+    archive_keep(info, map_at, entries, metal != 0)
     // The first 2 MiB come last. A host gives memory out when it is first touched, 2 MiB at a time where it can, but there
     // the old video memory is in the way and every page is a trip to the host. Right behind the kernel is the rest of a
     // piece that loading it has touched already.
@@ -138,6 +133,46 @@ pub fn finish(ok: bool) needs { Hw } {
     }
     power_off(if ok { 0x10 } else { 0x11 })
 }
+
+/// Keep the archive that the loader passed, if there is one.
+///
+/// Without one QEMU doesn't write that part of the start information. It has whatever was in memory: nothing sensible, or
+/// the archive of the machine that had this memory before. So look whether it can be true, and ask QEMU itself.
+fn archive_keep(info: u64, map_at: u64, entries: u64, ours: bool) needs { Hw } {
+    let count = Hw.r32(info + 12)
+    let list = Hw.r64(info + 16)
+    // The tables of the start map the first GiB.
+    if count == 0 || count > 32 || list == 0 || list > (1 << 30) - 32 { return }
+    let at = Hw.r64(DIRECT + list)
+    let len = Hw.r64(DIRECT + list + 8)
+    if len == 0 || at >= 1 << 52 || len >= 1 << 52 { return }
+    let there = false
+    for i in 0..entries {
+        let e = map_at + i * 24
+        let from = Hw.r64(e)
+        if Hw.r32(e + 16) == 1 && at >= from && at - from <= Hw.r64(e + 8) && len <= Hw.r64(e + 8) - (at - from) { there = true }
+    }
+    if !there || (!ours && !qemu_agrees(len)) { return }
+    set_global(V_ARCHIVE, DIRECT + at)
+    set_global(V_ARCHIVE_LEN, len)
+    frames_keep(at, at + len)
+}
+
+const CONFIG_KEY: u16 = 0x510
+const CONFIG_DATA: u16 = 0x511
+const CONFIG_IS_QEMU: u16 = 0
+const CONFIG_ARCHIVE_LEN: u16 = 0xb
+
+/// Four bytes of what QEMU tells its firmware (docs/specs/fw_cfg.rst).
+fn config_word(key: u16) -> u64 needs { Hw } {
+    Hw.out16(CONFIG_KEY, key)
+    let v: u64 = 0
+    for i in 0..4 { v = v | (Hw.in8(CONFIG_DATA).to_u64() << (i * 8)) }
+    v
+}
+
+/// Whether QEMU passed an archive of `len` bytes. Anyone else is believed.
+fn qemu_agrees(len: u64) -> bool needs { Hw } { config_word(CONFIG_IS_QEMU) != 0x554d_4551 || config_word(CONFIG_ARCHIVE_LEN) == len & 0xffff_ffff }
 
 fn keep_cmdline(pa: u64) needs { Hw } {
     if pa == 0 { return }

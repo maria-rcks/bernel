@@ -28,6 +28,11 @@ one overflow 2 256M 35 'integer overflow at .*main.blood:' die=overflow &
 one bounds 2 256M 35 'index out of range: 102 of 4' die=bounds &
 one null 2 256M 35 'page fault.*address 0x8' die=null &
 one text 2 256M 35 'page fault.*error 0x3' die=text &
+# Memory isn't empty after a restart: first full of ones, then as the start before left it. No archive either, which QEMU
+# only says by leaving that place in memory as it was.
+(tr '\0' '\001' < /dev/zero | head -c 134217728 > "$dir/ram"
+export QEMU_MORE="${QEMU_MORE:-} -object memory-backend-file,id=ram,size=128M,mem-path=$dir/ram,share=on -machine memory-backend=ram"
+one full-memory 2 128M 33 'free: 122 MiB' selftest; one used-memory 4 128M 33 'free: 122 MiB' selftest; rm "$dir/ram") &
 one stack 2 256M 35 'double fault' die=stack &
 # A restart ends QEMU with 0, and a kernel that only stops runs into the time limit.
 PLAIN=1 one restart 2 256M 0 'bn_run' 'die=panic panic=1' &
