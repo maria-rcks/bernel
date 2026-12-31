@@ -1206,6 +1206,9 @@ const V_FLYING_PEACE: u64 = V_IO + 656
 const PEACE_LEAST: u64 = 20_000_000
 const PEACE_PARTS: u64 = 31
 const LOOK_ANYWAY: u64 = 1_000_000_000
+/// About what a search takes for each socket, and for each message and descriptor it looks at, in ns.
+const SOCKET_COST: u64 = 1000
+const PIECE_COST: u64 = 250
 
 fn flying_ask() needs { Hw } { if global(V_FLYING_ASKED) == 0 && Hw.swap64(Hw.at_k_vars() + V_FLYING_ASKED, 1) == 0 { writer_wake() } }
 
@@ -1231,9 +1234,12 @@ pub fn flying_look() needs { Hw } {
     mutex_lock(Hw.at_k_vars() + V_FLYING)
     set_global(V_FLYING_ASKED, 0)
     let start = nanos()
-    let lost = flying_search()
+    let work: u64 = 0
+    let lost = flying_search(mut work)
     let end = nanos()
-    let peace = (end - start) * PEACE_PARTS
+    // By what there was to search, unless it was faster. By the clock alone, a host that is slow for a moment would put
+    // off the next search by seconds.
+    let peace = smaller(end - start, work) * PEACE_PARTS
     set_global(V_FLYING_PEACE, if peace < PEACE_LEAST { PEACE_LEAST } else { peace })
     set_global(V_FLYING_LOOKED, end)
     mutex_unlock(Hw.at_k_vars() + V_FLYING)
@@ -1245,18 +1251,19 @@ const NOT_LOST: u64 = 0xffff_ffff_ffff_ffff
 
 /// The messages of all lost sockets. The mutex is held, so nothing takes off or lands meanwhile, and a file that only
 /// messages hold can't get another user.
-fn flying_search() -> u64 needs { Hw } {
+fn flying_search(mut work: u64) -> u64 needs { Hw } {
     // Only those without any other user can be lost.
     let s = global(V_FLYING_FIRST)
     while s != 0 {
         let n = Hw.r64(s + U_FLYING)
+        work += SOCKET_COST
         Hw.w64(s + U_LEFT, if Hw.vr64(Hw.r64(s + U_FILE) + O_COUNT) == n { n } else { NOT_LOST })
         s = Hw.r64(s + U_FLYING_NEXT)
     }
     // Take away what candidates hold of each other. What is left over is held from outside.
     s = global(V_FLYING_FIRST)
     while s != 0 {
-        if Hw.r64(s + U_LEFT) != NOT_LOST { let _ = flying_mark(s, false, 0) }
+        if Hw.r64(s + U_LEFT) != NOT_LOST { let _ = flying_mark(s, false, 0, mut work) }
         s = Hw.r64(s + U_FLYING_NEXT)
     }
     let found: u64 = 0
@@ -1269,7 +1276,7 @@ fn flying_search() -> u64 needs { Hw } {
     // What those hold is found as well, and so on.
     while found != 0 {
         s = found
-        found = flying_mark(s, true, Hw.r64(s + U_FOUND_NEXT))
+        found = flying_mark(s, true, Hw.r64(s + U_FOUND_NEXT), mut work)
     }
     let lost: u64 = 0
     s = global(V_FLYING_FIRST)
@@ -1311,24 +1318,26 @@ fn messages_joined(a: u64, b: u64) -> u64 needs { Hw } {
 
 /// Go through the messages at a candidate, and the files in them that are candidates: count each off, or put it on the
 /// list of those found, which this returns.
-fn flying_mark(s: u64, find: bool, found: u64) -> u64 needs { Hw } {
-    if Hw.vr64(s + U_STATE) != LISTENS { return queue_mark(s, find, found) }
+fn flying_mark(s: u64, find: bool, found: u64, mut work: u64) -> u64 needs { Hw } {
+    if Hw.vr64(s + U_STATE) != LISTENS { return queue_mark(s, find, found, mut work) }
     let all = found
     let w = Hw.r64(s + U_FIRST)
     while w != 0 {
-        all = queue_mark(w, find, all)
+        all = queue_mark(w, find, all, mut work)
         w = Hw.r64(w + U_NEXT_WAITING)
     }
     all
 }
 
-fn queue_mark(s: u64, find: bool, found: u64) -> u64 needs { Hw } {
+fn queue_mark(s: u64, find: bool, found: u64, mut work: u64) -> u64 needs { Hw } {
     let all = found
     let flags = lock(s + U_QUEUE)
     let m = Hw.r64(s + U_FIRST)
     while m != 0 {
         let list = Hw.r64(m + MS_FILES)
+        work += PIECE_COST
         if list != 0 {
+            work += Hw.r64(list) * PIECE_COST
             for i in 0..Hw.r64(list) {
                 let o = flying_socket(Hw.r64(list + 8 + i * 8))
                 if o != 0 {
