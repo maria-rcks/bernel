@@ -88,7 +88,7 @@ fn place_in(f: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
     if at == 0 { return if kind_has_position(f) { Hw.vr64(f + O_POSITION) } else { HERE } }
     let place = get_user64(at)?
     if place >= 1 << 63 { fail EINVAL }
-    if !kind_has_position(f) { fail ESPIPE }
+    if !kind_takes_place(f) { fail ESPIPE }
     place
 }
 

@@ -118,8 +118,15 @@ pub fn kind_slept(f: u64, began: u64) -> bool needs { Hw } fails { Errno } {
 /// Nanoseconds a read or write may wait before it fails with `EAGAIN` after all; 0 for as long as it takes.
 pub fn kind_time(f: u64, write: bool) -> u64 needs { Hw } { if file_kind(f) == KIND_SOCKET { socket_time(f, write) } else { 0 } }
 
-/// Which of `IN`, `OUT`, `ERR` and `HUP` hold now.
+/// What holds now, by both names. Counters, timers and signals only know the one, as on Linux.
 pub fn kind_poll(f: u64) -> u64 needs { Hw } {
+    let now = kind_state(f)
+    let kind = file_kind(f)
+    if kind == KIND_EVENT || kind == KIND_TIMER || kind == KIND_SIGNALS { now } else { now | (if now & IN != 0 { RDNORM } else { 0 }) | (if now & OUT != 0 { WRNORM } else { 0 }) }
+}
+
+/// Which of `IN`, `OUT`, `ERR` and `HUP` hold now.
+fn kind_state(f: u64) -> u64 needs { Hw } {
     match file_kind(f) {
         KIND_PIPE => pipe_poll(file_data(f), file_flags(f) & O_WRONLY != 0),
         KIND_FIFO => fifo_poll(f),
@@ -132,6 +139,8 @@ pub fn kind_poll(f: u64) -> u64 needs { Hw } {
         KIND_SOCKET => socket_poll(f),
         KIND_PROC => proc_poll(f),
         KIND_PIDFD => handle_poll(file_data(f)),
+        // `/dev/random` could be written to, but says so only while it doesn't know enough.
+        KIND_RANDOM => if Hw.r64(file_node(f) + N_DEVICE) == 0x108 { IN } else { IN | OUT },
         _ => IN | OUT,
     }
 }
@@ -168,6 +177,12 @@ pub fn kind_close(f: u64) needs { Hw } {
 
 /// Whether reading and writing move a position, and `lseek` works.
 pub fn kind_has_position(f: u64) -> bool needs { Hw } { file_kind(f) == KIND_ARCHIVE || file_kind(f) == KIND_FILE || file_kind(f) == KIND_PROC }
+
+/// `/dev/null` and the others that make up what is read. They have no position, and every place in them is as good.
+pub fn kind_is_made(f: u64) -> bool needs { Hw } { file_kind(f) >= KIND_NULL && file_kind(f) <= KIND_RANDOM }
+
+/// Whether a call may name the place to read or write.
+pub fn kind_takes_place(f: u64) -> bool needs { Hw } { kind_has_position(f) || kind_is_made(f) }
 
 pub fn kind_size(f: u64) -> u64 needs { Hw } {
     match file_kind(f) {

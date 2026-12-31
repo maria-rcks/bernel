@@ -83,7 +83,7 @@ pub fn call_pieces(fd: u64, list: u64, count: u64, at: u64, flags: u64, write: b
 fn pieces_move(f: u64, list: u64, count: u64, at: u64, flags: u64, write: bool) -> u64 needs { Hw } fails { Errno } {
     if at != HERE {
         if at >= 1 << 63 { fail EINVAL }
-        if !kind_has_position(f) { fail ESPIPE }
+        if !kind_takes_place(f) { fail ESPIPE }
     }
     if file_flags(f) & 3 == (if write { 0 } else { O_WRONLY }) { fail EBADF }
     if count > 1024 { fail EINVAL }

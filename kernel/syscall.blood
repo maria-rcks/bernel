@@ -89,8 +89,8 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             0
         }
         15 => sigreturn(frame),
-        17 => read(low(a), b, c, arg(frame, F_R10))?,
-        18 => write(low(a), b, c, arg(frame, F_R10))?,
+        17 => read(low(a), b, c, position(arg(frame, F_R10))?)?,
+        18 => write(low(a), b, c, position(arg(frame, F_R10))?)?,
         22 => pipe(a, 0)?,
         24 => {
             thread_yield()
@@ -766,7 +766,7 @@ fn write(fd: u64, from: u64, len: u64, at: u64) -> u64 needs { Hw } fails { Errn
 fn move_user(f: u64, at: u64, len: u64, place: u64, write: bool) -> u64 needs { Hw } fails { Errno } {
     if place != HERE {
         if place >= 1 << 63 { fail EINVAL }
-        if !kind_has_position(f) { fail ESPIPE }
+        if !kind_takes_place(f) { fail ESPIPE }
     }
     // A buffer that reaches out of a program's memory is refused whole, one with a hole only from there on.
     let b = buf_user(at, if len > LONGEST { LONGEST } else { len })?
@@ -881,6 +881,12 @@ fn mmap(at: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> u64 n
     let r = try {
         let mode = file_flags(f) & 3
         if mode == O_WRONLY || (shared == 1 && prot & PROT_WRITE != 0 && mode != O_RDWR) { fail EACCES }
+        // `/dev/zero` is memory that belongs to no file, wherever in it.
+        if file_kind(f) == KIND_ZERO {
+            let r = try { space_mmap(this_space(), a, fixed, keep, flags & MAP_LOCKED != 0)? }
+            file_drop(f)
+            return unpack(r)?
+        }
         let n = file_node(f)
         if n == 0 || file_kind(f) != KIND_FILE || (node_kind(n) != S_IFREG && node_kind(n) != S_IFBLK) { fail ENODEV }
         space_mmap(this_space(), Area { file: f, offset, ..a }, fixed, keep, flags & MAP_LOCKED != 0)?

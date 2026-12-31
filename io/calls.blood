@@ -1174,8 +1174,9 @@ fn call_ftruncate(fd: u64, size: u64) -> u64 needs { Hw } fails { Errno } {
 fn call_seek(fd: u64, by: u64, from: u64) -> u64 needs { Hw } fails { Errno } {
     let f = fd_file(fd)?
     let r: Result<u64, Errno> = try {
-        if file_kind(f) == KIND_NOTIFY {
-            // It has no position, but that is no error, as on Linux.
+        if from > 4 { fail EINVAL }
+        if file_kind(f) == KIND_NOTIFY || kind_is_made(f) {
+            // These have no position, but that is no error, as on Linux.
             file_drop(f)
             return 0
         }
@@ -1316,6 +1317,11 @@ fn call_ioctl(fd: u64, what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
         put_user32(at, left.to_u32())?
         return 0
     }
+    if kind == KIND_RANDOM {
+        file_drop(f)
+        random_control(what & 0xffff_ffff, at)?
+        return 0
+    }
     let n = file_node(f)
     if n == 0 || node_kind(n) != S_IFBLK {
         file_drop(f)
@@ -1324,6 +1330,19 @@ fn call_ioctl(fd: u64, what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
     let r: Result<u64, Errno> = try { disk_control(n, what & 0xffff_ffff, at)?; 0 }
     file_drop(f)
     unpack(r)?
+}
+
+/// What seeders ask of `/dev/random`: how much it knows, which is always enough, and to take more or start over, which
+/// changes nothing here.
+fn random_control(what: u64, at: u64) needs { Hw } fails { Errno } {
+    match what {
+        0x8004_5200 => put_user32(at, 256)?,
+        0x4004_5201 | 0x4008_5203 | 0x5204 | 0x5206 | 0x5207 => {
+            if my_uid() != 0 { fail EPERM }
+            if what == 0x4004_5201 || what == 0x4008_5203 { if get_user32(at)? >> 31 != 0 { fail EINVAL } }
+        }
+        _ => fail EINVAL,
+    }
 }
 
 /// What programs that make file systems and tables ask of a disk.
@@ -1356,7 +1375,8 @@ fn call_fsync(fd: u64, only_data: bool) -> u64 needs { Hw } fails { Errno } {
     let f = fd_file(fd)?
     let r: Result<u64, Errno> = try {
         let n = file_node(f)
-        if n == 0 { fail EINVAL }
+        let kind = if n == 0 { 0 } else { node_kind(n) }
+        if kind != S_IFREG && kind != S_IFDIR && kind != S_IFBLK { fail EINVAL }
         fs_sync_node(n, only_data)?
         0
     }

@@ -33,6 +33,12 @@ pub const OUT: u64 = 4
 pub const ERR: u64 = 8
 pub const HUP: u64 = 16
 pub const RDHUP: u64 = 0x2000
+/// Other names for [[IN]] and [[OUT]], for data that isn't urgent.
+const RDNORM: u64 = 0x40
+const WRNORM: u64 = 0x100
+
+/// What to wait for when a program asks for `wants`: queues only know the usual names.
+pub fn events_usual(wants: u64) -> u64 { wants | (if wants & RDNORM != 0 { IN } else { 0 }) | (if wants & WRNORM != 0 { OUT } else { 0 }) }
 /// Of the waiters with this, a wake-up picks as many as it was told. Those without it all wake.
 pub const EXCLUSIVE: u64 = 0x1000_0000
 pub const EVERYONE: u64 = 0xffff_ffff

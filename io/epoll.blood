@@ -92,7 +92,7 @@ pub fn watched_file_ends(f: u64) needs { Hw } {
 
 fn watch_join(w: u64) needs { Hw } {
     let f = Hw.r64(w + WA_FILE)
-    let want = Hw.r64(w + WA_EVENTS)
+    let want = events_usual(Hw.r64(w + WA_EVENTS))
     let sides: u64 = 0
     for side in 0..2 {
         let write = side == 1

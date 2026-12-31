@@ -10,6 +10,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
+#include <sys/epoll.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -51,6 +56,23 @@ static void list(const char *p) {
     for (int i = 0; i < k; i++) free(n[i]);
 }
 static char big[300000], back[300000];
+// The same questions to every character device.
+static void device(const char *name) {
+    printf("== %s\n", name); struct stat s; static char b[8192]; long r; int f = open(name, O_RDWR | O_NONBLOCK | O_NOCTTY); if (f < 0) { say("open", f); return; }
+    fstat(f, &s), printf("mode %o device %x size %ld blocks %ld of %ld, links %ld\n", s.st_mode, (int)s.st_rdev, (long)s.st_size, (long)s.st_blocks, (long)s.st_blksize, (long)s.st_nlink);
+    long to[] = {0, 7, -7, 1l << 40}; for (int w = 0; w < 6; w++) for (int i = 0; i < 4; i++) { r = lseek(f, to[i], w); printf("%s%ld", i ? " " : "lseek ", r < 0 ? -errno : r); } puts("");
+    int quiet = strstr(name, "tty") || strstr(name, "console") || strstr(name, "ptmx");
+    if (!quiet) { memset(b, 7, sizeof b), say("read", read(f, b, 5000)), say("position", lseek(f, 0, SEEK_CUR)), say("write", write(f, b, 5000)), say("write nothing", write(f, b, 0)), say("position", lseek(f, 0, SEEK_CUR)); }
+    long at[] = {0, 5, 1l << 40, -1}; for (int i = 0; i < 4; i++) say("pread", pread(f, b, quiet ? 0 : 9, at[i])), say("pwrite", pwrite(f, b, quiet ? 0 : 9, at[i]));
+    struct iovec v[2] = {{b, 3}, {b + 9, 4}}; if (!quiet) say("readv", readv(f, v, 2)), say("writev", writev(f, v, 2)); say("preadv", preadv(f, v, quiet ? 0 : 2, 3)), say("pwritev", pwritev(f, v, quiet ? 0 : 2, 3));
+    for (int e = 0; e < 3 && !quiet; e++) { struct pollfd p = {f, (short[]){POLLIN, POLLIN | POLLOUT, 0x7fff}[e], 0}; say("poll", poll(&p, 1, 0)), printf("says %x\n", p.revents); }
+    if (!quiet) { struct pollfd p = {f, POLLRDNORM | POLLWRNORM, 0}; say("by the other names", poll(&p, 1, 1000)), printf("says %x\n", p.revents); }
+    int n = -1; if (!quiet) say("FIONREAD", ioctl(f, FIONREAD, &n)), say("TCGETS", ioctl(f, 0x5401, b)), say("BLKGETSIZE64", ioctl(f, 0x80081272, b)), say("nothing known", ioctl(f, 0x1234, b)); say("FIONBIO", ioctl(f, FIONBIO, &(int){1})), n = -1; if (strstr(name, "random")) say("RNDGETENTCNT", ioctl(f, 0x80045200, &n)), printf("%d\n", n);
+    say("fsync", fsync(f)), say("fdatasync", fdatasync(f)), say("ftruncate", ftruncate(f, 5)), say("fadvise", posix_fadvise(f, 0, 0, 0)), say("syncfs", syncfs(f)), say("flock", flock(f, LOCK_EX | LOCK_NB)), say("is a terminal", isatty(f));
+    int how[] = {MAP_PRIVATE, MAP_SHARED}; for (int i = 0; i < 2; i++) { char *m = mmap(0, 10000, PROT_READ | PROT_WRITE, how[i], f, i ? 0 : 4096); if (m == MAP_FAILED) { say("mmap", -1); continue; } printf("mmap: starts with %d %d\n", m[0], m[9999]); int x, k = fork(); if (!k) m[5000] = 9, _exit(0); waitpid(k, &x, 0), printf("a child's write is %s\n", m[5000] ? "seen" : "not seen"), say("msync", msync(m, 10000, MS_SYNC)), say("munmap", munmap(m, 10000)); } close(f);
+    if (!quiet) { f = open(name, O_WRONLY | O_APPEND | O_CREAT | O_TRUNC, 0600), say("append", f < 0 ? -1 : 0), say("write", write(f, "x", 1)), say("position", lseek(f, 0, SEEK_END)), say("read", read(f, b, 1)), say("mmap", mmap(0, 4096, PROT_READ, MAP_PRIVATE, f, 0) == MAP_FAILED ? -1 : 0), close(f); f = open(name, O_RDONLY), say("write to read", write(f, "x", 1)), say("mmap to write", mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0) == MAP_FAILED ? -1 : 0), close(f); }
+    say("as a folder", open(name, O_RDONLY | O_DIRECTORY)), say("anew", open(name, O_RDWR | O_CREAT | O_EXCL, 0600));
+}
 int main(int argc, char **argv) {
     if (argc > 1) { write(5, "", 1); for (;;) pause(); }
     setvbuf(stdout, 0, _IONBF, 0);
@@ -160,6 +182,12 @@ int main(int argc, char **argv) {
     f = open("/dev/null", O_RDWR), say("null", write(f, big, 1000)), say("empty", read(f, t, 9)), close(f);
     f = open("/dev/zero", O_RDWR), t[0] = 1, say("zero", read(f, t, 99)), say("is", t[0]), close(f);
     f = open("/dev/full", O_RDWR), say("full", write(f, big, 1000)), close(f);
+    mkdir("/dev/pts", 0755), mount("pts", "/dev/pts", "devpts", 0, 0);
+    const char *devs[] = {"/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/ptmx", "/dev/ttyS0", "/dev/console", "/dev/tty"}; for (int i = 0; i < 9; i++) device(devs[i]);
+    int pi[2]; pipe(pi), say("a pipe", lseek(pi[0], 0, 0)), say("strange", lseek(pi[0], 0, 9)), say("fsync", fsync(pi[0]));
+    // Waiting for data by its other name.
+    struct pollfd pn = {pi[0], POLLRDNORM, 0}; int ep = epoll_create1(0); struct epoll_event ev = {EPOLLRDNORM}, got; epoll_ctl(ep, EPOLL_CTL_ADD, pi[0], &ev);
+    for (int i = 0; i < 2; i++) { if (!fork()) { usleep(30000), write(pi[1], "x", 1), _exit(0); } if (i) say("epoll", epoll_wait(ep, &got, 1, 3000)), printf("says %x\n", got.events); else say("poll", poll(&pn, 1, 3000)), printf("says %x\n", pn.revents); read(pi[0], t, 1), wait(0); } close(ep), close(pi[0]), close(pi[1]);
     say("mknod", mknod("nod", S_IFCHR | 0666, 0x103)), f = open("nod", O_WRONLY), say("write it", write(f, "x", 1)), close(f), unlink("nod"), say("fifo", mkfifo("ff", 0644)), show("ff"), unlink("ff");
     // unmounting
     unlink("s"), unlink("d"), unlink("loop"), unlink("dang"), unlink("nowhere"), list(".");

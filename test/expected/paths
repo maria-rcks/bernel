@@ -200,6 +200,355 @@ empty: 0
 zero: 99 
 is: 0 
 full: -1 No space left on device
+== /dev/null
+mode 20666 device 103 size 0 blocks 0 of 4096, links 1
+lseek 0 0 0 0lseek 0 0 0 0lseek 0 0 0 0lseek 0 0 0 0lseek 0 0 0 0lseek -22 -22 -22 -22
+read: 0 
+position: 0 
+write: 5000 
+write nothing: 0 
+position: 0 
+pread: 0 
+pwrite: 9 
+pread: 0 
+pwrite: 9 
+pread: 0 
+pwrite: 9 
+pread: -1 Invalid argument
+pwrite: -1 Invalid argument
+readv: 0 
+writev: 7 
+preadv: 0 
+pwritev: 7 
+poll: 1 
+says 1
+poll: 1 
+says 5
+poll: 1 
+says 145
+by the other names: 1 
+says 140
+FIONREAD: -1 Not a tty
+TCGETS: -1 Not a tty
+BLKGETSIZE64: -1 Not a tty
+nothing known: -1 Not a tty
+FIONBIO: 0 
+fsync: -1 Invalid argument
+fdatasync: -1 Invalid argument
+ftruncate: -1 Invalid argument
+fadvise: 0 
+syncfs: 0 
+flock: 0 
+is a terminal: 0 
+mmap: -1 No such device
+mmap: -1 No such device
+append: 0 
+write: 1 
+position: 0 
+read: -1 Bad file descriptor
+mmap: -1 Permission denied
+write to read: -1 Bad file descriptor
+mmap to write: -1 Permission denied
+as a folder: -1 Not a directory
+anew: -1 File exists
+== /dev/zero
+mode 20666 device 105 size 0 blocks 0 of 4096, links 1
+lseek 0 0 0 0lseek 0 0 0 0lseek 0 0 0 0lseek 0 0 0 0lseek 0 0 0 0lseek -22 -22 -22 -22
+read: 5000 
+position: 0 
+write: 5000 
+write nothing: 0 
+position: 0 
+pread: 9 
+pwrite: 9 
+pread: 9 
+pwrite: 9 
+pread: 9 
+pwrite: 9 
+pread: -1 Invalid argument
+pwrite: -1 Invalid argument
+readv: 7 
+writev: 7 
+preadv: 7 
+pwritev: 7 
+poll: 1 
+says 1
+poll: 1 
+says 5
+poll: 1 
+says 145
+by the other names: 1 
+says 140
+FIONREAD: -1 Not a tty
+TCGETS: -1 Not a tty
+BLKGETSIZE64: -1 Not a tty
+nothing known: -1 Not a tty
+FIONBIO: 0 
+fsync: -1 Invalid argument
+fdatasync: -1 Invalid argument
+ftruncate: -1 Invalid argument
+fadvise: 0 
+syncfs: 0 
+flock: 0 
+is a terminal: 0 
+mmap: starts with 0 0
+a child's write is not seen
+msync: 0 
+munmap: 0 
+mmap: starts with 0 0
+a child's write is seen
+msync: 0 
+munmap: 0 
+append: 0 
+write: 1 
+position: 0 
+read: -1 Bad file descriptor
+mmap: -1 Permission denied
+write to read: -1 Bad file descriptor
+mmap to write: -1 Permission denied
+as a folder: -1 Not a directory
+anew: -1 File exists
+== /dev/full
+mode 20666 device 107 size 0 blocks 0 of 4096, links 1
+lseek 0 0 0 0lseek 0 0 0 0lseek 0 0 0 0lseek 0 0 0 0lseek 0 0 0 0lseek -22 -22 -22 -22
+read: 5000 
+position: 0 
+write: -1 No space left on device
+write nothing: -1 No space left on device
+position: 0 
+pread: 9 
+pwrite: -1 No space left on device
+pread: 9 
+pwrite: -1 No space left on device
+pread: 9 
+pwrite: -1 No space left on device
+pread: -1 Invalid argument
+pwrite: -1 Invalid argument
+readv: 7 
+writev: -1 No space left on device
+preadv: 7 
+pwritev: -1 No space left on device
+poll: 1 
+says 1
+poll: 1 
+says 5
+poll: 1 
+says 145
+by the other names: 1 
+says 140
+FIONREAD: -1 Not a tty
+TCGETS: -1 Not a tty
+BLKGETSIZE64: -1 Not a tty
+nothing known: -1 Not a tty
+FIONBIO: 0 
+fsync: -1 Invalid argument
+fdatasync: -1 Invalid argument
+ftruncate: -1 Invalid argument
+fadvise: 0 
+syncfs: 0 
+flock: 0 
+is a terminal: 0 
+mmap: -1 No such device
+mmap: -1 No such device
+append: 0 
+write: -1 No space left on device
+position: 0 
+read: -1 Bad file descriptor
+mmap: -1 Permission denied
+write to read: -1 Bad file descriptor
+mmap to write: -1 Permission denied
+as a folder: -1 Not a directory
+anew: -1 File exists
+== /dev/random
+mode 20666 device 108 size 0 blocks 0 of 4096, links 1
+lseek 0 0 0 0lseek 0 0 0 0lseek 0 0 0 0lseek 0 0 0 0lseek 0 0 0 0lseek -22 -22 -22 -22
+read: 5000 
+position: 0 
+write: 5000 
+write nothing: 0 
+position: 0 
+pread: 9 
+pwrite: 9 
+pread: 9 
+pwrite: 9 
+pread: 9 
+pwrite: 9 
+pread: -1 Invalid argument
+pwrite: -1 Invalid argument
+readv: 7 
+writev: 7 
+preadv: 7 
+pwritev: 7 
+poll: 1 
+says 1
+poll: 1 
+says 1
+poll: 1 
+says 41
+by the other names: 1 
+says 40
+FIONREAD: -1 Invalid argument
+TCGETS: -1 Invalid argument
+BLKGETSIZE64: -1 Invalid argument
+nothing known: -1 Invalid argument
+FIONBIO: 0 
+RNDGETENTCNT: 0 
+256
+fsync: -1 Invalid argument
+fdatasync: -1 Invalid argument
+ftruncate: -1 Invalid argument
+fadvise: 0 
+syncfs: 0 
+flock: 0 
+is a terminal: 0 
+mmap: -1 No such device
+mmap: -1 No such device
+append: 0 
+write: 1 
+position: 0 
+read: -1 Bad file descriptor
+mmap: -1 Permission denied
+write to read: -1 Bad file descriptor
+mmap to write: -1 Permission denied
+as a folder: -1 Not a directory
+anew: -1 File exists
+== /dev/urandom
+mode 20666 device 109 size 0 blocks 0 of 4096, links 1
+lseek 0 0 0 0lseek 0 0 0 0lseek 0 0 0 0lseek 0 0 0 0lseek 0 0 0 0lseek -22 -22 -22 -22
+read: 5000 
+position: 0 
+write: 5000 
+write nothing: 0 
+position: 0 
+pread: 9 
+pwrite: 9 
+pread: 9 
+pwrite: 9 
+pread: 9 
+pwrite: 9 
+pread: -1 Invalid argument
+pwrite: -1 Invalid argument
+readv: 7 
+writev: 7 
+preadv: 7 
+pwritev: 7 
+poll: 1 
+says 1
+poll: 1 
+says 5
+poll: 1 
+says 145
+by the other names: 1 
+says 140
+FIONREAD: -1 Invalid argument
+TCGETS: -1 Invalid argument
+BLKGETSIZE64: -1 Invalid argument
+nothing known: -1 Invalid argument
+FIONBIO: 0 
+RNDGETENTCNT: 0 
+256
+fsync: -1 Invalid argument
+fdatasync: -1 Invalid argument
+ftruncate: -1 Invalid argument
+fadvise: 0 
+syncfs: 0 
+flock: 0 
+is a terminal: 0 
+mmap: -1 No such device
+mmap: -1 No such device
+append: 0 
+write: 1 
+position: 0 
+read: -1 Bad file descriptor
+mmap: -1 Permission denied
+write to read: -1 Bad file descriptor
+mmap to write: -1 Permission denied
+as a folder: -1 Not a directory
+anew: -1 File exists
+== /dev/ptmx
+mode 20666 device 502 size 0 blocks 0 of 4096, links 1
+lseek -29 -29 -29 -29lseek -29 -29 -29 -29lseek -29 -29 -29 -29lseek -29 -29 -29 -29lseek -29 -29 -29 -29lseek -22 -22 -22 -22
+pread: -1 Invalid seek
+pwrite: -1 Invalid seek
+pread: -1 Invalid seek
+pwrite: -1 Invalid seek
+pread: -1 Invalid seek
+pwrite: -1 Invalid seek
+pread: -1 Invalid argument
+pwrite: -1 Invalid argument
+preadv: -1 Invalid seek
+pwritev: -1 Invalid seek
+FIONBIO: 0 
+fsync: -1 Invalid argument
+fdatasync: -1 Invalid argument
+ftruncate: -1 Invalid argument
+fadvise: 0 
+syncfs: 0 
+flock: 0 
+is a terminal: 1 
+mmap: -1 No such device
+mmap: -1 No such device
+as a folder: -1 Not a directory
+anew: -1 File exists
+== /dev/ttyS0
+mode 20600 device 440 size 0 blocks 0 of 4096, links 1
+lseek -29 -29 -29 -29lseek -29 -29 -29 -29lseek -29 -29 -29 -29lseek -29 -29 -29 -29lseek -29 -29 -29 -29lseek -22 -22 -22 -22
+pread: -1 Invalid seek
+pwrite: -1 Invalid seek
+pread: -1 Invalid seek
+pwrite: -1 Invalid seek
+pread: -1 Invalid seek
+pwrite: -1 Invalid seek
+pread: -1 Invalid argument
+pwrite: -1 Invalid argument
+preadv: -1 Invalid seek
+pwritev: -1 Invalid seek
+FIONBIO: 0 
+fsync: -1 Invalid argument
+fdatasync: -1 Invalid argument
+ftruncate: -1 Invalid argument
+fadvise: 0 
+syncfs: 0 
+flock: 0 
+is a terminal: 1 
+mmap: -1 No such device
+mmap: -1 No such device
+as a folder: -1 Not a directory
+anew: -1 File exists
+== /dev/console
+mode 20600 device 501 size 0 blocks 0 of 4096, links 1
+lseek -29 -29 -29 -29lseek -29 -29 -29 -29lseek -29 -29 -29 -29lseek -29 -29 -29 -29lseek -29 -29 -29 -29lseek -22 -22 -22 -22
+pread: -1 Invalid seek
+pwrite: -1 Invalid seek
+pread: -1 Invalid seek
+pwrite: -1 Invalid seek
+pread: -1 Invalid seek
+pwrite: -1 Invalid seek
+pread: -1 Invalid argument
+pwrite: -1 Invalid argument
+preadv: -1 Invalid seek
+pwritev: -1 Invalid seek
+FIONBIO: 0 
+fsync: -1 Invalid argument
+fdatasync: -1 Invalid argument
+ftruncate: -1 Invalid argument
+fadvise: 0 
+syncfs: 0 
+flock: 0 
+is a terminal: 1 
+mmap: -1 No such device
+mmap: -1 No such device
+as a folder: -1 Not a directory
+anew: -1 File exists
+== /dev/tty
+open: -1 No such device or address
+a pipe: -1 Invalid seek
+strange: -1 Invalid argument
+fsync: -1 Invalid argument
+poll: 1 
+says 40
+epoll: 1 
+says 40
 mknod: 0 
 write it: 1 
 fifo: 0 

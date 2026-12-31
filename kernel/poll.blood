@@ -47,7 +47,7 @@ fn poll_look(list: u64, count: u64, mut first: u64) -> u64 needs { Hw } fails { 
                 .Err(_) => now = NVAL,
                 .Ok(file) => {
                     // Only once something isn't ready is it worth joining, but it must be joined before the look.
-                    let joined = try poll_join(file, want, mut first)
+                    let joined = try poll_join(file, events_usual(want), mut first)
                     if joined is .Err(e) {
                         file_drop(file)
                         fail e
