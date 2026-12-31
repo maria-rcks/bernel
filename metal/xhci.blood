@@ -293,6 +293,13 @@ fn xhci_give_up(x: u64, why: str) needs { Hw } {
     log(why)
 }
 
+/// Whether the controller has reported something that nobody has looked at.
+fn xhci_waits(x: u64) -> bool needs { Hw } {
+    if Hw.r64(x + XC_BROKEN) != 0 { return false }
+    let e = Hw.r64(x + XC_EVENTS) + Hw.r64(x + XC_EVENT_AT) * 16
+    Hw.load_acq32(e + 12).to_u64() & 1 == Hw.r64(x + XC_EVENT_CYCLE)
+}
+
 /// Look at everything the controller has reported. False when there was nothing.
 fn xhci_events(x: u64) -> bool needs { Hw } {
     if Hw.r64(x + XC_BROKEN) != 0 { return false }

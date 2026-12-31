@@ -50,6 +50,9 @@ const U_PORT_TABLE: u64 = 256
 
 const IS_KEYBOARD: u64 = 1
 const IS_HUB: u64 = 2
+/// Storage that hasn't been started yet, and what that takes: its configuration, and the length of its description.
+const IS_LATER: u64 = 4
+const U_LATER: u64 = 480
 
 /// A device on PCI that `metal/` has a driver for? Called for each, before anything else runs.
 pub fn metal_found(dev: u64) needs { Hw } {
@@ -105,6 +108,7 @@ pub fn usb_run() needs { Hw } {
         }
         noted = next
     }
+    if metal(M_USB) != 0 { ports_settle() }
     let looked: u64 = 0
     while true {
         let slow = nanos() > looked + 1_000_000_000
@@ -114,9 +118,11 @@ pub fn usb_run() needs { Hw } {
         while x != 0 {
             let _ = xhci_events(x)
             if Hw.r64(x + XC_BROKEN) == 0 {
-                if Hw.r64(x + XC_PORT_EVENT) != 0 {
-                    Hw.w64(x + XC_PORT_EVENT, 0)
-                    ports_look(x)
+                if metal(M_KEYS_READY) == 0 { ports_look(x, false) } else {
+                    if Hw.r64(x + XC_PORT_EVENT) != 0 {
+                        Hw.w64(x + XC_PORT_EVENT, 0)
+                        ports_look(x, true)
+                    }
                 }
                 for slot in 1..Hw.r64(x + XC_SLOTS) + 1 {
                     let u = Hw.r64(x + XC_SLOT_TABLE + slot * 8)
@@ -124,6 +130,12 @@ pub fn usb_run() needs { Hw } {
                 }
             }
             x = Hw.r64(x + XC_NEXT)
+        }
+        // The first round is for what may be a keyboard. What is fast or stores something comes in the next, so that a slow or
+        // broken stick keeps nobody from typing. Nothing waits for one: it is only for the report.
+        if metal(M_KEYS_READY) == 0 {
+            let _ = Hw.swap64(Hw.at_k_metal() + M_KEYS_READY, 1)
+            wake(Hw.at_k_metal() + M_USB_QUEUE, IN, EVERYONE)
         }
         report_look()
         old_keyboard_look()
@@ -137,24 +149,74 @@ pub fn usb_run() needs { Hw } {
 const M_SILENT: u64 = 848
 /// Where the thread waits for one.
 const M_USB_QUEUE: u64 = 856
+/// 1 once everything that was plugged in at the start has been looked at.
+const M_KEYS_READY: u64 = 888
+
+/// Wait until the keyboards that are plugged in can be typed on, but not for ever. A keyboard forgets what is typed before
+/// it is set up, and nobody can ask it for that later. So no program may invite anyone to type before.
+pub fn keyboards_wait() needs { Hw } {
+    if metal(M_KEYS_VECTOR) == 0 { return }
+    let end = nanos() + KEYBOARDS_MOST
+    while Hw.load_acq64(Hw.at_k_metal() + M_KEYS_READY) == 0 && nanos() < end {
+        wait_add(Hw.at_k_metal() + M_USB_QUEUE, thread_waiter(), IN, this_thread())
+        sleep_prepare()
+        if Hw.load_acq64(Hw.at_k_metal() + M_KEYS_READY) == 0 { wait_sleep(thread_waiter(), end) } else { sleep_cancel() }
+        let _ = wait_remove(thread_waiter())
+    }
+}
+
+/// The longest that takes, in ns. Several hubs in a row are slower, but a machine without a keyboard shouldn't wait long.
+const KEYBOARDS_MOST: u64 = 3_000_000_000
 
 pub fn usb_interrupt() needs { Hw } { wake(Hw.at_k_metal() + M_USB_QUEUE, IN, EVERYONE) }
 
-/// Wait for a controller's interrupt, at most `ms`. One that comes just before this is only noticed at the end of it.
+/// Wait for a controller's interrupt, at most `ms`. Not when one has reported something since the last look.
 fn usb_wait(ms: u64) needs { Hw } {
     wait_add(Hw.at_k_metal() + M_USB_QUEUE, thread_waiter(), IN, this_thread())
     sleep_prepare()
-    wait_sleep(thread_waiter(), nanos() + ms * 1_000_000)
+    let waits = false
+    let x = metal(M_USB)
+    while x != 0 {
+        if xhci_waits(x) { waits = true }
+        x = Hw.r64(x + XC_NEXT)
+    }
+    if waits { sleep_cancel() } else { wait_sleep(thread_waiter(), nanos() + ms * 1_000_000) }
     let _ = wait_remove(thread_waiter())
 }
 
 // ---- ports of the controller itself
 
-fn ports_look(x: u64) needs { Hw } {
+/// How many ports have something on them.
+fn ports_taken() -> u64 needs { Hw } {
+    let n: u64 = 0
+    let x = metal(M_USB)
+    while x != 0 {
+        for p in 1..Hw.r64(x + XC_PORTS) + 1 { if x_read(x, O_PORT + (p - 1) * 16) & PORT_CONNECTED != 0 { n += 1 } }
+        x = Hw.r64(x + XC_NEXT)
+    }
+    n
+}
+
+/// A controller that was just started doesn't know yet what is plugged in. Wait until nothing has come or gone for the
+/// 100 ms that USB gives contacts to settle (USB 2.0, 7.1.7.3), once for all ports.
+fn ports_settle() needs { Hw } {
+    let start = nanos()
+    let since = start
+    let before = ports_taken()
+    while nanos() < since + 100_000_000 && nanos() < start + 1_000_000_000 {
+        usb_sleep(5)
+        let now = ports_taken()
+        if now != before { before = now; since = nanos() }
+    }
+}
+
+/// See what is on the ports. Without `fast`, those with something faster than USB 2 have to wait. No keyboard is.
+fn ports_look(x: u64, fast: bool) needs { Hw } {
     for p in 1..Hw.r64(x + XC_PORTS) + 1 {
         let at = O_PORT + (p - 1) * 16
         let now = x_read(x, at)
         if now == 0xffff_ffff { return }
+        if !fast && now & PORT_ENABLED != 0 && (now >> 10) & 15 >= 4 { continue }
         let slot = Hw.r8(x + XC_PORT_TABLE + p).to_u64()
         x_write(x, at, (now & PORT_KEEP) | (now & PORT_CHANGES))
         // Gone, or gone and back.
@@ -176,8 +238,8 @@ fn ports_look(x: u64) needs { Hw } {
 /// Reset a port with something on it, and find out what.
 fn port_start(x: u64, p: u64) -> u64 needs { Hw } fails { Errno } {
     let at = O_PORT + (p - 1) * 16
-    // Contacts bounce while a plug goes in.
-    usb_sleep(100)
+    // Contacts bounce while a plug goes in. For what was there at the start, [[ports_settle]] has waited.
+    if metal(M_KEYS_READY) != 0 { usb_sleep(100) }
     if x_read(x, at) & PORT_CONNECTED == 0 { return 0 }
     // Ports for USB 3 are ready by themselves. The others learn the speed in the reset.
     if x_read(x, at) & PORT_ENABLED == 0 {
@@ -286,12 +348,17 @@ fn usb_ask(u: u64) needs { Hw } fails { Errno } {
     let configuration = Hw.r8(d + 5).to_u64()
     if class == 9 { hub_start(u, configuration)? } else {
         keyboard_start(u, configuration, len)?
-        if Hw.r64(u + U_KIND) == 0 { storage_start(u, configuration, len)? }
+        if Hw.r64(u + U_KIND) == 0 {
+            if metal(M_KEYS_READY) == 0 && storage_is(u, len) {
+                Hw.w64(u + U_LATER, configuration | (len << 32))
+                Hw.w64(u + U_KIND, IS_LATER)
+            } else { storage_start(u, configuration, len)? }
+        }
     }
     if global(V_QUIET) == 0 {
         let flags = log_start()
         put("USB ")
-        put(match Hw.r64(u + U_KIND) { IS_KEYBOARD => "keyboard", IS_HUB => "hub", IS_STORAGE => "storage", _ => "device" })
+        put(match Hw.r64(u + U_KIND) { IS_KEYBOARD => "keyboard", IS_HUB => "hub", IS_STORAGE | IS_LATER => "storage", _ => "device" })
         put(" ")
         put_hex4(maker)
         put(":")
@@ -379,7 +446,7 @@ fn usb_moved(u: u64, number: u64, entry: u64, code: u64, left: u64) needs { Hw }
     if number != Hw.r64(u + U_IN_NUMBER) || Hw.r64(u + U_KIND) != IS_KEYBOARD { return }
     if code == CODE_DONE || code == CODE_SHORT {
         Hw.w64(u + U_IN_FAILED, 0)
-        if left == 0 || Hw.r64(u + U_IN_LEN) - smaller(left, Hw.r64(u + U_IN_LEN)) >= 8 { keyboard_report(u) }
+        if left == 0 || Hw.r64(u + U_IN_LEN) - smaller(left, Hw.r64(u + U_IN_LEN)) >= 8 { keyboard_report(u, entry) }
         keyboard_listen(u)
     } else {
         // Not here: restarting waits for events, and this is one. [[usb_look]] does it.
@@ -390,9 +457,15 @@ fn usb_moved(u: u64, number: u64, entry: u64, code: u64, left: u64) needs { Hw }
 /// What a device needs now and then.
 fn usb_look(u: u64) needs { Hw } {
     match Hw.r64(u + U_KIND) {
-        IS_HUB => if nanos() > Hw.r64(u + U_LOOKED) + 250_000_000 {
+        IS_HUB => if Hw.r64(u + U_LOOKED) == 0 || nanos() > Hw.r64(u + U_LOOKED) + 250_000_000 {
             hub_look(u)
             Hw.w64(u + U_LOOKED, nanos())
+        },
+        IS_LATER => if metal(M_KEYS_READY) != 0 {
+            let how = Hw.r64(u + U_LATER)
+            Hw.w64(u + U_KIND, 0)
+            let ok = try { storage_start(u, how & 0xffff_ffff, how >> 32)?; true } catch { Errno { .. } => false }
+            if !ok { log("a USB stick doesn't work") }
         },
         IS_KEYBOARD => {
             let failed = Hw.r64(u + U_IN_FAILED)
@@ -401,7 +474,7 @@ fn usb_look(u: u64) needs { Hw } {
                 // One that was just unplugged fails a few times before its port says so.
                 if failed & 0xff < 20 {
                     let ok = try { endpoint_restart(u, Hw.r64(u + U_IN_NUMBER), u + U_IN)?; true } catch { Errno { .. } => false }
-                    if ok { keyboard_listen(u) }
+                    if ok { for _ in 0..REPORTS { keyboard_listen(u) } }
                 }
             }
             if Hw.r64(u + U_LIGHTS) != keys_lights() {
@@ -460,7 +533,7 @@ fn keyboard_start(u: u64, configuration: u64, len: u64) needs { Hw } fails { Err
     Hw.w64(u + U_IN_NUMBER, number)
     Hw.w64(u + U_IN_LEN, smaller(packet, 64))
     Hw.w64(u + U_KIND, IS_KEYBOARD)
-    keyboard_listen(u)
+    for _ in 0..REPORTS { keyboard_listen(u) }
 }
 
 /// A period from an endpoint's description as the controller wants it: a power of two times 125 microseconds (6.2.3.6).
@@ -471,15 +544,23 @@ fn interval(speed: u64, every: u64) -> u64 {
     n
 }
 
+/// So many reports are asked for at once. The controller goes on fetching them while the thread is late, and a key that was
+/// down only for a moment isn't missed. Each has 64 bytes in the second half of the room, by its place in the ring.
+const REPORTS: u64 = 8
+
+fn report_room(u: u64, place: u64) -> u64 needs { Hw } { Hw.r64(u + U_ROOM) + 2048 + place % (REPORTS * 2) * 64 }
+
 fn keyboard_listen(u: u64) needs { Hw } {
     // An interrupt when it comes, also when it is short.
-    let _ = usb_ring_put(u + U_IN, Hw.r64(u + U_ROOM) + 2048 - DIRECT, Hw.r64(u + U_IN_LEN), (TRB_NORMAL << 10) | 0x24)
+    let _ = usb_ring_put(u + U_IN, report_room(u, Hw.r64(u + U_IN + RN_AT)) - DIRECT, Hw.r64(u + U_IN_LEN), (TRB_NORMAL << 10) | 0x24)
     xhci_ring_bell(Hw.r64(u + U_CONTROLLER), Hw.r64(u + U_SLOT), Hw.r64(u + U_IN_NUMBER))
 }
 
 /// A report: a byte of shift keys, one of nothing, and up to six keys that are down (HID 1.11, appendix B).
-fn keyboard_report(u: u64) needs { Hw } {
-    let new = Hw.vr64(Hw.r64(u + U_ROOM) + 2048)
+fn keyboard_report(u: u64, entry: u64) needs { Hw } {
+    let ring = Hw.r64(u + U_IN + RN_ENTRIES) - DIRECT
+    if entry < ring || entry >= ring + RN_LAST * 16 { return }
+    let new = Hw.vr64(report_room(u, (entry - ring) / 16))
     let old = Hw.r64(u + U_KEYS)
     // More keys than it can tell apart.
     if (new >> 16) & 0xff == 1 { return }

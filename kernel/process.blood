@@ -1278,6 +1278,7 @@ fn thread_show(r: u64, t: u64) needs { Hw } {
 /// Run the command line's program `runs=` times, or as often on each processor with `everywhere`, as many at once as
 /// there are processors for. Whether all ended well and gave everything back.
 pub fn programs_run() -> bool needs { Hw } {
+    keyboards_wait()
     let at_once: u64 = option_number("at-once=", if has_word("everywhere") { global(V_CPUS) } else { 1 })
     let total = option_number("runs=", 1) * (if has_word("everywhere") { global(V_CPUS) } else { 1 })
     let queue = Hw.at_k_vars() + V_DONE_QUEUE

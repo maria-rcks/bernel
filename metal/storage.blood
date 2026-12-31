@@ -25,6 +25,19 @@ const M_REPORT: u64 = 896
 const M_REPORT_GO: u64 = 904
 const M_REPORT_DONE: u64 = 912
 
+/// Whether there is storage among the interfaces of `len` bytes of description.
+fn storage_is(u: u64, len: u64) -> bool needs { Hw } {
+    let d = Hw.r64(u + U_ROOM)
+    let at: u64 = 0
+    while at + 9 <= len {
+        let size = Hw.r8(d + at).to_u64()
+        if size < 2 { return false }
+        if Hw.r8(d + at + 1) == 4 && size >= 9 && Hw.r8(d + at + 5) == 8 { return true }
+        at += size
+    }
+    false
+}
+
 /// Look for storage among the interfaces of `len` bytes of description, and set up its two endpoints.
 fn storage_start(u: u64, configuration: u64, len: u64) needs { Hw } fails { Errno } {
     let d = Hw.r64(u + U_ROOM)

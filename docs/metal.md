@@ -6,7 +6,7 @@ Not tried on a real machine yet. Everything here was checked in QEMU with OVMF o
 
 | Command | What it does |
 |---|---|
-| `test/pc.py` | starts the stick on 28 virtual PCs: types on them, looks at the signs on the screen, plugs keyboards and hubs in and out, restarts and switches off, and checks that the stick writes nothing but its report |
+| `test/pc.py` | starts the stick on 30 virtual PCs: types on them, also the moment the prompt appears, looks at the signs on the screen, plugs keyboards and hubs in and out, restarts and switches off, and checks that the stick writes nothing but its report |
 | `test/disks.sh` | NVMe and SATA under the ext4 stress test, disks that fail, answer late or never, and that a disk nobody named isn't written |
 | `test/cards.sh` | 2000 questions through each network card QEMU has |
 | `test/apart.py` | what a program's page tables show of the kernel, seen from outside, and NMIs between the two tables |
@@ -52,6 +52,21 @@ It writes nothing to any disk. When something is missing it says what, waits hal
 ## Keyboards
 
 One thread, `usb_run`, starts every xHCI controller, finds devices as they come and go, also behind hubs, and listens to keyboards through the simple report that all of them know. A controller's message interrupt wakes it. The old PS/2 controller has none here, so with one of those the thread looks 300 times a second. Keys become the bytes a terminal of type `linux` sends, and an interrupt on the first processor hands them to the console. The layout is American.
+
+**The first program waits until the keyboards work.** A keyboard forgets what is typed before it is set up, and nobody can ask it for that later. So whatever was plugged in at the start is set up first, for at most 3 seconds. Ports get 100 ms to settle, once for all of them. USB sticks and everything faster than USB 2 come after the keyboards, so a slow or broken stick holds nobody up. A keyboard that is plugged in later works about as soon as it did before.
+
+What that costs, from the kernel's start to the first program, the middle of 5 starts in QEMU on a busy host:
+
+| Machine | Before | Now |
+|---|---|---|
+| no USB | 29 ms | 32 ms |
+| USB, no keyboard | 29 ms | 142 ms |
+| a keyboard | 27 ms | 169 ms |
+| a keyboard behind a hub | 79 ms | 331 ms |
+| a keyboard and a stick | 39 ms | 175 ms |
+| a keyboard and a stick that never answers | 254 ms | 252 ms |
+
+Keys typed at once were lost in every one of the starts with a keyboard before, and in none now. Real controllers and keyboards may take longer than QEMU's; that hasn't been measured.
 
 ## The machine
 

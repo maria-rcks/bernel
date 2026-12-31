@@ -126,6 +126,9 @@ def typing():
              ('type', 'echo back $?\n'), ('wait', 'back 130'), ('keys', ['up', 'ret']), ('wait', 'back 0'), ('shot',)]
     one = lambda n, **e: dict(name='type-' + n, env={'IMAGE': i, **e}, steps=steps)
     together(one('usb'), one('hub', KEYBOARD='hub'), one('ps2', KEYBOARD='ps2'), one('one-processor', CPUS=1), one('emulated', ACCEL='tcg', CPUS=2))
+    # The first keys come with the prompt itself: none may be lost while devices are still being set up.
+    soon = lambda n, **e: dict(name='soon-' + n, env={'IMAGE': i, **e}, steps=[('wait', '# '), ('type', 'echo typed=$((20+3))\n'), ('wait', 'typed=23')], limit=30)
+    together(soon('usb'), soon('hub', KEYBOARD='hub'))
 
 
 def plug():
