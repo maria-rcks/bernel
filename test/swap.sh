@@ -24,6 +24,7 @@ run_guest pressure 'swap round trip passed'
 run_guest group 'group round trip passed'
 run_guest limited 'limit kept'
 run_guest near 'room under a limit kept'
+run_guest squeezed 'six pages at once'
 # Reject a valid signature with a last page beyond the device.
 truncate -s 64M "$DISK"
 run_guest bad 'header refused'

@@ -69,6 +69,15 @@ const SH_SEQ_LAST: u64 = 32
 const SH_SEQ_END: u64 = 40
 const SH_SEQ_HAND: u64 = 48
 const SH_SEQ_STATE: u64 = 56
+/// In the lines after that, five words in each that no processor uses: the addresses that were read back last, in a circle,
+/// and behind them how many it was.
+const SH_FETCHED: u64 = 24
+/// An instruction can need six pages at once: itself, what it reads and what it writes, each across the edge of a page. A
+/// program that has few other pages, because somebody else has the memory, would push out one for the other for ever. So
+/// the last ones stay: this many for each thread, because they all fetch at the same time, but within bounds.
+const FETCHED_EACH: u64 = 8
+const FETCHED_LEAST: u64 = 32
+const FETCHED_MOST: u64 = 256
 
 const SEQ_NONE: u64 = 0
 const SEQ_FWD: u64 = 1
@@ -535,13 +544,13 @@ fn can_evict(e: u64) -> bool needs { Hw } {
 /// Hold the space alone through the transfer. The disk is dedicated, so this waits only on virtio,
 /// never on a file lock that might already be held by the faulting thread.
 /// Returns the address after the reclaimed run, or 0 if nothing was reclaimed.
-fn page_out(space: u64, at: u64, entry: u64, stop: u64, avoid: u64, update_hand: bool) -> u64 needs { Hw } {
+fn page_out(space: u64, at: u64, entry: u64, stop: u64, avoid: u64, stay: u64, update_hand: bool) -> u64 needs { Hw } {
     let list = swap_list()
     if list == 0 { return 0 }
     let n: u64 = 0
     while n < SWAP_RUN && at + n * PAGE < stop && at + n * PAGE != avoid {
         let e = Hw.vr64(entry + n * 8)
-        if !can_evict(e) { break }
+        if !can_evict(e) || was_fetched(space, at + n * PAGE, stay) { break }
         Hw.w64(list + n * 8, e)
         n += 1
     }
@@ -572,7 +581,7 @@ fn page_out(space: u64, at: u64, entry: u64, stop: u64, avoid: u64, update_hand:
 
 /// Walk once from `from` up to `to`, skipping holes, locked memory, shared frames and shared tables.
 /// Only private anonymous pages paid for outside a limited group are eligible.
-fn reclaim_range(space: u64, from: u64, to: u64, avoid: u64, update_hand: bool) -> u64 needs { Hw } {
+fn reclaim_range(space: u64, from: u64, to: u64, avoid: u64, stay: u64, update_hand: bool) -> u64 needs { Hw } {
     let x = area_find(space, from)
     while x != 0 && area_from(x) < to {
         let a = area_read(x)
@@ -594,7 +603,7 @@ fn reclaim_range(space: u64, from: u64, to: u64, avoid: u64, update_hand: bool) 
                 let entry = DIRECT + (table & PTE_ADDR) + (at / PAGE % 512) * 8
                 while at < stop {
                     let e = Hw.vr64(entry)
-                    if at != avoid && can_evict(e) { return page_out(space, at, entry, stop, avoid, update_hand) }
+                    if at != avoid && can_evict(e) && !was_fetched(space, at, stay) { return page_out(space, at, entry, stop, avoid, stay, update_hand) }
                     at += PAGE
                     entry += 8
                 }
@@ -603,6 +612,30 @@ fn reclaim_range(space: u64, from: u64, to: u64, avoid: u64, update_hand: bool) 
         }
     }
     0
+}
+
+fn fetched_at(space: u64, i: u64) -> u64 needs { Hw } { Hw.r64(space + S_SHARERS) + (1 + i / 5) * 64 + SH_FETCHED + i % 5 * 8 }
+
+/// How many of the last ones stay. When nothing else can go, only what one instruction needs: nobody shall be without
+/// memory for the sake of this.
+fn fetched_stay(space: u64, hard: bool) -> u64 needs { Hw } {
+    if hard { return FETCHED_EACH }
+    let r = this_process()
+    let threads = space_users(space) * (if r == 0 { 1 } else { Hw.vr64(r + R_THREAD_COUNT) })
+    smaller(larger(threads * FETCHED_EACH, FETCHED_LEAST), FETCHED_MOST)
+}
+
+/// Whether the page at `at` was one of the last `stay` to be read back. The space is held alone.
+fn was_fetched(space: u64, at: u64, stay: u64) -> bool needs { Hw } {
+    let n = Hw.r64(fetched_at(space, FETCHED_MOST))
+    for i in 1..smaller(stay, n) + 1 { if Hw.r64(fetched_at(space, (n - i) % FETCHED_MOST)) == at { return true } }
+    false
+}
+
+fn fetched_note(space: u64, at: u64) needs { Hw } {
+    let n = Hw.r64(fetched_at(space, FETCHED_MOST))
+    Hw.w64(fetched_at(space, n % FETCHED_MOST), at)
+    Hw.w64(fetched_at(space, FETCHED_MOST), n + 1)
 }
 
 /// Record a swap-in under `space_lock` so sequential scans can evict pages they have already passed
@@ -649,7 +682,7 @@ fn seq_note(space: u64, at: u64, count: u64) needs { Hw } {
 
 /// Bounded preference for eligible pages safely behind an active sequential swap-in stream.
 /// Leaves `S_HAND` untouched and returns false to fall back to the normal sweep when none fit.
-fn reclaim_behind(space: u64, avoid: u64) -> bool needs { Hw } {
+fn reclaim_behind(space: u64, avoid: u64, stay: u64) -> bool needs { Hw } {
     let seq = Hw.r64(space + S_SHARERS)
     let state = Hw.r64(seq + SH_SEQ_STATE)
     let dir = state & 3
@@ -667,7 +700,7 @@ fn reclaim_behind(space: u64, avoid: u64) -> bool needs { Hw } {
         let limit = avoid - SEQ_MARGIN
         let from = if limit > SEQ_WINDOW && hand < limit - SEQ_WINDOW { limit - SEQ_WINDOW } else { hand }
         if from + 32 * PAGE > limit { return false }
-        let next = reclaim_range(space, from, limit, avoid, false)
+        let next = reclaim_range(space, from, limit, avoid, stay, false)
         if next != 0 {
             Hw.w64(seq + SH_SEQ_HAND, next)
             return true
@@ -685,7 +718,7 @@ fn reclaim_behind(space: u64, avoid: u64) -> bool needs { Hw } {
         let limit = if hand > from + SEQ_WINDOW { from + SEQ_WINDOW } else { hand }
         if from + 32 * PAGE > limit { return false }
         let start = if limit > from + SWAP_RUN * PAGE { limit - SWAP_RUN * PAGE } else { from }
-        let next = reclaim_range(space, start, limit, avoid, false)
+        let next = reclaim_range(space, start, limit, avoid, stay, false)
         Hw.w64(seq + SH_SEQ_HAND, start)
         return next != 0
     }
@@ -701,10 +734,11 @@ fn swap_unlock(space: u64) needs { Hw } {
 }
 
 @inline(never)
-fn reclaim_one(space: u64, avoid: u64) -> bool needs { Hw } {
+fn reclaim_one(space: u64, avoid: u64, hard: bool) -> bool needs { Hw } {
     space_lock(space)
+    let stay = fetched_stay(space, hard)
     let start = Hw.r64(space + S_HAND)
-    let done = swap_room() && (reclaim_behind(space, avoid) || reclaim_range(space, start, USER_END, avoid, true) != 0 || (start != 0 && reclaim_range(space, 0, start, avoid, true) != 0))
+    let done = swap_room() && (reclaim_behind(space, avoid, stay) || reclaim_range(space, start, USER_END, avoid, stay, true) != 0 || (start != 0 && reclaim_range(space, 0, start, avoid, stay, true) != 0))
     swap_unlock(space)
     done
 }
@@ -780,6 +814,7 @@ fn page_in(space: u64, at: u64, write: bool, exec: bool) -> Fault needs { Hw } {
     swap_list_free(list)
     pages_count(space, count)
     Hw.w64(space + S_SWAPPED, space_swapped(space) - count)
+    fetched_note(space, at + own * PAGE)
     seq_note(space, at, count)
     .Served
 }
@@ -789,11 +824,26 @@ fn page_in(space: u64, at: u64, write: bool, exec: bool) -> Fault needs { Hw } {
 pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> Fault needs { Hw } {
     if va >= USER_END { return .NoArea }
     let at = round_down(va, PAGE)
-    if Hw.vr64(Hw.at_k_vars() + V_FRAMES_FREE) < 1024 && swap_room() { let _ = reclaim_one(space, at) }
+    let free = Hw.at_k_vars() + V_FRAMES_FREE
+    if Hw.vr64(free) < 1024 && swap_room() {
+        let _ = reclaim_one(space, at, false)
+        // The pages that stay may use up half of that reserve, and no more: calls need the rest. Many threads can come at
+        // once, so each puts back more than it takes.
+        for _ in 0..4 {
+            if Hw.vr64(free) >= 512 || !(reclaim_one(space, at, false) || reclaim_one(space, at, true)) { break }
+        }
+    }
     let r = fault_once(space, va, write, exec)
-    if r == .NoMemory && swap_room() && reclaim_one(space, at) { return fault_once(space, va, write, exec) }
+    // Another thread may take what this one has made room for. Then there is more to be had, as long as something goes.
+    let tries: u64 = 0
+    while r == .NoMemory && tries < FAULT_TRIES && swap_room() && (reclaim_one(space, at, false) || reclaim_one(space, at, true)) {
+        r = fault_once(space, va, write, exec)
+        tries += 1
+    }
     r
 }
+
+const FAULT_TRIES: u64 = 256
 
 /// Most faults share the space and use compare and swap. A swap entry needs the space alone.
 fn fault_once(space: u64, va: u64, write: bool, exec: bool) -> Fault needs { Hw } {

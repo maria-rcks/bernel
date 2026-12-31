@@ -15,6 +15,7 @@
 #include <sys/swap.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define DISK "/dev/vda"
@@ -174,6 +175,59 @@ static void near_limit(void) {
     for (size_t i = 0; i < size / 8; i += 512) CHECK(p[i] == word(i));
 }
 
+// Another process has nearly all memory and sleeps. Some with many threads need six pages for one instruction: itself, what
+// it reads and what it writes, each across the edge of a page. Fetching one must not push out the others for ever.
+#define SETS 48
+#define SET (8 * PAGE)
+static atomic_int out_of_time;
+struct greedy { pthread_t t; int me; long rounds; };
+static void *moves(void *arg) {
+    struct greedy *g = arg;
+    unsigned char *m = mmap(NULL, SETS * SET, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    CHECK(m != MAP_FAILED);
+    for (int i = 0; i < SETS; i++) {
+        unsigned char *s = m + i * SET;
+        // movsq and ret, from the last byte of the first page on. The source is around the edge of two others.
+        memcpy(s + PAGE - 1, "\x48\xa5\xc3", 3);
+        uint64_t v = word(g->me * 1000 + i);
+        memcpy(s + 3 * PAGE - 4, &v, 8);
+    }
+    for (; !atomic_load(&out_of_time); g->rounds++) for (int i = 0; i < SETS; i++) {
+        unsigned char *s = m + i * SET, *from = s + 3 * PAGE - 4, *to = s + 5 * PAGE - 4;
+        uint64_t v = word(g->me * 1000 + i), w;
+        __asm__ volatile("sub $128, %%rsp; call *%2; add $128, %%rsp" : "+S"(from), "+D"(to) : "r"(s + PAGE - 1) : "memory", "cc");
+        memcpy(&w, s + 5 * PAGE - 4, 8);
+        CHECK(w == v);
+        memset(s + 5 * PAGE - 4, 0, 8);
+        if (atomic_load(&out_of_time) && g->rounds) break;
+    }
+    return NULL;
+}
+static void squeezed(int processes, int threads, int seconds) {
+    size_t n = (field("/proc/meminfo", "MemFree:") / 4 + 18 * 256), k = 0; uint64_t s = 99;
+    uint64_t *p = mmap(NULL, n * PAGE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    CHECK(p != MAP_FAILED);
+    for (size_t i = 0; i < n; i++) p[i * 512] = word(i);
+    for (; k < 60000; k++) { s ^= s << 13, s ^= s >> 7, s ^= s << 17; CHECK(p[s % n * 512] == word(s % n)); }
+    long least = 1l << 60; int pipes[2];
+    CHECK(!pipe(pipes));
+    for (int i = 0; i < processes; i++) if (!fork()) {
+        static struct greedy g[256]; long low = 1l << 60;
+        CHECK(!munmap(p, n * PAGE));
+        for (int j = 0; j < threads; j++) { g[j].me = i * 256 + j; CHECK(!pthread_create(&g[j].t, NULL, moves, &g[j])); }
+        // Calls that need the stack and the heap at once, too.
+        for (time_t end = time(NULL) + seconds; time(NULL) < end; usleep(20000)) CHECK(field("/proc/meminfo", "MemFree:") > 0);
+        atomic_store(&out_of_time, 1);
+        for (int j = 0; j < threads; j++) { CHECK(!pthread_join(g[j].t, NULL)); if (g[j].rounds < low) low = g[j].rounds; }
+        CHECK(write(pipes[1], &low, 8) == 8);
+        _exit(0);
+    }
+    for (int i = 0; i < processes; i++) { long low; close(i ? -1 : pipes[1]); CHECK(read(pipes[0], &low, 8) == 8); if (low < least) least = low; }
+    for (int i = 0; i < processes; i++) { int status; CHECK(wait(&status) > 0 && !status); }
+    printf("(%d with %d threads, the slowest did %ld rounds)\n", processes, threads, least);
+    for (size_t i = 0; i < n; i++) CHECK(p[i * 512] == word(i));
+}
+
 int main(int argc, char **argv) {
     setbuf(stdout, NULL);
     mkdir("/dev", 0755);
@@ -211,6 +265,8 @@ int main(int argc, char **argv) {
         if (group) enter_group(limited ? "67108864" : "max");
         if (write_error) failed_writes();
         else if (near) near_limit();
+        else if (!strcmp(argv[1], "squeezed")) squeezed(2, 6, 6);
+        else if (!strncmp(argv[1], "squeezed", 8)) { int a, b, c; CHECK(sscanf(argv[1] + 8, "%d,%d,%d", &a, &b, &c) == 3); squeezed(a, b, c); }
         else pressure(read_error);
         _exit(0);
     }
@@ -229,6 +285,6 @@ int main(int argc, char **argv) {
     CHECK(!swapoff(DISK));
     CHECK(field("/proc/meminfo", "SwapTotal:") == 0);
     CHECK(!swapon(DISK, 0) && !swapoff(DISK));
-    puts(read_error ? "failed read signalled" : write_error ? "failed writes rolled back" : limited ? "limit kept" : near ? "room under a limit kept" : group ? "group round trip passed" : "swap round trip passed");
+    puts(read_error ? "failed read signalled" : write_error ? "failed writes rolled back" : limited ? "limit kept" : near ? "room under a limit kept" : !strncmp(argv[1], "squeezed", 8) ? "six pages at once" : group ? "group round trip passed" : "swap round trip passed");
     return 0;
 }
