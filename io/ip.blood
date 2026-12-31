@@ -222,6 +222,8 @@ fn link_send(l: u64, mac: u64, p: u64) needs { Hw } {
                 let n = headers_put(DIRECT + f, l, mac, p, true)
                 if n + len <= CARD_MOST {
                     chunk_copy(Hw.r64(p + P_CHUNK), Hw.r64(p + P_OFF), len, DIRECT + f + n)
+                    // Ethernet's least length. What fills it up goes over the wire, so nothing old may be in there.
+                    if n + len < 60 { Hw.zero(DIRECT + f + n + len, 60 - n - len) }
                     sent = card_send(Hw.r64(l + LK_CARD), f, larger(n + len, 60))
                 }
                 if !sent { frame_free(f) }
