@@ -70,7 +70,7 @@ Keys typed at once were lost in every one of the starts with a keyboard before, 
 
 **Nothing keeps the thread from listening.** Every wait in it, for a port, a stick or a hub, goes on collecting reports. 64 are asked for at once, so the controller stores more than a second of typing by itself while the thread or its processor stands still. With 8, and a thread that only slept while a port settled, a pause of 0.8 seconds on a crowded host lost keys and left others down.
 
-**No key stays down for ever.** After an error, after a time when no report was asked for, and every second while something is held, the keyboard is asked what is down (`GET_REPORT`), and the rest is let go. One that is unplugged lets go of everything. A key only repeats while the thread has looked at least every 100 ms, because after a pause its end may still be on the way, and for 30 seconds at most: a virtual keyboard that lost the end of a key itself says for ever that it is down.
+**No key stays down for ever.** After an error, after a time when no report was asked for, and every second while something is held, the keyboard is asked what is down (`GET_REPORT`), and the rest is let go. One that is unplugged lets go of everything. A key only repeats while the thread has looked at least every 100 ms, because after a pause its end may still be on the way. It repeats for as long as the keyboard says it is down. Only when that can't be trusted it ends after 30 seconds: when the keyboard doesn't answer, or when reports went uncollected or failed since the key went down, as then a virtual keyboard may have lost the end itself and say for ever that it is down.
 
 ## The machine
 

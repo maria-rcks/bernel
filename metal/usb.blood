@@ -65,6 +65,8 @@ const U_SURE_AT: u64 = 528
 /// 1 while that question is under way, and whether the keyboard answers it: 0 not known, 1 yes, 2 no.
 const U_ASKING: u64 = 536
 const U_ANSWERS: u64 = 544
+/// 1 when it may have lost the end of a key, because nobody listened or something failed. Until nothing is down.
+const U_DOUBT: u64 = 552
 
 /// A device on PCI that `metal/` has a driver for? Called for each, before anything else runs.
 pub fn metal_found(dev: u64) needs { Hw } {
@@ -494,11 +496,15 @@ fn usb_moved(u: u64, number: u64, entry: u64, code: u64, left: u64) needs { Hw }
         if left == 0 || Hw.r64(u + U_IN_LEN) - smaller(left, Hw.r64(u + U_IN_LEN)) >= 8 { keyboard_report(u, entry) }
         // For a while nobody listened, and more may have happened than it told.
         Hw.w64(u + U_PENDING, past(Hw.r64(u + U_PENDING), 1))
-        if Hw.r64(u + U_PENDING) == 0 { Hw.w64(u + U_SURE_AT, 1) }
+        if Hw.r64(u + U_PENDING) == 0 {
+            Hw.w64(u + U_SURE_AT, 1)
+            Hw.w64(u + U_DOUBT, 1)
+        }
         keyboard_listen(u)
     } else {
         // Not here: restarting waits for events, and this is one. [[keyboard_mend]] does it.
         Hw.w64(u + U_IN_FAILED, (Hw.r64(u + U_IN_FAILED) & 0xff) + 1 + 0x100)
+        Hw.w64(u + U_DOUBT, 1)
     }
 }
 
@@ -661,6 +667,8 @@ fn keyboard_state(u: u64, new: u64) needs { Hw } {
     // More keys than it can tell apart.
     if (new >> 16) & 0xff == 1 { return }
     Hw.w64(u + U_KEYS, new)
+    if new == 0 { Hw.w64(u + U_DOUBT, 0) }
+    if Hw.r64(u + U_DOUBT) == 0 && report_has(new, keys_held()) { key_sure(keys_held()) }
     keys_shift(new & 0xff)
     for i in 2..8 {
         let key = (old >> (i * 8)) & 0xff

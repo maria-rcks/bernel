@@ -60,8 +60,8 @@ fn old_byte(b: u64) needs { Hw } {
         keys_shift(if up { keys_shifted() & (bit ^ 0xff) } else { keys_shifted() | bit })
         return
     }
-    // It repeats by itself while held. Ours does that for all keyboards alike.
-    if up { key_up(key) } else { if keys_held() != key { key_down(key) } }
+    // It repeats by itself while held. Ours does that for all keyboards alike, and only learns that the key is still down.
+    if up { key_up(key) } else { if keys_held() != key { key_down(key) } else { key_sure(key) } }
 }
 
 /// The number USB gives a key of the oldest set.

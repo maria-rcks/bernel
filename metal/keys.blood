@@ -15,11 +15,11 @@ const M_HELD_AT: u64 = 544
 const REPEAT_AFTER: u64 = 400_000_000
 const REPEAT_EVERY: u64 = 33_000_000
 const REPEAT_LATE: u64 = 100_000_000
-/// Nobody holds a key that long. But a keyboard that lost its end, as a virtual one can, says for ever that it is down.
+/// So long a key repeats without a keyboard that surely says it is still down, see [[key_sure]].
 const REPEAT_MOST: u64 = 30_000_000_000
 /// When [[keys_repeat]] looked last.
 const M_REPEAT_LOOKED: u64 = 608
-/// When that key went down.
+/// When that key went down, or was last sure to be.
 const M_HELD_SINCE: u64 = 616
 
 pub fn keys_shift(now: u64) needs { Hw } { set_metal(M_SHIFT, now) }
@@ -37,6 +37,9 @@ pub fn keys_none() needs { Hw } {
 }
 
 pub fn key_up(key: u64) needs { Hw } { if metal(M_HELD) == key { set_metal(M_HELD, 0) } }
+
+/// The keyboard says that `key` is still down, and has lost nothing.
+pub fn key_sure(key: u64) needs { Hw } { if metal(M_HELD) == key { set_metal(M_HELD_SINCE, nanos()) } }
 
 pub fn key_down(key: u64) needs { Hw } {
     // Control, alt and delete, on the real keys or the block of numbers.
