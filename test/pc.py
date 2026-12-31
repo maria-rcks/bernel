@@ -129,6 +129,20 @@ def typing():
     # The first keys come with the prompt itself: none may be lost while devices are still being set up.
     soon = lambda n, **e: dict(name='soon-' + n, env={'IMAGE': i, **e}, steps=[('wait', '# '), ('type', 'echo typed=$((20+3))\n'), ('wait', 'typed=23')], limit=30)
     together(soon('usb'), soon('hub', KEYBOARD='hub'))
+    # From when the keyboard works, while the stick is still being set up, and beside a stick that never answers a read.
+    e = {'IMAGE': stick('shell-loud', SHELL)}
+    text = 'echo typed=$((20+3))\n'
+    dead = ['-blockdev', 'null-co,node-name=dead,size=67108864,latency-ns=12000000000', '-device', 'usb-bot,id=bot,bus=usb.0,port=4',
+            '-device', 'scsi-hd,bus=bot.0,lun=0,drive=dead,cyls=8,heads=64,secs=32']
+    down = lambda k, d: ('do', 'input-send-event', dict(events=[dict(type='key', data=dict(down=d, key=dict(type='qcode', data=k)))]))
+    ready = [('wait', 'USB keyboard'), ('sleep', .1)]
+    again = lambda w: [('keys', ['ctrl+u']), ('type', f'echo {w}\n'), ('wait', f'\r\n{w}')]
+    held = [('wait', '# '), ('sleep', 1), down('a', True), ('wait', 'a' * 40), down('a', False), ('sleep', .3), *again('over')]
+    # Unplugged with a key and shift down: nothing may go on typing.
+    pulled = [('wait', '# '), ('sleep', 1), ('do', 'device_add', dict(driver='usb-kbd', id='k', bus='usb.0', port='3')), ('sleep', 1.5), down('shift', True), down('b', True), ('wait', 'B' * 9),
+              ('do', 'device_del', {'id': 'k'}), ('sleep', 1.5), down('b', False), down('shift', False), *again('quiet')]
+    together(dict(name='early', env=e, steps=ready + [('type', text), ('wait', 'typed=23')]), dict(name='early-dead-stick', env=e, args=dead, steps=ready + [('type', text), ('wait', 'typed=23')]),
+             dict(name='held', env=e, steps=held), dict(name='pulled', env={**e, 'KEYBOARD': 'ps2'}, steps=pulled))
 
 
 def plug():

@@ -14,6 +14,13 @@ const M_HELD_AT: u64 = 544
 
 const REPEAT_AFTER: u64 = 400_000_000
 const REPEAT_EVERY: u64 = 33_000_000
+const REPEAT_LATE: u64 = 100_000_000
+/// Nobody holds a key that long. But a keyboard that lost its end, as a virtual one can, says for ever that it is down.
+const REPEAT_MOST: u64 = 30_000_000_000
+/// When [[keys_repeat]] looked last.
+const M_REPEAT_LOOKED: u64 = 608
+/// When that key went down.
+const M_HELD_SINCE: u64 = 616
 
 pub fn keys_shift(now: u64) needs { Hw } { set_metal(M_SHIFT, now) }
 
@@ -41,6 +48,7 @@ pub fn key_down(key: u64) needs { Hw } {
     if key == 0x39 { set_metal(M_LOCKS, metal(M_LOCKS) ^ 2); return }
     if key == 0x53 { set_metal(M_LOCKS, metal(M_LOCKS) ^ 1); return }
     if key >= 0xe0 { return }
+    set_metal(M_HELD_SINCE, nanos())
     set_metal(M_HELD_AT, nanos() + REPEAT_AFTER)
     set_metal(M_HELD, key)
     key_type(key)
@@ -49,7 +57,14 @@ pub fn key_down(key: u64) needs { Hw } {
 /// Called often: type the key that is held again when it is time.
 pub fn keys_repeat() needs { Hw } {
     let key = metal(M_HELD)
-    if key == 0 || nanos() < metal(M_HELD_AT) { return }
+    let now = nanos()
+    let late = now - metal(M_REPEAT_LOOKED) > REPEAT_LATE
+    set_metal(M_REPEAT_LOOKED, now)
+    if key == 0 { return }
+    // Nobody looked for a while, as when the host stops the machine. The key's end may have come meanwhile and be on its way.
+    if late { set_metal(M_HELD_AT, larger(metal(M_HELD_AT), now + REPEAT_LATE)) }
+    if now < metal(M_HELD_AT) { return }
+    if now - metal(M_HELD_SINCE) > REPEAT_MOST { set_metal(M_HELD, 0); return }
     set_metal(M_HELD_AT, nanos() + REPEAT_EVERY)
     key_type(key)
 }

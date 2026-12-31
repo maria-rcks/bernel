@@ -53,6 +53,18 @@ const IS_HUB: u64 = 2
 /// Storage that hasn't been started yet, and what that takes: its configuration, and the length of its description.
 const IS_LATER: u64 = 4
 const U_LATER: u64 = 480
+/// 1 while a request on the control endpoint is under way.
+const U_BUSY: u64 = 488
+/// A keyboard's reports: how many are asked for now, how many should be, and how many were ever.
+const U_PENDING: u64 = 496
+const U_REPORTS: u64 = 504
+const U_POSTED: u64 = 512
+/// When to try again after an error, and when to ask what is held down, or 0.
+const U_MEND_AT: u64 = 520
+const U_SURE_AT: u64 = 528
+/// 1 while that question is under way, and whether the keyboard answers it: 0 not known, 1 yes, 2 no.
+const U_ASKING: u64 = 536
+const U_ANSWERS: u64 = 544
 
 /// A device on PCI that `metal/` has a driver for? Called for each, before anything else runs.
 pub fn metal_found(dev: u64) needs { Hw } {
@@ -90,6 +102,7 @@ pub fn metal_start() needs { Hw } {
 pub fn usb_run() needs { Hw } {
     // Nobody may wait for that.
     let _ = Hw.add64(Hw.at_k_vars() + V_THREADS, NONE)
+    set_metal(M_USB_THREAD, this_thread())
     if metal(M_MAGIC) != 0 { old_keyboard_start() }
     let noted = metal(M_USB)
     set_metal(M_USB, 0)
@@ -114,9 +127,9 @@ pub fn usb_run() needs { Hw } {
         let slow = nanos() > looked + 1_000_000_000
         if slow { looked = nanos(); nvme_look() }
         ahci_look(slow)
+        usb_serve()
         let x = metal(M_USB)
         while x != 0 {
-            let _ = xhci_events(x)
             if Hw.r64(x + XC_BROKEN) == 0 {
                 if metal(M_KEYS_READY) == 0 { ports_look(x, false) } else {
                     if Hw.r64(x + XC_PORT_EVENT) != 0 {
@@ -138,12 +151,35 @@ pub fn usb_run() needs { Hw } {
             wake(Hw.at_k_metal() + M_USB_QUEUE, IN, EVERYONE)
         }
         report_look()
-        old_keyboard_look()
-        keys_repeat()
-        // Old keyboards and held keys can't call. Everything else does, or can wait.
-        usb_wait(if metal(M_OLD) != 0 || keys_held() != 0 || metal(M_SILENT) != 0 { 3 } else { 50 })
+        usb_serve()
+        usb_wait(usb_beat())
     }
 }
+
+/// The longest wait between two looks, in ms. Old keyboards and held keys can't call. Everything else does, or can wait.
+fn usb_beat() -> u64 needs { Hw } { if metal(M_OLD) != 0 || keys_held() != 0 || metal(M_SILENT) != 0 { 3 } else { 50 } }
+
+/// What keyboards need at all times. The thread does this in every wait too, so no slow or broken device keeps it from
+/// listening. It starts nothing for other devices and frees nothing.
+fn usb_serve() needs { Hw } {
+    let x = metal(M_USB)
+    while x != 0 {
+        let _ = xhci_events(x)
+        if Hw.r64(x + XC_BROKEN) == 0 {
+            for slot in 1..Hw.r64(x + XC_SLOTS) + 1 {
+                let u = Hw.r64(x + XC_SLOT_TABLE + slot * 8)
+                if u != 0 && Hw.r64(u + U_KIND) == IS_KEYBOARD { keyboard_mend(x, u) }
+            }
+        }
+        x = Hw.r64(x + XC_NEXT)
+    }
+    old_keyboard_look()
+    keys_repeat()
+}
+
+const M_USB_THREAD: u64 = 592
+/// 1 while a keyboard is asked or started again, so that waiting for one doesn't start with the next.
+const M_MENDING: u64 = 600
 
 /// 1 when some controller has no interrupt.
 const M_SILENT: u64 = 848
@@ -405,6 +441,13 @@ fn control_in(u: u64, kind: u64, what: u64, value: u64, index: u64, len: u64) ne
 
 /// One request: what it is, and `len` bytes from or to the start of the device's room.
 fn control(u: u64, kind: u64, what: u64, value: u64, index: u64, len: u64) needs { Hw } fails { Errno } {
+    Hw.w64(u + U_BUSY, 1)
+    let r: Result<u64, Errno> = try { control_do(u, kind, what, value, index, len)?; 0 }
+    Hw.w64(u + U_BUSY, 0)
+    let _ = unpack(r)?
+}
+
+fn control_do(u: u64, kind: u64, what: u64, value: u64, index: u64, len: u64) needs { Hw } fails { Errno } {
     let r = u + U_CONTROL
     let inward = kind & 0x80 != 0
     let data: u64 = if len == 0 { 0 } else { if inward { 3 } else { 2 } }
@@ -438,6 +481,8 @@ fn endpoint_restart(u: u64, number: u64, ring: u64) needs { Hw } fails { Errno }
 /// The controller moved something for a device, or failed to.
 fn usb_moved(u: u64, number: u64, entry: u64, code: u64, left: u64) needs { Hw } {
     if number == 1 {
+        // What is held down now. It counts from here on, in the order in which the reports came.
+        if entry == Hw.r64(u + U_ASKED) && Hw.r64(u + U_ASKING) != 0 && (code == CODE_DONE || code == CODE_SHORT) { keyboard_state(u, Hw.vr64(Hw.r64(u + U_ROOM))) }
         // An error ends the request at whatever part it hit.
         if entry == Hw.r64(u + U_ASKED) || (code != CODE_DONE && code != CODE_SHORT) { Hw.w64(u + U_CODE, if code == 0 { 5 } else { code }) }
         return
@@ -447,9 +492,12 @@ fn usb_moved(u: u64, number: u64, entry: u64, code: u64, left: u64) needs { Hw }
     if code == CODE_DONE || code == CODE_SHORT {
         Hw.w64(u + U_IN_FAILED, 0)
         if left == 0 || Hw.r64(u + U_IN_LEN) - smaller(left, Hw.r64(u + U_IN_LEN)) >= 8 { keyboard_report(u, entry) }
+        // For a while nobody listened, and more may have happened than it told.
+        Hw.w64(u + U_PENDING, past(Hw.r64(u + U_PENDING), 1))
+        if Hw.r64(u + U_PENDING) == 0 { Hw.w64(u + U_SURE_AT, 1) }
         keyboard_listen(u)
     } else {
-        // Not here: restarting waits for events, and this is one. [[usb_look]] does it.
+        // Not here: restarting waits for events, and this is one. [[keyboard_mend]] does it.
         Hw.w64(u + U_IN_FAILED, (Hw.r64(u + U_IN_FAILED) & 0xff) + 1 + 0x100)
     }
 }
@@ -468,15 +516,6 @@ fn usb_look(u: u64) needs { Hw } {
             if !ok { log("a USB stick doesn't work") }
         },
         IS_KEYBOARD => {
-            let failed = Hw.r64(u + U_IN_FAILED)
-            if failed & 0x100 != 0 {
-                Hw.w64(u + U_IN_FAILED, failed & 0xff)
-                // One that was just unplugged fails a few times before its port says so.
-                if failed & 0xff < 20 {
-                    let ok = try { endpoint_restart(u, Hw.r64(u + U_IN_NUMBER), u + U_IN)?; true } catch { Errno { .. } => false }
-                    if ok { for _ in 0..REPORTS { keyboard_listen(u) } }
-                }
-            }
             if Hw.r64(u + U_LIGHTS) != keys_lights() {
                 Hw.w64(u + U_LIGHTS, keys_lights())
                 Hw.w8(Hw.r64(u + U_ROOM), keys_lights().to_u8())
@@ -521,6 +560,7 @@ fn keyboard_start(u: u64, configuration: u64, len: u64) needs { Hw } fails { Err
     let x = Hw.r64(u + U_CONTROLLER)
     let number = address * 2 + 1
     usb_ring_start(u + U_IN)?
+    Hw.w64(u + U_DATA, metal_frame()?)
     describe_start(u, 1 | (1 << number))
     slot_describe(u, number, 0)
     endpoint_describe(u, number, 7, u + U_IN, packet, 0, interval(speed, every))
@@ -532,8 +572,15 @@ fn keyboard_start(u: u64, configuration: u64, len: u64) needs { Hw } fails { Err
     Hw.w64(u + U_INTERFACE, interface)
     Hw.w64(u + U_IN_NUMBER, number)
     Hw.w64(u + U_IN_LEN, smaller(packet, 64))
+    // All that can come at once must fit in the controller's ring of 256 events.
+    let others: u64 = 0
+    for i in 1..Hw.r64(x + XC_SLOTS) + 1 {
+        let other = Hw.r64(x + XC_SLOT_TABLE + i * 8)
+        if other != 0 && Hw.r64(other + U_KIND) == IS_KEYBOARD { others += 1 }
+    }
+    Hw.w64(u + U_REPORTS, if others < 3 { REPORTS } else { 4 })
     Hw.w64(u + U_KIND, IS_KEYBOARD)
-    for _ in 0..REPORTS { keyboard_listen(u) }
+    keyboard_fill(u)
 }
 
 /// A period from an endpoint's description as the controller wants it: a power of two times 125 microseconds (6.2.3.6).
@@ -544,24 +591,73 @@ fn interval(speed: u64, every: u64) -> u64 {
     n
 }
 
-/// So many reports are asked for at once. The controller goes on fetching them while the thread is late, and a key that was
-/// down only for a moment isn't missed. Each has 64 bytes in the second half of the room, by its place in the ring.
-const REPORTS: u64 = 8
-
-fn report_room(u: u64, place: u64) -> u64 needs { Hw } { Hw.r64(u + U_ROOM) + 2048 + place % (REPORTS * 2) * 64 }
+/// So many reports are asked for at once, each with 64 bytes of a frame. The controller goes on fetching them while this
+/// thread, or the whole processor, is late. A keyboard only remembers a few keys by itself, or none.
+const REPORTS: u64 = 64
 
 fn keyboard_listen(u: u64) needs { Hw } {
+    let n = Hw.r64(u + U_POSTED)
+    Hw.w64(u + U_POSTED, n + 1)
+    Hw.w64(u + U_PENDING, Hw.r64(u + U_PENDING) + 1)
     // An interrupt when it comes, also when it is short.
-    let _ = usb_ring_put(u + U_IN, report_room(u, Hw.r64(u + U_IN + RN_AT)) - DIRECT, Hw.r64(u + U_IN_LEN), (TRB_NORMAL << 10) | 0x24)
+    let _ = usb_ring_put(u + U_IN, Hw.r64(u + U_DATA) + n % REPORTS * 64 - DIRECT, Hw.r64(u + U_IN_LEN), (TRB_NORMAL << 10) | 0x24)
     xhci_ring_bell(Hw.r64(u + U_CONTROLLER), Hw.r64(u + U_SLOT), Hw.r64(u + U_IN_NUMBER))
 }
 
-/// A report: a byte of shift keys, one of nothing, and up to six keys that are down (HID 1.11, appendix B).
+/// Ask for as many as there should be, when none are asked for.
+fn keyboard_fill(u: u64) needs { Hw } {
+    Hw.w64(u + U_PENDING, 0)
+    for _ in 0..Hw.r64(u + U_REPORTS) { keyboard_listen(u) }
+}
+
+/// Start a keyboard again after an error, and ask what is held down when that isn't sure: after an error or a gap, and now
+/// and then while something is, so that a key whose end was missed doesn't repeat for ever.
+fn keyboard_mend(x: u64, u: u64) needs { Hw } {
+    // Unplugged, but the thread is busy with something else and comes to that later.
+    if Hw.r64(u + U_KEYS) != 0 && Hw.r64(x + XC_PORT_EVENT) != 0 && x_read(x, O_PORT + (Hw.r64(u + U_ROOT) - 1) * 16) & PORT_CONNECTED == 0 { keyboard_state(u, 0) }
+    let failed = Hw.r64(u + U_IN_FAILED)
+    let sure_at = Hw.r64(u + U_SURE_AT)
+    if failed & 0x100 == 0 && (sure_at == 0 || nanos() < sure_at) { return }
+    // What waits here may be in the middle of a command or a request of its own.
+    if metal(M_MENDING) != 0 || Hw.r64(x + XC_BUSY) != 0 || Hw.r64(u + U_BUSY) != 0 { return }
+    if failed & 0x100 != 0 && nanos() < Hw.r64(u + U_MEND_AT) { return }
+    set_metal(M_MENDING, 1)
+    let lost = sure_at == 1
+    if failed & 0x100 != 0 {
+        lost = true
+        // One that was just unplugged fails a few times before its port says so.
+        if failed & 0xff >= 20 { Hw.w64(u + U_MEND_AT, nanos() + 1_000_000_000) }
+        Hw.w64(u + U_IN_FAILED, smaller(failed & 0xff, 100))
+        let ok = try { endpoint_restart(u, Hw.r64(u + U_IN_NUMBER), u + U_IN)?; true } catch { Errno { .. } => false }
+        if ok { keyboard_fill(u) } else {
+            Hw.w64(u + U_MEND_AT, nanos() + 1_000_000_000)
+            Hw.w64(u + U_IN_FAILED, smaller(failed & 0xff, 100) | 0x100)
+        }
+    }
+    Hw.w64(u + U_SURE_AT, 0)
+    let told = false
+    if Hw.r64(u + U_ANSWERS) != 2 {
+        Hw.w64(u + U_ASKING, 1)
+        told = try { control_in(u, 0xa1, 1, 0x100, Hw.r64(u + U_INTERFACE), 8)?; true } catch { Errno { .. } => false }
+        Hw.w64(u + U_ASKING, 0)
+        if told { Hw.w64(u + U_ANSWERS, 1) } else { if Hw.r64(u + U_ANSWERS) == 0 { Hw.w64(u + U_ANSWERS, 2) } }
+    }
+    // Rather a key too short than one for ever. One that never answers, but lost nothing, is believed.
+    if !told && (lost || Hw.r64(u + U_ANSWERS) == 1) { keyboard_state(u, 0) }
+    set_metal(M_MENDING, 0)
+}
+
 fn keyboard_report(u: u64, entry: u64) needs { Hw } {
-    let ring = Hw.r64(u + U_IN + RN_ENTRIES) - DIRECT
-    if entry < ring || entry >= ring + RN_LAST * 16 { return }
-    let new = Hw.vr64(report_room(u, (entry - ring) / 16))
+    let ring = Hw.r64(u + U_IN + RN_ENTRIES)
+    if entry < ring - DIRECT || entry >= ring - DIRECT + RN_LAST * 16 { return }
+    // The entry still says where the report went.
+    keyboard_state(u, Hw.vr64(DIRECT + Hw.r64(DIRECT + entry)))
+}
+
+/// What a keyboard says is down: a byte of shift keys, one of nothing, and up to six keys (HID 1.11, appendix B).
+fn keyboard_state(u: u64, new: u64) needs { Hw } {
     let old = Hw.r64(u + U_KEYS)
+    Hw.w64(u + U_SURE_AT, if new == 0 { 0 } else { nanos() + 1_000_000_000 })
     // More keys than it can tell apart.
     if (new >> 16) & 0xff == 1 { return }
     Hw.w64(u + U_KEYS, new)

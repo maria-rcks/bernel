@@ -28,6 +28,8 @@ const XC_BROKEN: u64 = 128
 const XC_NEXT: u64 = 136
 /// Set when some port changed.
 const XC_PORT_EVENT: u64 = 144
+/// 1 while a command is under way, up to when its answer was read.
+const XC_BUSY: u64 = 152
 /// The device in each slot, 8 bytes, and the slot on each port, 1 byte.
 const XC_SLOT_TABLE: u64 = 1024
 const XC_PORT_TABLE: u64 = 3072
@@ -140,10 +142,23 @@ fn x_until(at: u64, mask: u64, want: u64, ms: u64) needs { Hw } fails { Errno } 
     }
 }
 
-/// Let others run for a moment, or until a controller has something to say.
-fn usb_pause() needs { Hw } { usb_wait(1) }
+/// Let others run for a moment, or until a controller has something to say. Only for the thread for USB.
+fn usb_pause() needs { Hw } {
+    usb_serve()
+    usb_wait(1)
+}
 
+/// Sleep. The thread for USB goes on listening to keyboards meanwhile, whatever it is waiting for.
 pub fn usb_sleep(ms: u64) needs { Hw } {
+    if this_thread() == metal(M_USB_THREAD) {
+        let end = nanos() + ms * 1_000_000
+        while true {
+            usb_serve()
+            let now = nanos()
+            if now >= end { return }
+            usb_wait(smaller((end - now + 999_999) / 1_000_000, usb_beat()))
+        }
+    }
     sleep_prepare()
     sleep_until(nanos() + ms * 1_000_000)
 }
@@ -266,6 +281,13 @@ fn xhci_take_over(caps: u64, start: u64) needs { Hw } {
 
 /// Send a command and wait for its end: the slot it names.
 fn xhci_do(x: u64, what: u64, slot: u64, data: u64, more: u64) -> u64 needs { Hw } fails { Errno } {
+    Hw.w64(x + XC_BUSY, 1)
+    let r = try xhci_command(x, what, slot, data, more)
+    Hw.w64(x + XC_BUSY, 0)
+    unpack(r)?
+}
+
+fn xhci_command(x: u64, what: u64, slot: u64, data: u64, more: u64) -> u64 needs { Hw } fails { Errno } {
     if Hw.r64(x + XC_BROKEN) != 0 { fail EIO }
     Hw.w64(x + XC_CODE, 0)
     Hw.w64(x + XC_ASKED, usb_ring_put(x + XC_COMMANDS, data, 0, (what << 10) | (slot << 24) | more))

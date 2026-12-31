@@ -6,7 +6,7 @@ Not tried on a real machine yet. Everything here was checked in QEMU with OVMF o
 
 | Command | What it does |
 |---|---|
-| `test/pc.py` | starts the stick on 30 virtual PCs: types on them, also the moment the prompt appears, looks at the signs on the screen, plugs keyboards and hubs in and out, restarts and switches off, and checks that the stick writes nothing but its report |
+| `test/pc.py` | starts the stick on 34 virtual PCs: types on them, also the moment the prompt appears and while the stick is set up, holds a key, pulls a keyboard out with keys down, looks at the signs on the screen, plugs keyboards and hubs in and out, restarts and switches off, and checks that the stick writes nothing but its report |
 | `test/disks.sh` | NVMe and SATA under the ext4 stress test, disks that fail, answer late or never, and that a disk nobody named isn't written |
 | `test/cards.sh` | 2000 questions through each network card QEMU has |
 | `test/apart.py` | what a program's page tables show of the kernel, seen from outside, and NMIs between the two tables |
@@ -67,6 +67,10 @@ What that costs, from the kernel's start to the first program, the middle of 5 s
 | a keyboard and a stick that never answers | 254 ms | 252 ms |
 
 Keys typed at once were lost in every one of the starts with a keyboard before, and in none now. Real controllers and keyboards may take longer than QEMU's; that hasn't been measured.
+
+**Nothing keeps the thread from listening.** Every wait in it, for a port, a stick or a hub, goes on collecting reports. 64 are asked for at once, so the controller stores more than a second of typing by itself while the thread or its processor stands still. With 8, and a thread that only slept while a port settled, a pause of 0.8 seconds on a crowded host lost keys and left others down.
+
+**No key stays down for ever.** After an error, after a time when no report was asked for, and every second while something is held, the keyboard is asked what is down (`GET_REPORT`), and the rest is let go. One that is unplugged lets go of everything. A key only repeats while the thread has looked at least every 100 ms, because after a pause its end may still be on the way, and for 30 seconds at most: a virtual keyboard that lost the end of a key itself says for ever that it is down.
 
 ## The machine
 
