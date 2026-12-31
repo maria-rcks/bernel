@@ -200,9 +200,21 @@ pub fn swap_drop(slot: u64) needs { Hw } {
     unlock(l, flags)
 }
 
+/// The most pages moved at once, 1 MiB: a program waits for each trip to the disk. The list of their entries is as large as
+/// a request, and comes from [[swap_list]].
+pub const SWAP_RUN: u64 = 256
+/// How many are read when nothing says that the program goes on in this direction.
+pub const SWAP_FEW: u64 = 32
+
+/// Room for the entries of one run, or 0. Give it back with [[swap_list_free]].
+pub fn swap_list() -> u64 needs { Hw } { object_new(K_REQUEST) ?? 0 }
+pub fn swap_list_free(list: u64) needs { Hw } { object_free(K_REQUEST, list) }
+
+/// Move `count` pages between slots from `first` on and the frames in the entries at `list`.
+///
 /// The frames aren't mapped during I/O. A failed read must never expose incomplete or stale data.
 /// Keep adjacent blocks together up to the device's segment limit.
-pub fn swap_move(first: u64, entries: [u64; 32], count: u64, write: bool) -> bool needs { Hw } {
+pub fn swap_move(first: u64, list: u64, count: u64, write: bool) -> bool needs { Hw } {
     let b = batch_new() ?? 0
     if b == 0 { return false }
     let i: u64 = 0
@@ -213,7 +225,7 @@ pub fn swap_move(first: u64, entries: [u64; 32], count: u64, write: bool) -> boo
             return false
         }
         while i < count {
-            let frame = entries[i] & PTE_ADDR
+            let frame = Hw.r64(list + i * 8) & PTE_ADDR
             if !request_add(r, frame, 0) { break }
             if write { put32(swap_word(V_SWAP_SUMS, first + i), crc(CRC_START, DIRECT + frame, PAGE)) }
             i += 1
@@ -223,7 +235,7 @@ pub fn swap_move(first: u64, entries: [u64; 32], count: u64, write: bool) -> boo
     if !batch_wait(b) { return false }
     if !write {
         for j in 0..count {
-            if crc(CRC_START, DIRECT + (entries[j] & PTE_ADDR), PAGE) != le32(swap_word(V_SWAP_SUMS, first + j)) { return false }
+            if crc(CRC_START, DIRECT + (Hw.r64(list + j * 8) & PTE_ADDR), PAGE) != le32(swap_word(V_SWAP_SUMS, first + j)) { return false }
         }
     }
     let _ = Hw.add64(Hw.at_k_vars() + (if write { V_SWAP_OUT } else { V_SWAP_IN }), count)

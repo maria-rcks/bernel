@@ -492,31 +492,37 @@ fn can_evict(e: u64) -> bool needs { Hw } {
 /// never on a file lock that might already be held by the faulting thread.
 /// Returns the address after the reclaimed run, or 0 if nothing was reclaimed.
 fn page_out(space: u64, at: u64, entry: u64, stop: u64, avoid: u64, update_hand: bool) -> u64 needs { Hw } {
-    let entries: [u64; 32] = [0; 32]
+    let list = swap_list()
+    if list == 0 { return 0 }
     let n: u64 = 0
-    while n < 32 && at + n * PAGE < stop && at + n * PAGE != avoid {
+    while n < SWAP_RUN && at + n * PAGE < stop && at + n * PAGE != avoid {
         let e = Hw.vr64(entry + n * 8)
         if !can_evict(e) { break }
-        entries[n] = e
+        Hw.w64(list + n * 8, e)
         n += 1
     }
     let (first, count) = swap_take(n)
-    if count == 0 { return 0 }
+    if count == 0 {
+        swap_list_free(list)
+        return 0
+    }
     let next = at + count * PAGE
     if update_hand { Hw.w64(space + S_HAND, next) }
     for i in 0..count { Hw.store_rel64(entry + i * 8, (first + i) * PAGE | PTE_SWAP) }
     // Even a processor with a cached writable translation must stop before the device reads these frames.
     forget_pages(space, at, count)
-    if !swap_move(first, entries, count, true) {
+    if !swap_move(first, list, count, true) {
         for i in 0..count {
-            Hw.store_rel64(entry + i * 8, entries[i])
+            Hw.store_rel64(entry + i * 8, Hw.r64(list + i * 8))
             swap_drop(first + i)
         }
+        swap_list_free(list)
         return 0
     }
     pages_count(space, NONE - count + 1)
     Hw.w64(space + S_SWAPPED, space_swapped(space) + count)
-    for i in 0..count { frame_free(entries[i] & PTE_ADDR) }
+    for i in 0..count { frame_free(Hw.r64(list + i * 8) & PTE_ADDR) }
+    swap_list_free(list)
     next
 }
 
@@ -634,7 +640,7 @@ fn reclaim_behind(space: u64, avoid: u64) -> bool needs { Hw } {
         let from = avoid + SEQ_MARGIN
         let limit = if hand > from + SEQ_WINDOW { from + SEQ_WINDOW } else { hand }
         if from + 32 * PAGE > limit { return false }
-        let start = limit - 32 * PAGE
+        let start = if limit > from + SWAP_RUN * PAGE { limit - SWAP_RUN * PAGE } else { from }
         let next = reclaim_range(space, start, limit, avoid, false)
         Hw.w64(seq + SH_SEQ_HAND, start)
         return next != 0
@@ -673,34 +679,60 @@ fn page_in(space: u64, at: u64, write: bool, exec: bool) -> Fault needs { Hw } {
     let frame = frame_unclean()
     let paid = page_paid(frame)
     if paid != .Served { return paid }
-    let block = e / PAGE
-    let entries: [u64; 32] = [0; 32]
-    entries[0] = frame
-    let count: u64 = 1
-    // Read ahead only in this area and this private table. Leave the reserve for mandatory allocations.
-    let stop = smaller(a.to, round_down(at, TABLE_SPAN) + TABLE_SPAN)
-    if Hw.vr64(Hw.at_k_vars() + V_FRAMES_FREE) >= 768 {
-        while count < 32 && at + count * PAGE < stop && Hw.r64(entry + count * 8) == e + count * PAGE {
-            let next = frame_unclean()
-            if page_paid(next) != .Served { break }
-            entries[count] = next
-            count += 1
-        }
+    let list = swap_list()
+    if list == 0 {
+        frame_free(frame)
+        return .NoMemory
     }
-    if !swap_move(block, entries, count, false) {
-        for i in 1..count { frame_free(entries[i]) }
+    // Read more only in this area and this private table, and much only for who goes on in one direction. For who goes
+    // backwards the page itself is the last one of the run.
+    let state = Hw.r64(Hw.r64(space + S_SHARERS) + SH_SEQ_STATE)
+    let steady = state >> 2 >= SEQ_MIN_STREAK
+    let most = if steady { SWAP_RUN } else { SWAP_FEW }
+    let back: u64 = 0
+    let start = larger(a.from, round_down(at, TABLE_SPAN))
+    if steady && state & 3 == SEQ_REV {
+        while back + 1 < most && at - start > back * PAGE && e / PAGE > back + 1 && Hw.r64(entry - (back + 1) * 8) == e - (back + 1) * PAGE { back += 1 }
+    }
+    let count: u64 = 1
+    let stop = smaller(a.to, round_down(at, TABLE_SPAN) + TABLE_SPAN)
+    let taken: u64 = 0
+    // Leave the reserve for mandatory allocations.
+    while Hw.vr64(Hw.at_k_vars() + V_FRAMES_FREE) >= 768 {
+        if back != 0 { if taken == back { break } } else {
+            if count == most || at + count * PAGE >= stop || Hw.r64(entry + count * 8) != e + count * PAGE { break }
+        }
+        let next = frame_unclean()
+        if page_paid(next) != .Served { break }
+        taken += 1
+        count += 1
+        // The page itself comes first in the list, or last when the others are before it.
+        Hw.w64(list + (if back != 0 { taken - 1 } else { taken }) * 8, next)
+    }
+    let own = if back != 0 { taken } else { 0 }
+    Hw.w64(list + own * 8, frame)
+    let first = e / PAGE - own
+    if !swap_move(first, list, count, false) {
+        for i in 0..count { if i != own { frame_free(Hw.r64(list + i * 8)) } }
+        Hw.w64(list, frame)
         // An error in a neighbour mustn't make the requested page unreadable.
-        if count == 1 || !swap_move(block, entries, 1, false) {
+        if count == 1 || !swap_move(e / PAGE, list, 1, false) {
             frame_free(frame)
+            swap_list_free(list)
             return .NoPage
         }
+        first = e / PAGE
+        own = 0
         count = 1
     }
+    let at = at - own * PAGE
+    let entry = entry - own * 8
     // Other spaces still see the immutable disk copy. Each new frame is private even on a read fault.
     for i in 0..count {
-        Hw.store_rel64(entry + i * 8, entries[i] | page_flags(a.prot))
-        swap_drop(block + i)
+        Hw.store_rel64(entry + i * 8, Hw.r64(list + i * 8) | page_flags(a.prot))
+        swap_drop(first + i)
     }
+    swap_list_free(list)
     pages_count(space, count)
     Hw.w64(space + S_SWAPPED, space_swapped(space) - count)
     seq_note(space, at, count)
