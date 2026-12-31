@@ -31,7 +31,7 @@ pub fn figures_start() needs { Hw } {
 pub fn account(frame: u64) needs { Hw } {
     let t = this_cpu(C_THREAD)
     if t == 0 { return }
-    if t == this_cpu(C_IDLE) { set_this_cpu(C_IDLE_TICKS, this_cpu(C_IDLE_TICKS) + 1) } else {
+    if t == this_cpu(C_IDLE) { let at = if this_cpu(C_CLEANS) != 0 { C_KERNEL_TICKS } else { C_IDLE_TICKS }; set_this_cpu(at, this_cpu(at) + 1) } else {
         if Hw.r64(frame + F_CS) & 3 != 0 {
             set_this_cpu(C_USER_TICKS, this_cpu(C_USER_TICKS) + 1)
             Hw.vw64(t + T_USER, Hw.r64(t + T_USER) + 1)

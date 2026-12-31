@@ -98,6 +98,13 @@ pub const V_STUCK: u64 = 4744
 /// Processors that serve threads, and frames in the kernel's own page tables.
 pub const V_SERVING: u64 = 4752
 pub const V_TABLE_FRAMES: u64 = 4760
+/// Fresh memory touched ahead of who needs it, see [[ahead_clean]]: a frame with a list of runs, how many it has, how many
+/// there should be, when a processor last took fresh memory, and how many runs are being cleared now.
+pub const V_AHEAD: u64 = 4544
+pub const V_AHEAD_COUNT: u64 = 4552
+pub const V_AHEAD_MOST: u64 = 4560
+pub const V_AHEAD_LAST: u64 = 4568
+pub const V_AHEAD_BUSY: u64 = 4576
 /// Page tables of programs.
 pub const V_PAGE_TABLES: u64 = 1832
 /// Where `main` waits for programs to end.
@@ -256,6 +263,8 @@ pub const C_PASSED: u64 = 1912
 pub const C_KEEPS: u64 = 1128
 /// What the host had taken when the turn began.
 pub const C_TURN_STEAL: u64 = 1136
+/// 1 while this processor, idle, clears memory ahead.
+pub const C_CLEANS: u64 = 1160
 /// 1 when the list may hold a thread that waits until it is early.
 pub const C_OWING: u64 = 1144
 /// 1 while this processor does without most of its ticks: from when it is idle until a second thread wants it, or the timer

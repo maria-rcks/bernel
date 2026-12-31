@@ -986,6 +986,10 @@ pub fn threads_serve() needs { Hw } {
         // Look once more: who added a thread before seeing the bit doesn't send an interrupt.
         if !anything_ready() {
             let since = nanos()
+            if ahead_lacks() {
+                idle_cleans()
+                continue
+            }
             if !look_around(since) {
                 Hw.sti_hlt()
                 Hw.cli()
@@ -996,6 +1000,34 @@ pub fn threads_serve() needs { Hw } {
         let _ = Hw.and64(word, bit ^ 0xffff_ffff_ffff_ffff)
         // Two may have come before the first was taken. This processor runs one of them.
         if Hw.vr64(Hw.cpu() + C_READY + 32) > 1 { idle_call() }
+    }
+}
+
+/// Clear memory that a program will soon want. Nobody needs to send an interrupt meanwhile: this looks at its list after
+/// each page.
+fn idle_cleans() needs { Hw } {
+    set_this_cpu(C_CLEANS, 1)
+    let _ = Hw.swap64(Hw.cpu() + C_LOOKS, 1)
+    Hw.sti()
+    ahead_clean()
+    Hw.cli()
+    let _ = Hw.swap64(Hw.cpu() + C_LOOKS, 0)
+    set_this_cpu(C_CLEANS, 0)
+}
+
+/// Whether an idle processor should stop what it does by itself.
+pub fn idle_ends() -> bool needs { Hw } { this_cpu(C_YIELD) != 0 || Hw.vr64(Hw.cpu() + C_READY + 32) != 0 || Hw.vr64(Hw.cpu() + C_LOOKS) == 2 }
+
+/// Have another idle processor clear memory, one that doesn't yet.
+pub fn ahead_call() needs { Hw } {
+    // One that is just starting takes memory before it can send an interrupt.
+    if this_cpu(C_IDLE) == 0 { return }
+    for i in 1..smaller(global(V_CPUS), 16) {
+        let at = (this_cpu(C_INDEX) + i) % global(V_CPUS)
+        let cpu = cpu_at(at)
+        if !is_idle(at) || Hw.vr64(cpu + C_CLEANS) != 0 || Hw.vr64(cpu + C_READY + 32) != 0 { continue }
+        if Hw.cas64(cpu + C_LOOKS, 1, 2) == 0 { apic_send(Hw.r64(cpu + C_APIC), VECTOR_WAKE) }
+        return
     }
 }
 

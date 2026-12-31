@@ -8,6 +8,8 @@ namespace bernel
 const BATCH: u64 = 32
 /// Low bit of C_FRAMES: the short list is still a contiguous run from the frontier.
 const FRESH: u64 = 1
+/// The next bit: that run was cleared already.
+const CLEAN: u64 = 2
 /// Whole batches a processor keeps besides its short list.
 const KEEP: u64 = 4
 
@@ -58,17 +60,20 @@ fn frames_near(cpu: u64) -> u64 needs { Hw } { Hw.r64(cpu + C_FRAMES_LEN) + Hw.r
 
 /// The frames nobody uses for anything.
 pub fn frames_free_now() -> u64 needs { Hw } {
-    let n = global(V_FRAMES_FREE)
+    let n = global(V_FRAMES_FREE) + ahead_frames()
     for i in 0..global(V_CPUS) { n += frames_near(cpu_at(i)) }
     n
 }
+
+/// Those that are touched ahead, or just being.
+fn ahead_frames() -> u64 needs { Hw } { (Hw.vr64(Hw.at_k_vars() + V_AHEAD_COUNT) + Hw.vr64(Hw.at_k_vars() + V_AHEAD_BUSY)) * BATCH }
 
 /// Every free frame, also those on the processors' own lists, plus what small objects, spare stacks and the
 /// kernel's page tables keep for good, and what files hold. Exact only when nobody allocates.
 pub fn frames_count() -> u64 needs { Hw } {
     let n = global(V_FRAMES_FREE)
     for i in 0..global(V_CPUS) { n += frames_near(Hw.r64(Hw.at_k_vars() + V_CPU_TABLE + i * 8)) }
-    n + global(V_TABLE_FRAMES) + global(V_OBJECT_FRAMES) + io_frames()
+    n + ahead_frames() + global(V_TABLE_FRAMES) + global(V_OBJECT_FRAMES) + io_frames()
 }
 
 /// `len` bytes of never used memory, aligned to `align`. Physical address, not zeroed; 0 when there is none.
@@ -112,7 +117,14 @@ fn refill(cpu: u64) needs { Hw } {
     let flags = lock(vars + V_FRAME_LOCK)
     let head = Hw.r64(vars + V_FRAME_LIST)
     let got = BATCH
+    let ahead = false
+    let more = false
     if head != 0 { Hw.w64(vars + V_FRAME_LIST, Hw.r64(DIRECT + head)) } else {
+        more = ahead_wanted()
+        head = ahead_take()
+        ahead = head != 0
+    }
+    if head == 0 {
         let new = frontier_take(BATCH * PAGE, PAGE)
         if new != 0 {
             // Writing a list here could fault in a second frame from the host with interrupts off.
@@ -129,22 +141,105 @@ fn refill(cpu: u64) needs { Hw } {
             }
         }
     }
-    Hw.w64(vars + V_FRAMES_FREE, Hw.r64(vars + V_FRAMES_FREE) - got)
+    if !ahead { Hw.w64(vars + V_FRAMES_FREE, Hw.r64(vars + V_FRAMES_FREE) - got) }
     unlock(vars + V_FRAME_LOCK, flags)
+    if more { ahead_call() }
     Hw.w64(cpu + C_FRAMES, head)
     Hw.w64(cpu + C_FRAMES_LEN, got)
 }
 
+// ---- fresh memory, touched ahead
+//
+// In a virtual machine the first touch of a page is a trip to the host, which finds memory for it: 13 µs and up, for each
+// 4 KiB if the host has no larger pieces. A program that fills much memory waits for one after the other. So while one
+// takes fresh memory fast, processors without a thread touch and clear what it will want next.
+
+/// The most runs of [[BATCH]] frames that wait cleared: 8 MiB.
+const AHEAD_RUNS: u64 = 64
+/// Two runs taken within this time, in ns, are fast.
+const AHEAD_SOON: u64 = 10_000_000
+/// With fewer free frames than this, nothing is touched ahead, and what was begun is given back.
+const AHEAD_LEAST: u64 = 8192
+
+/// A processor takes fresh memory. Says whether some should be cleared ahead, and how much. With the frame lock.
+fn ahead_wanted() -> bool needs { Hw } {
+    let vars = Hw.at_k_vars()
+    let now = nanos()
+    let soon = now < Hw.r64(vars + V_AHEAD_LAST) + AHEAD_SOON
+    Hw.w64(vars + V_AHEAD_LAST, now)
+    let most = Hw.r64(vars + V_AHEAD_MOST)
+    let count = Hw.r64(vars + V_AHEAD_COUNT)
+    // Double it each time there was none in time, and begin again after a pause.
+    if !soon { most = 1 } else { if count == 0 { most = smaller(most * 2 + 1, AHEAD_RUNS) } }
+    Hw.vw64(vars + V_AHEAD_MOST, most)
+    soon && count <= most && Hw.r64(vars + V_FRAMES_FREE) > AHEAD_LEAST
+}
+
+/// A run that was touched ahead, or 0. With the frame lock.
+fn ahead_take() -> u64 needs { Hw } {
+    let vars = Hw.at_k_vars()
+    let n = Hw.r64(vars + V_AHEAD_COUNT)
+    if n == 0 { return 0 }
+    Hw.vw64(vars + V_AHEAD_COUNT, n - 1)
+    Hw.r64(Hw.r64(vars + V_AHEAD) + (n - 1) * 8)
+}
+
+/// Whether an idle processor has something to clear.
+pub fn ahead_lacks() -> bool needs { Hw } {
+    let vars = Hw.at_k_vars()
+    let most = Hw.vr64(vars + V_AHEAD_MOST)
+    most > 1 && Hw.vr64(vars + V_AHEAD_COUNT) + Hw.vr64(vars + V_AHEAD_BUSY) < most && Hw.vr64(vars + V_FRAMES_FREE) > AHEAD_LEAST &&
+        nanos() < Hw.vr64(vars + V_AHEAD_LAST) + AHEAD_SOON
+}
+
+/// Touch and clear one run, on a processor without a thread and with interrupts on. Stops as soon as it
+/// has something better to do. Then the run goes to the others as it is.
+pub fn ahead_clean() needs { Hw } {
+    let vars = Hw.at_k_vars()
+    let list = Hw.r64(vars + V_AHEAD)
+    if list == 0 { return }
+    let flags = lock(vars + V_FRAME_LOCK)
+    let run: u64 = 0
+    if Hw.r64(vars + V_AHEAD_COUNT) + Hw.r64(vars + V_AHEAD_BUSY) < AHEAD_RUNS && Hw.r64(vars + V_FRAMES_FREE) > AHEAD_LEAST { run = frontier_take(BATCH * PAGE, PAGE) }
+    if run != 0 {
+        Hw.vw64(vars + V_AHEAD_BUSY, Hw.r64(vars + V_AHEAD_BUSY) + 1)
+        Hw.w64(vars + V_FRAMES_FREE, Hw.r64(vars + V_FRAMES_FREE) - BATCH)
+    } else { Hw.vw64(vars + V_AHEAD_MOST, 1) }
+    unlock(vars + V_FRAME_LOCK, flags)
+    if run == 0 { return }
+    if ahead_lacks() { ahead_call() }
+    // From the end, as frames are taken from a run.
+    let n = BATCH
+    while n != 0 && !idle_ends() && Hw.vr64(vars + V_FRAMES_FREE) > AHEAD_LEAST / 2 {
+        n -= 1
+        Hw.zero(DIRECT + run + n * PAGE, PAGE)
+    }
+    let again = lock(vars + V_FRAME_LOCK)
+    let count = Hw.r64(vars + V_AHEAD_COUNT)
+    Hw.w64(list + count * 8, run | FRESH | (if n == 0 { CLEAN } else { 0 }))
+    Hw.vw64(vars + V_AHEAD_COUNT, count + 1)
+    Hw.vw64(vars + V_AHEAD_BUSY, Hw.r64(vars + V_AHEAD_BUSY) - 1)
+    unlock(vars + V_FRAME_LOCK, again)
+}
+
 /// One zeroed frame: its physical address, or 0 when memory is out.
 pub fn frame_try() -> u64 needs { Hw } {
-    let frame = frame_unclean()
-    if frame != 0 { Hw.zero(DIRECT + frame, PAGE) }
+    let clean = false
+    let frame = frame_pick(mut clean)
+    if frame != 0 && !clean { Hw.zero(DIRECT + frame, PAGE) }
     frame
 }
 
 /// The same with whatever was in it before. Only for who overwrites all of it before anyone else can read it: it may
 /// be another program's memory.
 pub fn frame_unclean() -> u64 needs { Hw } {
+    let clean = false
+    frame_pick(mut clean)
+}
+
+/// `clean` says whether it is all zeros already.
+@inline
+fn frame_pick(mut clean: bool) -> u64 needs { Hw } {
     let flags = Hw.irq_save()
     let cpu = Hw.cpu()
     if Hw.r64(cpu + C_FRAMES_LEN) == 0 { refill(cpu) }
@@ -153,7 +248,8 @@ pub fn frame_unclean() -> u64 needs { Hw } {
     if n != 0 {
         // The one that holds the list goes last.
         let head = Hw.r64(cpu + C_FRAMES)
-        frame = if head & FRESH != 0 { head - FRESH + (n - 1) * PAGE } else {
+        clean = head & CLEAN != 0
+        frame = if head & FRESH != 0 { round_down(head, PAGE) + (n - 1) * PAGE } else {
             if n == 1 { head } else { Hw.r64(DIRECT + head + (n - 1) * 8) }
         }
         Hw.w64(cpu + C_FRAMES_LEN, n - 1)
@@ -182,6 +278,7 @@ pub fn shares_start() needs { Hw } {
     if at == 0 { panic("no room to count frame owners") }
     set_global(V_SHARES, DIRECT + at)
     set_global(V_SHARES_LEN, frames)
+    set_global(V_AHEAD, DIRECT + frame_for_good())
     // The frames handed out before this table was there, itself included.
     for i in 0..global(V_REGIONS) {
         let r = Hw.at_k_vars() + V_REGION_TABLE + i * 16
@@ -288,7 +385,7 @@ fn frame_put(cpu: u64, frame: u64) needs { Hw } {
     if n == 0 || head & FRESH != 0 {
         // The returned frame can hold the remaining addresses. Only ordinary lists go on
         // to frames_whole, even when this is the first frame returned after a refill.
-        for i in 0..n { Hw.w64(DIRECT + frame + (i + 1) * 8, head - FRESH + i * PAGE) }
+        for i in 0..n { Hw.w64(DIRECT + frame + (i + 1) * 8, round_down(head, PAGE) + i * PAGE) }
         Hw.w64(cpu + C_FRAMES, frame)
     } else { Hw.w64(DIRECT + head + n * 8, frame) }
     Hw.w64(cpu + C_FRAMES_LEN, n + 1)
