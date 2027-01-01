@@ -63,7 +63,7 @@
 ## Not there yet
 
 - nothing in `/sys` but the place for control groups, no IPv6 over a card: [docs/network.md](docs/network.md) has the plan
-- of files: `fallocate` and extended attributes; `nosuid`, `nodev` and `noexec` are accepted but do nothing yet
+- of files: `fallocate` and extended attributes
 - timers on processor time, real-time signals that queue, real-time policies and namespaces
 
 ## Checked

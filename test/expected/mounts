@@ -170,3 +170,57 @@ together 2048000
 full: 500 pages, 0 free, 20 files, 12 free
 mapped: signal 7
 ramfs: 50000 
+mount for flags: 0 
+-- none, statfs says 0
+shown: rw,relatime,mode=755,inode64 0 0
+runs as 9, really 9
+runs as 0, really 9
+runs as 9, really 9
+may run it: 0 
+a device: 0 
+only its path: 0 
+map it to run: 0 
+map it to read: 0 
+and then run: 0 
+-- nosuid, statfs says 2
+shown: rw,nosuid,relatime,mode=755,inode64 0 0
+runs as 9, really 9
+runs as 9, really 9
+runs as 9, really 9
+may run it: 0 
+a device: 0 
+only its path: 0 
+map it to run: 0 
+map it to read: 0 
+and then run: 0 
+-- nodev, statfs says 4
+shown: rw,nodev,relatime,mode=755,inode64 0 0
+runs as 9, really 9
+runs as 0, really 9
+runs as 9, really 9
+may run it: 0 
+a device: -1 Permission denied
+only its path: 0 
+map it to run: 0 
+map it to read: 0 
+and then run: 0 
+-- noexec, statfs says 8
+shown: rw,noexec,relatime,mode=755,inode64 0 0
+a program: not run, Permission denied
+its owner's rights: not run, Permission denied
+a script: not run, Permission denied
+may run it: -1 Permission denied
+a device: 0 
+only its path: 0 
+map it to run: -1 Operation not permitted
+map it to read: 0 
+and then run: -1 Permission denied
+through one from before: 1 
+bind: 0 
+shown: rw,nosuid,nodev,relatime,mode=755,inode64 0 0
+runs as 9, really 9
+runs as 0, really 9
+runs as 9, really 9
+off: 0 
+new with all: 0 
+shown: ro,nosuid,nodev,noexec,relatime,inode64 0 0

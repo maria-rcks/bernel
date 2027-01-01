@@ -52,7 +52,7 @@ fn elf_map_with(space: u64, f: u64, room: u64) -> Program needs { Hw } fails { E
 /// Whether the running process may run what is in an open file.
 pub fn file_runs(f: u64) needs { Hw } fails { Errno } {
     let n = file_node(f)
-    if n == 0 || node_kind(n) != S_IFREG || !may(n, MAY_SEARCH) { fail EACCES }
+    if n == 0 || node_kind(n) != S_IFREG || !may(n, MAY_SEARCH) || file_mount_has(f, MOUNT_NO_PROGRAMS) { fail EACCES }
 }
 
 /// Exactly `len` bytes at `at`, or it isn't a program.

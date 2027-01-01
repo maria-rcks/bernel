@@ -895,6 +895,7 @@ fn mmap(at: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> u64 n
     let r = try {
         let mode = file_flags(f) & 3
         if mode == O_WRONLY || (shared == 1 && prot & PROT_WRITE != 0 && mode != O_RDWR) { fail EACCES }
+        if prot & PROT_EXEC != 0 && file_mount_has(f, MOUNT_NO_PROGRAMS) { fail EPERM }
         // `/dev/zero` is memory that belongs to no file, wherever in it.
         if file_kind(f) == KIND_ZERO {
             let r = try { space_mmap(this_space(), a, fixed, keep, flags & MAP_LOCKED != 0)? }

@@ -193,8 +193,10 @@ pub fn swap_call(at: u64, on: bool, options: u64) -> u64 needs { Hw } fails { Er
     let n = node_of(p)
     let block = node_kind(n) == S_IFBLK
     let device = Hw.r64(n + N_DEVICE)
+    let shut = mount_has(p.mount, MOUNT_NO_DEVICES)
     place_let_go(p)
     if !block { fail ENOTBLK }
+    if shut { fail EACCES }
     if device >> 8 != DISK_MAJOR || device % 16 != 0 { fail EINVAL }
     let disk = disk_at((device & 0xff) / 16)
     if disk == 0 || Hw.r64(disk + K_DRIVER) != 0 { fail ENODEV }

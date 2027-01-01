@@ -54,7 +54,8 @@ fn open_place(at: Place, asked: u64, made: bool) -> u64 needs { Hw } fails { Err
         place_let_go(at)
         return f
     }
-    if runs && (what != S_IFREG || !may(n, MAY_SEARCH)) { fail EACCES }
+    if runs && (what != S_IFREG || !may(n, MAY_SEARCH) || mount_has(at.mount, MOUNT_NO_PROGRAMS)) { fail EACCES }
+    if (what == S_IFCHR || what == S_IFBLK) && mount_has(at.mount, MOUNT_NO_DEVICES) { fail EACCES }
     if what == S_IFDIR && access != 0 { fail EISDIR }
     if flags & O_DIRECTORY != 0 && what != S_IFDIR { fail ENOTDIR }
     if !made && !runs {
@@ -216,6 +217,15 @@ pub fn file_place(f: u64) -> Place needs { Hw } fails { Errno } {
     let o = open_of(f)
     if o == 0 || node_kind(Hw.r64(o + OP_NODE)) != S_IFDIR { fail ENOTDIR }
     Place { mount: Hw.r64(o + OP_MOUNT), name: Hw.r64(o + OP_NAME) }
+}
+
+/// Whether a mount has one of these flags.
+pub fn mount_has(m: u64, flags: u64) -> bool needs { Hw } { Hw.vr64(m + MT_FLAGS) & flags != 0 }
+
+/// The same for the one an open file came through. What has none, like a pipe, has no flags.
+pub fn file_mount_has(f: u64, flags: u64) -> bool needs { Hw } {
+    let o = open_of(f)
+    o != 0 && Hw.r64(o + OP_MOUNT) != 0 && mount_has(Hw.r64(o + OP_MOUNT), flags)
 }
 
 pub fn mount_reads_only(m: u64) -> bool needs { Hw } {

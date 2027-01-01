@@ -1301,6 +1301,7 @@ fn protect(space: u64, from: u64, len: u64, prot: u64) needs { Hw } fails { Errn
         let a = area_read(x)
         if a.shared == 1 && a.file != 0 && prot & PROT_WRITE != 0 && file_flags(a.file) & 3 != O_RDWR { fail EACCES }
         if a.shared == 2 && prot & PROT_WRITE != 0 { fail EACCES }
+        if a.file != 0 && prot & PROT_EXEC != 0 && a.prot & PROT_EXEC == 0 && file_mount_has(a.file, MOUNT_NO_PROGRAMS) { fail EACCES }
         at = a.to
         x = area_next(x)
     }

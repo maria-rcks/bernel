@@ -53,8 +53,26 @@ static void sizes(void) {
     int m = open("/t/m", O_CREAT | O_RDWR, 0644); ftruncate(m, 8192); if (!(k = fork())) { char *q = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0); *q = 1, _exit(0); } int x; waitpid(k, &x, 0), printf("mapped: signal %d\n", WTERMSIG(x)), close(m), umount("/t"), umount("/u");
     mount("t", "/t", "ramfs", 0, "size=4k,what,mode=711"), say("ramfs", fill("/t/a", 50000)), umount("/t");
 }
+// What nosuid, nodev and noexec keep from happening, one at a time and after a remount. Everything in /t is open to everybody.
+static void runs(const char *what, const char *p) { int k; fflush(stdout); if (!(k = fork())) { setgid(9), setuid(9), execl(p, "mounts", "who", (char *)0); printf("%s: not run, %s\n", what, strerror(errno)), fflush(stdout), _exit(0); } waitpid(k, 0, 0); }
+static void try(const char *what) {
+    struct statfs f; statfs("/t", &f), printf("-- %s, statfs says %lx\n", what, (long)f.f_flags & 0xf), shown("/t"), runs("a program", "/t/self"), runs("its owner's rights", "/t/root"), runs("a script", "/t/script"), say("may run it", access("/t/self", X_OK));
+    int d = open("/t/null", O_RDWR), e = open("/t/self", O_RDONLY); say("a device", d < 0 ? -1 : 0), say("only its path", close(open("/t/null", O_PATH))), close(d); void *m = mmap(0, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, e, 0); say("map it to run", m == MAP_FAILED ? -1 : 0); if (m != MAP_FAILED) munmap(m, 4096);
+    m = mmap(0, 4096, PROT_READ, MAP_PRIVATE, e, 0), say("map it to read", m == MAP_FAILED ? -1 : 0), say("and then run", mprotect(m, 4096, PROT_READ | PROT_EXEC)), munmap(m, 4096), close(e);
+}
+static void kept(void) {
+    static char b[65536]; mkdir("/v", 0755), say("mount for flags", mount("t", "/t", "tmpfs", 0, "mode=755")); const char *to[] = {"/t/self", "/t/root"};
+    for (int k = 0; k < 2; k++) { int i = open("/proc/self/exe", O_RDONLY), o = open(to[k], O_CREAT | O_WRONLY, 0755), n; while ((n = read(i, b, sizeof b)) > 0) (void)!write(o, b, n); close(i), close(o); } chmod("/t/root", 04755);
+    int o = open("/t/script", O_CREAT | O_WRONLY, 0755); dprintf(o, "#!/t/self who\n"), fchmod(o, 0755), close(o), mknod("/t/null", S_IFCHR | 0666, 0x103), chmod("/t/null", 0666);
+    try("none"); for (int k = 0; k < 3; k++) mount(0, "/t", 0, MS_REMOUNT | MS_BIND | (k == 0 ? MS_NOSUID : k == 1 ? MS_NODEV : MS_NOEXEC), 0), try(k == 0 ? "nosuid" : k == 1 ? "nodev" : "noexec");
+    // A bind takes them along, and can have others than the mount it came from. What was open before stays.
+    int d = (mount(0, "/t", 0, MS_REMOUNT | MS_BIND, 0), open("/t/null", O_RDWR)); mount(0, "/t", 0, MS_REMOUNT | MS_BIND | MS_NOSUID | MS_NODEV, 0), say("through one from before", write(d, "x", 1)), close(d);
+    say("bind", mount("/t", "/v", 0, MS_BIND, 0)), shown("/v"), runs("there", "/v/root"), mount(0, "/v", 0, MS_REMOUNT | MS_BIND, 0), runs("there, without", "/v/root"), runs("where it was", "/t/root"), say("off", umount("/v") | umount("/t"));
+    say("new with all", mount("t", "/t", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_RDONLY, 0)), shown("/t"), umount("/t");
+}
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
+    if (argc > 1 && !strcmp(argv[1], "who")) { printf("runs as %d, really %d\n", geteuid(), getuid()); return 0; }
     say("pivot_root on the first root", (mkdir("/n", 0755), mount("n", "/n", "tmpfs", 0, "mode=0751"), mkdir("/n/old", 0755), pivot("/n", "/n/old")));
     struct stat s; stat("/n", &s), printf("mode %o\n", s.st_mode);
     // what switch_root does
@@ -93,5 +111,6 @@ int main(int argc, char **argv) {
     say("chroot out of the way", chroot("/x")), cwd(), say("up", same("/..", "/")), has("/one"), say("the cwd is outside", access("y", F_OK)), say("in", chdir("/in")), cwd();
     tcdrain(1);
     sizes(), tcdrain(1);
+    kept(), tcdrain(1);
     return 0;
 }

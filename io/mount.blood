@@ -30,6 +30,12 @@ pub const MOUNT_READ_ONLY: u64 = 2
 /// Out of the tree, but still used.
 const MOUNT_DETACHED: u64 = 4
 pub const MOUNT_NO_TIMES: u64 = 8
+/// Nobody gets a file's owner's rights by running it, no device opens, and nothing runs or is mapped to run.
+pub const MOUNT_NO_RIGHTS: u64 = 16
+pub const MOUNT_NO_DEVICES: u64 = 32
+pub const MOUNT_NO_PROGRAMS: u64 = 64
+/// Those that whoever mounts asks for.
+const MOUNT_ASKED: u64 = MOUNT_READ_ONLY | MOUNT_NO_TIMES | MOUNT_NO_RIGHTS | MOUNT_NO_DEVICES | MOUNT_NO_PROGRAMS
 /// Added to the count of a detached mount until the processors' counts are in it, so it can't seem to end before.
 const NOT_YET: u64 = 1 << 40
 
@@ -391,6 +397,9 @@ pub fn everyone_gave_way() needs { Hw } {
 // ---- the system calls
 
 const MS_READ_ONLY: u64 = 1
+const MS_NO_RIGHTS: u64 = 2
+const MS_NO_DEVICES: u64 = 4
+const MS_NO_PROGRAMS: u64 = 8
 const MS_REMOUNT: u64 = 0x20
 const MS_NO_TIMES: u64 = 0x400
 const MS_BIND: u64 = 0x1000
@@ -403,7 +412,9 @@ fn call_mount(source: u64, at: u64, kind: u64, given: u64, data: u64) -> u64 nee
     if my_uid() != 0 { fail EPERM }
     // Programs from long ago put a mark in the upper half.
     let flags = if given & 0xffff_0000 == 0xc0ed_0000 { given & 0xffff } else { given & 0xffff_ffff }
-    let own: u64 = (if flags & MS_READ_ONLY != 0 { MOUNT_READ_ONLY } else { 0 }) | (if flags & MS_NO_TIMES != 0 { MOUNT_NO_TIMES } else { 0 })
+    let own: u64 = (if flags & MS_READ_ONLY != 0 { MOUNT_READ_ONLY } else { 0 }) | (if flags & MS_NO_TIMES != 0 { MOUNT_NO_TIMES } else { 0 }) |
+        (if flags & MS_NO_RIGHTS != 0 { MOUNT_NO_RIGHTS } else { 0 }) | (if flags & MS_NO_DEVICES != 0 { MOUNT_NO_DEVICES } else { 0 }) |
+        (if flags & MS_NO_PROGRAMS != 0 { MOUNT_NO_PROGRAMS } else { 0 })
     let to = place_top(place_of(AT_HERE, at, WALK_FOLLOW)?)
     if flags & (MS_REMOUNT | MS_SHARING) != 0 {
         let r: Result<u64, Errno> = try {
@@ -420,8 +431,14 @@ fn call_mount(source: u64, at: u64, kind: u64, given: u64, data: u64) -> u64 nee
                     mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)
                     let _ = unpack(r)?
                 }
-                let _ = Hw.and64(to.mount + MT_FLAGS, (MOUNT_READ_ONLY | MOUNT_NO_TIMES) ^ NONE)
-                let _ = Hw.or64(to.mount + MT_FLAGS, own)
+                // In one go: without any flags in between, a device could open, or a program get its owner's rights.
+                let at = to.mount + MT_FLAGS
+                let was = Hw.vr64(at)
+                while true {
+                    let found = Hw.cas64(at, was, was & (MOUNT_ASKED ^ NONE) | own)
+                    if found == was { break }
+                    was = found
+                }
             }
             0
         }
@@ -512,8 +529,10 @@ fn mount_disk(at: u64, read_only: bool) -> u64 needs { Hw } fails { Errno } {
     let n = node_of(p)
     let device = Hw.r64(n + N_DEVICE)
     let block = node_kind(n) == S_IFBLK
+    let shut = mount_has(p.mount, MOUNT_NO_DEVICES)
     place_let_go(p)
     if !block { fail ENOTBLK }
+    if shut { fail EACCES }
     let disk = disk_find(device)?
     let r = try { ext4_mount(disk, read_only)? } catch { e => {
         disk_found(disk)
@@ -525,7 +544,7 @@ fn mount_disk(at: u64, read_only: bool) -> u64 needs { Hw } fails { Errno } {
 
 /// Show what is at `from` at `to` as well, with `all` also what is mounted below it. Takes over the references of `to`.
 fn mount_bind(from: Place, to: Place, all: bool) needs { Hw } fails { Errno } {
-    let kept = Hw.r64(from.mount + MT_FLAGS) & (MOUNT_READ_ONLY | MOUNT_NO_TIMES)
+    let kept = Hw.r64(from.mount + MT_FLAGS) & MOUNT_ASKED
     let top = mount_add(Hw.r64(from.mount + MT_FS), from.name, to, kept)?
     if !all { return }
     // Copies of the mounts below, each on the copy of the one it sits on. Those made here aren't copied again.
@@ -551,7 +570,7 @@ fn mount_copies(within: Place, to: u64, on: u64, deep: u64) needs { Hw } fails {
         let r: Result<u64, Errno> = try {
             let at = Place { mount: to, name: Hw.r64(c + MT_POINT) }
             place_hold(at)
-            let copy = mount_add(Hw.r64(c + MT_FS), Hw.r64(c + MT_ROOT), at, Hw.r64(c + MT_FLAGS) & (MOUNT_READ_ONLY | MOUNT_NO_TIMES))?
+            let copy = mount_add(Hw.r64(c + MT_FS), Hw.r64(c + MT_ROOT), at, Hw.r64(c + MT_FLAGS) & MOUNT_ASKED)?
             mount_copies(within, copy, c, deep + 1)?
             0
         }

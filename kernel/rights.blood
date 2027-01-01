@@ -218,7 +218,7 @@ pub fn rights_of_file(r: u64, f: u64) -> bool needs { Hw } {
     let g = ids_of(r, true)
     let user = i.now
     let group = g.now
-    if n != 0 && Hw.vr64(r + R_NO_NEW_RIGHTS) == 0 {
+    if n != 0 && Hw.vr64(r + R_NO_NEW_RIGHTS) == 0 && !file_mount_has(f, MOUNT_NO_RIGHTS) {
         let mode = Hw.vr64(n + N_MODE)
         if mode & 0x800 != 0 { user = Hw.vr64(n + N_UID) }
         // Without the right for the group to run it, that bit means something else.

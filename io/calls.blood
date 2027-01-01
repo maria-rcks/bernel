@@ -993,7 +993,7 @@ fn access_ask(fd: u64, at: u64, want: u64, flags: u64) -> u64 needs { Hw } fails
         if p.name == 0 { return 0 }
     }
     let n = node_of(p)
-    let ok = may(n, want)
+    let ok = may(n, want) && !(want & MAY_SEARCH != 0 && node_kind(n) == S_IFREG && mount_has(p.mount, MOUNT_NO_PROGRAMS))
     let still = want & MAY_WRITE != 0 && mount_reads_only(p.mount) && node_kind(n) != S_IFCHR && node_kind(n) != S_IFBLK
     place_let_go(p)
     if still { fail EROFS }
@@ -1420,7 +1420,14 @@ fn call_syncfs(fd: u64) -> u64 needs { Hw } fails { Errno } {
 
 // ---- file systems
 
-fn statfs_out(fs: u64, to: u64) needs { Hw } fails { Errno } {
+/// What `statfs` says of a mount's flags, with the bit that says they are there.
+fn statfs_flags(m: u64) -> u64 needs { Hw } {
+    let f = Hw.vr64(m + MT_FLAGS)
+    0x20 | (if mount_reads_only(m) { 1 } else { 0 }) | (if f & MOUNT_NO_RIGHTS != 0 { 2 } else { 0 }) | (if f & MOUNT_NO_DEVICES != 0 { 4 } else { 0 }) |
+        (if f & MOUNT_NO_PROGRAMS != 0 { 8 } else { 0 }) | (if f & MOUNT_NO_TIMES != 0 { 0x400 } else { 0x1000 })
+}
+
+fn statfs_out(fs: u64, m: u64, to: u64) needs { Hw } fails { Errno } {
     let r = fs_room(fs)
     zero_out(to, 120)?
     put_user64(to, r.magic)?
@@ -1432,11 +1439,12 @@ fn statfs_out(fs: u64, to: u64) needs { Hw } fails { Errno } {
     put_user64(to + 48, r.free_files)?
     put_user64(to + 64, NAME_MOST)?
     put_user64(to + 72, PAGE)?
+    if m != 0 { put_user64(to + 80, statfs_flags(m))? }
 }
 
 fn call_statfs(at: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
     let p = place_of(AT_HERE, at, WALK_FOLLOW)?
-    let r: Result<u64, Errno> = try { statfs_out(Hw.r64(p.mount + MT_FS), to)?; 0 }
+    let r: Result<u64, Errno> = try { statfs_out(Hw.r64(p.mount + MT_FS), p.mount, to)?; 0 }
     place_let_go(p)
     unpack(r)?
 }
@@ -1446,7 +1454,7 @@ fn call_fstatfs(fd: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
     let r: Result<u64, Errno> = try {
         let n = file_named(f)
         if n == 0 { fail ENOSYS }
-        statfs_out(Hw.r64(n + N_FS), to)?
+        statfs_out(Hw.r64(n + N_FS), Hw.r64(open_of(f) + OP_MOUNT), to)?
         0
     }
     file_drop(f)
