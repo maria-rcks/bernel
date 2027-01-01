@@ -1114,6 +1114,9 @@ pub fn rights_new(at: u64, n: u64) -> u64 needs { Hw } fails { Errno } {
 
 pub fn rights_count(list: u64) -> u64 needs { Hw } { Hw.r64(list) }
 
+/// File `i`. The list holds it.
+pub fn rights_file(list: u64, i: u64) -> u64 needs { Hw } { Hw.r64(list + 8 + i * 8) }
+
 /// A descriptor of the running process for file `i`.
 pub fn rights_take(list: u64, i: u64, cloexec: bool) -> u64 needs { Hw } fails { Errno } {
     let f = Hw.r64(list + 8 + i * 8)

@@ -827,15 +827,22 @@ fn pipe(to: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     if flags & ((O_CLOEXEC | O_NONBLOCK) ^ 0xffff_ffff_ffff_ffff) != 0 { fail EINVAL }
     let (r, w) = pipe_new(flags)?
     let cloexec = flags & O_CLOEXEC != 0
+    // Held until it is done, for [[fd_undo]].
+    file_keep(r)
+    file_keep(w)
     let a = try fd_new(r, 0, cloexec)
     let b = try fd_new(w, 0, cloexec)
-    if a is .Ok(x) && b is .Ok(y) {
-        let told = try { put_user64(to, x | (y << 32))?; true } catch { Errno { .. } => false }
-        if told { return 0 }
+    let both = a is .Ok(_) && b is .Ok(_)
+    let told = false
+    if a is .Ok(x) && b is .Ok(y) { told = try { put_user64(to, x | (y << 32))?; true } catch { Errno { .. } => false } }
+    if !told {
+        if a is .Ok(x) { fd_undo(x, r) }
+        if b is .Ok(y) { fd_undo(y, w) }
     }
-    if a is .Ok(x) { file_drop(fd_swap(x, 0, false)?) }
-    if b is .Ok(y) { file_drop(fd_swap(y, 0, false)?) }
-    if a is .Ok(_) && b is .Ok(_) { fail EFAULT }
+    file_drop(r)
+    file_drop(w)
+    if told { return 0 }
+    if both { fail EFAULT }
     fail EMFILE
 }
 

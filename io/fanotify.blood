@@ -240,13 +240,19 @@ fn fan_event_give(g: u64, e: u64, mut b: Buf) -> u64 needs { Hw } fails { Errno 
     put32(head + 4, 3 | (FAN_HEAD << 16))
     Hw.w64(head + 8, Hw.r64(e + FE_WHAT))
     put32(head + 20, Hw.r64(e + FE_WHO))
-    if f != 0 { fd = fd_new(f, 0, opens & O_CLOEXEC != 0)? }
+    if f != 0 {
+        // Held until it is done, for [[fd_undo]].
+        file_keep(f)
+        fd = fd_new(f, 0, opens & O_CLOEXEC != 0) catch { why => {
+            file_drop(f)
+            fail why
+        } }
+    }
     put32(head + 16, fd)
     let ok = try { buf_put(mut b, head, FAN_HEAD)?; true } catch { Errno { .. } => false }
-    if !ok {
-        if f != 0 { fd_close(fd) }
-        fail EFAULT
-    }
+    if !ok && f != 0 { fd_undo(fd, f) }
+    if f != 0 { file_drop(f) }
+    if !ok { fail EFAULT }
     FAN_HEAD
 }
 

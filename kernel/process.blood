@@ -426,9 +426,13 @@ pub fn process_clone(frame: u64, flags: u64, stack: u64, parent_tid: u64, child_
         if flags & CLONE_CLEAR_SIGHAND != 0 { signals_reset(r) }
     }
     let fd = ALL_ONES
+    // Its file is held until it is done, for [[fd_undo]].
+    let pidfd: u64 = 0
     let joined = try {
         if flags & CLONE_PIDFD != 0 {
-            fd = handle_open(r, 0, 0)?
+            pidfd = handle_file(r, 0, 0)?
+            file_keep(pidfd)
+            fd = fd_new(pidfd, 0, true)?
             put_user32(pidfd_at, fd.to_u32())?
         }
         family_join(t, r, if is_thread { 0 } else { mine }, !is_thread && sibling, into)?
@@ -436,7 +440,8 @@ pub fn process_clone(frame: u64, flags: u64, stack: u64, parent_tid: u64, child_
     }
     Hw.store_rel64(me + T_FORKS, 0)
     if joined is .Err(e) {
-        if fd != ALL_ONES { file_drop(fd_swap(fd, 0, false) ?? 0) }
+        if fd != ALL_ONES { fd_undo(fd, pidfd) }
+        if pidfd != 0 { file_drop(pidfd) }
         if !is_thread {
             handle_drop(Hw.r64(r + R_HANDLE))
             process_empty(r)
@@ -449,6 +454,7 @@ pub fn process_clone(frame: u64, flags: u64, stack: u64, parent_tid: u64, child_
         thread_forget(t)
         fail e
     }
+    if pidfd != 0 { file_drop(pidfd) }
     let id = Hw.r64(t + T_ID)
     if flags & CLONE_PARENT_SETTID != 0 {
         let _ = try { put_user32(parent_tid, id.to_u32())?; true } catch { Errno { .. } => false }

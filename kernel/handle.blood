@@ -64,20 +64,19 @@ pub fn handle_drop(h: u64) needs { Hw } { if h != 0 && Hw.add64(h + HD_COUNT, 0x
 
 pub fn handle_poll(h: u64) -> u64 needs { Hw } { if Hw.load_acq64(h + HD_OVER) != 0 { IN } else { 0 } }
 
-/// A descriptor for `r`, or for process `id`.
-pub fn handle_open(r: u64, id: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+/// A file for `r`, or for process `id`.
+pub fn handle_file(r: u64, id: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     let h = handle_get(r, id)?
-    let f = file_new(KIND_PIDFD, h, O_RDWR | (flags & O_NONBLOCK)) catch { e => {
+    file_new(KIND_PIDFD, h, O_RDWR | (flags & O_NONBLOCK)) catch { e => {
         handle_drop(h)
         fail e
     } }
-    fd_new(f, 0, true)?
 }
 
 /// `pidfd_open`.
 pub fn pidfd_open(id: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     if flags & (O_NONBLOCK ^ 0xffff_ffff_ffff_ffff) != 0 || id == 0 || id >= 1 << 31 { fail EINVAL }
-    handle_open(0, id, flags)?
+    fd_new(handle_file(0, id, flags)?, 0, true)?
 }
 
 /// The process behind handle `h`, if its parent hasn't asked for it yet, or 0. With the family locked.

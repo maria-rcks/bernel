@@ -149,6 +149,19 @@ pub fn fd_swap(fd: u64, f: u64, cloexec: bool) -> u64 needs { Hw } fails { Errno
     was
 }
 
+/// Take back descriptor `fd`, which the caller just made for `f`, because its call fails. Another thread may have closed it
+/// since or put something else there: then that stays. The caller holds `f` as well, or something new could be at its place in
+/// memory by now.
+pub fn fd_undo(fd: u64, f: u64) needs { Hw } {
+    let r = this_process()
+    let flags = lock(r + R_LOCK)
+    let slot = fd_slot(r, fd)
+    let same = slot != 0 && Hw.r64(slot) & FD_FILE == f
+    if same { fd_put(r, fd, slot, 0) }
+    unlock(r + R_LOCK, flags)
+    if same { file_drop(f) }
+}
+
 /// Read or change whether a descriptor closes on `execve`.
 pub fn fd_cloexec(fd: u64, change: bool, on: bool) -> bool needs { Hw } fails { Errno } {
     let r = this_process()

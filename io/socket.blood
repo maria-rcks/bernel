@@ -278,13 +278,16 @@ pub fn socket_close(f: u64) needs { Hw } { close(file_data(f)) }
 fn close(s: u64) needs { Hw } { if is_unix(s) { unix_close(s) } else { if Hw.r64(s + S_FAMILY) == AF_PACKET { tap_close(s) } else { inet_close(s) } } }
 
 /// A descriptor for a new socket, whose only user it is.
-fn socket_file(s: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+fn socket_file(s: u64, flags: u64) -> u64 needs { Hw } fails { Errno } { fd_new(socket_open(s, flags)?, 0, flags & O_CLOEXEC != 0)? }
+
+/// The same without a descriptor: the file.
+fn socket_open(s: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     let f = try { file_new(KIND_SOCKET, s, O_RDWR | (flags & O_NONBLOCK))? } catch { e => {
         close(s)
         fail e
     } }
     if is_unix(s) { unix_has_file(s, f) }
-    fd_new(f, 0, flags & O_CLOEXEC != 0)?
+    f
 }
 
 fn flags_right(flags: u64) needs { Hw } fails { Errno } { if flags & ((O_NONBLOCK | O_CLOEXEC) ^ NONE) != 0 { fail EINVAL } }
@@ -321,26 +324,27 @@ pub fn call_socketpair(family: u64, kind: u64, protocol: u64, to: u64) -> u64 ne
         fail e
     } }
     unix_pair(a, b)
-    let x = try { socket_file(a, flags)? } catch { e => {
+    let f = try { socket_open(a, flags)? } catch { e => {
         unix_close(b)
         fail e
     } }
-    let y = try { socket_file(b, flags)? } catch { e => {
-        fd_close(x)
+    let g = try { socket_open(b, flags)? } catch { e => {
+        file_drop(f)
         fail e
     } }
-    let told: Result<u64, Errno> = try { put_user64(to, x | (y << 32))?; 0 }
-    if told is .Err(e) {
-        fd_close(x)
-        fd_close(y)
-        fail e
+    // Both are held until it is done, for [[fd_undo]].
+    file_keep(f)
+    file_keep(g)
+    let x = try fd_new(f, 0, flags & O_CLOEXEC != 0)
+    let y = try fd_new(g, 0, flags & O_CLOEXEC != 0)
+    let r: Result<u64, Errno> = try { put_user64(to, unpack(x)? | (unpack(y)? << 32))?; 0 }
+    if r is .Err(_) {
+        if x is .Ok(n) { fd_undo(n, f) }
+        if y is .Ok(n) { fd_undo(n, g) }
     }
-    0
-}
-
-fn fd_close(fd: u64) needs { Hw } {
-    let f = try { fd_swap(fd, 0, false)? } catch { Errno { .. } => 0 }
-    if f != 0 { file_drop(f) }
+    file_drop(f)
+    file_drop(g)
+    unpack(r)?
 }
 
 /// An address from a program: in a frame the caller frees, with its length. At most 128 bytes, zeros behind it.
@@ -417,14 +421,14 @@ pub fn call_accept(fd: u64, at: u64, len_at: u64, flags: u64) -> u64 needs { Hw 
     let r: Result<u64, Errno> = try {
         let a = ask_new(ASK_ACCEPT, socket_of(f)?, pieces_of(Buf { at: 0, left: 0, user: false }), 0)
         let new = ask_do(f, mut a)?
-        let x = socket_file(new, flags)?
-        // Also of one that was broken off meanwhile, which only reading it will tell.
+        // Before it has a descriptor that another thread could close. Also of one that was broken off meanwhile, which only
+        // reading it will tell.
         let told: Result<u64, Errno> = try { if is_inet(new) { peer_name_out(new, inet_there(new), at, len_at)? } else { socket_name_out(new, true, at, len_at)? }; 0 }
         if told is .Err(e) {
-            fd_close(x)
+            close(new)
             fail e
         }
-        x
+        socket_file(new, flags)?
     }
     file_drop(f)
     unpack(r)?
@@ -661,7 +665,7 @@ fn extras_out(a: Ask, at: u64, room: u64, flags: u64, mut out: u64) -> u64 needs
             if fd == NONE { break }
             let told: Result<u64, Errno> = try { put_user32(at + used + 16 + given * 4, fd.to_u32())?; 0 }
             if told is .Err(e) {
-                fd_close(fd)
+                fd_undo(fd, rights_file(files, given))
                 fail e
             }
             given += 1
