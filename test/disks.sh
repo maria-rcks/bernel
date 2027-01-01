@@ -101,6 +101,8 @@ MEM=5G bad sata-5G "$(takes 0)" "$sata" one 'an answer' &
 # It forgets the same command twice. Then only that one fails, and the disk goes on.
 SAYS='twice and has failed' LIMIT=90 MORE='forgets=20 forgets=twice' bad nvme-forgets-twice "$(takes 0)" "$nvme" read '^0' &
 SAYS='twice and has failed' LIMIT=120 MORE='forgets=20 forgets=twice' bad sata-forgets-twice "$(takes 0)" "$sata" read '^0' &
+# It breaks down on the same command each time. That one fails in the end, and the disk goes on.
+SAYS='each time the disk broke down' LIMIT=90 MORE='forgets=20 forgets=breaks' bad nvme-breaks "$(takes 0)" "$nvme" read '^0' &
 # It gives up after 20 seconds. QEMU holds the processor until its own time is over, so that can't be much later.
 bad nvme-silent "$(takes 26000000000)" "$nvme" one 'is switched off' &
 wait

@@ -123,6 +123,9 @@ const R_BATCH: u64 = 56
 const R_END: u64 = 64
 /// How often the disk left it without an answer. For `metal/`.
 pub const R_TRIES: u64 = 72
+/// In how many breakdowns of its disk it was under way, and for tests whether it brings each of them about.
+pub const R_BREAKS: u64 = 80
+pub const R_BREAKER: u64 = 88
 pub const R_PAGES: u64 = 128
 const R_TABLE: u64 = 640
 /// Frames per request, and so its longest: 256 KiB.

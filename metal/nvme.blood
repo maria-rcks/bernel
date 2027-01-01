@@ -338,7 +338,10 @@ fn nvme_take(q: u64, mut ok: bool) -> u64 needs { Hw } {
         let id = last & 0xffff
         if id < NVME_DEPTH && (Hw.r64(q + NQ_USED) >> id) & 1 == 1 {
             r = Hw.r64(q + NQ_REQUESTS + id * 8)
-            if r != 1 && answer_forgotten(c + NC_FORGETS, r) { r = 0 }
+            if r != 1 && answer_forgotten(c + NC_FORGETS, r) {
+                if Hw.r64(r + R_BREAKER) != 0 { Hw.vw64(c + NC_BROKEN, NVME_STUCK_NOW) }
+                r = 0
+            }
             ok = last >> 17 & 0x7ff == 0
             Hw.w64(q + NQ_RESULT, Hw.vr32(e).to_u64())
             if r == 1 { Hw.w64(q + NQ_STATUS, if ok { 1 } else { 2 }) }
@@ -393,6 +396,10 @@ pub fn nvme_look() needs { Hw } {
 /// How many requests in a row may stay without an answer, each also the second time, before a disk is given up.
 const SILENT_MOST: u64 = 3
 
+/// A disk can break down on the same command each time. Nobody can tell which of those under way it was, but the others get their
+/// answer sooner or later. So one that was there so often has failed.
+const BREAKS_MOST: u64 = 4
+
 /// A disk broke the rules or stopped answering: switch it off, start it anew and send everything once more. What stays without
 /// an answer then too has failed, and only that.
 fn nvme_again(c: u64) needs { Hw } {
@@ -419,7 +426,8 @@ fn nvme_again(c: u64) needs { Hw } {
             let id = lowest(used)
             used = used & (used - 1)
             let r = Hw.r64(q + NQ_REQUESTS + id * 8)
-            if now > Hw.r64(q + NQ_SENT + id * 8) + NVME_STUCK { Hw.w64(r + R_TRIES, Hw.r64(r + R_TRIES) + 1) }
+            let count = r + (if now > Hw.r64(q + NQ_SENT + id * 8) + NVME_STUCK { R_TRIES } else { R_BREAKS })
+            Hw.w64(count, Hw.r64(count) + 1)
             // A request that is under way has no use for this word.
             Hw.w64(r + R_END, list)
             list = r
@@ -441,7 +449,8 @@ fn nvme_again(c: u64) needs { Hw } {
     while list != 0 {
         let r = list
         list = Hw.r64(r + R_END)
-        if fine && Hw.r64(r + R_TRIES) < 2 {
+        let breaks = Hw.r64(r + R_BREAKS) >= BREAKS_MOST
+        if fine && Hw.r64(r + R_TRIES) < 2 && !breaks {
             // There was room for all of them before, and nobody else sends yet.
             let sent = false
             for _ in 0..Hw.r64(c + NC_QUEUES) {
@@ -450,9 +459,9 @@ fn nvme_again(c: u64) needs { Hw } {
             }
             if sent { continue }
         }
-        if Hw.r64(r + R_TRIES) >= 2 {
+        if Hw.r64(r + R_TRIES) >= 2 || breaks {
             Hw.w64(c + NC_SILENT, Hw.r64(c + NC_SILENT) + 1)
-            log("  one command stayed without an answer twice and has failed")
+            log(if breaks { "  one command was under way each time the disk broke down and has failed" } else { "  one command stayed without an answer twice and has failed" })
         }
         request_finished(r, false)
     }

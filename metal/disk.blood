@@ -41,11 +41,13 @@ pub fn metal_send(disk: u64, r: u64) needs { Hw } fails { Errno } {
 }
 
 /// Whether an answer to request `r` counts as not given, to test with: `forgets=300` does that with the 300th of each disk, as
-/// if the disk had forgotten the command, and with `forgets=twice` besides also with the next one to the same request. `at`
-/// counts down to it.
+/// if the disk had forgotten the command, and with `forgets=twice` besides also with the next one to the same request. With
+/// `forgets=breaks` an NVMe disk breaks down there, each time this request is sent. `at` counts down to it.
 fn answer_forgotten(at: u64, r: u64) -> bool needs { Hw } {
-    if Hw.vr64(at) == 0 { return Hw.r64(r + R_TRIES) == 1 && has_word("forgets=twice") }
-    Hw.add64(at, NONE) == 1
+    if Hw.vr64(at) == 0 { return Hw.r64(r + R_BREAKER) != 0 || (Hw.r64(r + R_TRIES) == 1 && has_word("forgets=twice")) }
+    if Hw.add64(at, NONE) != 1 { return false }
+    if has_word("forgets=breaks") { Hw.w64(r + R_BREAKER, 1) }
+    true
 }
 
 /// A disk is done with a request. Says so with interrupts off, as an interrupt would.
