@@ -321,7 +321,10 @@ const NARROWS: u64 = 64
 /// Then it is tried again whether more gets through.
 const NARROW_FOR: u64 = 600_000_000_000
 /// Nobody needs to pass on less than this, and whoever claims so wants us to send many tiny packets.
-const NARROW_LEAST: u64 = 552
+pub const NARROW_LEAST: u64 = 552
+/// The same when only addresses and ports show that a message is about something of ours, which a stranger can guess. Datagrams
+/// aren't cut, so less would stop programs that always send 1200 bytes, as QUIC does.
+pub const NARROW_LEAST_GUESSED: u64 = 1280
 
 fn narrow_at(to: Addr) -> u64 needs { Hw } { Hw.r64(global(V_LINKS) + LINKS_NARROW) + mix(global(V_SECRET) ^ to.hi ^ to.lo) % NARROWS * 64 }
 
@@ -336,11 +339,12 @@ fn narrow_limit(to: Addr) -> u64 needs { Hw } {
     if Hw.vr64(e + 24) != until || until < nanos() { NONE } else { most }
 }
 
-/// A router on the way to `to` passes on no packet longer than `most`, or doesn't say how long it may be, with 0.
-pub fn way_narrow(to: Addr, most: u64) needs { Hw } {
+/// A router on the way to `to` passes on no packet longer than `most`, or doesn't say how long it may be, with 0. It isn't
+/// believed below `least`.
+pub fn way_narrow(to: Addr, most: u64, least: u64) needs { Hw } {
     let now = addr_mtu(to)
     // Old routers only say that it was too long: then the next usual length below.
-    let limit = larger(if most != 0 { most } else { if now > 1492 { 1492 } else { if now > 1280 { 1280 } else { NARROW_LEAST } } }, NARROW_LEAST)
+    let limit = larger(if most != 0 { most } else { if now > 1492 { 1492 } else { if now > 1280 { 1280 } else { least } } }, least)
     if limit >= now { return }
     let e = narrow_at(to)
     let flags = lock(neighbors_lock())

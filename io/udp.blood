@@ -109,7 +109,7 @@ pub fn udp_refused(from: Peer, to: Peer) needs { Hw } {
 /// A router says that a datagram was too long. Who sends one like that from now on is told so.
 pub fn udp_too_big(here: Peer, there: Peer, most: u64) needs { Hw } {
     let s = port_look(SOCK_DGRAM, here, there)
-    if s != 0 && flag(s, F_JOINED) { way_narrow(there.addr, most) }
+    if s != 0 && flag(s, F_JOINED) { way_narrow(there.addr, most, NARROW_LEAST_GUESSED) }
 }
 
 /// Any free port for one who sends without having asked for one.

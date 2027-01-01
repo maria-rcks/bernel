@@ -156,7 +156,7 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 - On a processor without RDRAND, `getrandom` and `/dev/urandom` give numbers that can be guessed. The boot warns of it. Intel's have it since 2012 and AMD's since 2015, but a virtual machine may hide it.
 - TCP has no timestamps, congestion control only as in RFC 5681, and no urgent data. A flood of half-open connections is only limited, without cookies.
 - Over a card: IPv4 only, and no datagrams longer than a packet, in or out. On a virtio card, what was sent last keeps its memory until something else is sent or comes in.
-- When a router says that packets are too long for the way, TCP sends shorter ones from then on, and a datagram that doesn't fit fails with `EMSGSIZE`. That is kept for ten minutes for each address, 64 at a time. A way that loses long packets without a word isn't noticed.
+- When a router says that packets are too long for the way, TCP sends shorter ones from then on, and a datagram that doesn't fit fails with `EMSGSIZE`. That is kept for ten minutes for each address, 64 at a time. Because of a datagram no way counts as narrower than 1,280 bytes, since such a message is easy to forge; on one that is, longer datagrams get lost. A way that loses long packets without a word isn't noticed.
 - The options for multicast, for the largest packet on a path, and for errors of a UDP socket are missing or do nothing.
 - Netlink doesn't tell of changes by itself: groups are accepted, but nothing is sent to them. `SO_BINDTODEVICE` is kept and shown, but packets of other cards still arrive, and filters on packet sockets do nothing, so a program gets more than it asked for.
 - A socket has no `SO_PEERPIDFD`, `SO_ATTACH_FILTER` or out-of-band bytes.

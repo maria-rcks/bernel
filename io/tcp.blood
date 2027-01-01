@@ -1076,7 +1076,7 @@ fn tcp_smaller(t: u64, p: u64) needs { Hw } {
     let next = Hw.r64(t + TC_NEXT_OUT)
     let at = near(Hw.r64(p + P_SEQ), open)
     if at < open || at >= next { return }
-    way_narrow(addr_at(t + I_THERE), Hw.r64(p + P_MSS))
+    way_narrow(addr_at(t + I_THERE), Hw.r64(p + P_MSS), NARROW_LEAST)
     let mss = tcp_mss_of(t)
     if mss >= Hw.r64(t + TC_MSS) { return }
     tcp_fits(t, mss)
