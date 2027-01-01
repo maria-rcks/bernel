@@ -224,3 +224,64 @@ runs as 9, really 9
 off: 0 
 new with all: 0 
 shown: ro,nosuid,nodev,noexec,relatime,inode64 0 0
+at first: shown: rw,relatime,inode64 0 0
+shown: rw,nosuid,relatime,inode64 0 0
+shown: rw,relatime,inode64 0 0
+one: 0 
+then: shown: rw,nosuid,nodev,relatime,inode64 0 0
+shown: rw,nosuid,relatime,inode64 0 0
+shown: rw,relatime,inode64 0 0
+all: 0 
+then: shown: ro,nodev,noexec,relatime,inode64 0 0
+shown: ro,noexec,relatime,inode64 0 0
+shown: ro,noexec,relatime,inode64 0 0
+write: -1 Read-only file system
+one of them again: 0 
+write: 0 
+then: shown: ro,nodev,noexec,relatime,inode64 0 0
+shown: rw,noexec,relatime,inode64 0 0
+shown: ro,noexec,relatime,inode64 0 0
+clear all: 0 
+then: shown: rw,relatime,inode64 0 0
+shown: rw,relatime,inode64 0 0
+shown: rw,relatime,inode64 0 0
+read-only while one writes: -1 Resource busy
+nothing changed: shown: rw,relatime,inode64 0 0
+shown: rw,relatime,inode64 0 0
+shown: rw,relatime,inode64 0 0
+remount it: -1 Resource busy
+still writes: 1 
+and now: 0 
+then: shown: ro,relatime,inode64 0 0
+shown: ro,relatime,inode64 0 0
+shown: ro,relatime,inode64 0 0
+no times: 0 
+then: shown: rw,noatime,inode64 0 0
+shown: rw,relatime,inode64 0 0
+shown: rw,relatime,inode64 0 0
+strict: 0 
+strict: 3 of 3 reads are noted
+usual: 1 of 3 reads are noted
+none: 0 of 3 reads are noted
+times without clearing: -1 Invalid argument
+a part of them: -1 Invalid argument
+two of them: -1 Invalid argument
+unknown: -1 Invalid argument
+nothing: 0 
+nothing nowhere: 0 
+not a mount: -1 Invalid argument
+not there: -1 No such file or directory
+odd flags: -1 Invalid argument
+too short: -1 Invalid argument
+longer: 0 
+longer, and not zero: -1 Argument list too long
+nowhere to read: -1 Bad address
+two ways to share: -1 Invalid argument
+no way to share: -1 Invalid argument
+private: 0 
+by descriptor: 0 
+then: shown: ro,noexec,noatime,inode64 0 0
+shown: ro,inode64 0 0
+shown: ro,relatime,inode64 0 0
+a user: -1 Operation not permitted
+off: 0 

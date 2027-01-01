@@ -117,6 +117,7 @@ pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         300 => call_fanotify_init(low(a), low(b))?,
         301 => call_fanotify_mark(low(a), low(b), c, d, e)?,
         332 => call_statx(low(a), b, low(c), e)?,
+        442 => call_mount_attributes(low(a), b, low(c), d, e)?,
         439 => call_access(low(a), b, low(c), low(d))?,
         452 => call_chmod_flags(low(a), b, low(c), low(d))?,
         _ => fail ENOSYS,
@@ -1424,7 +1425,7 @@ fn call_syncfs(fd: u64) -> u64 needs { Hw } fails { Errno } {
 fn statfs_flags(m: u64) -> u64 needs { Hw } {
     let f = Hw.vr64(m + MT_FLAGS)
     0x20 | (if mount_reads_only(m) { 1 } else { 0 }) | (if f & MOUNT_NO_RIGHTS != 0 { 2 } else { 0 }) | (if f & MOUNT_NO_DEVICES != 0 { 4 } else { 0 }) |
-        (if f & MOUNT_NO_PROGRAMS != 0 { 8 } else { 0 }) | (if f & MOUNT_NO_TIMES != 0 { 0x400 } else { 0x1000 })
+        (if f & MOUNT_NO_PROGRAMS != 0 { 8 } else { 0 }) | (if f & MOUNT_NO_TIMES != 0 { 0x400 } else { if f & MOUNT_ALL_TIMES != 0 { 0 } else { 0x1000 } })
 }
 
 fn statfs_out(fs: u64, m: u64, to: u64) needs { Hw } fails { Errno } {

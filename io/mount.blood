@@ -34,8 +34,12 @@ pub const MOUNT_NO_TIMES: u64 = 8
 pub const MOUNT_NO_RIGHTS: u64 = 16
 pub const MOUNT_NO_DEVICES: u64 = 32
 pub const MOUNT_NO_PROGRAMS: u64 = 64
+/// The time of every read is noted, not only of the first in a day.
+pub const MOUNT_ALL_TIMES: u64 = 256
 /// Those that whoever mounts asks for.
-const MOUNT_ASKED: u64 = MOUNT_READ_ONLY | MOUNT_NO_TIMES | MOUNT_NO_RIGHTS | MOUNT_NO_DEVICES | MOUNT_NO_PROGRAMS
+/// Only inside [[mounts_set]]: it just became read-only there.
+const MOUNT_TURNS: u64 = 128
+const MOUNT_ASKED: u64 = MOUNT_READ_ONLY | MOUNT_NO_TIMES | MOUNT_ALL_TIMES | MOUNT_NO_RIGHTS | MOUNT_NO_DEVICES | MOUNT_NO_PROGRAMS
 /// Added to the count of a detached mount until the processors' counts are in it, so it can't seem to end before.
 const NOT_YET: u64 = 1 << 40
 
@@ -405,8 +409,104 @@ const MS_NO_TIMES: u64 = 0x400
 const MS_BIND: u64 = 0x1000
 const MS_MOVE: u64 = 0x2000
 const MS_ALL: u64 = 0x4000
+const MS_ALL_TIMES: u64 = 0x100_0000
 /// Whether mounts appear in copies of the tree. There is one tree, so there is nothing to do.
 const MS_SHARING: u64 = 0x1e_0000
+
+/// Whether a file is open for writing through mount `m`, or a name there is being changed.
+@overflow(wrap)
+fn mount_is_written(m: u64) -> bool needs { Hw } {
+    let n: u64 = 0
+    for i in 0..global(V_CPUS) { n += Hw.vr64(users_at(m, i) + 8) }
+    n != 0
+}
+
+/// Take the flags `less` from a mount, with `all` also from those below it, and give it the flags `more`. Each gets them in one go:
+/// without any in between, a device could open, or a program get its owner's rights. A mount somebody writes through doesn't become
+/// read-only, and then none of them changes.
+fn mounts_set(top: u64, more: u64, less: u64, all: bool) needs { Hw } fails { Errno } {
+    mutex_lock(Hw.at_k_vars() + V_MOUNT_MUTEX)
+    let written = false
+    if more & MOUNT_READ_ONLY != 0 {
+        // The flag first, and then who writes: see [[open_file]].
+        let m = if all { mounts_first() } else { top }
+        while m != 0 && !written {
+            if mount_under(m, top) && Hw.or64(m + MT_FLAGS, MOUNT_READ_ONLY) & MOUNT_READ_ONLY == 0 {
+                let _ = Hw.or64(m + MT_FLAGS, MOUNT_TURNS)
+                Hw.fence()
+                written = mount_is_written(m)
+            }
+            m = if all { mount_next(m) } else { 0 }
+        }
+    }
+    let m = if all { mounts_first() } else { top }
+    while m != 0 {
+        if mount_under(m, top) {
+            let at = m + MT_FLAGS
+            let was = Hw.vr64(at)
+            while true {
+                let new = if written { if was & MOUNT_TURNS != 0 { was & (MOUNT_READ_ONLY ^ NONE) } else { was } } else { was & (less ^ NONE) | more }
+                let found = Hw.cas64(at, was, new & (MOUNT_TURNS ^ NONE))
+                if found == was { break }
+                was = found
+            }
+        }
+        m = if all { mount_next(m) } else { 0 }
+    }
+    mutex_unlock(Hw.at_k_vars() + V_MOUNT_MUTEX)
+    if written { fail EBUSY }
+}
+
+const AT_RECURSIVE: u64 = 0x8000
+const ATTR_TIMES: u64 = 0x70
+
+/// The flags of a mount in the bits of `struct mount_attr`.
+fn attr_flags(a: u64) -> u64 {
+    (if a & 1 != 0 { MOUNT_READ_ONLY } else { 0 }) | (if a & 2 != 0 { MOUNT_NO_RIGHTS } else { 0 }) | (if a & 4 != 0 { MOUNT_NO_DEVICES } else { 0 }) |
+        (if a & 8 != 0 { MOUNT_NO_PROGRAMS } else { 0 }) | (if a & ATTR_TIMES == 0x10 { MOUNT_NO_TIMES } else { 0 }) |
+        (if a & ATTR_TIMES == 0x20 { MOUNT_ALL_TIMES } else { 0 })
+}
+
+/// `mount_setattr`: flags to set and to clear on a mount, or on all from there on.
+fn call_mount_attributes(fd: u64, at: u64, flags: u64, from: u64, size: u64) -> u64 needs { Hw } fails { Errno } {
+    if flags & ((AT_NOFOLLOW | AT_EMPTY_PATH | AT_RECURSIVE | 0x800) ^ NONE) != 0 { fail EINVAL }
+    if size > PAGE { fail E2BIG }
+    if size < 32 { fail EINVAL }
+    if !right(RIGHT_ADMIN) { fail EPERM }
+    let more = get_user64(from)?
+    let less = get_user64(from + 8)?
+    let sharing = get_user64(from + 16)?
+    let space = get_user64(from + 24)?
+    // What a later version of this has more must be zero.
+    for i in 32..size {
+        let word = word_room()
+        copy_in(word, from + i, 1)?
+        if Hw.r8(word) != 0 { fail E2BIG }
+    }
+    if more == 0 && less == 0 && sharing == 0 { return 0 }
+    // Setting one of the times means clearing what was there, so all of them have to be named. Folders have
+    // no such times here, so what leaves those out is always so.
+    let known: u64 = 0xf | ATTR_TIMES | 0x80
+    if (more | less) & (known ^ NONE) != 0 { fail EINVAL }
+    if (less & ATTR_TIMES != 0 && less & ATTR_TIMES != ATTR_TIMES) || (more & ATTR_TIMES != 0 && less & ATTR_TIMES == 0) { fail EINVAL }
+    if more & ATTR_TIMES != 0 && more & ATTR_TIMES != 0x10 && more & ATTR_TIMES != 0x20 { fail EINVAL }
+    if (sharing & (MS_SHARING ^ NONE) != 0) || sharing & (sharing - (if sharing == 0 { 0 } else { 1 })) != 0 { fail EINVAL }
+    let f: u64 = 0
+    let p = place_or_file(fd, at, flags, mut f)?
+    if f != 0 {
+        p = place_of_file(f)
+        file_drop(f)
+        if p.name == 0 { fail EINVAL }
+    }
+    p = place_top(p)
+    let r: Result<u64, Errno> = try {
+        if p.name != Hw.r64(p.mount + MT_ROOT) { fail EINVAL }
+        mounts_set(p.mount, attr_flags(more), attr_flags(less & 0xf) | (if less & ATTR_TIMES != 0 { MOUNT_NO_TIMES | MOUNT_ALL_TIMES } else { 0 }), flags & AT_RECURSIVE != 0)?
+        0
+    }
+    place_let_go(p)
+    unpack(r)?
+}
 
 fn call_mount(source: u64, at: u64, kind: u64, given: u64, data: u64) -> u64 needs { Hw } fails { Errno } {
     if !right(RIGHT_ADMIN) { fail EPERM }
@@ -414,7 +514,7 @@ fn call_mount(source: u64, at: u64, kind: u64, given: u64, data: u64) -> u64 nee
     let flags = if given & 0xffff_0000 == 0xc0ed_0000 { given & 0xffff } else { given & 0xffff_ffff }
     let own: u64 = (if flags & MS_READ_ONLY != 0 { MOUNT_READ_ONLY } else { 0 }) | (if flags & MS_NO_TIMES != 0 { MOUNT_NO_TIMES } else { 0 }) |
         (if flags & MS_NO_RIGHTS != 0 { MOUNT_NO_RIGHTS } else { 0 }) | (if flags & MS_NO_DEVICES != 0 { MOUNT_NO_DEVICES } else { 0 }) |
-        (if flags & MS_NO_PROGRAMS != 0 { MOUNT_NO_PROGRAMS } else { 0 })
+        (if flags & MS_NO_PROGRAMS != 0 { MOUNT_NO_PROGRAMS } else { 0 }) | (if flags & MS_ALL_TIMES != 0 && flags & MS_NO_TIMES == 0 { MOUNT_ALL_TIMES } else { 0 })
     let to = place_top(place_of(AT_HERE, at, WALK_FOLLOW)?)
     if flags & (MS_REMOUNT | MS_SHARING) != 0 {
         let r: Result<u64, Errno> = try {
@@ -431,14 +531,7 @@ fn call_mount(source: u64, at: u64, kind: u64, given: u64, data: u64) -> u64 nee
                     mutex_unlock(Hw.at_k_vars() + V_FS_MUTEX)
                     let _ = unpack(r)?
                 }
-                // In one go: without any flags in between, a device could open, or a program get its owner's rights.
-                let at = to.mount + MT_FLAGS
-                let was = Hw.vr64(at)
-                while true {
-                    let found = Hw.cas64(at, was, was & (MOUNT_ASKED ^ NONE) | own)
-                    if found == was { break }
-                    was = found
-                }
+                mounts_set(to.mount, own, MOUNT_ASKED, false)?
             }
             0
         }

@@ -1724,7 +1724,7 @@ fn mount_line(x: u64, m: u64, seen: Bytes, info: bool) needs { Hw } {
     if flags & MOUNT_NO_RIGHTS != 0 { say(x, ",nosuid") }
     if flags & MOUNT_NO_DEVICES != 0 { say(x, ",nodev") }
     if flags & MOUNT_NO_PROGRAMS != 0 { say(x, ",noexec") }
-    if flags & MOUNT_NO_TIMES != 0 { say(x, ",noatime") } else { say(x, ",relatime") }
+    if flags & MOUNT_NO_TIMES != 0 { say(x, ",noatime") } else { if flags & MOUNT_ALL_TIMES == 0 { say(x, ",relatime") } }
     if !info { memory_said(x, fs) }
     if info {
         say(x, " - ")

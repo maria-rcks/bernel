@@ -131,10 +131,22 @@ fn open_device(at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errno 
 /// A file with an object of ours behind it. Takes over the references of `at` when it succeeds.
 pub fn open_file(kind: u64, at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     let writes = writes_to_disk(kind, n, flags)
-    if writes { write_begin(n)? }
+    if writes {
+        // Counted first and looked at then, so whoever makes the mount read-only either sees this one or is seen.
+        mount_writer(at.mount, 1)
+        let r: Result<u64, Errno> = try {
+            if mount_reads_only(at.mount) { fail EROFS }
+            write_begin(n)?
+            0
+        }
+        if r is .Err(e) {
+            mount_writer(at.mount, NONE)
+            fail e
+        }
+    }
     let o = object_new(K_OPEN) ?? 0
     if o == 0 {
-        if writes { write_end(n) }
+        if writes { write_end(n); mount_writer(at.mount, NONE) }
         fail ENOMEM
     }
     Hw.w64(o + OP_MOUNT, at.mount)
@@ -143,13 +155,12 @@ pub fn open_file(kind: u64, at: Place, n: u64, flags: u64) -> u64 needs { Hw } f
     // What opening was about doesn't stay.
     let f = try { file_new(kind, o, flags & ((O_CREAT | O_EXCL | O_TRUNC | O_NOFOLLOW | O_CLOEXEC | 0x100) ^ NONE))? } catch { e => {
         object_free(K_OPEN, o)
-        if writes { write_end(n) }
+        if writes { write_end(n); mount_writer(at.mount, NONE) }
         fail e
     } }
     Hw.w32(f + O_LOST, fs_told(Hw.r64(n + N_FS)))
     Hw.w32(f + O_NODE_LOST, node_told(n))
     node_keep(n)
-    if writes { mount_writer(at.mount, 1) }
     f
 }
 
@@ -257,11 +268,12 @@ pub fn open_write(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno
     done
 }
 
-/// Note the time of a read, as `relatime` does: only when it is older than the last change, or than a day.
+/// Note the time of a read, as `relatime` does unless the mount asks for more: only when it is older than the last change, or than a day.
 fn node_was_read(n: u64, m: u64) needs { Hw } {
     let was = Hw.vr64(n + N_ACCESSED)
     let now = wall_nanos()
-    if was > Hw.vr64(n + N_MODIFIED) && was > Hw.vr64(n + N_CHANGED) && now < was + 86_400_000_000_000 { return }
+    let all = Hw.vr64(m + MT_FLAGS) & MOUNT_ALL_TIMES != 0
+    if !all && was > Hw.vr64(n + N_MODIFIED) && was > Hw.vr64(n + N_CHANGED) && now < was + 86_400_000_000_000 { return }
     if mount_reads_only(m) || node_kind(n) == S_IFBLK || Hw.vr64(m + MT_FLAGS) & MOUNT_NO_TIMES != 0 { return }
     Hw.vw64(n + N_ACCESSED, now)
     node_changed(n)

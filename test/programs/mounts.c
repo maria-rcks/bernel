@@ -70,6 +70,21 @@ static void kept(void) {
     say("bind", mount("/t", "/v", 0, MS_BIND, 0)), shown("/v"), runs("there", "/v/root"), mount(0, "/v", 0, MS_REMOUNT | MS_BIND, 0), runs("there, without", "/v/root"), runs("where it was", "/t/root"), say("off", umount("/v") | umount("/t"));
     say("new with all", mount("t", "/t", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_RDONLY, 0)), shown("/t"), umount("/t");
 }
+// How often reading a file three times sets its time.
+static void times(const char *what, const char *p) { int f = open(p, O_CREAT | O_RDWR, 0644), n = 0; struct stat a, b; char c; (void)!pwrite(f, "x", 1, 0); usleep(20000); for (int k = 0; k < 3; k++) fstat(f, &a), (void)!pread(f, &c, 1, 0), fstat(f, &b), n += a.st_atim.tv_sec != b.st_atim.tv_sec || a.st_atim.tv_nsec != b.st_atim.tv_nsec, usleep(20000); close(f), printf("%s: %d of 3 reads are noted\n", what, n); }
+// `mount_setattr`: the same flags, for one mount or for all from there on, set and cleared.
+struct attr { unsigned long set, clear, sharing, space, later; };
+static long attr(const char *at, int flags, unsigned long set, unsigned long clear) { struct attr a = {set, clear}; return syscall(442, AT_FDCWD, at, flags, &a, 32l); }
+static void both(const char *what) { printf("%s: ", what), shown("/t"), shown("/t/in"), shown("/t/in/deep"); }
+static void attributes(void) {
+    enum { ALL = 0x8000, RO = 1, SUID = 2, DEV = 4, EXEC = 8, NOATIME = 0x10, STRICT = 0x20, TIMES = 0x70 }; struct attr a = {RO}; mount("t", "/t", "tmpfs", 0, 0), mkdir("/t/in", 0755), mount("t", "/t/in", "tmpfs", MS_NOSUID, 0), mkdir("/t/in/deep", 0755), mount("t", "/t/in/deep", "tmpfs", 0, 0); both("at first");
+    say("one", attr("/t", 0, SUID | DEV, 0)), both("then"), say("all", attr("/t", ALL, RO | EXEC, SUID)), both("then"), say("write", open("/t/in/new", O_CREAT | O_WRONLY, 0644)), say("one of them again", attr("/t/in", 0, 0, RO)), say("write", close(open("/t/in/new", O_CREAT | O_WRONLY, 0644))), both("then");
+    say("clear all", attr("/t", ALL, 0, RO | SUID | DEV | EXEC)), both("then"); int f = open("/t/in/deep/file", O_CREAT | O_WRONLY, 0644); say("read-only while one writes", attr("/t", ALL, RO | EXEC, 0)), both("nothing changed"), say("remount it", mount(0, "/t/in/deep", 0, MS_REMOUNT | MS_BIND | MS_RDONLY, 0)), say("still writes", write(f, "x", 1)), close(f), say("and now", attr("/t", ALL, RO, 0)), both("then"), attr("/t", ALL, 0, RO);
+    say("no times", attr("/t", 0, NOATIME, TIMES)), both("then"), say("strict", attr("/t/in", 0, STRICT, TIMES)), times("strict", "/t/in/new"), times("usual", "/t/in/deep/file"), times("none", "/t/file"), say("times without clearing", attr("/t", 0, NOATIME, 0)), say("a part of them", attr("/t", 0, 0, NOATIME)), say("two of them", attr("/t", 0, NOATIME | STRICT, TIMES)), say("unknown", attr("/t", 0, 1ul << 40, 0)), say("nothing", attr("/t", 0, 0, 0)), say("nothing nowhere", attr("/nowhere", 0, 0, 0));
+    say("not a mount", attr("/t/in/new", 0, RO, 0)), say("not there", attr("/t/none", 0, RO, 0)), say("odd flags", attr("/t", 1, RO, 0)), say("too short", syscall(442, AT_FDCWD, "/t", 0, &a, 24l)), say("longer", syscall(442, AT_FDCWD, "/t", 0, &a, 40l)), a.later = 1, say("longer, and not zero", syscall(442, AT_FDCWD, "/t", 0, &a, 40l)), a.later = 0;
+    say("nowhere to read", syscall(442, AT_FDCWD, "/t", 0, 8l, 32l)), a.sharing = MS_PRIVATE | MS_SLAVE, say("two ways to share", syscall(442, AT_FDCWD, "/t", 0, &a, 32l)), a.sharing = 1, say("no way to share", syscall(442, AT_FDCWD, "/t", 0, &a, 32l)), a.sharing = MS_PRIVATE, say("private", syscall(442, AT_FDCWD, "/t", ALL, &a, 32l));
+    int d = open("/t", O_PATH); a.sharing = 0, a.set = EXEC, say("by descriptor", syscall(442, d, "", 0x1000, &a, 32l)), both("then"), close(d); fflush(stdout); if (!fork()) { setuid(9), say("a user", attr("/t", 0, SUID, 0)), fflush(stdout), _exit(0); } wait(0); umount("/t/in/deep"), umount("/t/in"), say("off", umount("/t"));
+}
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
     if (argc > 1 && !strcmp(argv[1], "who")) { printf("runs as %d, really %d\n", geteuid(), getuid()); return 0; }
@@ -112,5 +127,6 @@ int main(int argc, char **argv) {
     tcdrain(1);
     sizes(), tcdrain(1);
     kept(), tcdrain(1);
+    attributes(), tcdrain(1);
     return 0;
 }
