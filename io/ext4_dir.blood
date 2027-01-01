@@ -721,10 +721,11 @@ fn node_make(dir: u64, mode: u64, device: u64, target: Bytes) -> u64 needs { Hw 
         // Give the inode back. If it had got a block already, that one would be lost.
         if Hw.r64(n + N_SECTORS) != 0 { journal_break(fs, "a new file can't be finished") }
         Hw.w64(n + N_LINKS, 0)
-        let back = try { inode_release(fs, number, what == S_IFDIR)?; true } catch { Errno { .. } => false }
-        if !back { journal_break(fs, "an inode can't be given back") }
+        // The node first: once the number is free, somebody else may look for a node with it.
         node_loaded(n, false)
         node_drop(n)
+        let back = try { inode_release(fs, number, what == S_IFDIR)?; true } catch { Errno { .. } => false }
+        if !back { journal_break(fs, "an inode can't be given back") }
         fail e
     }
     node_loaded(n, true)
