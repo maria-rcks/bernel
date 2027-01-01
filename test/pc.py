@@ -125,6 +125,9 @@ def typing():
              ('type', 'seq 1 200 | wc -l; echo sum=$((40+2))\n'), ('wait', 'sum=42'), ('type', 'sleep 50\n'), ('sleep', .5), ('keys', ['ctrl+c']), ('sleep', .3),
              ('type', 'echo back $?\n'), ('wait', 'back 130'), ('keys', ['up', 'ret']), ('wait', 'back 0'), ('shot',)]
     one = lambda n, **e: dict(name='type-' + n, env={'IMAGE': i, **e}, steps=steps)
+    # Old controllers of 32 bits, with memory past 4 GiB: their keyboards still work.
+    old = {'IMAGE': stick('shell-32', 'quiet usb=32 ' + SHELL), 'MEM': '5G'}
+    together(dict(name='type-32-bits', env=old, steps=steps), dict(name='type-32-bits-hub', env={**old, 'KEYBOARD': 'hub'}, steps=steps))
     together(one('usb'), one('hub', KEYBOARD='hub'), one('ps2', KEYBOARD='ps2'), one('one-processor', CPUS=1), one('emulated', ACCEL='tcg', CPUS=2))
     # The first keys come with the prompt itself: none may be lost while devices are still being set up.
     soon = lambda n, **e: dict(name='soon-' + n, env={'IMAGE': i, **e}, steps=[('wait', '# '), ('type', 'echo typed=$((20+3))\n'), ('wait', 'typed=23')], limit=30)

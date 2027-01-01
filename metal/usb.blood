@@ -355,9 +355,9 @@ fn usb_ask(u: u64) needs { Hw } fails { Errno } {
     let x = Hw.r64(u + U_CONTROLLER)
     let slot = Hw.r64(u + U_SLOT)
     let speed = Hw.r64(u + U_SPEED)
-    Hw.w64(u + U_INPUT, metal_frame()?)
-    Hw.w64(u + U_CONTEXTS, metal_frame()?)
-    Hw.w64(u + U_ROOM, metal_frame()?)
+    Hw.w64(u + U_INPUT, usb_frame()?)
+    Hw.w64(u + U_CONTEXTS, usb_frame()?)
+    Hw.w64(u + U_ROOM, usb_frame()?)
     usb_ring_start(u + U_CONTROL)?
     Hw.w64(Hw.r64(x + XC_DEVICES) + slot * 8, Hw.r64(u + U_CONTEXTS) - DIRECT)
     let packet: u64 = if speed >= 4 { 512 } else { if speed == 3 { 64 } else { 8 } }
@@ -431,7 +431,7 @@ fn usb_gone(u: u64) needs { Hw } {
     // While the controller may still write there, the memory stays its own.
     if !stopped { return }
     Hw.w64(Hw.r64(x + XC_DEVICES) + slot * 8, 0)
-    for at in [U_INPUT, U_CONTEXTS, U_ROOM, U_CONTROL, U_IN, U_OUT, U_DATA] { metal_frame_free(Hw.r64(u + at)) }
+    for at in [U_INPUT, U_CONTEXTS, U_ROOM, U_CONTROL, U_IN, U_OUT, U_DATA] { usb_frame_free(Hw.r64(u + at)) }
     metal_frame_free(u)
 }
 
@@ -568,7 +568,7 @@ fn keyboard_start(u: u64, configuration: u64, len: u64) needs { Hw } fails { Err
     let x = Hw.r64(u + U_CONTROLLER)
     let number = address * 2 + 1
     usb_ring_start(u + U_IN)?
-    Hw.w64(u + U_DATA, metal_frame()?)
+    Hw.w64(u + U_DATA, usb_frame()?)
     describe_start(u, 1 | (1 << number))
     slot_describe(u, number, 0)
     endpoint_describe(u, number, 7, u + U_IN, packet, 0, interval(speed, every))

@@ -71,7 +71,7 @@ fn storage_start(u: u64, configuration: u64, len: u64) needs { Hw } fails { Errn
     let outward = out_address * 2
     usb_ring_start(u + U_IN)?
     usb_ring_start(u + U_OUT)?
-    Hw.w64(u + U_DATA, metal_frame()?)
+    Hw.w64(u + U_DATA, usb_frame()?)
     describe_start(u, 1 | (1 << inward) | (1 << outward))
     slot_describe(u, larger(inward, outward), 0)
     endpoint_describe(u, inward, 6, u + U_IN, in_packet, bursts[0], 0)

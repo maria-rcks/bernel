@@ -6,7 +6,7 @@ Not tried on a real machine yet. Everything here was checked in QEMU with OVMF o
 
 | Command | What it does |
 |---|---|
-| `test/pc.py` | starts the stick on 35 virtual PCs: types on them, also the moment the prompt appears and while the stick is set up, holds a key, pulls a keyboard out with keys down, looks at the signs on the screen, plugs keyboards and hubs in and out, restarts and switches off, and checks that the stick writes nothing but its report |
+| `test/pc.py` | starts the stick on 37 virtual PCs: types on them, also the moment the prompt appears and while the stick is set up, holds a key, pulls a keyboard out with keys down, looks at the signs on the screen, plugs keyboards and hubs in and out, restarts and switches off, and checks that the stick writes nothing but its report |
 | `test/disks.sh` | NVMe and SATA under the ext4 stress test, a disk that runs full from several sides, files that are saved and named at the same moment, disks that fail, answer late or never, and that a disk nobody named isn't written |
 | `test/cards.sh` | each network card QEMU has: 2000 questions through its driver, and then programs on two machines that talk over it, get an address by DHCP, and go on after the cable was pulled out |
 | `test/apart.py` | what a program's page tables show of the kernel, seen from outside, and NMIs between the two tables |
@@ -148,6 +148,7 @@ No source of Linux or other copyleft code was opened.
 Opened while writing:
 
 | For | What |
+- **USB controllers of 32 bits.** One that only knows 32 bits of an address would write where somebody else's bytes are when a machine has memory past 4 GiB. Everything for USB comes from memory below that then, kept for it at the start, so its keyboards work. `usb=32` treats every controller as one of those.
 |---|---|
 | USB controllers | Intel's *eXtensible Host Controller Interface for USB*, revision 1.2; FreeBSD's `sys/dev/usb/controller/xhcireg.h` and the defines of `xhci.h` (BSD-2-Clause, Hans Petter Selasky), for the numbers of bits. No code was taken |
 | NVMe | *NVM Express Base Specification* 2.0c; FreeBSD's `sys/dev/nvme/nvme.h` (BSD-2-Clause, Intel) for numbers, and its `nvme_ctrlr.c` and `nvme_qpair.c` (the same) for what it does when a disk stops answering |

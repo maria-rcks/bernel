@@ -89,8 +89,62 @@ pub fn metal_frame_free(at: u64) needs { Hw } {
     frame_free(at - DIRECT)
 }
 
+/// The first of the frames that are kept for controllers of 32 bits, each with the address of the next in its first word, and
+/// whether there are such controllers: then everything for USB comes from there.
+const M_USB_LOW: u64 = 1608
+const M_USB_NARROW: u64 = 1616
+/// So many are kept: each device takes up to seven, and a controller a few dozen.
+const USB_LOW: u64 = 256
+const USB_LOW_LEAST: u64 = 64
+
+/// A zeroed frame a USB controller reads or writes. Only the thread for USB asks.
+fn usb_frame() -> u64 needs { Hw } fails { Errno } {
+    if metal(M_USB_NARROW) == 0 { return metal_frame()? }
+    let at = metal(M_USB_LOW)
+    if at == 0 { fail ENOMEM }
+    set_metal(M_USB_LOW, Hw.r64(at))
+    Hw.zero(at, PAGE)
+    at
+}
+
+fn usb_frame_free(at: u64) needs { Hw } {
+    if at == 0 { return }
+    if metal(M_USB_NARROW) == 0 || at - DIRECT >= 1 << 32 { metal_frame_free(at); return }
+    Hw.w64(at, metal(M_USB_LOW))
+    set_metal(M_USB_LOW, at)
+}
+
+/// A controller of 32 bits drops the upper half of an address, and would write where somebody else's bytes are. Without it
+/// there might be no keyboard, so it gets memory it can reach, kept for it from the start.
+fn usb_low_keep() needs { Hw } fails { Errno } {
+    if metal(M_USB_NARROW) != 0 || global(V_SHARES_LEN) <= (1 << 32) / PAGE { return }
+    let high: u64 = 0
+    let n: u64 = 0
+    // The lowest memory is given out first, so at the start this finds it at once.
+    for _ in 0..65536 {
+        if n == USB_LOW { break }
+        let at = metal_frame() ?? 0
+        if at == 0 { break }
+        if at - DIRECT < 1 << 32 {
+            Hw.w64(at, metal(M_USB_LOW))
+            set_metal(M_USB_LOW, at)
+            n += 1
+        } else {
+            Hw.w64(at, high)
+            high = at
+        }
+    }
+    while high != 0 {
+        let next = Hw.r64(high)
+        metal_frame_free(high)
+        high = next
+    }
+    if n < USB_LOW_LEAST { fail ENOTSUP }
+    set_metal(M_USB_NARROW, 1)
+}
+
 fn usb_ring_start(r: u64) needs { Hw } fails { Errno } {
-    let entries = metal_frame()?
+    let entries = usb_frame()?
     Hw.w64(entries + RN_LAST * 16, entries - DIRECT)
     // Back to the first, and turn the mark around there.
     Hw.w32(entries + RN_LAST * 16 + 12, ((TRB_LINK << 10) | 2).to_u32())
@@ -201,16 +255,16 @@ fn xhci_start(dev: u64) -> u64 needs { Hw } fails { Errno } {
     Hw.w64(x + XC_SLOTS, slots)
     x_write(x, O_CONFIG, slots)
 
-    let devices = metal_frame()?
+    // `usb=32` treats each as one that only knows 32 bits of an address.
+    if has & 1 == 0 || bytes_are(option("usb="), "32") { usb_low_keep()? }
+    let devices = usb_frame()?
     Hw.w64(x + XC_DEVICES, devices)
-    // A controller of 32 bits can't reach memory past 4 GiB, and all of this comes from the same place.
-    if has & 1 == 0 && devices - DIRECT >= 1 << 32 { fail ENOTSUP }
     // Memory it wants for itself.
     let own = ((params2 >> 16) & 0x3e0) | (params2 >> 27)
     if own > 512 { fail ENOTSUP }
     if own != 0 {
-        let list = metal_frame()?
-        for i in 0..own { Hw.w64(list + i * 8, metal_frame()? - DIRECT) }
+        let list = usb_frame()?
+        for i in 0..own { Hw.w64(list + i * 8, usb_frame()? - DIRECT) }
         Hw.w64(devices, list - DIRECT)
     }
     w64_halves(op + O_DEVICES, devices - DIRECT)
@@ -219,7 +273,7 @@ fn xhci_start(dev: u64) -> u64 needs { Hw } fails { Errno } {
     w64_halves(op + O_COMMAND_RING, usb_ring_here(x + XC_COMMANDS))
 
     // One ring of events. Its table is behind the device addresses, which take half a frame at most.
-    let events = metal_frame()?
+    let events = usb_frame()?
     Hw.w64(x + XC_EVENTS, events)
     Hw.w64(x + XC_EVENT_CYCLE, 1)
     let table = devices + 2112
