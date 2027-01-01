@@ -305,7 +305,8 @@ pub fn may(n: u64, want: u64) -> bool needs { Hw } {
     if bits & want == want { return true }
     let folder = mode & S_IFMT == S_IFDIR
     if (if folder { want & MAY_WRITE == 0 } else { want == MAY_READ }) && right_to_files(RIGHT_FILES_READ) { return true }
-    (folder || want & MAY_SEARCH == 0 || mode & 0x49 != 0) && right_to_files(RIGHT_FILES)
+    if (folder || want & MAY_SEARCH == 0 || mode & 0x49 != 0) && right_to_files(RIGHT_FILES) { return true }
+    kind_of(n) == FS_PROC && proc_own_files(n)
 }
 
 /// Whether it may change the mode, owner and times.

@@ -130,6 +130,22 @@ pub fn right(which: u64) -> bool needs { Hw } {
     r == 0 || (Hw.vr64(r + R_RIGHTS) >> which) & 1 == 1
 }
 
+/// Whether the running program may look into process `r` and change it. Everything that leads into another process asks this: its
+/// memory, its files, its folders, its environment. Without the right for that the two must be the same in every way: all
+/// three users and groups of the other are mine, it lets others look, and it holds no right that I don't. So root that gave its
+/// rights up can't take them back from one that still has them. With `files` the user and rights are those that count for files,
+/// else the real user and what it may take up.
+pub fn may_reach(r: u64, files: bool) -> bool needs { Hw } {
+    let me = this_process()
+    if r == me || right(RIGHT_LOOK) { return true }
+    let uid = if files { file_uid() } else { Hw.vr64(me + R_UID) & SAME_ID }
+    let gid = if files { file_gid() } else { Hw.vr64(me + R_GID) & SAME_ID }
+    for at in [R_UID, R_EUID, R_SUID] { if Hw.vr64(r + at) & SAME_ID != uid { return false } }
+    for at in [R_GID, R_EGID, R_SGID] { if Hw.vr64(r + at) & SAME_ID != gid { return false } }
+    let has = if files { rights_now(me, this_thread()) } else { Hw.vr64(me + R_PERMITTED) }
+    Hw.vr64(r + R_HIDDEN) == 0 && Hw.vr64(r + R_PERMITTED) & (has ^ NONE) == 0
+}
+
 /// The same for a right about files. `setfsuid` and `access` ask as another user, who may have others.
 pub fn right_to_files(which: u64) -> bool needs { Hw } {
     let r = this_process()

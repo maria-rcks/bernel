@@ -1,5 +1,8 @@
 // Users, groups and what they may do. Prints the same on Linux.
 #define _GNU_SOURCE
+#include <dirent.h>
+#include <sys/uio.h>
+#include <sys/fsuid.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -91,6 +94,36 @@ static void times_of(void) {
     mkdir("/times", 0755), chdir("/times"), put_times("own", 0400, 5, 5), put_times("shut", 0600, 0, 0), put_times("read", 0644, 0, 0), put_times("write", 0666, 0, 0), put_times("group", 0660, 7, 6), symlink("write", "link"), symlink("read", "ownlink"), lchown("ownlink", 5, 5);
     stamps("root"); AS(setgroups(0, 0), setgid(5), setuid(5), stamps("the owner of some")); AS(gid_t g = 6; setgroups(1, &g), setgid(9), setuid(9), stamps("the owner of none, in the group")); AS(seteuid(5), stamps("root for a while as 5")); AS(setresuid(5, 0, 0), stamps("root with another real user"));
     struct stat s; struct timespec t[2] = {{1000, 5}, {2000, 6}}; AS(setuid(5), utimensat(AT_FDCWD, "own", t, 0)); stat("own", &s), printf("the owner's: %ld %ld\n", s.st_atim.tv_sec, s.st_mtim.tv_sec), stat("read", &s), t[0].tv_sec = s.st_mtim.tv_sec; AS(setuid(9), utimensat(AT_FDCWD, "read", t, 0)); stat("read", &s), printf("another's is as it was: %d\n", t[0].tv_sec == s.st_mtim.tv_sec), chdir("/");
+}
+// ---- who may look into whom: every pair of an asker and a process, and every way in. One number each, 0 or the error
+#define ALL_RIGHTS_ (~0ul)
+enum { CAP_CHOWN = 0, CAP_NET_RAW = 13, CAP_SYS_PTRACE = 19, CAP_SYS_ADMIN = 21, CAP_PERFMON = 38 };
+static char rc_secret[16] = "secret";
+static void rc_caps(unsigned long eff, unsigned long perm) { struct { unsigned v; int pid; } h = {0x20080522, 0}; struct { unsigned e, p, i; } d[2] = {{eff, perm, 0}, {eff >> 32, perm >> 32, 0}}; if (perm == ALL_RIGHTS_) { syscall(SYS_capget, &h, d); return; } if (syscall(SYS_capset, &h, d)) printf("capset %s\n", strerror(errno)); }
+#define BIT(c) (1ul << (c))
+static void rc_as(int u, int g, unsigned long eff, unsigned long perm) { setgroups(0, 0); if (perm && u) prctl(PR_SET_KEEPCAPS, 1); setresgid(g, g, g), setresuid(u, u, u), rc_caps(eff, perm); prctl(PR_SET_DUMPABLE, 1); }
+static const char *rc_who[] = {"root", "root without rights", "root with one right", "root that may look", "5", "5 in group 6", "5 with one right", "5 with one right put down", "5 with another right", "root asking for files as 5", "5 effective only", "5 that may look", "6"};
+static void rc_become(int k) { switch (k) { case 0: break; case 1: rc_as(0, 0, 0, 0); break; case 2: rc_as(0, 0, BIT(CAP_NET_RAW), BIT(CAP_NET_RAW)); break; case 3: rc_as(0, 0, BIT(CAP_SYS_PTRACE), BIT(CAP_SYS_PTRACE)); break; case 4: rc_as(5, 5, 0, 0); break; case 5: rc_as(5, 6, 0, 0); break;
+    case 6: rc_as(5, 5, BIT(CAP_NET_RAW), BIT(CAP_NET_RAW)); break; case 7: rc_as(5, 5, 0, BIT(CAP_NET_RAW)); break; case 8: rc_as(5, 5, BIT(CAP_CHOWN), BIT(CAP_CHOWN)); break; case 9: rc_caps(ALL_RIGHTS_ & 0x1ffffffffff & ~(BIT(CAP_SYS_PTRACE) | BIT(CAP_SYS_ADMIN) | BIT(CAP_PERFMON)), 0x1ffffffffff & ~(BIT(CAP_SYS_PTRACE) | BIT(CAP_SYS_ADMIN) | BIT(CAP_PERFMON))); setfsgid(5), setfsuid(5); break; case 10: setegid(5), seteuid(5); break; case 11: rc_as(5, 5, BIT(CAP_SYS_PTRACE), BIT(CAP_SYS_PTRACE)); break; case 12: rc_as(6, 6, 0, 0); } }
+static const char *rc_them[] = {"root", "root without rights", "root with one right", "5", "5 with one right", "5 that hides", "5 in group 6", "5 over root", "6"};
+static void rc_them_be(int k) { switch (k) { case 1: rc_as(0, 0, 0, 0); break; case 2: rc_as(0, 0, BIT(CAP_NET_RAW), BIT(CAP_NET_RAW)); break; case 3: rc_as(5, 5, 0, 0); break; case 4: rc_as(5, 5, BIT(CAP_NET_RAW), BIT(CAP_NET_RAW)); break; case 5: rc_as(5, 5, 0, 0), prctl(PR_SET_DUMPABLE, 0); break; case 6: rc_as(5, 6, 0, 0); break; case 7: setresgid(5, 5, 0), setresuid(5, 5, 0), prctl(PR_SET_DUMPABLE, 1); break; case 8: rc_as(6, 6, 0, 0); } }
+static int rc_E(long r) { return r < 0 ? errno : 0; }
+static int rc_opens(int pid, const char *w, int flags) { char p[80]; sprintf(p, "/proc/%d/%s", pid, w); int f = open(p, flags), e = rc_E(f); if (f >= 0) { char b[9]; struct stat s; if (!fstat(f, &s) && S_ISREG(s.st_mode) && !strchr(w, '/')) { errno = 0; if (read(f, b, 8) < 0) e = 1000 + errno; } close(f); } return e; }
+static int rc_reads(int pid, const char *w) { char p[80], b[99]; sprintf(p, "/proc/%d/%s", pid, w); return rc_E(readlink(p, b, 99)); }
+static int rc_lists(int pid, const char *w) { char p[80]; sprintf(p, "/proc/%d/%s", pid, w); DIR *d = opendir(p); if (!d) return errno; int n = 0; while (readdir(d)) n++; closedir(d); return n > 2 ? 0 : 1000 + n; }
+static int rc_stats(int pid, const char *w) { char p[80]; struct stat s; sprintf(p, "/proc/%d/%s", pid, w); return rc_E(stat(p, &s)); }
+static void reaches(void) {
+    mkdir("/proc", 0755), mount("proc", "/proc", "proc", 0, 0);
+    // Linux can forbid even more, for whoever isn't a parent. That is another question.
+    int y = open("/proc/sys/kernel/yama/ptrace_scope", O_WRONLY); if (y >= 0) write(y, "0", 1), close(y);
+    mkdir("/r", 0755), close(open("/r/in", O_CREAT | O_RDWR, 0666)), chmod("/r/in", 0666); enum { T = sizeof rc_them / sizeof *rc_them, W = sizeof rc_who / sizeof *rc_who }; int pid[T], up[2]; pipe(up);
+    for (int k = 0; k < T; k++) if (!(pid[k] = fork())) { int f = open("/r/in", O_RDWR); dup2(f, 7), chdir("/r"); strcpy(rc_secret, "mine"); rc_them_be(k); write(up[1], "x", 1); pause(); _exit(0); } for (int k = 0; k < T; k++) { char c; read(up[0], &c, 1); }
+    puts("links read: root cwd exe fd/7 | followed: root/r/in cwd/in exe fd/7 | stat root fd/7 | listed fd fdinfo | opened fdinfo/7 maps environ | thread's root maps | memory read written");
+    for (int w = 0; w < W; w++) { printf("%s\n", rc_who[w]); fflush(stdout); if (!fork()) { rc_become(w); for (int k = 0; k < T; k++) { int p = pid[k]; char o[16] = "", n[16] = "mine"; struct iovec a = {o, 5}, b = {rc_secret, 5}, c = {n, 5}; char t[30]; sprintf(t, "task/%d/root", p); char u[30]; sprintf(u, "task/%d/maps", p);
+            printf("  %s:", rc_them[k]); printf(" %d %d %d %d |", rc_reads(p, "root"), rc_reads(p, "cwd"), rc_reads(p, "exe"), rc_reads(p, "fd/7")); printf(" %d %d %d %d |", rc_opens(p, "root/r/in", O_RDONLY), rc_opens(p, "cwd/in", O_RDONLY), rc_opens(p, "exe", O_RDONLY), rc_opens(p, "fd/7", O_RDONLY)); printf(" %d %d |", rc_stats(p, "root"), rc_stats(p, "fd/7")); printf(" %d %d |", rc_lists(p, "fd"), rc_lists(p, "fdinfo")); printf(" %d %d %d |", rc_opens(p, "fdinfo/7", O_RDONLY), rc_opens(p, "maps", O_RDONLY), rc_opens(p, "environ", O_RDONLY)); printf(" %d %d |", rc_reads(p, t), rc_opens(p, u, O_RDONLY));
+            errno = 0; long r = process_vm_readv(p, &a, 1, &b, 1, 0); int e = rc_E(r); errno = 0; r = process_vm_writev(p, &c, 1, &b, 1, 0); printf(" %d %d\n", e, rc_E(r)); } fflush(stdout); _exit(0); } wait(0); }
+    { int f = open("/r/in", O_RDWR); dup2(f, 7); AS(rc_as(5, 5, 0, 0), prctl(PR_SET_DUMPABLE, 0); printf("its own, hidden: %d %d %d %d %d\n", rc_reads(getpid(), "fd/7"), rc_opens(getpid(), "fd/7", O_RDONLY), rc_lists(getpid(), "fd"), rc_lists(getpid(), "fdinfo"), rc_opens(getpid(), "fdinfo/7", O_RDONLY)); printf("as self: %d\n", open("/proc/self/fd/7", O_RDONLY) < 0 ? errno : 0), fflush(stdout); char p[40]; sprintf(p, "/proc/self/task/%d/fd", getpid()); DIR *d = opendir(p); printf("its thread's: %d\n", d ? 0 : errno)); AS(setuid(5), printf("after another user: %d\n", open("/proc/self/fd/7", O_RDONLY) < 0 ? errno : 0)); close(7), close(f); }
+    for (int k = 0; k < T; k++) kill(pid[k], 9); while (wait(0) > 0) {}
 }
 // ---- keys
 static long key(int what, ...) { va_list v; va_start(v, what); long a[4]; for (int i = 0; i < 4; i++) a[i] = va_arg(v, long); va_end(v); return syscall(SYS_keyctl, what, a[0], a[1], a[2], a[3]); }
@@ -185,6 +218,6 @@ int main(int argc, char **argv) {
     AS(setuid(6), say("a stranger", kill(p, 0)), say("root's", kill(1, SIGTERM)), say("nobody", kill(30000, 0)));
     AS(setuid(5), say("the same user", kill(p, 0)), say("first", kill(1, 0)), say("ends it", kill(p, SIGTERM)));
     int s; waitpid(p, &s, 0), printf("ended by %d\n", WTERMSIG(s));
-    logins(), fsids(), times_of(), keys(), rights(), puts("done"), tcdrain(1);
+    logins(), fsids(), times_of(), reaches(), keys(), rights(), puts("done"), tcdrain(1);
     return 0;
 }

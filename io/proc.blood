@@ -404,11 +404,18 @@ pub fn procs_flush() needs { Hw } {
 /// its descriptors still show the user, because it may look at those itself.
 fn proc_owner(n: u64, r: u64) needs { Hw } {
     let what = proc_what(n)
-    let shown = Hw.vr64(r + R_HIDDEN) == 0 || what == E_PROCESS || what == E_THREAD || what == E_TASKS || what == E_FDS || what == E_FD_INFOS
+    let shown = Hw.vr64(r + R_HIDDEN) == 0 || what == E_PROCESS || what == E_THREAD || what == E_TASKS || what == E_FD_INFOS
     let user: u64 = if shown { Hw.vr64(r + R_EUID) } else { 0 }
     let group: u64 = if shown { Hw.vr64(r + R_EGID) } else { 0 }
     if Hw.vr64(n + N_UID) != user { Hw.vw64(n + N_UID, user) }
     if Hw.vr64(n + N_GID) != group { Hw.vw64(n + N_GID, group) }
+}
+
+/// Whether node `n` is the folder with the running process's own open files. It gets in also when that belongs to root, because the
+/// process doesn't want to be looked into, or has changed its user: `/dev/stdin` leads through there.
+pub fn proc_own_files(n: u64) -> bool needs { Hw } {
+    let r = this_process()
+    proc_what(n) == E_FDS && r != 0 && Hw.r64(n + N_PID) == Hw.r64(r + R_ID) && Hw.r64(n + N_SERIAL) == Hw.r64(r + R_SERIAL) & 0xffff_ffff
 }
 
 /// The process with that number, if it is still the same one. With the family locked.
@@ -599,9 +606,6 @@ fn number_after(what: u64, pid: u64, serial: u64, from: u64) -> u64 needs { Hw }
 
 // ---- links
 
-/// Whether the running program may look into process `r`: it is root's, or its own.
-fn may_look(r: u64) -> bool needs { Hw } { r == this_process() || right(RIGHT_LOOK) || (my_uid() == Hw.r64(r + R_EUID) && Hw.vr64(r + R_HIDDEN) == 0) }
-
 /// What a link leads to: a file held in `f`, a place held in `place`, or neither, and then [[proc_link]] has its text.
 @derive(Copy)
 struct Target { f: u64, place: Place, is_place: bool }
@@ -618,7 +622,7 @@ fn target_of(n: u64) -> Target needs { Hw } fails { Errno } {
     let flags = family_lock()
     let r = process_known(pid, serial)
     if r != 0 {
-        allowed = may_look(r)
+        allowed = may_reach(r, true)
         let own = lock(r + R_LOCK)
         if allowed && what == E_EXE {
             f = Hw.r64(r + R_PROGRAM)
@@ -785,7 +789,7 @@ pub fn proc_may_open(n: u64) needs { Hw } fails { Errno } {
     if (what != E_P_ENVIRON && what != E_P_MAPS && what != E_FD_INFOS && what != E_FD_INFO) || Hw.r64(n + N_PID) == 0 { return }
     let family = family_lock()
     let r = process_known(Hw.r64(n + N_PID), Hw.r64(n + N_SERIAL))
-    let ok = r != 0 && may_look(r)
+    let ok = r != 0 && may_reach(r, true)
     family_unlock(family)
     if !ok { fail EACCES }
 }
