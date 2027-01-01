@@ -13,10 +13,10 @@ say() { if [ "$1" = 0 ]; then echo "ok   $2"; else echo "FAIL $2"; touch "$d/fai
 stress() {
   local img=$d/$1.img log=$d/$1.txt before after fine=0
   truncate -s 600M "$img"; mke2fs -q -t ext4 -b 4096 "$img"; before=$(md5sum < "$img")
-  ARCHIVE=$d/programs QEMU_MORE="-drive file=$img,if=none,id=d,format=raw $2" CPUS=${CPUS:-4} MEM=2G timeout 55 tools/run.sh $5 > "$log" 2>&1 < /dev/null
+  ARCHIVE=$d/programs QEMU_MORE="-drive file=$img,if=none,id=d,format=raw,cache=${CACHE:-writeback} $2" CPUS=${CPUS:-4} MEM=2G timeout 55 tools/run.sh $5 > "$log" 2>&1 < /dev/null
   [ $? = "$4" ] || fine=1
   after=$(md5sum < "$img"); e2fsck -fn "$img" > /dev/null 2>&1 || fine=1
-  if [ "$3" = read ]; then [ "$before" = "$after" ] && grep -qa 'only read' "$log" || fine=1; else grep -qa 'stress: wrong 0' "$log" || fine=1; fi
+  if [ "$3" = read ]; then [ "$before" = "$after" ] && grep -qa 'only read' "$log" || fine=1; else grep -qa 'done, wrong 0' "$log" || fine=1; fi
   say $fine "$1" "$log"; rm -f "$img"
 }
 all='init=/disk write=test-1 -- stress 8 16 1'
@@ -25,6 +25,10 @@ stress sata "$sata" write 33 "$all" &
 stress nvme-unnamed "$nvme" read 35 'init=/disk -- stress 2 4 1' &
 stress sata-unnamed "$sata" read 35 'init=/disk -- stress 2 4 1' &
 stress nvme-nearly-named "$nvme" read 35 'init=/disk write=test- -- stress 2 4 1' &
+wait
+# One thread saves a file while another names it, and both write its inode.
+CACHE=unsafe CPUS=4 stress nvme-together "$nvme" write 33 'init=/disk write=test-1 -- together 10 2 1' &
+CACHE=unsafe CPUS=2 stress sata-together "$sata" write 33 'init=/disk write=test-1 -- together 10 1 2' &
 wait
 few='init=/disk write=test-1 -- stress 5 4 1'
 ACCEL=tcg CPUS=2 stress nvme-emulated "$nvme" write 33 "$few" &

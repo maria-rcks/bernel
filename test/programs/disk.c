@@ -3,12 +3,15 @@
 //   disk stress SECONDS PROCESSES SEED   random work by many processes, every byte compared with what it should be
 //   disk crash STEPS SEED                steps that each end in a sync, and then a mark behind the file system
 //   disk check STEP SEED                 after a power cut: everything up to STEP is there, and no foreign bytes
+//   disk together SECONDS PAIRS SEED    one saves a file while another names it: what does the disk say after the next mount
 //   disk digest                          one line per file, to compare two systems
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +19,7 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -223,6 +227,60 @@ static void stress_one(u64 seconds, int me, u64 seed) {
     printf("process %d: %lu steps, wrong %d\n", me, ops, bad);
     tcdrain(1), exit(bad ? 9 : 0);
 }
+// ---- two at the same file. One saves it, the other gives it a second name or another one at the same moment. Both write its
+// inode. The name comes at any time while the file is saved. Each file is used once, because any later change would put right what went wrong. In memory all is well in any
+// case, so it is looked at after the next mount.
+struct one { uint32_t size; uint16_t mode; unsigned char way; };   // way: 0 a second name, 1 another name, 2 a second name that goes again
+struct pair { int me, most; double until; u64 seed; int n; unsigned took; _Atomic int go, done; _Atomic unsigned wait; struct one *what; };
+static double clock_(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static void spin(unsigned ns) { for (double e = clock_() + ns / 1e9; clock_() < e;) ; }
+static void pair_name(char *to, int me, char c, int i) { sprintf(to, "%s/t%d/%d/%c%d", base, me, i / 400, c, i); }
+static long smaller_(long a, long b) { return a < b ? a : b; }
+static void *names_it(void *x) {
+    struct pair *p = x; char a[300], b[300];
+    for (int i = 0;; i++) {
+        int g; while ((g = atomic_load(&p->go)) != i + 1) if (g < 0) return 0; else sched_yield();
+        pair_name(a, p->me, 'f', i), pair_name(b, p->me, 'g', i); spin(atomic_load(&p->wait));
+        if (p->what[i].way == 1) MUST(rename(a, b)); else { MUST(link(a, b)); if (p->what[i].way == 2) MUST(unlink(b)); }
+        atomic_store(&p->done, i + 1);
+    }
+}
+static void *saves_it(void *x) {
+    struct pair *p = x; u64 s = p->seed; char a[300], b[20008]; pthread_t t; int i = 0; pthread_create(&t, 0, names_it, p);
+    for (; i < p->most && clock_() < p->until; i++) {
+        // Every second one only gets another mode. Then its inode is written at once, and not after its bytes.
+        u64 w = mix(s += 12345), first = mix(p->me * 1000003ul + i); struct one *o = &p->what[i]; *o = (struct one){i % 2 ? 0 : 1 + w % 20000, 0400 | (w >> 20 & 0277), (w >> 40) % 3};
+        pair_name(a, p->me, 'f', i); int d = open(a, O_RDWR); MUST(d);
+        if (o->size) { memset(b, 'x', o->size); memcpy(b, &first, o->size < 8 ? o->size : 8); MUST(write(d, b, o->size)); }
+        MUST(fchmod(d, o->mode)); // A name takes longer to get to the inode than saving does. So mostly this waits a little, and else the other, longer.
+        int late = w >> 50 & 3; atomic_store(&p->wait, late ? 0 : mix(w) % (p->took + 1));
+        double t0 = clock_(); atomic_store(&p->go, i + 1); if (late) spin(mix(w) % 6000); MUST(fsync(d)); p->took = (clock_() - t0) * 1e9; while (atomic_load(&p->done) != i + 1) sched_yield(); close(d);
+    }
+    p->n = i, atomic_store(&p->go, -1); pthread_join(t, 0); return 0;
+}
+static void pair_check(struct pair *p) {
+    for (int i = 0; i < p->n; i++) {
+        struct one *o = &p->what[i]; char a[300], b[300]; struct stat s; pair_name(a, p->me, 'f', i), pair_name(b, p->me, 'g', i); const char *at = o->way == 1 ? b : a, *no = o->way == 1 ? a : b;
+        if (stat(at, &s)) { WRONG("%s: %s", at, strerror(errno)); continue; }
+        if (o->way && !stat(no, &s)) WRONG("%s is still there", no);
+        stat(at, &s); if (s.st_size != o->size || (s.st_mode & 0777) != o->mode || (int)s.st_nlink != (o->way ? 1 : 2)) { WRONG("%s: size %ld for %u, mode %o for %o, names %d", at, (long)s.st_size, o->size, s.st_mode & 0777, o->mode, (int)s.st_nlink); continue; }
+        char got[8] = {0}; u64 first = mix(p->me * 1000003ul + i); int n = o->size < 8 ? o->size : 8, d = open(at, O_RDONLY); if (d < 0 || read(d, got, n) != n || (n && memcmp(got, &first, n))) WRONG("%s: other bytes", at); close(d);
+    }
+}
+static void together(double seconds, int pairs, u64 seed) {
+    struct pair *p = calloc(pairs, sizeof *p); pthread_t t[64]; long all = 0; struct statvfs v; MUST(statvfs(base, &v));
+    for (int i = 0; i < pairs; i++) {
+        p[i].me = i, p[i].most = smaller_(v.f_ffree * 9 / 10 / pairs, 1000 * seconds), p[i].seed = mix(seed * 64 + i), p[i].what = calloc(p[i].most, sizeof *p[i].what);
+        char a[300]; sprintf(a, "%s/t%d", base, i); MUST(mkdir(a, 0755));
+        for (int k = 0; k < p[i].most; k++) { if (k % 400 == 0) { sprintf(a, "%s/t%d/%d", base, i, k / 400); MUST(mkdir(a, 0755)); } pair_name(a, i, 'f', k); int d = open(a, O_CREAT | O_EXCL, 0600); MUST(d); close(d); }
+    }
+    sync();
+    for (int i = 0; i < pairs; i++) p[i].until = clock_() + seconds, pthread_create(&t[i], 0, saves_it, &p[i]);
+    for (int i = 0; i < pairs; i++) pthread_join(t[i], 0), all += p[i].n;
+    MUST(umount("/w")); MUST(mount("/dev/vda", "/w", "ext4", 0, 0));
+    for (int i = 0; i < pairs; i++) pair_check(&p[i]);
+    printf("together: %ld files, wrong %d\n", all, bad);
+}
 static void digest(const char *p, int top) {
     struct stat s; MUST(lstat(p, &s));
     u64 h = 14695981039346656037u; static char b[65536]; long r = 0;
@@ -243,6 +301,7 @@ int main(int argc, char **argv) {
     const char *what = argv[1]; u64 x = argc > 2 ? atol(argv[2]) : 0, y = argc > 3 ? atol(argv[3]) : 0, z = argc > 4 ? atol(argv[4]) : 0;
     if (!strcmp(what, "crash")) { crash(x, y); tcdrain(1); if (own) sleep(1); return 0; }
     if (!strcmp(what, "check")) check(x, y);
+    if (!strcmp(what, "together")) together(x, y ? y : 4, z);
     if (!strcmp(what, "stress")) {
         for (u64 i = 0; i < y; i++) if (!fork()) stress_one(x, i, z);
         int s; while (wait(&s) > 0) if (s) bad++;

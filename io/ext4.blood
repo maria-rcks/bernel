@@ -634,8 +634,11 @@ pub fn inode_write(n: u64) needs { Hw } fails { Errno } {
     Hw.w64(n + E4_CHANGED_IN, journal_now(fs))
 }
 
+/// Writing back, a new name and a move can all come here for the same file. So the lock is held from the first look at the
+/// fields to the checksum: who comes last writes what is newest, and the sum fits. It is the one that keeps the tree of blocks
+/// whole.
 fn inode_put(fs: u64, n: u64, number: u64, at: u64) needs { Hw } {
-    // Before the look at the fields, so a change after it is written again.
+    mutex_lock(n + E4_MAP)
     put16(at, Hw.r64(n + N_MODE))
     put16(at + 2, Hw.r64(n + N_UID))
     put16(at + 120, Hw.r64(n + N_UID) >> 16)
@@ -660,6 +663,7 @@ fn inode_put(fs: u64, n: u64, number: u64, at: u64) needs { Hw } {
     Hw.copy(at + 40, n + E4_TREE, 60)
     if Hw.r64(n + N_LINKS) != 0 && Hw.r64(n + E4_IS_ORPHAN) == 0 { put32(at + 20, 0) }
     inode_seal(fs, at, number)
+    mutex_unlock(n + E4_MAP)
 }
 
 fn inode_seal(fs: u64, at: u64, number: u64) needs { Hw } {
@@ -676,8 +680,10 @@ fn inode_word(n: u64, v: u64) needs { Hw } fails { Errno } {
     let p = inode_place(fs, Hw.r64(n + N_NUMBER), mut at)?
     let r: Result<u64, Errno> = try { block_change(fs, p)?; 0 }
     if r is .Ok(_) {
+        mutex_lock(n + E4_MAP)
         put32(at + 20, v)
         inode_seal(fs, at, Hw.r64(n + N_NUMBER))
+        mutex_unlock(n + E4_MAP)
     }
     page_drop(p)
     let _ = unpack(r)?
@@ -716,7 +722,12 @@ pub fn orphan_add(n: u64) needs { Hw } fails { Errno } {
             let s = page_data(Hw.r64(fs + X4_SUPER)) + 1024
             let first = le32(s + 232)
             block_change(fs, Hw.r64(fs + X4_SUPER))?
-            inode_word(n, first)?
+            // First, or who writes the inode at this moment takes the word for an old one and clears it.
+            Hw.w64(n + E4_IS_ORPHAN, 1)
+            inode_word(n, first) catch { e => {
+                Hw.w64(n + E4_IS_ORPHAN, 0)
+                fail e
+            } }
             put32(s + 232, Hw.r64(n + N_NUMBER))
             super_seal4(fs)
             let next = Hw.r64(fs + X4_ORPHAN_FIRST)
@@ -725,7 +736,6 @@ pub fn orphan_add(n: u64) needs { Hw } fails { Errno } {
             Hw.w64(n + E4_ORPHAN_BEFORE, 0)
             if next != 0 { Hw.w64(next + E4_ORPHAN_BEFORE, n) }
             Hw.w64(fs + X4_ORPHAN_FIRST, n)
-            Hw.w64(n + E4_IS_ORPHAN, 1)
         }
         0
     }
