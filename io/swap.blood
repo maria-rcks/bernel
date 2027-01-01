@@ -278,7 +278,8 @@ fn swap_stop(disk: u64) needs { Hw } fails { Errno } {
         r = try { swap_end(disk)?; 0u64 }
         if r is .Ok(_) || !ours { break }
     }
-    let _ = Hw.swap64(Hw.at_k_vars() + V_SWAP_STOPS, 0)
+    // Another disk may be on its way out just then.
+    if ours { let _ = Hw.swap64(Hw.at_k_vars() + V_SWAP_STOPS, 0) }
     let _ = unpack(r)?
 }
 
