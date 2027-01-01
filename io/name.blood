@@ -148,37 +148,6 @@ fn kid_remove(parent: u64, nm: u64) needs { Hw } {
     unlock(dir + N_KIDS_LOCK, flags)
 }
 
-/// A directory was removed: forget the cached names in it, all of which stand for nothing. They hold it, and with it
-/// its space on the disk.
-pub fn kids_forget(parent: u64) needs { Hw } {
-    let dir = Hw.r64(parent + NM_NODE)
-    while true {
-        let flags = lock(dir + N_KIDS_LOCK)
-        let nm = Hw.r64(dir + N_KIDS)
-        let dead: u64 = 0
-        while nm != 0 && dead == 0 {
-            if Hw.vr64(nm + NM_FLAGS) & (NAME_GONE | NAME_ENDED) == 0 {
-                if Hw.cas64(nm + NM_COUNT, 0, NAME_DEAD) == 0 { dead = nm } else {
-                    // Someone is just looking at it. Now it goes with them. A name that is dying already isn't harmed.
-                    let _ = Hw.add64(nm + NM_COUNT, 1)
-                    if Hw.vr64(nm + NM_COUNT) < NAME_DEAD {
-                        dead = nm
-                        break
-                    }
-                    let _ = Hw.add64(nm + NM_COUNT, NONE)
-                }
-            }
-            nm = Hw.r64(nm + NM_KID_NEXT)
-        }
-        let ours = dead != 0 && Hw.vr64(dead + NM_COUNT) == NAME_DEAD
-        unlock(dir + N_KIDS_LOCK, flags)
-        if dead == 0 { return }
-        name_unfind(dead, NAME_GONE)
-        if ours { name_free(dead) } else { name_drop(dead) }
-        give_way()
-    }
-}
-
 /// Free a dead name that is in no chain, with what it holds.
 fn name_free(nm: u64) needs { Hw } {
     let n = Hw.r64(nm + NM_NODE)
@@ -366,7 +335,7 @@ pub fn name_forget_all(nm: u64) needs { Hw } {
 
 /// The same for what is below it. Each folder is locked, since a name is among the kids of its folder a moment before it is in its
 /// chain, and whoever makes one holds that lock. It is gone by then, so nobody makes another. The caller may hold folders above.
-fn kids_end(nm: u64) needs { Hw } {
+pub fn kids_end(nm: u64) needs { Hw } {
     let dir = Hw.r64(nm + NM_NODE)
     if dir == 0 || node_kind(dir) != S_IFDIR { return }
     mutex_lock(dir + N_LOCK)

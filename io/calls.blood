@@ -538,7 +538,7 @@ fn call_unlink(fd: u64, at: u64, flags: u64) -> u64 needs { Hw } fails { Errno }
         mutex_unlock(d + N_LOCK)
         // Dropped without the lock: the last use of a big file takes a while.
         if gone != 0 {
-            if directory && r is .Ok(_) { kids_forget(gone) }
+            if directory && r is .Ok(_) { kids_end(gone) }
             name_drop(gone)
         }
         unpack(r)?
@@ -639,7 +639,7 @@ fn rename_end(x: u64, y: u64, done: bool) needs { Hw } {
     if x != 0 { name_drop(x) }
     if y != 0 {
         let old = Hw.r64(y + NM_NODE)
-        if old != 0 && done && node_flags(old) & NODE_GONE != 0 { kids_forget(y) }
+        if old != 0 && done && node_flags(old) & NODE_GONE != 0 { kids_end(y) }
         name_drop(y)
     }
 }
