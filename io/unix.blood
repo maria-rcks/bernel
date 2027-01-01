@@ -204,6 +204,11 @@ pub fn unix_has_file(s: u64, f: u64) needs { Hw } { Hw.w64(s + U_FILE, f) }
 pub fn unix_pair(a: u64, b: u64) needs { Hw } {
     unix_keep(a)
     unix_keep(b)
+    // Datagram sockets hear from each other when there is room again, as after `connect`.
+    if Hw.r64(a + S_TYPE) == SOCK_DGRAM {
+        follow(a, b)
+        follow(b, a)
+    }
     Hw.w64(a + U_OTHER, b)
     Hw.w64(b + U_OTHER, a)
     Hw.w64(a + U_STATE, JOINED)
