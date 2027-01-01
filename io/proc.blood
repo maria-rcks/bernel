@@ -778,14 +778,19 @@ const TX_MOST: u64 = 1 << 26
 pub const TEXT_SIZE: u64 = 96
 
 /// Open a file here. Takes over the references of `at` when it succeeds.
+/// Some of what is known about a process is only for who may look into it, whatever the mode of the file: its environment, where its
+/// memory is, and how it uses its open files.
+pub fn proc_may_open(n: u64) needs { Hw } fails { Errno } {
+    let what = proc_what(n)
+    if (what != E_P_ENVIRON && what != E_P_MAPS && what != E_FD_INFOS && what != E_FD_INFO) || Hw.r64(n + N_PID) == 0 { return }
+    let family = family_lock()
+    let r = process_known(Hw.r64(n + N_PID), Hw.r64(n + N_SERIAL))
+    let ok = r != 0 && may_look(r)
+    family_unlock(family)
+    if !ok { fail EACCES }
+}
+
 pub fn proc_open(at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
-    if (proc_what(n) == E_P_ENVIRON || proc_what(n) == E_P_MAPS) && Hw.r64(n + N_PID) != 0 {
-        let family = family_lock()
-        let r = process_known(Hw.r64(n + N_PID), Hw.r64(n + N_SERIAL))
-        let ok = r != 0 && may_look(r)
-        family_unlock(family)
-        if !ok { fail EACCES }
-    }
     let x = object_new(K_TEXT)?
     let f = open_file(KIND_PROC, at, n, flags) catch { e => {
         object_free(K_TEXT, x)

@@ -48,6 +48,7 @@ fn open_place(at: Place, asked: u64, made: bool) -> u64 needs { Hw } fails { Err
     let access = flags & O_ACCESS
     if flags & O_PATH != 0 { return open_file(KIND_PATH, at, n, flags)? }
     let proc = kind_of(n) == FS_PROC
+    if proc { proc_may_open(n)? }
     if what == S_IFLNK {
         if !proc || flags & O_NOFOLLOW != 0 { fail ELOOP }
         let f = proc_reopen(n, asked)?
