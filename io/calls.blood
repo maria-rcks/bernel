@@ -1364,11 +1364,11 @@ fn disk_control(n: u64, what: u64, at: u64) needs { Hw } fails { Errno } {
         // Whether it is only read.
         0x125e => put_user32(at, if Hw.r64(disk + DISK_READ_ONLY) != 0 { 1 } else { 0 })?,
         // Everything to the disk.
-        0x1261 => fs_sync_node(n, false)?,
+        0x1261 => fs_sync_node(n, 0, false)?,
         // Read the table again.
         0x125f => {
             if my_uid() != 0 { fail EACCES }
-            fs_sync_node(n, false)?
+            fs_sync_node(n, 0, false)?
             parts_read(disk)?
         }
         _ => fail ENOTTY,
@@ -1383,7 +1383,7 @@ fn call_fsync(fd: u64, only_data: bool) -> u64 needs { Hw } fails { Errno } {
         let n = file_node(f)
         let kind = if n == 0 { 0 } else { node_kind(n) }
         if kind != S_IFREG && kind != S_IFDIR && kind != S_IFBLK { fail EINVAL }
-        fs_sync_node(n, only_data)?
+        fs_sync_node(n, f, only_data)?
         0
     }
     file_drop(f)

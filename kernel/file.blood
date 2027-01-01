@@ -15,8 +15,9 @@ pub const O_DATA: u64 = 48
 const O_LOCK: u64 = 64
 /// The first of its places in epoll files, see [[io/epoll.blood]], or 0.
 pub const O_WATCHED: u64 = 112
-/// Which losses of its file system it knows of, see [[fs_sync_all]].
+/// Which losses of its file system it knows of, see [[fs_sync_all]], and which of its file, 4 bytes each.
 pub const O_LOST: u64 = 120
+pub const O_NODE_LOST: u64 = 124
 
 pub const O_WRONLY: u64 = 1
 pub const O_RDWR: u64 = 2

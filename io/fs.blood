@@ -242,7 +242,7 @@ pub fn node_promised(n: u64) -> u64 needs { Hw } { if kind_of(n) == FS_EXT4 { Hw
 pub fn fs_unpromise(n: u64, count: u64) needs { Hw } { ext4_unpromise(n, count) }
 
 /// Write dirty pages `from..=last` to the disk, and with `times` also what else is new about the file. An error is kept
-/// in [[NODE_LOST]].
+/// in the node, see [[node_hear]].
 pub fn fs_write_back(n: u64, from: u64, last: u64, times: bool) needs { Hw } {
     match kind_of(n) {
         FS_DISKS => disk_write_back(n, from, last),
@@ -263,26 +263,43 @@ pub fn fs_resized(n: u64, was: u64) needs { Hw } fails { Errno } {
 }
 
 /// `fsync`: come back when the file is safe from a power cut. With `only_data`, its times may still be lost.
-pub fn fs_sync_node(n: u64, only_data: bool) needs { Hw } fails { Errno } {
+pub fn fs_sync_node(n: u64, f: u64, only_data: bool) needs { Hw } fails { Errno } {
+    let before = Hw.vr32(n + N_LOST)
     match kind_of(n) {
         FS_DISKS => disk_sync(n)?,
         FS_EXT4 => ext4_sync_node(n, only_data)?,
         _ => {}
     }
-    if node_unset(n, NODE_LOST) & NODE_LOST != 0 { fail EIO }
+    if f != 0 { node_hear(n, f)? } else { if Hw.vr32(n + N_LOST) != before { fail EIO } }
+}
+
+/// Something written to the file could not be kept.
+pub fn node_lost(n: u64) needs { Hw } { let _ = Hw.add32(n + N_LOST, 1) }
+
+/// Up to which loss a file that is opened now needs to be told nothing, as [[fs_told]].
+pub fn node_told(n: u64) -> u32 needs { Hw } { Hw.vr32(n + N_TOLD) }
+
+/// Fail when the file lost something that the open file `f` hasn't been told of. Each open file hears of it once, whoever
+/// wrote and whoever found out: two programs that have it open must both learn that it isn't safe.
+pub fn node_hear(n: u64, f: u64) needs { Hw } fails { Errno } {
+    let lost = Hw.vr32(n + N_LOST)
+    if Hw.vr32(f + O_NODE_LOST) != lost && Hw.swap32(f + O_NODE_LOST, lost) != lost {
+        Hw.vw32(n + N_TOLD, lost)
+        fail EIO
+    }
 }
 
 /// Something of a file on it could not be written.
 pub fn fs_lost(fs: u64) needs { Hw } { let _ = Hw.add64(fs + FS_LOST, 1) }
 
 /// Up to which loss a file that is opened now needs to be told nothing: only what nobody has heard of is news to it.
-pub fn fs_told(fs: u64) -> u64 needs { Hw } { Hw.vr64(fs + FS_TOLD) }
+pub fn fs_told(fs: u64) -> u32 needs { Hw } { Hw.vr64(fs + FS_TOLD).to_u32() }
 
 /// `syncfs` through the open file `f`: also fail when any file lost something since this one was told last.
 pub fn fs_sync_all(fs: u64, f: u64) needs { Hw } fails { Errno } {
     fs_sync(fs)?
     let lost = Hw.vr64(fs + FS_LOST)
-    if Hw.swap64(f + O_LOST, lost) != lost {
+    if Hw.swap32(f + O_LOST, lost.to_u32()) != lost.to_u32() {
         Hw.vw64(fs + FS_TOLD, lost)
         fail EIO
     }

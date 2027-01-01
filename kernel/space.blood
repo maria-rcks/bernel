@@ -1900,7 +1900,7 @@ pub fn space_sync(space: u64, from: u64, len: u64) needs { Hw } fails { Errno } 
         // What is behind a hole is still written.
         if a.from > at { hole = true }
         if file != 0 {
-            let r = try { fs_sync_node(file_node(file), true)?; 0u64 }
+            let r = try { fs_sync_node(file_node(file), file, true)?; 0u64 }
             file_drop(file)
             let _ = unpack(r)?
         }

@@ -659,7 +659,7 @@ pub fn ext4_write_back(n: u64, from: u64, last: u64, times: bool) needs { Hw } {
         if r is .Err(_) { ok = false }
     } else { if changed { node_changed(n) } }
     if !ok {
-        let _ = node_set(n, NODE_LOST)
+        node_lost(n)
         fs_lost(fs)
     }
     mutex_unlock(n + N_WRITING)

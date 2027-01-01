@@ -145,7 +145,8 @@ pub fn open_file(kind: u64, at: Place, n: u64, flags: u64) -> u64 needs { Hw } f
         if writes { write_end(n) }
         fail e
     } }
-    Hw.w64(f + O_LOST, fs_told(Hw.r64(n + N_FS)))
+    Hw.w32(f + O_LOST, fs_told(Hw.r64(n + N_FS)))
+    Hw.w32(f + O_NODE_LOST, node_told(n))
     node_keep(n)
     if writes { mount_writer(at.mount, 1) }
     f
@@ -242,7 +243,7 @@ pub fn open_write(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno
     let done = node_write(n, mut b, want, mut place)?
     told_file(f, IN_MODIFY)
     // `O_SYNC` has two bits, of which `O_DSYNC` is one.
-    if file_flags(f) & 0x1000 != 0 { fs_sync_node(n, file_flags(f) & 0x10_0000 == 0)? }
+    if file_flags(f) & 0x1000 != 0 { fs_sync_node(n, f, file_flags(f) & 0x10_0000 == 0)? }
     done
 }
 

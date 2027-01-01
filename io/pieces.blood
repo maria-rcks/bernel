@@ -165,5 +165,5 @@ fn pieces_read_small(f: u64, all: Pieces) -> u64 needs { Hw } fails { Errno } {
 fn pieces_safe(f: u64, flags: u64) needs { Hw } fails { Errno } {
     if flags & (FLAG_DSYNC | FLAG_SYNC) == 0 { return }
     let n = file_node(f)
-    if n != 0 { fs_sync_node(n, flags & FLAG_SYNC == 0)? }
+    if n != 0 { fs_sync_node(n, f, flags & FLAG_SYNC == 0)? }
 }

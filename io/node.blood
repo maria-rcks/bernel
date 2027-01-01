@@ -26,6 +26,9 @@ pub const N_DEVICE: u64 = 120
 pub const N_TREE: u64 = 128
 pub const N_PAGES: u64 = 136
 const N_CHAIN: u64 = 144
+/// How often writing it back failed, and up to which of those somebody has been told, 4 bytes each. See [[node_hear]].
+const N_LOST: u64 = 152
+const N_TOLD: u64 = 156
 pub const N_TREE_LOCK: u64 = 160
 pub const N_LOCK: u64 = 176
 pub const N_WRITING: u64 = 224
@@ -65,8 +68,6 @@ pub const NODE_BAD: u64 = 4
 const NODE_LISTED: u64 = 8
 /// Size or times are newer than the disk.
 pub const NODE_CHANGED: u64 = 16
-/// Writing it back failed since the last `fsync`.
-pub const NODE_LOST: u64 = 32
 /// A directory whose last name is gone: nothing may be made in it.
 pub const NODE_GONE: u64 = 64
 /// A directory whose names come and go by themselves: see [[NAME_LIVE]].

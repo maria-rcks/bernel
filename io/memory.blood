@@ -472,7 +472,7 @@ fn disk_write_back(n: u64, from: u64, last: u64) needs { Hw } {
             taken_send(t, i, k, disk, taken_index(t, i), b)
             i += k
         }
-        if !batch_wait(b) { let _ = node_set(n, NODE_LOST) }
+        if !batch_wait(b) { node_lost(n) }
         taken_done(t)
     }
     mutex_unlock(n + N_WRITING)
