@@ -247,7 +247,7 @@ pub fn space_drop(space: u64) needs { Hw } {
 fn table_free(space: u64, entry: u64, level: u64) needs { Hw } {
     if entry == 0 { return }
     if level == 0 && entry & PTE_SWAP != 0 {
-        swap_drop(entry / PAGE)
+        let _ = swap_drop(entry / PAGE)
         return
     }
     let page = entry & PTE_ADDR
@@ -598,7 +598,7 @@ fn page_out(space: u64, at: u64, entry: u64, stop: u64, avoid: u64, stay: u64, u
     if !swap_move(first, list, count, true) {
         for i in 0..count {
             Hw.store_rel64(entry + i * 8, Hw.r64(list + i * 8))
-            swap_drop(first + i)
+            let _ = swap_drop(slot)
         }
         swap_list_free(list)
         return 0
@@ -848,7 +848,7 @@ fn page_in(space: u64, at: u64, write: bool, exec: bool) -> Fault needs { Hw } {
         // A page that a group with a limit pays for is never put back, so a slot would be of no use to it.
         let keeps = !(write && i == own) && !group_limited(payer_of(new)) && swap_keep(new, first + i)
         Hw.store_rel64(entry + i * 8, new | (page_flags(a.prot) & (if keeps { PTE_W ^ NONE } else { NONE })))
-        if !keeps { swap_drop(first + i) }
+        if !keeps { let _ = swap_drop(first + i) }
     }
     swap_list_free(list)
     pages_count(space, count)
@@ -1081,7 +1081,7 @@ fn pages_drop(space: u64, from: u64, to: u64) needs { Hw } {
             let e = Hw.r64(slot)
             if e & PTE_SWAP != 0 {
                 Hw.w64(slot, 0)
-                swap_drop(e / PAGE)
+                let _ = swap_drop(e / PAGE)
                 Hw.w64(space + S_SWAPPED, space_swapped(space) - 1)
             } else if e != 0 {
                 Hw.w64(slot, 0)
