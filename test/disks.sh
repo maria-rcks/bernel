@@ -38,6 +38,7 @@ few='init=/disk write=test-1 -- stress 5 4 1'
 ACCEL=tcg CPUS=2 stress nvme-emulated "$nvme" write 33 "$few" &
 ACCEL=tcg CPUS=2 stress sata-emulated "$sata" write 33 "$few" &
 CPUS=8 stress nvme-few-queues "$nvme,max_ioqpairs=2,mdts=3" write 33 "$all" &
+stress sata-32-bits "$sata" write 33 "sata=32 $all" &
 CPUS=1 stress nvme-one-processor "$nvme" write 33 "$all" &
 CPUS=4 stress nvme-apart "$nvme" write 33 "defend=all $all" &
 wait
@@ -59,7 +60,7 @@ chmod +x "$d/r/t.sh"; (cd "$d/r" && find . -mindepth 1 | sed 's/^..//' | cpio --
 # name, drive, device, script, text that must appear
 bad() {
   local log=$d/$1.txt fine=0
-  ARCHIVE=$d/bad QEMU_MORE="$2 $3" CPUS=2 MEM=512M timeout 57 tools/run.sh init=/t.sh write=test-1 -- "$4" > "$log" 2>&1 < /dev/null || true
+  ARCHIVE=$d/bad QEMU_MORE="$2 $3" CPUS=2 MEM=${MEM:-512M} timeout 57 tools/run.sh init=/t.sh write=test-1 ${MORE:-} -- "$4" > "$log" 2>&1 < /dev/null || true
   grep -qa 'script done' "$log" && ! grep -qa panic "$log" && grep -qaE "$5" "$log" || fine=1
   say $fine "$1" "$log"
 }
@@ -87,6 +88,9 @@ bad nvme-no-writes "$(fails write_aio "$d/c")" "$nvme" write 'Input/output error
 bad sata-no-writes "$(fails write_aio "$d/e")" "$sata" write 'Input/output error' &
 bad nvme-slow "$(takes 1500000000)" "$nvme" one 'an answer' &
 bad sata-slow "$(takes 1500000000)" "$sata" one 'an answer' &
+# A controller that only knows 32 bits of an address, in a machine with more memory than that.
+MEM=5G MORE=sata=32 bad sata-32-bits-5G "$(takes 0)" "$sata" one "can't reach memory past 4 GiB" &
+MEM=5G bad sata-5G "$(takes 0)" "$sata" one 'an answer' &
 # It gives up after 20 seconds. QEMU holds the processor until its own time is over, so that can't be much later.
 bad nvme-silent "$(takes 26000000000)" "$nvme" one 'is switched off' &
 wait

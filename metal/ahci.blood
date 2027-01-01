@@ -66,6 +66,13 @@ fn ahci_start(dev: u64) needs { Hw } fails { Errno } {
     let at = pci_map(dev, 5, 0, 0x1100)?
     let can = Hw.vr32(at).to_u64()
     if can == 0xffff_ffff { fail ENODEV }
+    // One that knows only 32 bits of an address drops the rest, and would then read and write where somebody else's bytes are.
+    // Requests bring pages from anywhere, so it can only be used when all memory is within its reach.
+    let far = can >> 31 == 1 && !bytes_are(option("sata="), "32")
+    if !far && global(V_SHARES_LEN) > (1 << 32) / PAGE {
+        log("a SATA controller can't reach memory past 4 GiB, and this machine has some: its disks are left out")
+        fail ENOTSUP
+    }
     // The firmware may still use it for itself.
     if Hw.vr32(at + 0x24) & 1 == 1 {
         Hw.vw32(at + 0x28, Hw.vr32(at + 0x28) | 2)
@@ -85,7 +92,7 @@ fn ahci_start(dev: u64) needs { Hw } fails { Errno } {
     let depth = smaller(((can >> 8) & 31) + 1, AHCI_DEPTH)
     for p in 0..32 {
         if (there >> p) & 1 == 0 || Hw.vr32(at + 0x100 + p * 0x80 + PORT_LINK) & 15 != 3 { continue }
-        let ok = try { ahci_port(c, p, can >> 31 == 1, depth)?; true } catch { Errno { .. } => false }
+        let ok = try { ahci_port(c, p, depth)?; true } catch { Errno { .. } => false }
         if !ok { log_num("a disk doesn't answer on SATA port ", p, "") }
     }
     // Without messages the thread looks for itself, which is slower but works.
@@ -131,12 +138,11 @@ fn port_go(r: u64) -> bool needs { Hw } {
     true
 }
 
-fn ahci_port(c: u64, p: u64, far: bool, depth: u64) needs { Hw } fails { Errno } {
+fn ahci_port(c: u64, p: u64, depth: u64) needs { Hw } fails { Errno } {
     let r = Hw.r64(c + AH_REGISTERS) + 0x100 + p * 0x80
     if !port_stop(r) { fail ETIMEDOUT }
     let q = metal_frame()?
     let lists = metal_frame()?
-    if !far && lists - DIRECT >= 1 << 32 { fail ENOTSUP }
     Hw.w64(q + AP_REGISTERS, r)
     Hw.w64(q + AP_LISTS, lists)
     for i in 0..AHCI_DEPTH / 2 {

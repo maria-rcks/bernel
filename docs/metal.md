@@ -92,7 +92,7 @@ The root can be on one: `root=/dev/vda1 rw write=SERIAL`. Names go by the order 
 
 A disk that reports an error passes it on. One that doesn't answer for 20 seconds (SATA: 30) is switched off first, so it can't write to memory any more, and then its requests fail. A finished command whose interrupt got lost is found within a second.
 
-Not used yet: disks with sectors of other sizes than 512 bytes or, on NVMe, 4 KiB; SATA in the old IDE mode; drives behind RAID or Intel's VMD.
+Not used yet: disks with sectors of other sizes than 512 bytes or, on NVMe, 4 KiB; SATA in the old IDE mode, and SATA controllers that only know 32 bits of an address, when the machine has memory past 4 GiB: they would write where somebody else's bytes are. `sata=32` among the options treats every controller as one of those, to try that in QEMU; drives behind RAID or Intel's VMD.
 
 ## Network cards
 
@@ -150,7 +150,7 @@ Opened while writing:
 |---|---|
 | USB controllers | Intel's *eXtensible Host Controller Interface for USB*, revision 1.2; FreeBSD's `sys/dev/usb/controller/xhcireg.h` and the defines of `xhci.h` (BSD-2-Clause, Hans Petter Selasky), for the numbers of bits. No code was taken |
 | NVMe | *NVM Express Base Specification* 2.0c; FreeBSD's `sys/dev/nvme/nvme.h` (BSD-2-Clause, Intel) for numbers |
-| SATA | the register names and numbers in FreeBSD's `sys/dev/ahci/ahci.h` (BSD-2-Clause, Alexander Motin and Søren Schmidt) |
+| SATA | the register names and numbers in FreeBSD's `sys/dev/ahci/ahci.h` (BSD-2-Clause, Alexander Motin and Søren Schmidt); its `ahci.c` (the same) for controllers that know 32 bits of an address |
 | Intel's network cards | FreeBSD's `sys/dev/e1000` and `sys/dev/igc` (BSD-3-Clause, Intel; `if_em.c`, `if_igc.c` and `igc_txrx.c` BSD-2-Clause): headers, resets, rings, link and corrections. No code was taken over, but the order of steps and the numbers are theirs |
 | Realtek's | *RTL8111B/RTL8168B Registers Datasheet* 1.0; FreeBSD's `sys/dev/re/if_re.c` (BSD-4-Clause, Bill Paul) and `sys/dev/rl/if_rlreg.h` (BSD), for the revisions after B |
 | Chipsets | Intel's *7 Series / C216 Chipset Family PCH Datasheet* 326776-003, 17.1.33 to 17.1.36, and the *Mobile 4th Generation Core I/O Datasheet*, 13.1.33 to 13.1.36 |
