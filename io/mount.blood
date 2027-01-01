@@ -409,7 +409,7 @@ const MS_ALL: u64 = 0x4000
 const MS_SHARING: u64 = 0x1e_0000
 
 fn call_mount(source: u64, at: u64, kind: u64, given: u64, data: u64) -> u64 needs { Hw } fails { Errno } {
-    if my_uid() != 0 { fail EPERM }
+    if !right(RIGHT_ADMIN) { fail EPERM }
     // Programs from long ago put a mark in the upper half.
     let flags = if given & 0xffff_0000 == 0xc0ed_0000 { given & 0xffff } else { given & 0xffff_ffff }
     let own: u64 = (if flags & MS_READ_ONLY != 0 { MOUNT_READ_ONLY } else { 0 }) | (if flags & MS_NO_TIMES != 0 { MOUNT_NO_TIMES } else { 0 }) |
@@ -586,7 +586,7 @@ const UMOUNT_LAZY: u64 = 2
 const UMOUNT_NOFOLLOW: u64 = 8
 
 fn call_umount(at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
-    if my_uid() != 0 { fail EPERM }
+    if !right(RIGHT_ADMIN) { fail EPERM }
     if flags & ((UMOUNT_FORCE | UMOUNT_LAZY | UMOUNT_NOFOLLOW) ^ NONE) != 0 { fail EINVAL }
     let p = place_top(place_of(AT_HERE, at, if flags & UMOUNT_NOFOLLOW != 0 { 0 } else { WALK_FOLLOW })?)
     let m = p.mount
@@ -601,7 +601,7 @@ fn call_umount(at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
 }
 
 fn call_pivot(new: u64, old: u64) -> u64 needs { Hw } fails { Errno } {
-    if my_uid() != 0 { fail EPERM }
+    if !right(RIGHT_ADMIN) { fail EPERM }
     let a = place_top(place_of(AT_HERE, new, WALK_FOLLOW | WALK_DIRECTORY)?)
     let r: Result<u64, Errno> = try {
         let b = place_top(place_of(AT_HERE, old, WALK_FOLLOW | WALK_DIRECTORY)?)
@@ -617,7 +617,7 @@ fn call_chroot(at: u64) -> u64 needs { Hw } fails { Errno } {
     let p = place_of(AT_HERE, at, WALK_FOLLOW | WALK_DIRECTORY)?
     let r: Result<u64, Errno> = try {
         if !may(node_of(p), MAY_SEARCH) { fail EACCES }
-        if my_uid() != 0 { fail EPERM }
+        if !right(RIGHT_CHROOT) { fail EPERM }
         place_set(p, true)?
         0
     }

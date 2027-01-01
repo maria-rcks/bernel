@@ -3,6 +3,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -10,13 +12,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <stdint.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 static void say(const char *what, long r) { printf("%s: %ld %s\n", what, r < 0 ? -1 : r, r < 0 ? strerror(errno) : ""); }
 static void who(const char *what) { uid_t a, b, c; gid_t d, e, f; getresuid(&a, &b, &c), getresgid(&d, &e, &f); printf("%s: users %d %d %d, groups %d %d %d\n", what, a, b, c, d, e, f); }
@@ -93,8 +99,44 @@ static void keys(void) {
     b = key(1, (long)"shared", 0l, 0l, 0l), key_ok("a session with a name", b), key_is("it", b); if (!fork()) { key(1, 0l, 0l, 0l, 0l), say("joined by name", key(1, (long)"shared", 0l, 0l, 0l) == b), say("a hidden one", key(1, (long)".x", 0l, 0l, 0l)), fflush(stdout), _exit(0); } wait(&x); c = key_add("user", "open", "v", 1, -3), key(5, c, 0x3f010101l, 0l, 0l);
     if (!fork()) { setresgid(1000, 1000, 1000), setresuid(1000, 1000, 1000), key_has("a user in root's session", c), say("into it", key_add("user", "u", "v", 1, -3) > 0), key_ok("alone", key(1, 0l, 0l, 0l, 0l)), key_is("root's", c), key_has("root's", c), say("ended by a user", key(3, c, 0l, 0l, 0l)), key_is("its own", -4), key_is("its sessions", -5); a = key_add("user", "mine", "v", 1, -4), key_ok("mine", a), say("given away", key(4, a, 0l, -1l, 0l)), say("to its group", key(4, a, -1l, 1000l, 0l)); int n = 0; char w[20]; long r; while (n < 1000 && (sprintf(w, "k%d", n), r = key_add("user", w, "v", 1, -3)) > 0) n++; say("many", r), printf("enough %d\n", n > 150 && n < 200), key(7, -3l, 0l, 0l, 0l), usleep(300000), say("a lot", key_add("user", "big", big, 25000, -3)), fflush(stdout), _exit(0); } wait(&x);
 }
+// Single rights. First what each of them alone lets a user do, then how the sets change.
+static int held; static char *page;
+struct head { uint32_t version; int pid; }; struct third { uint32_t now, permitted, inheritable; };
+#define VERSION_3 0x20080522
+static int sets(unsigned long e, unsigned long p, unsigned long i) { struct head h = {VERSION_3, 0}; struct third d[2] = {{e, p, i}, {e >> 32, p >> 32, i >> 32}}; return syscall(SYS_capset, &h, d); }
+static void have(const char *what) {
+    struct head h = {VERSION_3, 0}; struct third d[2]; unsigned long b = 0, a = 0; syscall(SYS_capget, &h, d); for (int i = 0; i < 41; i++) b |= (unsigned long)(prctl(PR_CAPBSET_READ, i) == 1) << i, a |= (unsigned long)(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, i, 0, 0) == 1) << i;
+    printf("%s: now %lx, permitted %lx, inheritable %lx, bound %lx, ambient %lx, secure %x, user %d\n", what, d[0].now | (unsigned long)d[1].now << 32, d[0].permitted | (unsigned long)d[1].permitted << 32, d[0].inheritable | (unsigned long)d[1].inheritable << 32, b, a, prctl(PR_GET_SECUREBITS), geteuid());
+}
+static const char *deeds[] = {"give a file away", "read what is root's", "write what is root's", "look into a folder of root's", "change its mode", "kill root's", "set groups", "be somebody else", "a port below 1024", "a raw socket", "switch a link", "change the root", "read root's memory", "mount", "rename the machine", "run before others", "raise a limit", "set the clock", "make a device"};
+static int deed(int k) {
+    switch (k) {
+    case 0: return chown("/r/mine", 5, -1); case 1: return open("/r/secret", O_RDONLY) < 0; case 2: return open("/r/secret", O_WRONLY) < 0; case 3: { struct stat t; return stat("/r/shut/in", &t); } case 4: return chmod("/r/secret", 0600); case 5: return kill(held, 0);
+    case 6: { gid_t g = 5; return setgroups(1, &g); } case 7: return setresuid(5, 5, 5);
+    case 8: { struct sockaddr_in a = {AF_INET, htons(80)}; int s = socket(AF_INET, SOCK_STREAM, 0); return bind(s, (void *)&a, sizeof a); } case 9: return socket(AF_INET, SOCK_RAW, IPPROTO_ICMP) < 0;
+    case 10: { struct ifreq r = {0}; strcpy(r.ifr_name, "lo"), r.ifr_flags = IFF_UP; return ioctl(socket(AF_INET, SOCK_DGRAM, 0), SIOCSIFFLAGS, &r); } case 11: return chroot("/r");
+    case 12: { char c; struct iovec a = {&c, 1}, b = {page, 1}; return syscall(SYS_process_vm_readv, held, &a, 1ul, &b, 1ul, 0ul) != 1; } case 13: return mount("x", "/r/on", "tmpfs", 0, 0); case 14: return sethostname("h", 1); case 15: return setpriority(PRIO_PROCESS, 0, -5);
+    case 16: { struct rlimit l; getrlimit(RLIMIT_CORE, &l), l.rlim_cur = l.rlim_max = 0, setrlimit(RLIMIT_CORE, &l), l.rlim_max = 1; return setrlimit(RLIMIT_CORE, &l); } case 17: { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return clock_settime(CLOCK_REALTIME, &t); }
+    default: return mknod("/r/all/device", S_IFCHR | 0600, 0x103) ? -1 : unlink("/r/all/device");
+    }
+}
+static void rights(void) {
+    mkdir("/r", 0755), mkdir("/r/shut", 0700), mkdir("/r/on", 0755), mkdir("/r/all", 0777), chmod("/r/all", 0777), close(open("/r/shut/in", O_CREAT, 0600)), close(open("/r/secret", O_CREAT, 0600)), chmod("/r/secret", 0600), close(open("/r/mine", O_CREAT, 0644)), chown("/r/mine", 1000, 1000); page = strdup("x");
+    if (!(held = fork())) pause(), _exit(0);
+    for (int k = 0; k < sizeof deeds / sizeof *deeds; k++) { printf("%s:", deeds[k]), fflush(stdout); for (int c = -1; c < 41; c++) { int p = fork(), s; if (!p) { unsigned long m = c < 0 ? 0 : 1ul << c; prctl(PR_SET_KEEPCAPS, 1), setgroups(0, 0), setresgid(1000, 1000, 1000), setresuid(1000, 1000, 1000), sets(m, m, 0); _exit(!!deed(k)); } waitpid(p, &s, 0); if (!s) printf(" %d", c); } puts(""); }
+    kill(held, 9), waitpid(held, 0, 0); unsigned long all = (1ul << 41) - 1, some = 1ul << 1 | 1ul << 7 | 1ul << 8;
+    have("root"); AS(setuid(5), have("a user")); AS(seteuid(5), have("for a while"), seteuid(0), have("and back")); AS(prctl(PR_SET_KEEPCAPS, 1), setuid(5), have("kept"), say("make them count", sets(some, all, 0)), have("then"), say("become root", setuid(0)), have("then"));
+    AS(say("fewer", sets(some, some, 0)), have("then"), say("more again", sets(all, all, 0)), say("more than permitted", sets(all, some, 0)), say("to hand on", sets(some, some, some)), say("what is bound", sets(some, some, all)), have("then"), execl("/users", "users", "rights", (char *)0));
+    AS(say("drop", prctl(PR_CAPBSET_DROP, 1, 0, 0, 0)), say("one there isn't", prctl(PR_CAPBSET_DROP, 41, 0, 0, 0)), say("hand it on", sets(all, all, 2)), have("still"), fflush(stdout), execl("/users", "users", "rights", (char *)0)); AS(sets(all & ~(1ul << 8), all, 0), say("drop without the right", prctl(PR_CAPBSET_DROP, 1, 0, 0, 0)));
+    AS(say("ambient, not inheritable", prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, 10, 0, 0)), sets(all, all, 1ul << 10 | 1ul << 12), say("now", prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, 10, 0, 0)), say("one more", prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, 12, 0, 0)), say("back", prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, 12, 0, 0)),
+        prctl(PR_SET_KEEPCAPS, 1), setresuid(5, 5, 5), have("a user"), prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, 10, 0, 0), have("with it"), execl("/users", "users", "rights", (char *)0));
+    AS(say("secure", prctl(PR_SET_SECUREBITS, 3, 0, 0, 0)), say("unlock", prctl(PR_SET_SECUREBITS, 1, 0, 0, 0)), say("off", prctl(PR_SET_SECUREBITS, 2, 0, 0, 0)), have("then"), execl("/users", "users", "rights", (char *)0)); AS(prctl(PR_SET_SECUREBITS, 4, 0, 0, 0), setuid(5), have("nothing follows"));
+    AS(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), sets(some, some, 0), execl("/users", "users", "rights", (char *)0)); AS(prctl(PR_SET_KEEPCAPS, 1), have("asked to keep"), execl("/users", "users", "rights", (char *)0));
+    struct head h = {VERSION_3, 1 + (getpid() == 1)}; struct third d[2] = {0}; say("another's", syscall(SYS_capset, &h, d)), h.version = 1, say("another version", syscall(SYS_capset, &h, d)), printf("%x\n", h.version);
+}
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
+    if (argc > 1 && !strcmp(argv[1], "rights")) { have("after exec"), printf("secure %ld\n", getauxval(AT_SECURE)); return 0; }
     if (argc > 1 && !strcmp(argv[1], "asks")) { ids("after exec"); return 0; }
     if (argc > 1 && !strcmp(argv[1], "login")) { shows("after exec"), printf("may be dumped %d\n", prctl(PR_GET_DUMPABLE)); return 0; }
     if (argc > 1 && !strcmp(argv[1], "sets")) { struct stat st; stat(LOGIN, &st), printf("a user's program, owner %d %d, may be dumped %d\n", st.st_uid, st.st_gid, prctl(PR_GET_DUMPABLE)), shows("at first"), say("nothing", login(LOGIN, "4294967295", 10)), say("sets", login(LOGIN, "5", 1)), shows("then"), say("changes", login(LOGIN, "6", 1)), say("the same", login(LOGIN, "5", 1)), say("leaves", login(LOGIN, "4294967295", 10)), shows("then"); return 0; }
@@ -126,6 +168,6 @@ int main(int argc, char **argv) {
     AS(setuid(6), say("a stranger", kill(p, 0)), say("root's", kill(1, SIGTERM)), say("nobody", kill(30000, 0)));
     AS(setuid(5), say("the same user", kill(p, 0)), say("first", kill(1, 0)), say("ends it", kill(p, SIGTERM)));
     int s; waitpid(p, &s, 0), printf("ended by %d\n", WTERMSIG(s));
-    logins(), fsids(), keys(), puts("done"), tcdrain(1);
+    logins(), fsids(), keys(), rights(), puts("done"), tcdrain(1);
     return 0;
 }

@@ -205,6 +205,7 @@ fn process_new(from: u64, space: u64) -> u64 needs { Hw } fails { Errno } {
     if from == 0 {
         Hw.w32(r + R_OOM, 1000)
         Hw.w32(r + R_OOM_LEAST, 1000)
+        rights_first(r)
         limits_first(r)
         return r
     }
@@ -213,6 +214,7 @@ fn process_new(from: u64, space: u64) -> u64 needs { Hw } fails { Errno } {
     let grouped = groups_copy(r, from)
     Hw.copy(limits, Hw.r64(from + R_LIMITS), LIMITS_SIZE)
     Hw.copy(r + R_SUID, from + R_SUID, 16)
+    Hw.copy(r + R_RIGHTS, from + R_RIGHTS, RIGHTS_SIZE)
     // The handlers, not what is pending.
     Hw.copy(DIRECT + signals, Hw.r64(from + R_SIGNALS), PAGE / 2)
     unlock(from + R_LOCK, flags)
@@ -416,6 +418,7 @@ pub fn process_clone(frame: u64, flags: u64, stack: u64, parent_tid: u64, child_
     sched_inherit(t, me)
     Hw.w64(t + T_LOGIN, Hw.r64(me + T_LOGIN))
     Hw.w64(t + T_ASKS, Hw.r64(me + T_ASKS))
+    Hw.w64(t + T_ASKS_RIGHTS, Hw.r64(me + T_ASKS_RIGHTS) & 3)
     if flags & CLONE_VM == 0 || flags & CLONE_VFORK != 0 { Hw.copy(t + T_ALT_SP, me + T_ALT_SP, 24) }
     if flags & CLONE_CHILD_CLEARTID != 0 { Hw.w64(t + T_CLEAR_TID, child_tid) }
     if flags & CLONE_CHILD_SETTID != 0 { Hw.w64(t + T_SET_TID, child_tid) }

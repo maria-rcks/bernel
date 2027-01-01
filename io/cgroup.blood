@@ -282,7 +282,7 @@ fn cg_may_move(r: u64, g: u64) -> bool needs { Hw } {
 
 /// The same with the family locked, for a process that isn't this one: it can't end meanwhile.
 fn cg_may_move_now(r: u64, g: u64) -> bool needs { Hw } {
-    if my_uid() == 0 { return true }
+    if right_to_files(RIGHT_FILES) { return true }
     let at = g
     while !group_within(Hw.r64(r + R_CGROUP), at) { at = Hw.r64(at + G_PARENT) }
     let owner = Hw.r64(at + G_OWNERS + 8) & 0xffff_ffff

@@ -558,7 +558,7 @@ fn number_after(what: u64, pid: u64, serial: u64, from: u64) -> u64 needs { Hw }
 // ---- links
 
 /// Whether the running program may look into process `r`: it is root's, or its own.
-fn may_look(r: u64) -> bool needs { Hw } { r == this_process() || my_uid() == 0 || (my_uid() == Hw.r64(r + R_EUID) && Hw.vr64(r + R_HIDDEN) == 0) }
+fn may_look(r: u64) -> bool needs { Hw } { r == this_process() || right(RIGHT_LOOK) || (my_uid() == Hw.r64(r + R_EUID) && Hw.vr64(r + R_HIDDEN) == 0) }
 
 /// What a link leads to: a file held in `f`, a place held in `place`, or neither, and then [[proc_link]] has its text.
 @derive(Copy)
@@ -1239,6 +1239,8 @@ const L_ALLOWED: u64 = 3552
 const L_LOGIN: u64 = 3544
 /// The user its thread asks for files as, and above it the group.
 const L_ASKS: u64 = 3536
+/// Its single rights, all sets.
+const L_RIGHTS: u64 = 3488
 
 /// Copy process `pid` to `to`, and hold its memory, whose address is then [[R_SPACE]] of the copy. With `thread`, state
 /// and name are that thread's.
@@ -1281,6 +1283,8 @@ fn look_at(pid: u64, serial: u64, thread: u64, to: u64) -> bool needs { Hw } {
         Hw.w64(to + L_GROUPS, n)
         if n != 0 { Hw.copy(to + L_GROUPS + 8, groups + 8, n * 4) }
         unlock(r + R_LOCK, own)
+        Hw.copy(to + L_RIGHTS, r + R_RIGHTS, RIGHTS_SIZE)
+        Hw.w64(to + L_RIGHTS, rights_now(r, t))
         Hw.copy(to + L_LIMITS, Hw.r64(r + R_LIMITS), LIMITS_SIZE)
         Hw.w64(to + L_IGNORED, ignored)
         Hw.w64(to + L_CAUGHT, caught)
@@ -1519,13 +1523,11 @@ fn process_status(x: u64, r: u64, space: u64, id: u64) needs { Hw } {
     mask_field(x, "SigBlk", Hw.r64(r + L_BLOCKED))
     mask_field(x, "SigIgn", Hw.r64(r + L_IGNORED))
     mask_field(x, "SigCgt", Hw.r64(r + L_CAUGHT))
-    // Root may do everything, and others nothing special.
-    let all: u64 = if Hw.r64(r + R_EUID) == 0 { 0x1ff_ffff_ffff } else { 0 }
-    mask_field(x, "CapInh", 0)
-    mask_field(x, "CapPrm", all)
-    mask_field(x, "CapEff", all)
-    mask_field(x, "CapBnd", 0x1ff_ffff_ffff)
-    mask_field(x, "CapAmb", 0)
+    mask_field(x, "CapInh", Hw.r64(r + L_RIGHTS + 16))
+    mask_field(x, "CapPrm", Hw.r64(r + L_RIGHTS + 8))
+    mask_field(x, "CapEff", Hw.r64(r + L_RIGHTS))
+    mask_field(x, "CapBnd", Hw.r64(r + L_RIGHTS + 24))
+    mask_field(x, "CapAmb", Hw.r64(r + L_RIGHTS + 32))
     say_field(x, "NoNewPrivs", Hw.r64(r + R_NO_NEW_RIGHTS))
     say_field(x, "Seccomp", 0)
     processors_text(x, r + L_ALLOWED)
@@ -1875,9 +1877,9 @@ fn proc_set(n: u64, t: Bytes) needs { Hw } fails { Errno } {
     if r != 0 {
         if what == E_P_OOM_ADJ {
             // Anybody may say that his own goes first, and take it back. To spare it takes a right.
-            denied = !is_root() && v < Hw.vr32(r + R_OOM_LEAST).to_u64()
+            denied = !right(RIGHT_LIMITS) && v < Hw.vr32(r + R_OOM_LEAST).to_u64()
             if !denied { Hw.vw32(r + R_OOM, v.to_u32()) }
-            if is_root() { Hw.vw32(r + R_OOM_LEAST, v.to_u32()) }
+            if right(RIGHT_LIMITS) { Hw.vw32(r + R_OOM_LEAST, v.to_u32()) }
         }
         if what == E_P_COMM {
             let extra = proc_extra(n)

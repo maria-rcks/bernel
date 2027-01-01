@@ -66,7 +66,7 @@ pub fn limit_change(id: u64, what: u64, new: u64, old: u64) needs { Hw } fails {
         let at = Hw.r64(r + R_LIMITS) + what * 16
         was = (Hw.r64(at), Hw.r64(at + 8))
         if new != 0 {
-            if hard > was.1 && !is_root() { e = EPERM.code } else {
+            if hard > was.1 && !right(RIGHT_LIMITS) { e = EPERM.code } else {
                 Hw.vw64(at, soft)
                 Hw.vw64(at + 8, hard)
                 if what == LIMIT_CPU { cpu_limit_set(r, soft) }
@@ -85,7 +85,7 @@ pub fn limit_change(id: u64, what: u64, new: u64, old: u64) needs { Hw } fails {
 /// Its own, or one of the same user in every way.
 fn may_limit(r: u64) -> bool needs { Hw } {
     let me = this_process()
-    if r == me || is_root() { return true }
+    if r == me || right(RIGHT_LIMITS) { return true }
     let uid = Hw.r64(me + R_UID)
     let gid = Hw.r64(me + R_GID)
     uid == Hw.r64(r + R_UID) && uid == Hw.r64(r + R_EUID) && uid == Hw.r64(r + R_SUID) && gid == Hw.r64(r + R_GID) && gid == Hw.r64(r + R_EGID) && gid == Hw.r64(r + R_SGID)
@@ -143,7 +143,7 @@ pub fn limit_file(at: u64, len: u64) -> u64 needs { Hw } fails { Errno } {
 /// Whether the user of the running process may have one more. Root may always.
 pub fn limit_processes() -> bool needs { Hw } {
     let most = my_limit(LIMIT_PROCESSES)
-    if most == NO_LIMIT || is_root() { return true }
+    if most == NO_LIMIT || Hw.vr64(this_process() + R_UID) == 0 || right(RIGHT_LIMITS) || right(RIGHT_ADMIN) { return true }
     let uid = Hw.r64(this_process() + R_UID)
     let n: u64 = 0
     let flags = family_lock()

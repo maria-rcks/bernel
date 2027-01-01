@@ -82,7 +82,7 @@ fn sched_thread(id: u64) -> u64 needs { Hw } { if id == 0 { this_thread() } else
 
 fn sched_mine(t: u64) -> bool needs { Hw } {
     let r = Hw.r64(t + T_PROCESS)
-    if my_uid() == 0 { return true }
+    if right(RIGHT_NICE) { return true }
     r != 0 && (my_uid() == Hw.r64(r + R_UID) || my_uid() == Hw.r64(r + R_EUID))
 }
 
@@ -223,8 +223,8 @@ pub fn priority(kind: u64, who: u64, rank: u64) -> u64 needs { Hw } fails { Errn
 fn rank_change(t: u64, rank: u64) -> u64 needs { Hw } fails { Errno } {
     if rank == 0 { return 0 }
     if !sched_mine(t) { fail EPERM }
-    // Only root, or who has the limit for it, may ask for more than there was.
-    if rank > rank_of(t) && my_uid() != 0 && rank > my_limit(LIMIT_NICE) { fail EACCES }
+    // Only who has the right, or the limit for it, may ask for more than there was.
+    if rank > rank_of(t) && !right(RIGHT_NICE) && rank > my_limit(LIMIT_NICE) { fail EACCES }
     Hw.vw64(t + T_NICE, 20 - rank)
     if rank != 20 { set_global(V_NICED, 1) }
     0
@@ -237,7 +237,7 @@ fn rank_change(t: u64, rank: u64) -> u64 needs { Hw } fails { Errno } {
 pub fn io_priority_set(kind: u64, who: u64, v: u64) needs { Hw } fails { Errno } {
     match (v >> 13) & 7 {
         0 => if v & 7 != 0 { fail EINVAL },
-        1 => if my_uid() != 0 { fail EPERM },
+        1 => if !right(RIGHT_ADMIN) && !right(RIGHT_NICE) { fail EPERM },
         2 | 3 => {}
         _ => fail EINVAL,
     }
@@ -284,7 +284,7 @@ fn io_priorities(kind: u64, who: u64, change: bool, v: u64) -> u64 needs { Hw } 
 fn io_priority_change(t: u64, v: u64) -> bool needs { Hw } {
     let r = Hw.r64(t + T_PROCESS)
     let me = this_process()
-    if my_uid() != 0 && (r == 0 || (Hw.r64(r + R_UID) != my_uid() && Hw.r64(r + R_UID) != Hw.r64(me + R_UID))) { return false }
+    if !right(RIGHT_NICE) && (r == 0 || (Hw.r64(r + R_UID) != my_uid() && Hw.r64(r + R_UID) != Hw.r64(me + R_UID))) { return false }
     Hw.vw64(t + T_IO_PRIORITY, v)
     true
 }

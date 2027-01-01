@@ -1,6 +1,8 @@
 /// Whose a process is: real, effective and saved user and group, and further groups.
 ///
-/// Root, user 0, may do everything. There are no single capabilities yet, and calls that would give some up say so.
+/// What a program may do beyond its own are single rights, Linux's capabilities. Root gets them by starting a program, and keeps
+/// them until it changes its user or gives them up. So nobody asks whether somebody is user 0, but for the one right that the
+/// thing at hand takes: [[right]].
 namespace bernel
 
 /// In a call: leave this one as it is.
@@ -30,6 +32,9 @@ fn ids_set(r: u64, groups: bool, i: Ids) needs { Hw } {
 /// By thread: the user and group that files are asked for, if `setfsuid` or `setfsgid` made them others than the effective
 /// ones. 32 bits each, the group above, and one more than they are; 0 for the usual case.
 pub const T_ASKS: u64 = 600
+/// What that did to the thread's rights about files: 1 took them away, 2 gave all that are permitted. And 4 while it is `access`
+/// that asks, as the real user and with that one's rights.
+pub const T_ASKS_RIGHTS: u64 = 632
 
 pub fn file_uid() -> u64 needs { Hw } { file_id(this_thread(), false) }
 
@@ -55,9 +60,13 @@ fn file_id_set(groups: bool, id: u64) needs { Hw } {
 pub fn file_id_change(groups: bool, id: u64) -> u64 needs { Hw } {
     let was = file_id(this_thread(), groups)
     let i = ids_of(this_process(), groups)
-    if id == SAME_ID || id == was || !(is_root() || is_one_of(id, i)) { return was }
+    if id == SAME_ID || id == was || !(may_be_any(groups) || is_one_of(id, i)) { return was }
     file_id_set(groups, id + 1)
     Hw.vw64(this_process() + R_HIDDEN, 1)
+    if !groups && Hw.vr64(this_process() + R_SECURE) & SECURE_NO_FIXUP == 0 {
+        if was == 0 { Hw.vw64(this_thread() + T_ASKS_RIGHTS, 1) }
+        if id == 0 { Hw.vw64(this_thread() + T_ASKS_RIGHTS, 2) }
+    }
     was
 }
 
@@ -67,22 +76,132 @@ pub fn asks_real() -> u64 needs { Hw } {
     let at = this_thread() + T_ASKS
     let was = Hw.r64(at)
     Hw.vw64(at, (Hw.r64(r + R_UID) + 1) | ((Hw.r64(r + R_GID) + 1) << 32))
+    let _ = Hw.or64(this_thread() + T_ASKS_RIGHTS, 4)
     was
 }
 
-pub fn asks_back(was: u64) needs { Hw } { Hw.vw64(this_thread() + T_ASKS, was) }
+pub fn asks_back(was: u64) needs { Hw } {
+    let _ = Hw.and64(this_thread() + T_ASKS_RIGHTS, 4 ^ NONE)
+    Hw.vw64(this_thread() + T_ASKS, was)
+}
 
-pub fn is_root() -> bool needs { Hw } { Hw.vr64(this_process() + R_EUID) == 0 }
+// ---- single rights
 
-/// `setuid` and `setgid`: root changes all three, others only the effective one, to one they have.
+/// By process, 8 bytes each: those that count now, those it may make count, those a program it starts may get from its file,
+/// those that no program it starts can get beyond, and those that stay over the start of a usual program.
+pub const R_RIGHTS: u64 = 664
+const R_PERMITTED: u64 = 672
+const R_INHERITABLE: u64 = 680
+const R_BOUND: u64 = 688
+const R_AMBIENT: u64 = 696
+/// How far user 0 is special: see [[secure_set]].
+const R_SECURE: u64 = 704
+pub const RIGHTS_SIZE: u64 = 48
+
+pub const RIGHT_CHOWN: u64 = 0
+pub const RIGHT_FILES: u64 = 1
+pub const RIGHT_FILES_READ: u64 = 2
+pub const RIGHT_OWNER: u64 = 3
+pub const RIGHT_GROUP_BIT: u64 = 4
+pub const RIGHT_KILL: u64 = 5
+pub const RIGHT_GROUPS: u64 = 6
+pub const RIGHT_USERS: u64 = 7
+const RIGHT_RIGHTS: u64 = 8
+pub const RIGHT_PORTS: u64 = 10
+pub const RIGHT_NET: u64 = 12
+pub const RIGHT_NET_RAW: u64 = 13
+pub const RIGHT_CHROOT: u64 = 18
+pub const RIGHT_LOOK: u64 = 19
+pub const RIGHT_ADMIN: u64 = 21
+pub const RIGHT_BOOT: u64 = 22
+pub const RIGHT_NICE: u64 = 23
+pub const RIGHT_LIMITS: u64 = 24
+pub const RIGHT_TIME: u64 = 25
+pub const RIGHT_DEVICES: u64 = 27
+const RIGHT_LOGIN: u64 = 30
+const RIGHT_LAST: u64 = 40
+const ALL_RIGHTS: u64 = 0x1ff_ffff_ffff
+/// Those about files: they go and come with the user that files are asked for.
+const FILE_RIGHTS: u64 = 0x1_0800_021f
+
+/// Whether the running program has a right over the whole machine. A thread of the kernel has all.
+pub fn right(which: u64) -> bool needs { Hw } {
+    let r = this_process()
+    r == 0 || (Hw.vr64(r + R_RIGHTS) >> which) & 1 == 1
+}
+
+/// The same for a right about files. `setfsuid` and `access` ask as another user, who may have others.
+pub fn right_to_files(which: u64) -> bool needs { Hw } {
+    let r = this_process()
+    if r == 0 { return true }
+    let t = this_thread()
+    if Hw.vr64(t + T_ASKS_RIGHTS) == 0 { return (Hw.vr64(r + R_RIGHTS) >> which) & 1 == 1 }
+    let has = rights_now(r, t)
+    if Hw.vr64(t + T_ASKS_RIGHTS) & 4 != 0 && Hw.vr64(r + R_SECURE) & SECURE_NO_FIXUP == 0 {
+        has = if Hw.vr64(r + R_UID) == 0 { Hw.vr64(r + R_PERMITTED) } else { 0 }
+    }
+    (has >> which) & 1 == 1
+}
+
+/// The rights of thread `t` of process `r` that count now.
+pub fn rights_now(r: u64, t: u64) -> u64 needs { Hw } {
+    let has = Hw.vr64(r + R_RIGHTS)
+    if t == 0 { return has }
+    match Hw.vr64(t + T_ASKS_RIGHTS) & 3 {
+        1 => has & (FILE_RIGHTS ^ NONE),
+        2 => has | (Hw.vr64(r + R_PERMITTED) & FILE_RIGHTS),
+        _ => has,
+    }
+}
+
+/// Every right that counts is named anew, so nothing is left of what `setfsuid` did.
+fn rights_name(r: u64, rights: u64) needs { Hw } {
+    Hw.vw64(r + R_RIGHTS, rights)
+    Hw.vw64(this_thread() + T_ASKS_RIGHTS, 0)
+}
+
+/// The first process has all rights there are.
+pub fn rights_first(r: u64) needs { Hw } {
+    for at in [R_RIGHTS, R_PERMITTED, R_BOUND] { Hw.w64(r + at, ALL_RIGHTS) }
+}
+
+/// What a change of user does to the rights.
+fn rights_follow(r: u64, was: Ids, now: Ids) needs { Hw } {
+    let secure = Hw.r64(r + R_SECURE)
+    if secure & SECURE_NO_FIXUP != 0 { return }
+    let flags = lock(r + R_LOCK)
+    // Nobody is root any more, in any of the three ways.
+    if (was.real == 0 || was.now == 0 || was.saved == 0) && now.real != 0 && now.now != 0 && now.saved != 0 {
+        if secure & SECURE_KEEP == 0 {
+            Hw.vw64(r + R_PERMITTED, 0)
+            rights_name(r, 0)
+        }
+        Hw.vw64(r + R_AMBIENT, 0)
+    }
+    if was.now == 0 && now.now != 0 { rights_name(r, 0) }
+    if was.now != 0 && now.now == 0 { rights_name(r, Hw.r64(r + R_PERMITTED)) }
+    unlock(r + R_LOCK, flags)
+}
+
+/// Whether the running program may become any user, or any group.
+fn may_be_any(groups: bool) -> bool needs { Hw } { right(if groups { RIGHT_GROUPS } else { RIGHT_USERS }) }
+
+/// The ids a program asked for, and what that does to its rights.
+fn ids_become(r: u64, groups: bool, new: Ids) needs { Hw } {
+    let was = ids_of(r, false)
+    ids_set(r, groups, new)
+    if !groups { rights_follow(r, was, new) }
+}
+
+/// `setuid` and `setgid`: with the right for it they change all three, without only the effective one, to one it has.
 pub fn id_set(groups: bool, to: u64) needs { Hw } fails { Errno } {
     let id = to & 0xffff_ffff
     if id == SAME_ID { fail EINVAL }
     let r = this_process()
     let i = ids_of(r, groups)
-    if is_root() { ids_set(r, groups, Ids { real: id, now: id, saved: id }) } else {
+    if may_be_any(groups) { ids_become(r, groups, Ids { real: id, now: id, saved: id }) } else {
         if id != i.real && id != i.saved { fail EPERM }
-        ids_set(r, groups, Ids { now: id, ..i })
+        ids_become(r, groups, Ids { now: id, ..i })
     }
 }
 
@@ -94,8 +213,8 @@ pub fn ids_change(groups: bool, real: u64, now: u64, saved: u64) needs { Hw } fa
     // Where nothing changes, the one for files stays apart, too, unless the effective one was named.
     let named = now & SAME_ID != SAME_ID
     if new.real == i.real && new.now == i.now && new.saved == i.saved && (!named || new.now == file_id(this_thread(), groups)) { return }
-    if !is_root() && !(is_one_of(new.real, i) && is_one_of(new.now, i) && is_one_of(new.saved, i)) { fail EPERM }
-    ids_set(r, groups, new)
+    if !may_be_any(groups) && !(is_one_of(new.real, i) && is_one_of(new.now, i) && is_one_of(new.saved, i)) { fail EPERM }
+    ids_become(r, groups, new)
 }
 
 /// `setreuid` and `setregid`: the saved one follows when the real one is set, or the effective one gets a new value.
@@ -103,9 +222,9 @@ pub fn ids_change_two(groups: bool, real: u64, now: u64) needs { Hw } fails { Er
     let r = this_process()
     let i = ids_of(r, groups)
     let new = Ids { real: chosen(real, i.real), now: chosen(now, i.now), saved: i.saved }
-    if !is_root() && ((new.real != i.real && new.real != i.now) || !is_one_of(new.now, i)) { fail EPERM }
+    if !may_be_any(groups) && ((new.real != i.real && new.real != i.now) || !is_one_of(new.now, i)) { fail EPERM }
     let follows = real & 0xffff_ffff != SAME_ID || (now & 0xffff_ffff != SAME_ID && new.now != i.real)
-    ids_set(r, groups, if follows { Ids { saved: new.now, ..new } } else { new })
+    ids_become(r, groups, if follows { Ids { saved: new.now, ..new } } else { new })
 }
 
 fn chosen(asked: u64, has: u64) -> u64 { if asked & 0xffff_ffff == SAME_ID { has } else { asked & 0xffff_ffff } }
@@ -140,12 +259,12 @@ fn login_thread(r: u64, thread: u64) -> u64 needs { Hw } {
 /// Whether it is the running thread's.
 pub fn login_mine(r: u64, thread: u64) -> bool needs { Hw } { login_thread(r, thread) == this_thread() }
 
-/// Set it. Only a thread itself can, and once it is set, only as root. A new user begins a new session. With the family
+/// Set it. Only a thread itself can, and once it is set, only with a right. A new user begins a new session. With the family
 /// locked.
 pub fn login_set(r: u64, thread: u64, user: u64) -> bool needs { Hw } {
     let me = this_thread()
     if !login_mine(r, thread) { return false }
-    if Hw.r64(me + T_LOGIN) & SAME_ID != 0 && !is_root() { return false }
+    if Hw.r64(me + T_LOGIN) & SAME_ID != 0 && !right(RIGHT_LOGIN) { return false }
     let session = SAME_ID
     if user != SAME_ID { session = (Hw.add64(Hw.at_k_vars() + V_LOGINS, 1) + 1) & SAME_ID }
     Hw.vw64(me + T_LOGIN, (user | (session << 32)) ^ NONE)
@@ -163,7 +282,7 @@ pub fn groups_get(size: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
 }
 
 pub fn groups_set(size: u64, from: u64) needs { Hw } fails { Errno } {
-    if !is_root() { fail EPERM }
+    if !right(RIGHT_GROUPS) { fail EPERM }
     if size > GROUPS_MOST { fail EINVAL }
     let page: u64 = if size == 0 { 0 } else { frame_try() }
     if size != 0 && page == 0 { fail ENOMEM }
@@ -211,28 +330,54 @@ pub fn in_group(id: u64) -> bool needs { Hw } {
 // ---- programs and signals
 
 /// A program that runs with its owner's rights, as its mode says, unless the process gave that up. Then the saved ids
-/// follow the effective ones. Returns whether anything was gained, for [[elf_stack]] to tell the C library.
+/// follow the effective ones. And the single rights it starts with. Returns whether anything was gained, for [[elf_stack]] to
+/// tell the C library.
 pub fn rights_of_file(r: u64, f: u64) -> bool needs { Hw } {
     let n = file_node(f)
     let i = ids_of(r, false)
     let g = ids_of(r, true)
     let user = i.now
     let group = g.now
-    if n != 0 && Hw.vr64(r + R_NO_NEW_RIGHTS) == 0 && !file_mount_has(f, MOUNT_NO_RIGHTS) {
+    let bound = Hw.vr64(r + R_NO_NEW_RIGHTS) != 0
+    if n != 0 && !bound && !file_mount_has(f, MOUNT_NO_RIGHTS) {
         let mode = Hw.vr64(n + N_MODE)
         if mode & 0x800 != 0 { user = Hw.vr64(n + N_UID) }
         // Without the right for the group to run it, that bit means something else.
         if mode & 0x408 == 0x408 { group = Hw.vr64(n + N_GID) }
     }
+    let secure = Hw.vr64(r + R_SECURE)
+    // Whether starting it makes the process somebody else, not whether it was before.
+    let other = user != i.now || !in_group(group)
+    // Nothing keeps rights in files yet, so they come from being root, or stay as ambient ones.
+    let stay: u64 = if other { 0 } else { Hw.vr64(r + R_AMBIENT) }
+    let has = stay
+    let all = false
+    if secure & SECURE_NO_ROOT == 0 && (user == 0 || i.real == 0) {
+        has = Hw.vr64(r + R_INHERITABLE) | Hw.vr64(r + R_BOUND) | stay
+        all = user == 0
+    }
+    let was = Hw.vr64(r + R_PERMITTED)
+    // Who promised to gain nothing gets no more than there was, and is nobody else any longer.
+    if bound && (other || has & (was ^ NONE) != 0) {
+        user = i.real
+        group = g.real
+        has = has & was
+    }
     ids_set(r, false, Ids { real: i.real, now: user, saved: user })
     ids_set(r, true, Ids { real: g.real, now: group, saved: group })
-    user != i.real || group != g.real
+    let flags = lock(r + R_LOCK)
+    Hw.vw64(r + R_AMBIENT, stay)
+    Hw.vw64(r + R_PERMITTED, has)
+    rights_name(r, if all { has } else { stay })
+    Hw.vw64(r + R_SECURE, secure & (SECURE_KEEP ^ NONE))
+    unlock(r + R_LOCK, flags)
+    other || user != i.real || group != g.real || (i.real != 0 && (all || has & (stay ^ NONE) != 0))
 }
 
 /// Whether the running program may send `sig` to process `r`. A session's own may always be told to go on.
 pub fn may_signal(r: u64, sig: u64) -> bool needs { Hw } {
     let me = this_process()
-    if me == 0 || me == r || Hw.vr64(me + R_EUID) == 0 { return true }
+    if me == 0 || me == r || right(RIGHT_KILL) { return true }
     if sig == SIGCONT && Hw.r64(me + R_SESSION) == Hw.r64(r + R_SESSION) { return true }
     let real = Hw.vr64(me + R_UID)
     let now = Hw.vr64(me + R_EUID)
@@ -241,9 +386,8 @@ pub fn may_signal(r: u64, sig: u64) -> bool needs { Hw } {
     real == its || real == its_saved || now == its || now == its_saved
 }
 
-// ---- capabilities, as far as there are any: root has all 41
+// ---- how programs see and change the single rights
 
-const ALL_CAPS: u64 = 0x1ff_ffff_ffff
 const CAPS_NOW: u32 = 0x2008_0522
 
 fn caps_version(at: u64) needs { Hw } fails { Errno } {
@@ -253,6 +397,7 @@ fn caps_version(at: u64) needs { Hw } fails { Errno } {
     fail EINVAL
 }
 
+/// Effective, permitted and inheritable, each in two halves.
 pub fn caps_get(head: u64, to: u64) needs { Hw } fails { Errno } {
     let r = try { caps_version(head)?; 0u64 }
     // Asking with nowhere to put it is how programs learn the version.
@@ -260,29 +405,106 @@ pub fn caps_get(head: u64, to: u64) needs { Hw } fails { Errno } {
     let _ = unpack(r)?
     let id = get_user32(head + 4)?.to_u64()
     let flags = family_lock()
-    let p = if id == 0 { this_process() } else { process_find(id) }
-    let root = p != 0 && Hw.r64(p + R_EUID) == 0
+    let t = if id == 0 { this_thread() } else { if id < IDS_MAX { thread_find(id) } else { 0 } }
+    let p: u64 = if t == 0 { 0 } else { Hw.r64(t + T_PROCESS) }
+    let sets: (u64, u64, u64) = if p == 0 { (0, 0, 0) } else { (rights_now(p, t), Hw.r64(p + R_PERMITTED), Hw.r64(p + R_INHERITABLE)) }
     family_unlock(flags)
     if p == 0 { fail ESRCH }
-    let has: u64 = if root { ALL_CAPS } else { 0 }
     for half in 0..2 {
-        let v = ((has >> (half * 32)) & 0xffff_ffff).to_u32()
-        put_user32(to + half * 12, v)?
-        put_user32(to + half * 12 + 4, v)?
-        put_user32(to + half * 12 + 8, 0)?
+        put_user32(to + half * 12, ((sets.0 >> (half * 32)) & 0xffff_ffff).to_u32())?
+        put_user32(to + half * 12 + 4, ((sets.1 >> (half * 32)) & 0xffff_ffff).to_u32())?
+        put_user32(to + half * 12 + 8, ((sets.2 >> (half * 32)) & 0xffff_ffff).to_u32())?
     }
 }
 
-/// Only what is so already can be asked for: root has all of them, effective and permitted, and nobody has any to hand on. Saying yes
-/// to anything else would be a promise nobody keeps.
+/// Nobody gets a right this way that wasn't permitted before. The sets are the process's, so all its threads change.
 pub fn caps_set(head: u64, from: u64) needs { Hw } fails { Errno } {
     caps_version(head)?
     let id = get_user32(head + 4)?.to_u64()
     if id != 0 && id != Hw.r64(this_thread() + T_ID) { fail EPERM }
-    let has: u64 = if is_root() { ALL_CAPS } else { 0 }
+    let now: u64 = 0
+    let permitted: u64 = 0
+    let inheritable: u64 = 0
     for half in 0..2 {
-        let want = ((has >> (half * 32)) & 0xffff_ffff).to_u32()
-        let at = from + half * 12
-        if get_user32(at)? != want || get_user32(at + 4)? != want || get_user32(at + 8)? != 0 { fail EPERM }
+        now = now | (get_user32(from + half * 12)?.to_u64() << (half * 32))
+        permitted = permitted | (get_user32(from + half * 12 + 4)?.to_u64() << (half * 32))
+        inheritable = inheritable | (get_user32(from + half * 12 + 8)?.to_u64() << (half * 32))
     }
+    now = now & ALL_RIGHTS
+    permitted = permitted & ALL_RIGHTS
+    inheritable = inheritable & ALL_RIGHTS
+    let r = this_process()
+    let flags = lock(r + R_LOCK)
+    let was = Hw.r64(r + R_PERMITTED)
+    let handed = Hw.r64(r + R_INHERITABLE)
+    let ok = permitted & (was ^ NONE) == 0 && now & (permitted ^ NONE) == 0 && inheritable & ((handed | Hw.r64(r + R_BOUND)) ^ NONE) == 0 &&
+        (inheritable & ((handed | was) ^ NONE) == 0 || right(RIGHT_RIGHTS))
+    if ok {
+        rights_name(r, now)
+        Hw.vw64(r + R_PERMITTED, permitted)
+        Hw.vw64(r + R_INHERITABLE, inheritable)
+        Hw.vw64(r + R_AMBIENT, Hw.r64(r + R_AMBIENT) & permitted & inheritable)
+    }
+    unlock(r + R_LOCK, flags)
+    if !ok { fail EPERM }
+}
+
+pub fn bound_has(which: u64) -> bool needs { Hw } fails { Errno } {
+    if which > RIGHT_LAST { fail EINVAL }
+    (Hw.vr64(this_process() + R_BOUND) >> which) & 1 == 1
+}
+
+pub fn bound_drop(which: u64) needs { Hw } fails { Errno } {
+    if !right(RIGHT_RIGHTS) { fail EPERM }
+    if which > RIGHT_LAST { fail EINVAL }
+    let _ = Hw.and64(this_process() + R_BOUND, (1 << which) ^ NONE)
+}
+
+/// Each is followed by a bit that locks it: user 0 gets nothing by starting a program, a change of user leaves the rights alone,
+/// they stay permitted over one, and nobody makes any ambient.
+const SECURE_NO_ROOT: u64 = 1
+const SECURE_NO_FIXUP: u64 = 4
+const SECURE_KEEP: u64 = 16
+const SECURE_NO_AMBIENT: u64 = 64
+const SECURE_ALL: u64 = 0xff
+const SECURE_LOCKS: u64 = 0xaa
+
+pub fn secure_get() -> u64 needs { Hw } { Hw.vr64(this_process() + R_SECURE) }
+
+pub fn secure_set(to: u64) needs { Hw } fails { Errno } {
+    let r = this_process()
+    let was = Hw.r64(r + R_SECURE)
+    let locks = was & SECURE_LOCKS
+    if to & (SECURE_ALL ^ NONE) != 0 || locks & (to ^ NONE) != 0 || (locks >> 1) & (was ^ to) != 0 || !right(RIGHT_RIGHTS) { fail EPERM }
+    Hw.vw64(r + R_SECURE, to)
+}
+
+/// Whether the rights stay permitted when the last user id that is 0 goes.
+pub fn keeps_get() -> u64 needs { Hw } { if secure_get() & SECURE_KEEP != 0 { 1 } else { 0 } }
+
+pub fn keeps_set(v: u64) needs { Hw } fails { Errno } {
+    if v > 1 { fail EINVAL }
+    let r = this_process()
+    let was = Hw.r64(r + R_SECURE)
+    if was & (SECURE_KEEP << 1) != 0 { fail EPERM }
+    Hw.vw64(r + R_SECURE, if v == 1 { was | SECURE_KEEP } else { was & (SECURE_KEEP ^ NONE) })
+}
+
+/// The ambient ones: ask for one, add it, take it away, or all of them.
+pub fn ambient(what: u64, which: u64) -> u64 needs { Hw } fails { Errno } {
+    let r = this_process()
+    if what == 4 {
+        if which != 0 { fail EINVAL }
+        Hw.vw64(r + R_AMBIENT, 0)
+        return 0
+    }
+    if what == 0 || what > 4 || which > RIGHT_LAST { fail EINVAL }
+    let bit: u64 = 1 << which
+    if what == 1 { return (Hw.vr64(r + R_AMBIENT) >> which) & 1 }
+    let flags = lock(r + R_LOCK)
+    let ok = what == 3 || (Hw.r64(r + R_PERMITTED) & Hw.r64(r + R_INHERITABLE) & bit != 0 && Hw.r64(r + R_SECURE) & SECURE_NO_AMBIENT == 0)
+    if ok { Hw.vw64(r + R_AMBIENT, if what == 2 { Hw.r64(r + R_AMBIENT) | bit } else { Hw.r64(r + R_AMBIENT) & (bit ^ NONE) }) }
+    unlock(r + R_LOCK, flags)
+    if !ok { fail EPERM }
+    0
 }

@@ -9,7 +9,7 @@ const RW_PROTOCOL: u64 = I_PORT
 fn raws() -> u64 needs { Hw } { global(V_LINKS) + LINKS_RAWS }
 
 pub fn raw_new(protocol: u64) -> u64 needs { Hw } fails { Errno } {
-    if my_uid() != 0 { fail EPERM }
+    if !right(RIGHT_NET_RAW) { fail EPERM }
     if protocol == 0 || protocol > 255 { fail EPROTONOSUPPORT }
     let s = object_new(K_UDP)?
     socket_begin(s, AF_INET, SOCK_RAW, protocol)

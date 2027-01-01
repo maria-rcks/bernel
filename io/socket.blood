@@ -566,8 +566,11 @@ fn extras_in(at: u64, len: u64, mut files: u64, mut who: SenderIs) needs { Hw } 
                         if size != 28 { fail EINVAL }
                         who = SenderIs { pid: le32(c + i + 16), uid: le32(c + i + 20), gid: le32(c + i + 24), given: true }
                         let r = this_process()
-                        // Only root may say it is someone else.
-                        if my_uid() != 0 && !(who.pid == Hw.r64(r + R_ID) && (who.uid == Hw.r64(r + R_UID) || who.uid == Hw.r64(r + R_EUID)) && (who.gid == Hw.r64(r + R_GID) || who.gid == Hw.r64(r + R_EGID))) { fail EPERM }
+                        // To be somebody else takes a right for each.
+                        let pid = who.pid == Hw.r64(r + R_ID) || right(RIGHT_ADMIN)
+                        let uid = is_one_of(who.uid, ids_of(r, false)) || right(RIGHT_USERS)
+                        let gid = is_one_of(who.gid, ids_of(r, true)) || right(RIGHT_GROUPS)
+                        if !pid || !uid || !gid { fail EPERM }
                     }
                     _ => fail EINVAL,
                 }
@@ -837,7 +840,7 @@ fn socket_tie_named(s: u64, at: u64, len: u64) needs { Hw } fails { Errno } {
 
 /// Tie a socket to link `n`, or to none. Once it is, only root changes that.
 fn socket_tie(s: u64, n: u64) needs { Hw } fails { Errno } {
-    if Hw.vr64(s + S_LINK) != 0 && my_uid() != 0 { fail EPERM }
+    if Hw.vr64(s + S_LINK) != 0 && !right(RIGHT_NET_RAW) { fail EPERM }
     Hw.vw64(s + S_LINK, n)
 }
 

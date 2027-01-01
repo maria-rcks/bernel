@@ -14,7 +14,7 @@ const EVERYTHING: u64 = 3
 fn taps() -> u64 needs { Hw } { global(V_LINKS) + LINKS_TAPS }
 
 pub fn tap_new(kind: u64, protocol: u64) -> u64 needs { Hw } fails { Errno } {
-    if my_uid() != 0 { fail EPERM }
+    if !right(RIGHT_NET) { fail EPERM }
     if kind != SOCK_DGRAM && kind != SOCK_RAW { fail ESOCKTNOSUPPORT }
     let s = object_new(K_UDP)?
     socket_begin(s, AF_PACKET, kind, protocol)

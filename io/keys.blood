@@ -674,7 +674,7 @@ fn key_control(what: u64, a: u64, b: u64, c: u64, d: u64, name: Bytes, kind: u64
             let gid = c & 0xffff_ffff
             if uid == 0xffff_ffff && gid == 0xffff_ffff { return 0 }
             let k = key_meant(a, true, false, KEY_SETATTR, mut own)?
-            if my_uid() != 0 && ((uid != 0xffff_ffff && uid != Hw.r64(k + KY_UID)) || (gid != 0xffff_ffff && gid != Hw.r64(k + KY_GID) && !in_group(gid))) { fail EACCES }
+            if !right(RIGHT_ADMIN) && ((uid != 0xffff_ffff && uid != Hw.r64(k + KY_UID)) || (gid != 0xffff_ffff && gid != Hw.r64(k + KY_GID) && !in_group(gid))) { fail EACCES }
             if uid != 0xffff_ffff && uid != Hw.r64(k + KY_UID) {
                 // The new owner pays from now on.
                 let was = Hw.r64(k + KY_UID)
@@ -698,7 +698,7 @@ fn key_control(what: u64, a: u64, b: u64, c: u64, d: u64, name: Bytes, kind: u64
         5 => {
             if b & 0xffff_ffff & (KEY_ALL ^ NONE) != 0 { fail EINVAL }
             let k = key_meant(a, true, false, KEY_SETATTR, mut own)?
-            if my_uid() != 0 && Hw.r64(k + KY_UID) != file_uid() { fail EACCES }
+            if !right(RIGHT_ADMIN) && Hw.r64(k + KY_UID) != file_uid() { fail EACCES }
             Hw.w64(k + KY_RIGHTS, b & 0xffff_ffff)
             0
         }

@@ -171,7 +171,7 @@ fn fan_event_free(e: u64) needs { Hw } {
 // ---- as a file
 
 pub fn call_fanotify_init(how: u64, opens: u64) -> u64 needs { Hw } fails { Errno } {
-    if my_uid() != 0 { fail EPERM }
+    if !right(RIGHT_ADMIN) { fail EPERM }
     if how & ((FAN_CLOEXEC | FAN_NONBLOCK | FAN_UNLIMITED_QUEUE | FAN_UNLIMITED_MARKS | FAN_REPORT_TID) ^ NONE) != 0 { fail EINVAL }
     // How its files may be opened: for reading or writing, to append, not to wait, safely, without a time, and closed by exec.
     if opens & 3 == 3 || opens & ((3 | O_APPEND | O_NONBLOCK | 0x10_1000 | O_CLOEXEC | 0x8000 | 0x4_0000) ^ NONE) != 0 { fail EINVAL }

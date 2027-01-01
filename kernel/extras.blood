@@ -167,11 +167,11 @@ pub fn memory_of(id: u64, list: u64, count: u64, its: u64, its_count: u64, flags
     done
 }
 
-/// Whether the running program may look into and change process `r`: it is root's, its own, or in every way the same
+/// Whether the running program may look into and change process `r`: it has the right for that, it is its own, or in every way the same
 /// user's.
 fn may_reach(r: u64) -> bool needs { Hw } {
     let me = this_process()
-    if r == me || is_root() { return true }
+    if r == me || right(RIGHT_LOOK) { return true }
     if Hw.vr64(r + R_HIDDEN) != 0 { return false }
     let uid = Hw.r64(me + R_UID)
     let gid = Hw.r64(me + R_GID)

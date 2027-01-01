@@ -418,7 +418,7 @@ pub fn interface_ioctl(what: u64, at: u64) needs { Hw } fails { Errno } {
     let l = link_named(get_user64(at)?, get_user64(at + 8)?)
     if l == 0 { fail ENODEV }
     let changes = what == 0x8914 || what == 0x8916 || what == 0x891a || what == 0x891c || what == 0x8922 || what == 0x8924
-    if changes && my_uid() != 0 { fail EPERM }
+    if changes && !right(RIGHT_NET) { fail EPERM }
     let e = link_address(l, true)
     let bits = if e == 0 { 128 } else { Hw.r64(e + AD_BITS) }
     let own: u64 = if e == 0 { 0 } else { Hw.r64(e + 8) >> 32 }
@@ -502,7 +502,7 @@ fn interfaces_out(at: u64) needs { Hw } fails { Errno } {
 /// `SIOCADDRT` and `SIOCDELRT`: `struct rtentry` has the destination at 8, the next machine at 24 and the mask at 40, each a
 /// `struct sockaddr_in`, flags at 56 and a link's name behind the address at 80.
 fn route_ioctl(at: u64, add: bool) needs { Hw } fails { Errno } {
-    if my_uid() != 0 { fail EPERM }
+    if !right(RIGHT_NET) { fail EPERM }
     let to = get_user64(at + 8)? >> 32
     let next = get_user64(at + 24)? >> 32
     let mask = get_user64(at + 40)? >> 32

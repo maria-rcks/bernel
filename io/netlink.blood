@@ -119,8 +119,8 @@ fn netlink_one(s: u64, m: u64, len: u64) needs { Hw } fails { Errno } {
     if page == 0 { fail ENOMEM }
     let o = Out { s, at: DIRECT + page, len: 0, number: le32(m + 8), start: 0 }
     let done: Result<u64, Errno> = try {
-        // Everybody may ask, only root may change.
-        if !diag && what & 3 != 2 && my_uid() != 0 { fail EPERM }
+        // Everybody may ask, only who has the right may change.
+        if !diag && what & 3 != 2 && !right(RIGHT_NET) { fail EPERM }
         if diag { diag_tell(mut o, m, len, flags & NL_DUMP == NL_DUMP)? } else { match what {
             RTM_GETLINK => links_tell(mut o, m, len, flags & NL_DUMP == NL_DUMP)?,
             RTM_GETADDR => addresses_tell(mut o, m, len)?,

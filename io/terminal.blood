@@ -383,7 +383,7 @@ fn tty_adopt(ty: u64, steal: bool) -> bool needs { Hw } {
     if session == 0 || session != Hw.r64(me + R_ID) { return false }
     tty_table_lock()
     let has = tty_of_session(session)
-    let ok = has == ty || (has == 0 && (Hw.r64(ty + TY_SESSION) == 0 || (steal && Hw.r64(me + R_EUID) == 0)))
+    let ok = has == ty || (has == 0 && (Hw.r64(ty + TY_SESSION) == 0 || (steal && right(RIGHT_ADMIN))))
     if ok && has == 0 {
         mutex_lock(ty + TY_MUTEX)
         Hw.w64(ty + TY_SESSION, session)

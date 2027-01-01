@@ -243,7 +243,7 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             signal_stack(a, b, arg(frame, F_RSP))?
             0
         }
-        157 => prctl(low(a), b)?,
+        157 => prctl(low(a), b, c, arg(frame, F_R10))?,
         164 => {
             if a != 0 {
                 // The first word before the second, so an address at the very end is refused before it grows.
@@ -522,7 +522,7 @@ fn interval_out(to: u64, every: u64, left: u64) needs { Hw } fails { Errno } {
     put_user64(to + 24, left % 1_000_000_000 / 1000)?
 }
 
-fn prctl(what: u64, a: u64) -> u64 needs { Hw } fails { Errno } {
+fn prctl(what: u64, a: u64, b: u64, c: u64) -> u64 needs { Hw } fails { Errno } {
     let r = this_process()
     match what & 0xffff_ffff {
         1 => {
@@ -535,12 +535,8 @@ fn prctl(what: u64, a: u64) -> u64 needs { Hw } fails { Errno } {
             if a > 1 { fail EINVAL }
             Hw.vw64(r + R_HIDDEN, 1 - a)
         }
-        // Keeping rights over a change of user. They are gone after one, so nobody is told that they stay.
-        7 => {}
-        8 => {
-            if a > 1 { fail EINVAL }
-            if a == 1 { fail EPERM }
-        }
+        7 => return keeps_get(),
+        8 => keeps_set(a)?,
         15 => {
             let name = thread_name(this_thread(), true)
             let word = this_thread() + T_WORD
@@ -558,14 +554,17 @@ fn prctl(what: u64, a: u64) -> u64 needs { Hw } fails { Errno } {
             }
         }
         16 => copy_out(a, thread_name(this_thread(), false), 16)?,
-        // The set of rights a program can ever get: all of them.
-        23 => return if a > 40 { fail EINVAL } else { 1 },
-        // There are no single rights to take away yet, and a yes would be a promise nobody keeps.
-        24 => if a > 40 { fail EINVAL } else { fail EPERM },
-        27 => return 0,
+        // The rights a program can ever get.
+        23 => return if bound_has(a)? { 1 } else { 0 },
+        24 => bound_drop(a)?,
+        27 => return secure_get(),
+        28 => secure_set(a)?,
+        47 => {
+            if c != 0 { fail EINVAL }
+            return ambient(a, b)?
+        }
         29 => slack_set(a),
         30 => return slack_get(),
-        28 => if a != 0 { fail EPERM },
         36 => Hw.vw64(r + R_ADOPTS, if a == 0 { 0 } else { 1 }),
         37 => put_user32(a, Hw.vr64(r + R_ADOPTS).to_u32())?,
         38 => {
@@ -955,7 +954,7 @@ fn arch_prctl(what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
 
 /// `sethostname`, and `setdomainname` when `which` is 1.
 fn host_name_set(which: u64, at: u64, len: u64) needs { Hw } fails { Errno } {
-    if Hw.r64(this_process() + R_EUID) != 0 { fail EPERM }
+    if !right(RIGHT_ADMIN) { fail EPERM }
     if len > 64 { fail EINVAL }
     let page = frame_try()
     if page == 0 { fail ENOMEM }
@@ -983,7 +982,7 @@ fn is_wall(clock: u64) -> bool { clock == 0 || clock == 5 || clock == 8 || clock
 
 fn clock_set(clock: u64, seconds: u64, part: u64) needs { Hw } fails { Errno } {
     if clock != 0 || part >= 1_000_000_000 || seconds > 9_000_000_000 { fail EINVAL }
-    if Hw.r64(this_process() + R_EUID) != 0 { fail EPERM }
+    if !right(RIGHT_TIME) { fail EPERM }
     wall_set(seconds * 1_000_000_000 + part)?
 }
 
@@ -1043,7 +1042,7 @@ fn getrandom(to: u64, len: u64, flags: u64) -> u64 needs { Hw } fails { Errno } 
 
 /// `reboot`. It takes two numbers nobody passes by accident, and then what to do.
 fn stop_machine(first: u64, second: u64, what: u64) needs { Hw } fails { Errno } {
-    if Hw.r64(this_process() + R_EUID) != 0 { fail EPERM }
+    if !right(RIGHT_BOOT) { fail EPERM }
     if first & 0xffff_ffff != 0xfee1_dead { fail EINVAL }
     match second & 0xffff_ffff {
         0x2812_1969 | 0x0512_1996 | 0x1604_1998 | 0x2011_2000 => {}

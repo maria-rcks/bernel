@@ -232,7 +232,7 @@ pub fn pipe_resize(p: u64, want: u64) -> u64 needs { Hw } fails { Errno } {
     if want > 0x8000_0000 { fail EINVAL }
     let size = PAGE
     while size < want { size *= 2 }
-    if size > PIPE_MOST && size > pipe_limit(p) && !is_root() { fail EPERM }
+    if size > PIPE_MOST && size > pipe_limit(p) && !right(RIGHT_LIMITS) { fail EPERM }
     if size > P_LARGEST { fail ENOMEM }
     mutex_lock(p + P_MUTEX)
     let r = try pipe_move(p, size)

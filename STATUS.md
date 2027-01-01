@@ -164,7 +164,7 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 - Each `tmpfs` has limits of its own, by default half of the memory and as many files as that has pages, and takes `size=`, `nr_blocks=`, `nr_inodes=`, `mode=`, `uid=` and `gid=`, also with `remount`. `huge=`, `mpol=` and `noswap` are accepted and do nothing. `ramfs` has no limits and is shown as `tmpfs`.
 
 - A control group pays for its programs' own memory, cached files, `tmpfs`, page tables, stacks, descriptors and pipes, but not yet for packets that wait in sockets and for small objects of the kernel. `memory.high`, `memory.low`, `memory.min` and `memory.swap.max` are only remembered. `cpu.weight` and `cpu.max` go by ticks of 4 ms, so they are right over some tenths of a second. There is no `io` controller, and groups can't be frozen.
-- Root may do everything and nobody else anything special: there are no single capabilities, and calls that would give one up fail.
+- Single rights, Linux's capabilities, belong to a process with all its threads and not to one thread, and files can't carry any.
 - `/proc` has no counts of page faults, switches or input and output, and of the network only the lists of sockets.
 - Few mitigations for processor bugs. Against Meltdown programs get page tables of their own, tested only by forcing that on processors without the bug. Nothing keeps one program's branches from misleading another's. `DESIGN.md` says what exists.
 - Forgetting page tables waits for every processor of a program, also one the host has paused.

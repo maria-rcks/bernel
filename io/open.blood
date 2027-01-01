@@ -283,20 +283,21 @@ fn my_id(at: u64) -> u64 needs { Hw } {
     if r == 0 { 0 } else { Hw.vr64(r + at) & 0xffff_ffff }
 }
 
-/// Whether the running program may do all of `want` with a file. Root may do anything, but run only what has a right to
-/// run for someone.
+/// Whether the running program may do all of `want` with a file: by its mode, or by a right. Nothing lets it run what nobody may
+/// run.
 pub fn may(n: u64, want: u64) -> bool needs { Hw } {
     let mode = Hw.vr64(n + N_MODE)
     let me = file_uid()
-    if me == 0 { return want & MAY_SEARCH == 0 || mode & S_IFMT == S_IFDIR || mode & 0x49 != 0 }
     let bits = if me == Hw.vr64(n + N_UID) { mode >> 6 } else { if in_group(Hw.vr64(n + N_GID)) { mode >> 3 } else { mode } }
-    bits & want == want
+    if bits & want == want { return true }
+    let folder = mode & S_IFMT == S_IFDIR
+    if (if folder { want & MAY_WRITE == 0 } else { want == MAY_READ }) && right_to_files(RIGHT_FILES_READ) { return true }
+    (folder || want & MAY_SEARCH == 0 || mode & 0x49 != 0) && right_to_files(RIGHT_FILES)
 }
 
 /// Whether it may change the mode, owner and times.
 pub fn owns(n: u64) -> bool needs { Hw } {
-    let me = file_uid()
-    me == 0 || me == Hw.vr64(n + N_UID)
+    file_uid() == Hw.vr64(n + N_UID) || right_to_files(RIGHT_OWNER)
 }
 
 /// A new file is its maker's. In a directory with the set-group bit it has that directory's group.

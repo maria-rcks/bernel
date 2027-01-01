@@ -187,7 +187,7 @@ fn swap_keep_none() needs { Hw } {
 }
 
 pub fn swap_call(at: u64, on: bool, options: u64) -> u64 needs { Hw } fails { Errno } {
-    if !is_root() { fail EPERM }
+    if !right(RIGHT_ADMIN) { fail EPERM }
     if on && options != 0 { fail EINVAL }
     let p = place_of(AT_HERE, at, WALK_FOLLOW)?
     let n = node_of(p)

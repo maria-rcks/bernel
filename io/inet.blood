@@ -331,7 +331,7 @@ pub fn inet_new(family: u64, kind: u64, protocol: u64) -> u64 needs { Hw } fails
             s
         }
         SOCK_RAW => {
-            if family != AF_INET { fail if my_uid() != 0 { EPERM } else { EPROTONOSUPPORT } }
+            if family != AF_INET { fail if !right(RIGHT_NET_RAW) { EPERM } else { EPROTONOSUPPORT } }
             raw_new(protocol)?
         }
         _ => fail ESOCKTNOSUPPORT,
@@ -408,7 +408,7 @@ pub fn inet_bind(s: u64, name: Bytes) needs { Hw } fails { Errno } {
     let p = peer_from(s, name)?
     if family == AF_INET6 && flag(s, F_ONLY6) && is_four(p.addr) { fail EINVAL }
     if !is_any(p.addr) && !addr_ours(p.addr) && !is_multi(p.addr) { fail EADDRNOTAVAIL }
-    if p.port != 0 && p.port < 1024 && my_uid() != 0 { fail EACCES }
+    if p.port != 0 && p.port < 1024 && !right(RIGHT_PORTS) { fail EACCES }
     mutex_lock(s + I_MUTEX)
     let r: Result<u64, Errno> = try {
         if flag(s, F_LISTED) || is_tcp(s) && !tcp_is_new(s) { fail EINVAL }

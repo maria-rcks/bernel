@@ -408,7 +408,7 @@ fn call_mknod(fd: u64, at: u64, mode: u64, device: u64) -> u64 needs { Hw } fail
     let what: u64 = if mode & S_IFMT == 0 { S_IFREG } else { mode & S_IFMT }
     if what != S_IFREG && what != S_IFDIR && what != S_IFIFO && what != S_IFSOCK {
         if what != S_IFCHR && what != S_IFBLK { fail EINVAL }
-        if file_uid() != 0 { fail EPERM }
+        if !right_to_files(RIGHT_DEVICES) { fail EPERM }
     }
     let s = spot_of(fd, at)?
     let r: Result<u64, Errno> = try { name_make(s, what | (mode & 0xfff & (my_umask() ^ 0xfff)), device, Bytes { at: 0, len: 0 })?; 0 }
@@ -465,7 +465,7 @@ fn call_link(from: u64, at: u64, fd: u64, to: u64, flags: u64) -> u64 needs { Hw
         file_drop(f)
         if p.name == 0 { fail EXDEV }
         // Whoever was only handed the open file gets no name for it.
-        if file_uid() != 0 && !owns(node_of(p)) {
+        if !right_to_files(RIGHT_FILES_READ) && !owns(node_of(p)) {
             place_let_go(p)
             fail ENOENT
         }
@@ -1027,12 +1027,12 @@ fn attributes_set(n: u64, what: u64, x: u64, y: u64) needs { Hw } fails { Errno 
             CHANGE_MODE => {
                 if !owns(n) { fail EPERM }
                 // Nobody makes a program run as a group they aren't in.
-                let taken: u64 = if file_uid() != 0 && !in_group(Hw.r64(n + N_GID)) { 0x400 } else { 0 }
+                let taken: u64 = if !right_to_files(RIGHT_GROUP_BIT) && !in_group(Hw.r64(n + N_GID)) { 0x400 } else { 0 }
                 Hw.w64(n + N_MODE, node_kind(n) | (x & (0xfff ^ taken)))
             }
             CHANGE_OWNER => {
                 // An owner may name itself, and give a file to any group it is in.
-                if file_uid() != 0 && ((x != NONE && x != Hw.r64(n + N_UID)) || !owns(n) || (y != NONE && y != Hw.r64(n + N_GID) && !in_group(y))) { fail EPERM }
+                if !right_to_files(RIGHT_CHOWN) && ((x != NONE && x != Hw.r64(n + N_UID)) || file_uid() != Hw.r64(n + N_UID) || (y != NONE && y != Hw.r64(n + N_GID) && !in_group(y))) { fail EPERM }
                 if x != NONE { Hw.w64(n + N_UID, x) }
                 if y != NONE { Hw.w64(n + N_GID, y) }
                 // A program that runs as its owner must not do so for the new one.
@@ -1344,7 +1344,7 @@ fn random_control(what: u64, at: u64) needs { Hw } fails { Errno } {
     match what {
         0x8004_5200 => put_user32(at, 256)?,
         0x4004_5201 | 0x4008_5203 | 0x5204 | 0x5206 | 0x5207 => {
-            if my_uid() != 0 { fail EPERM }
+            if !right(RIGHT_ADMIN) { fail EPERM }
             if what == 0x4004_5201 || what == 0x4008_5203 { if get_user32(at)? >> 31 != 0 { fail EINVAL } }
         }
         _ => fail EINVAL,
@@ -1367,7 +1367,7 @@ fn disk_control(n: u64, what: u64, at: u64) needs { Hw } fails { Errno } {
         0x1261 => fs_sync_node(n, 0, false)?,
         // Read the table again.
         0x125f => {
-            if my_uid() != 0 { fail EACCES }
+            if !right(RIGHT_ADMIN) { fail EACCES }
             fs_sync_node(n, 0, false)?
             parts_read(disk)?
         }

@@ -440,4 +440,71 @@ to its group: -1 Permission denied
 many: -1 Quota exceeded
 enough 1
 a lot: -1 Quota exceeded
+give a file away: 0
+read what is root's: 1 2
+write what is root's: 1
+look into a folder of root's: 1 2
+change its mode: 3
+kill root's: 5
+set groups: 6
+be somebody else: 7
+a port below 1024: 10
+a raw socket: 13
+switch a link: 12
+change the root: 18
+read root's memory: 19
+mount: 21
+rename the machine: 21
+run before others: 23
+raise a limit: 24
+set the clock: 25
+make a device: 27
+root: now 1ffffffffff, permitted 1ffffffffff, inheritable 0, bound 1ffffffffff, ambient 0, secure 0, user 0
+a user: now 0, permitted 0, inheritable 0, bound 1ffffffffff, ambient 0, secure 0, user 5
+for a while: now 0, permitted 1ffffffffff, inheritable 0, bound 1ffffffffff, ambient 0, secure 0, user 5
+and back: now 1ffffffffff, permitted 1ffffffffff, inheritable 0, bound 1ffffffffff, ambient 0, secure 0, user 0
+kept: now 0, permitted 1ffffffffff, inheritable 0, bound 1ffffffffff, ambient 0, secure 10, user 5
+make them count: 0 
+then: now 182, permitted 1ffffffffff, inheritable 0, bound 1ffffffffff, ambient 0, secure 10, user 5
+become root: 0 
+then: now 1ffffffffff, permitted 1ffffffffff, inheritable 0, bound 1ffffffffff, ambient 0, secure 10, user 0
+fewer: 0 
+then: now 182, permitted 182, inheritable 0, bound 1ffffffffff, ambient 0, secure 0, user 0
+more again: -1 Operation not permitted
+more than permitted: -1 Operation not permitted
+to hand on: 0 
+what is bound: 0 
+then: now 182, permitted 182, inheritable 1ffffffffff, bound 1ffffffffff, ambient 0, secure 0, user 0
+after exec: now 1ffffffffff, permitted 1ffffffffff, inheritable 1ffffffffff, bound 1ffffffffff, ambient 0, secure 0, user 0
+secure 0
+drop: 0 
+one there isn't: -1 Invalid argument
+hand it on: -1 Operation not permitted
+still: now 1ffffffffff, permitted 1ffffffffff, inheritable 0, bound 1fffffffffd, ambient 0, secure 0, user 0
+after exec: now 1fffffffffd, permitted 1fffffffffd, inheritable 0, bound 1fffffffffd, ambient 0, secure 0, user 0
+secure 0
+drop without the right: -1 Operation not permitted
+ambient, not inheritable: -1 Operation not permitted
+now: 0 
+one more: 0 
+back: 0 
+a user: now 0, permitted 1ffffffffff, inheritable 1400, bound 1ffffffffff, ambient 0, secure 10, user 5
+with it: now 0, permitted 1ffffffffff, inheritable 1400, bound 1ffffffffff, ambient 400, secure 10, user 5
+after exec: now 400, permitted 400, inheritable 1400, bound 1ffffffffff, ambient 400, secure 0, user 5
+secure 0
+secure: 0 
+unlock: -1 Operation not permitted
+off: -1 Operation not permitted
+then: now 1ffffffffff, permitted 1ffffffffff, inheritable 0, bound 1ffffffffff, ambient 0, secure 3, user 0
+after exec: now 0, permitted 0, inheritable 0, bound 1ffffffffff, ambient 0, secure 3, user 0
+secure 0
+nothing follows: now 1ffffffffff, permitted 1ffffffffff, inheritable 0, bound 1ffffffffff, ambient 0, secure 4, user 5
+after exec: now 182, permitted 182, inheritable 0, bound 1ffffffffff, ambient 0, secure 0, user 0
+secure 0
+asked to keep: now 1ffffffffff, permitted 1ffffffffff, inheritable 0, bound 1ffffffffff, ambient 0, secure 10, user 0
+after exec: now 1ffffffffff, permitted 1ffffffffff, inheritable 0, bound 1ffffffffff, ambient 0, secure 0, user 0
+secure 0
+another's: -1 Operation not permitted
+another version: -1 Invalid argument
+20080522
 done
