@@ -120,6 +120,14 @@ int main(int argc, char **argv) {
     say("into itself", rename("a", "a/b/c")), mkdir("a/sub", 0755), say("really into itself", rename("a", "a/sub/x"));
     mkdir("e", 0755), say("over an empty directory", rename("a/sub", "e")), show("a"), say("over a full one", rename("e", "b"));
     say("move a directory", rename("b", "e/b")), show("e"), show("."), get("e/b/f2"), say("no replace", syscall(SYS_renameat2, AT_FDCWD, "s", AT_FDCWD, "d", 1));
+    // two names that change places
+    #define SWAP(a, b, how) syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, how)
+    #define LONG "a name of more than forty bytes, which lies in an object of its own"
+    mkdir("x", 0755), mkdir("y", 0700), put("x/f", "one"), put("y/g", "two"), put("x/" LONG, "long"), mkdir("x/d", 0755), put("x/d/in", "in d"), mkdir("y/e", 0711), mkdir("y/e/deep", 0755);
+    say("exchange", SWAP("x/f", "y/g", 2)), get("x/f"), get("y/g"), say("in one directory", SWAP("x/f", "x/d", 2)), get("x/f/in"), get("x/d"), say("and back", SWAP("x/d", "x/f", 2)), list("x");
+    say("directories", SWAP("x/d", "y/e", 2)), show("x/d"), show("y/e"), show("x/d/deep/../../../y/e/in"), say("a file and a directory", SWAP("x/f", "y/e", 2)), get("x/f/in"), get("y/e"), show("x"), show("y"), list("x/f/..");
+    say("short and long", SWAP("y/g", "x/" LONG, 2)), get("y/g"), get("x/" LONG), say("no such file", SWAP("x/f", "x/no", 2)), say("nor here", SWAP("x/no", "x/f", 2)), say("and keep", SWAP("x/f", "x/d", 3)), say("into itself", SWAP("x", "x/d", 2)), say("out of itself", SWAP("x/d", "x", 2)), say("a file with a slash", SWAP("x", "y/g/", 2)), say("with itself", SWAP("x", "x", 2));
+    unlink("x/f/in"), unlink("y/e"), unlink("y/g"), unlink("x/" LONG), rmdir("x/d/deep"), say("empty", rmdir("x/d")), say("empty", rmdir("x/f")), say("empty", rmdir("x")), say("empty", rmdir("y"));
     say("the parent", rename("e", "e/b/..")), say("over its parent", rename("e/b/f2", "e"));
     // taking away
     say("rmdir a full one", rmdir("e")), say("unlink a directory", unlink("e")), say("rmdir a file", rmdir("a/h")), say("rmdir .", rmdir("e/.")), say("rmdir ..", rmdir("e/.."));

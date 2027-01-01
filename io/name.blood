@@ -449,6 +449,46 @@ pub fn name_move(nm: u64, parent: u64, t: Bytes, over: u64) needs { Hw } fails {
     name_drop(old_parent)
 }
 
+/// `x`, called `a`, and `y`, called `b`, take each other's text and directory. The caller holds what [[name_move]] asks for, of both.
+/// It can't fail: a long text goes along with its object.
+pub fn name_swap(x: u64, a: Bytes, y: u64, b: Bytes) needs { Hw } {
+    let px = Hw.r64(x + NM_PARENT)
+    let py = Hw.r64(y + NM_PARENT)
+    let from = Hw.r64(px + NM_NODE)
+    if node_flags(from) & NODE_IN_MEMORY != 0 { memory_trade(from, x, Hw.r64(py + NM_NODE), y) }
+    // Each parent loses one that holds it and gets another.
+    if px != py {
+        kid_remove(px, x)
+        kid_remove(py, y)
+        kid_add(py, x)
+        kid_add(px, y)
+    }
+    let long_x: u64 = if Hw.r64(x + NM_AT) == x + NM_TEXT { 0 } else { Hw.r64(x + NM_AT) }
+    let long_y: u64 = if Hw.r64(y + NM_AT) == y + NM_TEXT { 0 } else { Hw.r64(y + NM_AT) }
+    let hash_x = Hw.r64(x + NM_HASH)
+    let hash_y = Hw.r64(y + NM_HASH)
+    let counts = node_kind(Hw.r64(x + NM_NODE)) == S_IFDIR || node_kind(Hw.r64(y + NM_NODE)) == S_IFDIR
+    let flags = Hw.irq_save()
+    if counts { tree_changes() }
+    // Both out before either is back, or for a moment one file would have both names.
+    chain_remove(x)
+    chain_remove(y)
+    name_becomes(x, py, b, long_y)
+    name_becomes(y, px, a, long_x)
+    chain_add(x, hash_y)
+    chain_add(y, hash_x)
+    if counts { tree_changes() }
+    Hw.irq_restore(flags)
+}
+
+/// Another text and parent for a name that is in no chain. `long` is the object that has the text already, or 0.
+fn name_becomes(nm: u64, parent: u64, t: Bytes, long: u64) needs { Hw } {
+    if long == 0 { Hw.copy(nm + NM_TEXT, t.at, t.len) }
+    Hw.vw64(nm + NM_AT, if long != 0 { long } else { nm + NM_TEXT })
+    Hw.vw64(nm + NM_LEN, t.len)
+    Hw.vw64(nm + NM_PARENT, parent)
+}
+
 /// Say whether something is mounted on a name.
 pub fn name_mounted(nm: u64, on: bool) needs { Hw } {
     if on { let _ = Hw.or64(nm + NM_FLAGS, NAME_MOUNTED) } else { let _ = Hw.and64(nm + NM_FLAGS, NAME_MOUNTED ^ NONE) }

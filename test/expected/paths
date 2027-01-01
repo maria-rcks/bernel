@@ -71,6 +71,38 @@ e: mode 40755 links 3 size 0 uid 0 gid 0
 .: mode 41777 links 4 size 0 uid 0 gid 0
 e/b/f2 holds 'hello'
 no replace: -1 File exists
+exchange: 0 
+x/f holds 'two'
+y/g holds 'one'
+in one directory: 0 
+x/f/in holds 'in d'
+x/d holds 'two'
+and back: 0 
+x has 5: ../4 ./4 a name of more than forty bytes, which lies in an object of its own/8 d/4 f/8
+directories: 0 
+x/d: mode 40711 links 3 size 0 uid 0 gid 0
+y/e: mode 40755 links 2 size 0 uid 0 gid 0
+x/d/deep/../../../y/e/in: mode 100644 links 1 size 4 uid 0 gid 0
+a file and a directory: 0 
+x/f/in holds 'in d'
+y/e holds 'two'
+x: mode 40755 links 4 size 0 uid 0 gid 0
+y: mode 40700 links 2 size 0 uid 0 gid 0
+x/f/.. has 5: ../4 ./4 a name of more than forty bytes, which lies in an object of its own/8 d/4 f/4
+short and long: 0 
+y/g holds 'long'
+x/a name of more than forty bytes, which lies in an object of its own holds 'one'
+no such file: -1 No such file or directory
+nor here: -1 No such file or directory
+and keep: -1 Invalid argument
+into itself: -1 Invalid argument
+out of itself: -1 Invalid argument
+a file with a slash: -1 Not a directory
+with itself: 0 
+empty: 0 
+empty: 0 
+empty: 0 
+empty: 0 
 the parent: -1 Resource busy
 over its parent: -1 Directory not empty
 rmdir a full one: -1 Directory not empty

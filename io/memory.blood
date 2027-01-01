@@ -332,6 +332,33 @@ pub fn memory_leave(dir: u64, nm: u64) needs { Hw } {
     name_drop(nm)
 }
 
+/// `x` in directory `from` and `y` in `to` take each other's places, so a listing under way misses neither.
+pub fn memory_trade(from: u64, x: u64, to: u64, y: u64) needs { Hw } {
+    if Hw.r64(y + NM_NEXT) == x {
+        memory_trade(to, y, from, x)
+        return
+    }
+    let before = Hw.r64(x + NM_BEFORE)
+    let after = Hw.r64(y + NM_NEXT)
+    let next = Hw.r64(x + NM_NEXT)
+    let last = Hw.r64(y + NM_BEFORE)
+    memory_join(from, before, y)
+    if next == y { memory_join(from, y, x) } else {
+        memory_join(from, y, next)
+        memory_join(to, last, x)
+    }
+    memory_join(to, x, after)
+    let order = Hw.r64(x + NM_ORDER)
+    Hw.w64(x + NM_ORDER, Hw.r64(y + NM_ORDER))
+    Hw.w64(y + NM_ORDER, order)
+}
+
+/// Two names of a directory are neighbours. 0 is its end.
+fn memory_join(dir: u64, before: u64, next: u64) needs { Hw } {
+    Hw.w64(if before == 0 { dir + N_NAMES } else { before + NM_NEXT }, next)
+    Hw.w64(if next == 0 { dir + N_NAMES_LAST } else { next + NM_BEFORE }, before)
+}
+
 fn memory_unlink(dir: u64, n: u64) needs { Hw } fails { Errno } {
     if node_kind(n) == S_IFDIR {
         if Hw.r64(n + N_NAMES) != 0 { fail ENOTEMPTY }
@@ -352,6 +379,17 @@ fn memory_rename(from: u64, to: u64, n: u64, old: u64) needs { Hw } fails { Errn
         node_links(to, 1)
     }
     Hw.w64(n + N_CHANGED, wall_nanos())
+    node_touched(from)
+    node_touched(to)
+}
+
+fn memory_swap(from: u64, to: u64, n: u64, other: u64) needs { Hw } {
+    if from != to {
+        if node_kind(n) == S_IFDIR { node_links(from, NONE); node_links(to, 1) }
+        if node_kind(other) == S_IFDIR { node_links(to, NONE); node_links(from, 1) }
+    }
+    Hw.w64(n + N_CHANGED, wall_nanos())
+    Hw.w64(other + N_CHANGED, wall_nanos())
     node_touched(from)
     node_touched(to)
 }

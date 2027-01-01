@@ -569,9 +569,11 @@ fn unlink_locked(s: Spot, d: u64, nm: u64, directory: bool) needs { Hw } fails {
 }
 
 const RENAME_KEEP: u64 = 1
+/// Both names stay, and each gets what the other stood for.
+const RENAME_SWAP: u64 = 2
 
 fn call_rename(from: u64, was: u64, to: u64, at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
-    if flags & (RENAME_KEEP ^ NONE) != 0 { fail EINVAL }
+    if flags > RENAME_SWAP { fail EINVAL }
     let a = spot_of(from, was)?
     let r: Result<u64, Errno> = try {
         let b = spot_of(to, at)?
@@ -611,7 +613,7 @@ fn rename_spots(a: Spot, b: Spot, flags: u64) needs { Hw } fails { Errno } {
     let _ = unpack(r)?
 }
 
-/// Rename within one directory, unless what gets the new name is a directory: false then, and nothing happened.
+/// Rename within one directory, unless what gets another name is a directory: false then, and nothing happened.
 fn rename_here(a: Spot, b: Spot, flags: u64) -> bool needs { Hw } fails { Errno } {
     let d = node_of(a.dir)
     let x: u64 = 0
@@ -624,8 +626,10 @@ fn rename_here(a: Spot, b: Spot, flags: u64) -> bool needs { Hw } fails { Errno 
         here = n == 0 || node_kind(n) != S_IFDIR
         if here {
             y = name_look(b.dir.name, b.name)?
-            rename_locked(a, b, x, y, flags)?
+            let old = Hw.r64(y + NM_NODE)
+            here = flags != RENAME_SWAP || old == 0 || node_kind(old) != S_IFDIR
         }
+        if here { rename_locked(a, b, x, y, flags)? }
         0
     }
     mutex_unlock(d + N_LOCK)
@@ -661,38 +665,46 @@ fn rename_locked(a: Spot, b: Spot, x: u64, y: u64, flags: u64) needs { Hw } fail
     let old = Hw.r64(y + NM_NODE)
     if n == 0 { fail ENOENT }
     let directory = node_kind(n) == S_IFDIR
-    if (a.slash || b.slash) && !directory { fail ENOTDIR }
-    if flags & RENAME_KEEP != 0 && old != 0 { fail EEXIST }
+    let over_directory = old != 0 && node_kind(old) == S_IFDIR
+    let swap = flags == RENAME_SWAP
+    if swap && old == 0 { fail ENOENT }
+    if (a.slash && !directory) || (b.slash && !(if swap { over_directory } else { directory })) { fail ENOTDIR }
+    if flags == RENAME_KEEP && old != 0 { fail EEXIST }
     if mount_reads_only(a.dir.mount) { fail EROFS }
     if !may(da, MAY_WRITE | MAY_SEARCH) || !may(db, MAY_WRITE | MAY_SEARCH) { fail EACCES }
     if !may_take(da, n) || (old != 0 && !may_take(db, old)) { fail EPERM }
     if directory && is_under(b.dir.name, x) { fail EINVAL }
     if old != 0 {
         // The target holds the source's directory: it isn't empty.
-        if is_under(a.dir.name, y) { fail ENOTEMPTY }
-        let over_directory = node_kind(old) == S_IFDIR
-        if directory && !over_directory { fail ENOTDIR }
-        if !directory && over_directory { fail EISDIR }
+        if is_under(a.dir.name, y) { fail if swap { EINVAL } else { ENOTEMPTY } }
+        if !swap && directory && !over_directory { fail ENOTDIR }
+        if !swap && !directory && over_directory { fail EISDIR }
     }
     // A directory that goes to another one is written to: its `..` changes.
     let moves = directory && da != db
-    if moves && !may(n, MAY_WRITE) { fail EACCES }
+    if (moves && !may(n, MAY_WRITE)) || (swap && over_directory && da != db && !may(old, MAY_WRITE)) { fail EACCES }
     if node_flags(db) & NODE_GONE != 0 { fail ENOENT }
     if name_is_mounted(x) || name_is_mounted(y) { fail EBUSY }
     // Two names of one file: nothing happens.
     if n == old { return }
     // New contents must be on the disk before the name says so, or a power cut leaves an empty file.
-    if old != 0 && !directory { fs_write_back(n, 0, NONE, true) }
+    if old != 0 && !directory && !swap { fs_write_back(n, 0, NONE, true) }
     // Its `..` is in the same block as names that somebody may be making in it. Neither of the two is above the other.
     if moves { mutex_lock(n + N_LOCK) }
     if old != 0 { mutex_lock(old + N_LOCK) }
     let r: Result<u64, Errno> = try {
-        fs_rename(da, a.name, db, b.name, n, old)?
+        if swap { fs_swap(da, a.name, db, b.name, n, old)? } else { fs_rename(da, a.name, db, b.name, n, old)? }
         0
     }
     if old != 0 { mutex_unlock(old + N_LOCK) }
     if moves { mutex_unlock(n + N_LOCK) }
     let _ = unpack(r)?
+    if swap {
+        told_moved(da, a.name, db, b.name, n, 0)
+        told_moved(db, b.name, da, a.name, old, 0)
+        name_swap(x, a.name, y, b.name)
+        return
+    }
     told_moved(da, a.name, db, b.name, n, old)
     name_move(x, b.dir.name, b.name, y)?
 }

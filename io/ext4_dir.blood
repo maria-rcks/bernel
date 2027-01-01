@@ -884,10 +884,7 @@ fn rename_once(from: u64, was: Bytes, to: u64, t: Bytes, n: u64, old: u64) needs
         let e = NO_ENTRY
         let x = NO_ENTRY
         let r: Result<u64, Errno> = try {
-            if up != 0 {
-                if le16(page_data(up) + 4) != 12 || Hw.r8(page_data(up) + 18) != 2 { fail EUCLEAN }
-                block_change(fs, up)?
-            }
+            if up != 0 { up_ready(fs, up)? }
             if old != 0 {
                 e = names_look(to, t)?
                 if e.page == 0 { fail EUCLEAN }
@@ -905,11 +902,7 @@ fn rename_once(from: u64, was: Bytes, to: u64, t: Bytes, n: u64, old: u64) needs
         if r is .Ok(_) {
             let done: Result<u64, Errno> = try {
                 if old != 0 {
-                    let at = page_data(e.page) + e.at
-                    let len = le16(at + 4)
-                    entry_put(at, Hw.r64(n + N_NUMBER), Hw.r64(n + N_MODE), t)
-                    put16(at + 4, len)
-                    names_seal(to, page_data(e.page))
+                    entry_aim(to, e, n, t)
                 } else {
                     names_enter(to, e, Hw.r64(n + N_NUMBER), Hw.r64(n + N_MODE), t)
                     // In the same block the new name may lie between the old one and what comes before it.
@@ -922,9 +915,7 @@ fn rename_once(from: u64, was: Bytes, to: u64, t: Bytes, n: u64, old: u64) needs
                 }
                 entry_remove(from, x)
                 if up != 0 {
-                    let b = page_data(up)
-                    put32(b + 12, Hw.r64(to + N_NUMBER))
-                    if is_indexed(n) && pairs_at(b) == 32 { pairs_seal(n, b, 32) } else { names_seal(n, b) }
+                    up_put(n, up, to)
                     links_less(from)
                     if old == 0 { links_more(to) }
                 }
@@ -953,6 +944,92 @@ fn rename_once(from: u64, was: Bytes, to: u64, t: Bytes, n: u64, old: u64) needs
         if w is .Err(_) { journal_break(fs, "a directory can't be written") }
     }
     let _ = change_end(fs, room)
+    let _ = unpack(r)?
+}
+
+/// The entry `e` of directory `dir`, called `t`, stands for `n` from now on.
+fn entry_aim(dir: u64, e: Entry, n: u64, t: Bytes) needs { Hw } {
+    let at = page_data(e.page) + e.at
+    let len = le16(at + 4)
+    entry_put(at, Hw.r64(n + N_NUMBER), Hw.r64(n + N_MODE), t)
+    put16(at + 4, len)
+    names_seal(dir, page_data(e.page))
+}
+
+/// The first block of a directory comes into the change, because its `..` will.
+fn up_ready(fs: u64, up: u64) needs { Hw } fails { Errno } {
+    if le16(page_data(up) + 4) != 12 || Hw.r8(page_data(up) + 18) != 2 { fail EUCLEAN }
+    block_change(fs, up)?
+}
+
+/// The `..` of directory `n`, whose first block is `up`, leads to `to`.
+fn up_put(n: u64, up: u64, to: u64) needs { Hw } {
+    let b = page_data(up)
+    put32(b + 12, Hw.r64(to + N_NUMBER))
+    if is_indexed(n) && pairs_at(b) == 32 { pairs_seal(n, b, 32) } else { names_seal(n, b) }
+}
+
+/// `n`, called `was` in `from`, and `other`, called `t` in `to`, change places.
+pub fn ext4_swap(from: u64, was: Bytes, to: u64, t: Bytes, n: u64, other: u64) needs { Hw } fails { Errno } {
+    let fs = x4(from)
+    let goes = node_kind(n) == S_IFDIR && from != to
+    let comes = node_kind(other) == S_IFDIR && from != to
+    if goes && !comes && !links_fit(to) { fail EMLINK }
+    if comes && !goes && !links_fit(from) { fail EMLINK }
+    // Two entries, two blocks with `..`, and four inodes.
+    change_start(fs, 12)?
+    let up: u64 = 0
+    let down: u64 = 0
+    let x = NO_ENTRY
+    let e = NO_ENTRY
+    let r: Result<u64, Errno> = try {
+        // Everything that can fail, before anything is changed for good.
+        if goes {
+            up = names_page(n, 0)?
+            up_ready(fs, up)?
+        }
+        if comes {
+            down = names_page(other, 0)?
+            up_ready(fs, down)?
+        }
+        x = names_look(from, was)?
+        e = names_look(to, t)?
+        if x.page == 0 || e.page == 0 { fail EUCLEAN }
+        block_change(fs, x.page)?
+        block_change(fs, e.page)?
+        0
+    }
+    if r is .Ok(_) {
+        entry_aim(from, x, other, was)
+        entry_aim(to, e, n, t)
+        if goes {
+            up_put(n, up, to)
+            links_less(from)
+            links_more(to)
+        }
+        if comes {
+            up_put(other, down, from)
+            links_less(to)
+            links_more(from)
+        }
+        Hw.w64(n + N_CHANGED, wall_nanos())
+        Hw.w64(other + N_CHANGED, wall_nanos())
+        node_touched(from)
+        node_touched(to)
+        let done: Result<u64, Errno> = try {
+            inode_write(n)?
+            inode_write(other)?
+            inode_write(from)?
+            if to != from { inode_write(to)? }
+            0
+        }
+        if done is .Err(_) { journal_break(fs, "two names can't be exchanged") }
+    }
+    if up != 0 { page_drop(up) }
+    if down != 0 { page_drop(down) }
+    if x.page != 0 { page_drop(x.page) }
+    if e.page != 0 { page_drop(e.page) }
+    let _ = change_end(fs, 12)
     let _ = unpack(r)?
 }
 

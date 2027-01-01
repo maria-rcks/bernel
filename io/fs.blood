@@ -192,6 +192,15 @@ pub fn fs_rename(from: u64, was: Bytes, to: u64, t: Bytes, n: u64, old: u64) nee
     }
 }
 
+/// `n`, called `was` in `from`, and `other`, called `t` in `to`, change places.
+pub fn fs_swap(from: u64, was: Bytes, to: u64, t: Bytes, n: u64, other: u64) needs { Hw } fails { Errno } {
+    match kind_of(from) {
+        FS_MEMORY => memory_swap(from, to, n, other),
+        FS_EXT4 => ext4_swap(from, was, to, t, n, other)?,
+        _ => fail EPERM,
+    }
+}
+
 /// Add names of `dir` from place `at` on to the listing until it is full. Leaves `at` where to go on. The word at
 /// `next` belongs to the open directory, for whoever wants to remember more than a number.
 pub fn fs_names(dir: u64, mut at: u64, mut l: Listing, next: u64) needs { Hw } fails { Errno } {
