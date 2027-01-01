@@ -306,7 +306,7 @@ fn self_test() -> bool needs { Hw } {
     let start = micros()
     while this_cpu(C_TICKS) < before + 25 { Hw.sti_hlt() }
     log_num("25 ticks took ", micros() - start, " us")
-    let free = frames_count()
+    let free = frames_count_sure()
     Hw.store_rel64(vars + V_TEST_GO, 1)
     test_work()
     while Hw.load_acq64(vars + V_TEST_DONE) < n * 2 { Hw.pause() }

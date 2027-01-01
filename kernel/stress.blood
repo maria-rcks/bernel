@@ -22,7 +22,7 @@ const ROLE_PROGRAMS: u64 = 7
 /// Set up the threads, wait for them, and look at what they counted.
 pub fn threads_check(seconds: u64) -> bool needs { Hw } {
     let n = global(V_ONLINE)
-    let before = frames_count()
+    let before = frames_count_sure()
     let shared = DIRECT + frame()
     Hw.w64(shared + TEST_END, nanos() + seconds * 1_000_000_000)
     let ok = try {
