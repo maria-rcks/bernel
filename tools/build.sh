@@ -27,8 +27,10 @@ END
 chmod +x "$w/ld.lld"
 BLOOD_LLVM_BIN=$w BLOOD_CPU=generic blood build bernel --emit staticlib --lto full -o out/blood.a
 [ -n "$(ls out/bc)" ] || { echo 'error: Blood gave lld no bitcode'; exit 1; }
-units=
+units= objects=
 for f in out/bc/*; do
+  # Since 0.0.29 the names of functions, for the message when a check fails, come as an object file. That is for the end.
+  if [ "$(head -c 2 "$f")" != BC ]; then objects="$objects $f"; continue; fi
   if llvm-nm "$f" 2>/dev/null | grep -q ' __blood_rt_init$'; then continue; fi
   units="$units $f"
 done
@@ -49,7 +51,7 @@ llvm-objcopy --strip-sections out/vdso.so out/vdso.bin
 [ "$(wc -c < out/vdso.bin)" = 4096 ] || { echo "error: the page for programs has $(wc -c < out/vdso.bin) bytes"; exit 1; }
 clang -target x86_64-unknown-none-elf -c arch/boot.S -o out/boot.o
 
-link() { ld.lld -T arch/kernel.ld -z max-page-size=4096 --gc-sections -o "$1" out/boot.o out/kernel.o $2; }
+link() { ld.lld -T arch/kernel.ld -z max-page-size=4096 --gc-sections -o "$1" out/boot.o out/kernel.o $objects $2; }
 link out/pass1 ''
 tools/ksyms.sh out/pass1 > out/ksyms.S
 clang -target x86_64-unknown-none-elf -c out/ksyms.S -o out/ksyms.o

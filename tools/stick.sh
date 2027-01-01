@@ -17,7 +17,9 @@ done
 
 if [ ! -e out/BOOTX64.EFI ] || [ out/linked.ll -nt out/BOOTX64.EFI ] || [ metal/loader.ll -nt out/BOOTX64.EFI ]; then
   # UEFI's calling rules want a check for each 4 KiB of stack, from a function only Windows has. Ours is small.
-  sed -e 's/^target datalayout = .*/target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"/' \
+  # The names of functions aren't in there since Blood 0.0.29, see build.sh. This program doesn't read them, so they stay empty.
+  sed -e 's/^\(@\.fn_[0-9a-f]*\) = external hidden constant i8/\1 = internal constant i8 0/' \
+    -e 's/^target datalayout = .*/target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"/' \
     -e 's/^target triple = .*/target triple = "x86_64-unknown-windows"/' \
     -e 's/"probe-stack"="inline-asm" "stack-probe-size"="4096"/"no-stack-arg-probe"/' out/linked.ll > out/loader-in.ll
   llvm-link out/loader-in.ll metal/loader.ll -S -o out/loader-linked.ll
