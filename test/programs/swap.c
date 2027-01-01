@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -394,6 +395,114 @@ static void limited_back(void) {
     CHECK(field("/proc/meminfo", "SwapFree:") == field("/proc/meminfo", "SwapTotal:"));
 }
 
+// The disk is full, and some memory is free. A group with a limit gets what it may have, also of what was on the disk before
+// it joined. Who wants more ends, and nobody else.
+#define MIB ((size_t)1 << 20)
+#define BLOCKS 256
+static void full(void) {
+    static uint64_t *block[BLOCKS]; static unsigned char here[256], cold[BLOCKS]; int n = 0, gone = 0, away = 0;
+    for (; field("/proc/meminfo", "SwapFree:") > 64; n++) {
+        CHECK(n < BLOCKS && (block[n] = mmap(NULL, MIB, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0)) != MAP_FAILED);
+        for (size_t i = 0; i < 256; i++) block[n][i * 512] = word(n * 256 + i);
+    }
+    for (int i = 0; i < n; i++) {
+        int in = 0;
+        CHECK(!mincore(block[i], MIB, here));
+        for (int j = 0; j < 256; j++) in += here[j] & 1;
+        if (in == 256 && gone < 32) { CHECK(!munmap(block[i], MIB)); block[i] = NULL, gone++; }
+        else if (!in) cold[i] = 1, away++;
+    }
+    printf("(%d MiB, %d of them only on the disk, %ld KiB of it free, %ld KiB of memory)\n", n - gone, away, field("/proc/meminfo", "SwapFree:"), field("/proc/meminfo", "MemFree:"));
+    CHECK(gone == 32 && away > 16);
+    for (int kind = 0; kind < 3; kind++) {
+        pid_t child = fork();
+        if (!child) {
+            if (!kind) enter_group("16777216"); else if (kind == 1) put(GROUP "/a/b/cgroup.procs", "0");
+            for (int i = 0, seen = 0; i < n && seen < 6; i++) if (cold[i]) { seen++; for (size_t j = 0; j < 256; j++) { CHECK(block[i][j * 512] == word(i * 256 + j)); if (j % 2) block[i][j * 512] = 1; } }
+            takes((kind == 1 ? 24 : 6) * 256);
+            _exit(0);
+        }
+        int status;
+        CHECK(child > 0 && waitpid(child, &status, 0) == child);
+        CHECK(kind == 1 ? WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL : !status);
+        CHECK(group_bytes() < 2 * 1024 * 1024);
+    }
+    for (int i = 0; i < n; i++) if (block[i]) for (size_t j = 0; j < 256; j++) CHECK(block[i][j * 512] == word(i * 256 + j));
+}
+
+// Nothing is only on the disk, and threads change pages that are there as well. So slots are on their way back while the disk
+// is given up, and that must do.
+#define LEFT (32 * 256)
+static uint64_t *left; static atomic_int ready, go; static int writers;
+static void *leaves(void *arg) {
+    atomic_fetch_add(&ready, 1);
+    while (!atomic_load(&go)) ;
+    // Not in order: the first ones may all be without a copy on the disk.
+    for (size_t i = (size_t)arg; i < LEFT; i += writers) left[i * 1237 % LEFT * 512] ^= 1;
+    return NULL;
+}
+static void leave(int rounds) {
+    writers = sysconf(_SC_NPROCESSORS_ONLN) - 1; if (writers < 1) writers = 1; if (writers > 15) writers = 15;
+    // Low, because who looks for pages to put away begins there.
+    CHECK((left = mmap((void *)0x10000000, LEFT * PAGE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0)) != MAP_FAILED);
+    for (size_t i = 0; i < LEFT; i++) left[i * 512] = word(i);
+    long least = 1l << 60; int busy = 0;
+    for (int n = 0; n < rounds; n++) {
+        for (int k = 0; k < 9; k++) {
+            int away = 0;
+            takes(100 * 256);
+            CHECK(!mincore(left, LEFT * PAGE, resident));
+            for (size_t i = 0; i < LEFT; i++) away += !resident[i];
+            if (away > 2048) break;
+        }
+        do for (size_t i = 0; i < LEFT; i++) CHECK(left[i * 512] == (word(i) ^ (n & 1))); while (field("/proc/self/status", "VmSwap:"));
+        long kept = field("/proc/meminfo", "SwapCached:"); if (kept < least) least = kept;
+        pthread_t t[15];
+        atomic_store(&ready, 0), atomic_store(&go, 0);
+        for (long i = 0; i < writers; i++) CHECK(!pthread_create(&t[i], NULL, leaves, (void *)i));
+        while (atomic_load(&ready) < writers) sched_yield();
+        atomic_store(&go, 1);
+        for (volatile int i = 0; i < n * 20000; i++) ;
+        if (swapoff(DISK)) { CHECK(errno == EBUSY); busy++; } else CHECK(!swapon(DISK, 0));
+        for (int i = 0; i < writers; i++) CHECK(!pthread_join(t[i], NULL));
+    }
+    for (size_t i = 0; i < LEFT; i++) CHECK(left[i * 512] == (word(i) ^ (rounds & 1)));
+    printf("(%d rounds, %d threads, at least %ld KiB kept, %d times busy)\n", rounds, writers, least, busy);
+    CHECK(least > 1024 && !busy);
+}
+
+// Some places of the disk can't be read. Who wants a page from there gets an error each time, and never something else.
+// The others around it are fine.
+static __thread sigjmp_buf out; static atomic_uchar bad[PAGES]; static uint64_t *some;
+static void broken(int n) { (void)n; siglongjmp(out, 1); }
+static void *sees(void *arg) {
+    uint64_t s = (size_t)arg * 977 + 5;
+    for (size_t k = 0; k < PAGES / 2 + PAGES / 32; k++) {
+        volatile size_t i = k < PAGES / 2 ? (k + (size_t)arg * 4096) % PAGES : draw(&s) % PAGES;
+        if (sigsetjmp(out, 1)) { atomic_store(&bad[i], 1); continue; }
+        uint64_t a = ((volatile uint64_t *)some)[i * 512], b = ((volatile uint64_t *)some)[i * 512 + 511];
+        CHECK(a == word(i) && b == ~word(i) && !atomic_load(&bad[i]));
+    }
+    return NULL;
+}
+static void broken_reads(void) {
+    struct sigaction sa = {.sa_handler = broken}; pthread_t t[8]; int pair[2], n = 0;
+    CHECK((some = mmap(NULL, (size_t)PAGES * PAGE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0)) != MAP_FAILED);
+    for (size_t i = 0; i < PAGES; i++) some[i * 512] = word(i), some[i * 512 + 511] = ~word(i);
+    CHECK(!sigaction(SIGBUS, &sa, NULL) && !pipe(pair));
+    for (long i = 0; i < 8; i++) CHECK(!pthread_create(&t[i], NULL, sees, (void *)i));
+    for (int i = 0; i < 8; i++) CHECK(!pthread_join(t[i], NULL));
+    for (size_t i = 0; i < PAGES; i++) if (atomic_load(&bad[i])) {
+        n++;
+        CHECK(write(pair[1], some + i * 512, 8) == -1 && errno == EFAULT);
+        if (!sigsetjmp(out, 1)) { some[i * 512] = 5; CHECK(0); }
+        CHECK(mmap(some + i * 512, PAGE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0) != MAP_FAILED && !some[i * 512]);
+        some[i * 512] = word(i);
+    }
+    printf("(%d pages were lost)\n", n);
+    CHECK(n > 0 && n <= 3);
+}
+
 int main(int argc, char **argv) {
     setbuf(stdout, NULL);
     mkdir("/dev", 0755);
@@ -435,6 +544,9 @@ int main(int argc, char **argv) {
         else if (!strncmp(argv[1], "squeezed", 8)) { int a, b, c; CHECK(sscanf(argv[1] + 8, "%d,%d,%d", &a, &b, &c) == 3); squeezed(a, b, c); }
         else if (back) limited_back();
         else if (!strcmp(argv[1], "kept")) kept();
+        else if (!strcmp(argv[1], "full")) full();
+        else if (!strcmp(argv[1], "broken")) broken_reads();
+        else if (!strncmp(argv[1], "leave", 5)) leave(atoi(argv[1] + 5));
         else if (!strcmp(argv[1], "crowd")) crowd();
         else if (!strcmp(argv[1], "crowd-any")) any = 1, crowd();
         else if (!strncmp(argv[1], "contend", 7)) contend(atoi(argv[1] + 7));
@@ -456,6 +568,6 @@ int main(int argc, char **argv) {
     CHECK(!swapoff(DISK));
     CHECK(field("/proc/meminfo", "SwapTotal:") == 0);
     CHECK(!swapon(DISK, 0) && !swapoff(DISK));
-    puts(read_error ? "failed read signalled" : write_error ? "failed writes rolled back" : limited ? "limit kept" : near ? "room under a limit kept" : !strncmp(argv[1], "squeezed", 8) ? "six pages at once" : back ? "a group with a limit keeps no copies" : *argv[1] == 'c' ? "copies make room" : group ? "group round trip passed" : "swap round trip passed");
+    puts(*argv[1] == 'f' ? "a group with a limit beside a full disk" : !strcmp(argv[1], "broken") ? "only what was lost is an error" : *argv[1] == 'l' && argv[1][1] == 'e' ? "the disk goes while pages change" : read_error ? "failed read signalled" : write_error ? "failed writes rolled back" : limited ? "limit kept" : near ? "room under a limit kept" : !strncmp(argv[1], "squeezed", 8) ? "six pages at once" : back ? "a group with a limit keeps no copies" : *argv[1] == 'c' ? "copies make room" : group ? "group round trip passed" : "swap round trip passed");
     return 0;
 }

@@ -28,6 +28,9 @@ run_guest squeezed 'six pages at once'
 run_guest back 'a group with a limit keeps no copies'
 run_guest crowd 'copies make room'
 run_guest contend12 'copies make room'
+run_guest full 'a group with a limit beside a full disk'
+run_guest leave12 'the disk goes while pages change'
+CPUS=16 run_guest leave12 'the disk goes while pages change'
 # Room for a copy of every page, or most would give up theirs.
 truncate -s 256M "$DISK"
 mkswap -q "$DISK"
@@ -50,3 +53,6 @@ for op in write read; do
     if [ "$op" = read ]; then run_guest read 'failed read signalled'
     else run_guest write 'failed writes rolled back'; fi
 done
+# Several places that can't be read, in the middle of what is read at once.
+for sector in 8 8000 40000; do printf '[inject-error]\nevent = "read_aio"\nerrno = "5"\nonce = "off"\niotype = "read"\nsector = "%s"\n' $sector; done > "$work/errors"
+for n in 2 16; do CPUS=$n run_guest broken 'only what was lost is an error'; done
