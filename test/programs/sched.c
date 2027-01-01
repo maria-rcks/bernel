@@ -61,7 +61,8 @@ static void two(int show) {
             woke[0] = woke[1] = 0, rung = stamp(); for (int i = 0; i < 2; i++) __atomic_add_fetch(&bells[i], 1, __ATOMIC_RELEASE), syscall(SYS_futex, &bells[i], 1, 1, 0, 0, 0);
             while (!woke[0] || !woke[1]) if (stamp() - rung > 100000000) break; for (int i = 0; i < 2; i++) late[i][k] = (woke[i] ? woke[i] : stamp()) - rung, many[i] += late[i][k] > 1000000;
             // Pauses of all lengths, so idle processors are in every state: looking, halting, halted.
-            long until = stamp() + busy * 2000000 + k * 7919l % 300000; while (stamp() < until) {}
+            // They begin when the first is done, also where the second only runs after it: a processor that halts for longer wakes later.
+            long until = stamp(); if (busy && until < woke[0] + 2000000) until = woke[0] + 2000000; until += k * 7919l % 300000; while (stamp() < until) {}
         } } while ((many[0] > rounds / 50 || (many[1] > rounds / 50 && (sysconf(_SC_NPROCESSORS_ONLN) > 2 || !busy))) && ++tries < 4);
         for (int i = 0; i < 2; i++) qsort(late[i], rounds, 8, longer);
         printf("two woken in a row%s: the first late %d, the second late %d\n", busy ? ", the first stays busy" : "", many[0] > rounds / 50, sysconf(_SC_NPROCESSORS_ONLN) > 2 || !busy ? many[1] > rounds / 50 : 0);
