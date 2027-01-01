@@ -134,6 +134,11 @@ pub fn file_move(f: u64, whole: Buf, at: u64, write: bool) -> u64 needs { Hw } f
     while true {
         let place: u64 = if at == HERE { HERE } else { at + done }
         let r = file_try(f, mut b, place, write)
+        if write && file_flags(f) & O_ASYNC != 0 && r is .Err(e) && e.code == EAGAIN.code {
+            // Said first and tried again then, or room that comes in between would be no news.
+            async_full(f)
+            r = file_try(f, mut b, place, write)
+        }
         if r is .Err(e) && e.code == EAGAIN.code && file_flags(f) & O_NONBLOCK == 0 {
             let queue = kind_queue(f, write)
             let events: u64 = if write { OUT } else { IN }

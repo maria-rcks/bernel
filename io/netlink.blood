@@ -78,7 +78,7 @@ pub fn netlink_receive(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
     }
     mutex_unlock(a.s + U_TAKING)
     let n = unpack(r)?
-    if Hw.vr64(a.s + U_FIRST) != 0 { wake(a.s + S_READERS, IN, 1) }
+    if Hw.vr64(a.s + U_FIRST) != 0 { wake(a.s + S_READERS, IN | PASSED_ON, 1) }
     n
 }
 

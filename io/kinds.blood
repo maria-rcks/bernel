@@ -400,4 +400,4 @@ pub fn io_interrupt(vector: u64) needs { Hw } {
 }
 
 /// A waiter that isn't a thread was woken. The queue is locked, so only note it and wake someone else.
-pub fn io_fired(who: u64, events: u64) needs { Hw } { epoll_fired(who) }
+pub fn io_fired(who: u64, events: u64) needs { Hw } { epoll_fired(who, events) }

@@ -1328,6 +1328,14 @@ fn call_ioctl(fd: u64, what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
             file_drop(f)
             return 0
         }
+        0x5452 => {
+            let on = get_user32(at)? != 0
+            let f = fd_file(fd)?
+            let r = try async_set(f, fd, on)
+            file_drop(f)
+            if unpack(r)? == 0 { fail ENOTTY }
+            return 0
+        }
         _ => {}
     }
     let f = fd_file(fd)?

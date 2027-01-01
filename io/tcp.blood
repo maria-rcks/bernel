@@ -1759,7 +1759,7 @@ pub fn tcp_accept(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
     }
     unlock(l + U_QUEUE, flags)
     if t == 0 { fail EAGAIN }
-    if Hw.vr64(l + U_FIRST) != 0 { wake(l + S_READERS, IN, 1) }
+    if Hw.vr64(l + U_FIRST) != 0 { wake(l + S_READERS, IN | PASSED_ON, 1) }
     t
 }
 
@@ -2063,7 +2063,7 @@ pub fn tcp_receive(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
         tcp_leave(t)
         net_run()
     }
-    if Hw.vr64(Hw.r64(t + TC_FRONT) + P_NEXT) != 0 { wake(t + S_READERS, IN, 1) }
+    if Hw.vr64(Hw.r64(t + TC_FRONT) + P_NEXT) != 0 { wake(t + S_READERS, IN | PASSED_ON, 1) }
     n
 }
 

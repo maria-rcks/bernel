@@ -19,6 +19,12 @@
 #include <sys/timerfd.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <sys/inotify.h>
+#include <sys/mount.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -49,8 +55,29 @@ static void *worker(void *a) {
     }
 }
 
+// ---- files that call: O_ASYNC, who hears of it, and what the signal says
+#define si_t(name, ...) do { errno = 0; long r_ = (long)(__VA_ARGS__); printf("%s: %ld %s\n", name, r_, r_ < 0 ? strerror(errno) : ""); } while (0)
+static sigset_t si_set; static int si_me;
+static void si_hear(const char *what) { siginfo_t i; struct timespec t = {0, 60000000}; int n = 0; printf("%s:", what); while (n++ < 4) { int s = sigtimedwait(&si_set, &i, &t); if (s < 0) break; if (i.si_code == SI_KERNEL || i.si_code == SI_USER) printf(" signal %d code %d", s, i.si_code); else printf(" signal %d code %d band %lx fd %s", s, i.si_code, i.si_band, i.si_fd >= 0 ? "given" : "none"); t.tv_nsec = 30000000; } puts(n == 1 ? " nothing" : ""); }
+static int si_on(int f, int v) { return ioctl(f, FIOASYNC, &v); }
+static void si_pairs(const char *what, int a, int b, int stream) { printf("-- %s\n", what); char c[9]; si_t("owner at first", fcntl(a, F_GETOWN)); si_t("on", si_on(a, 1)); si_t("flags", !!(fcntl(a, F_GETFL) & O_ASYNC)); write(b, "x", 1), si_hear("no owner"); read(a, c, 9), si_hear("read"); si_t("own", fcntl(a, F_SETOWN, si_me)); si_t("owner is me", fcntl(a, F_GETOWN) == si_me); si_hear("owner si_set"); write(b, "x", 1), si_hear("one byte"); write(b, "x", 1), si_hear("another"); read(a, c, 9), si_hear("read"); si_t("signal", fcntl(a, F_SETSIG, SIGRTMIN + 1)); si_t("which", fcntl(a, F_GETSIG) - SIGRTMIN); write(b, "x", 1), si_hear("with words"); si_t("signal usual", fcntl(a, F_SETSIG, SIGIO)); write(b, "x", 1), si_hear("with words, usual"); si_t("signal of its own", fcntl(a, F_SETSIG, SIGCHLD)); write(b, "x", 1), si_hear("SIGCHLD"); fcntl(a, F_SETSIG, 0);
+    si_t("off", si_on(a, 0)); write(b, "x", 1), si_hear("off"); si_t("on by flags", fcntl(a, F_SETFL, O_ASYNC | O_NONBLOCK)); write(b, "x", 1), si_hear("on by flags"); while (read(a, c, 9) > 0) {} si_hear("emptied"); if (stream) { char big[4096] = {0}; int fl = fcntl(a, F_GETFL); long n = 0; if (!(fl & O_WRONLY) && what[0] == 'u') { while (write(a, big, 4096) > 0) n++; printf("filled %d\n", n > 1), fcntl(b, F_SETFL, O_NONBLOCK); si_hear("full"); while (read(b, big, 4096) > 0) {} si_hear("room again"); } } close(b), si_hear("the other closes"); close(a); si_hear("closed"); }
+static void calls(void) {
+
+    setvbuf(stdout, 0, _IOLBF, 1 << 15); setpgid(0, 0); si_me = getpid(); sigemptyset(&si_set), sigaddset(&si_set, SIGIO), sigaddset(&si_set, SIGCHLD), sigaddset(&si_set, SIGRTMIN + 1), sigprocmask(SIG_BLOCK, &si_set, 0); int p[2];
+    mkdir("/dev", 0755), mount("dev", "/dev", "devtmpfs", 0, 0);
+    socketpair(AF_UNIX, SOCK_STREAM, 0, p), si_pairs("unix stream", p[0], p[1], 1); socketpair(AF_UNIX, SOCK_DGRAM, 0, p), si_pairs("unix datagrams", p[0], p[1], 0); pipe(p), si_pairs("pipe", p[0], p[1], 1);
+    int l = socket(AF_INET, SOCK_STREAM, 0); { struct ifreq q = {"lo"}; q.ifr_flags = IFF_UP | IFF_RUNNING; ioctl(l, SIOCSIFFLAGS, &q); } struct sockaddr_in a = {AF_INET, htons(7777), {htonl(INADDR_LOOPBACK)}}; bind(l, (void *)&a, sizeof a), listen(l, 5); puts("-- listening"); si_on(l, 1), fcntl(l, F_SETOWN, si_me); int c = socket(AF_INET, SOCK_STREAM, 0); connect(c, (void *)&a, sizeof a); si_hear("somebody comes"); int s = accept(l, 0, 0); si_hear("accepted"); si_t("the new one's flags", !!(fcntl(s, F_GETFL) & O_ASYNC)); si_t("the new one's owner", fcntl(s, F_GETOWN)); fcntl(s, F_SETFL, O_ASYNC), fcntl(s, F_SETOWN, si_me); write(c, "x", 1), si_hear("tcp, a byte"); close(c), si_hear("tcp, closed"); close(s), close(l);
+    puts("-- owners"); socketpair(AF_UNIX, SOCK_STREAM, 0, p); si_on(p[0], 1); si_t("the group", fcntl(p[0], F_SETOWN, -si_me)); si_t("is it", syscall(SYS_fcntl, p[0], F_GETOWN, 0) == -si_me); write(p[1], "x", 1), si_hear("group"); si_t("nobody", fcntl(p[0], F_SETOWN, 0)); si_t("who", fcntl(p[0], F_GETOWN)); write(p[1], "x", 1), si_hear("nobody"); si_t("no such", fcntl(p[0], F_SETOWN, 31999)); si_t("no such group", fcntl(p[0], F_SETOWN, -31999)); si_t("lowest", fcntl(p[0], F_SETOWN, 0x80000000));
+    struct f_owner_ex o = {F_OWNER_TID, gettid()}; si_t("a thread", fcntl(p[0], F_SETOWN_EX, &o)); o = (struct f_owner_ex){9, 9}; si_t("asked", fcntl(p[0], F_GETOWN_EX, &o)); printf("type %d mine %d\n", o.type, o.pid == gettid()); write(p[1], "x", 1), si_hear("thread"); o = (struct f_owner_ex){7, 1}; si_t("strange type", fcntl(p[0], F_SETOWN_EX, &o)); si_t("strange signal", fcntl(p[0], F_SETSIG, 65)); si_t("below", fcntl(p[0], F_SETSIG, -1)); o = (struct f_owner_ex){F_OWNER_PGRP, si_me}; si_t("a group", fcntl(p[0], F_SETOWN_EX, &o)); si_t("by the old call", syscall(SYS_fcntl, p[0], F_GETOWN, 0) == -si_me);
+    int w = si_me, g = 0; si_t("FIOSETOWN", ioctl(p[0], 0x8901, &w)); si_t("SIOCGPGRP", ioctl(p[0], 0x8904, &g)); printf("me %d\n", g == si_me); w = -si_me; si_t("SIOCSPGRP", ioctl(p[0], 0x8902, &w)); si_t("FIOGETOWN", ioctl(p[0], 0x8903, &g)); printf("group %d\n", g == -si_me);
+    puts("-- who may"); fcntl(p[0], F_SETOWN, si_me); int kid = fork(); if (!kid) { setuid(5); int x = fcntl(p[0], F_SETOWN, getppid()); printf("a user names root: %d\n", x), fflush(stdout), write(p[1], "x", 1), _exit(0); } sigset_t ch; waitpid(kid, 0, 0); { siginfo_t i; struct timespec t = {0, 60000000}; int n = 0, io = 0; while (sigtimedwait(&si_set, &i, &t) > 0) if (i.si_signo == SIGIO) io++; printf("root heard %d\n", io); }
+    puts("-- kinds"); int f; f = open("/file", O_CREAT | O_RDWR, 0600); si_t("a file", si_on(f, 1)); si_t("by flags", fcntl(f, F_SETFL, O_ASYNC)); si_t("owner of a file", fcntl(f, F_SETOWN, si_me)); si_t("is me", fcntl(f, F_GETOWN) == si_me); close(f); f = eventfd(0, 0); si_t("eventfd", si_on(f, 1)); close(f); f = inotify_init(); si_t("inotify", si_on(f, 1)); fcntl(f, F_SETOWN, si_me); inotify_add_watch(f, "/", IN_CREATE); close(open("/made", O_CREAT, 0600)); si_hear("something made"); close(f); f = open("/dev/null", O_RDWR); si_t("null", si_on(f, 1)); close(f); si_t("no descriptor", si_on(99, 1)); si_t("bad address", ioctl(p[0], FIOASYNC, (int *)8));
+    puts("-- copies"); int d = dup(p[0]); fcntl(p[0], F_SETOWN, si_me); close(p[0]); si_hear("one of two closed"); write(p[1], "x", 1), si_hear("by the other"); close(d); write(p[1], "x", 1), si_hear("both closed"); }
+
 int main(void) {
     setvbuf(stdout, 0, _IOLBF, 0);
+    if (!fork()) calls(), exit(0); wait(0);
     int a[2], b[2]; char room[70000];
     pipe2(a, O_NONBLOCK), pipe2(b, O_NONBLOCK);
     ep = epoll_create1(EPOLL_CLOEXEC);

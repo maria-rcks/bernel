@@ -139,6 +139,7 @@ pub fn timers_run() needs { Hw } {
     Hw.store_rel64(Hw.at_k_vars() + V_TIMERS_WAITER, this_thread())
     while true {
         sleep_prepare()
+        callers_send()
         let soonest = NEVER
         timers_lock()
         let now = nanos()
@@ -153,6 +154,12 @@ pub fn timers_run() needs { Hw } {
         // Whoever added one since woke this thread, and then it doesn't sleep.
         sleep_until(soonest)
     }
+}
+
+/// Have that thread look again.
+pub fn timers_watcher_wake() needs { Hw } {
+    let watcher = Hw.load_acq64(Hw.at_k_vars() + V_TIMERS_WAITER)
+    if watcher != 0 { thread_wake(watcher) }
 }
 
 fn timer_over(t: u64, now: u64) needs { Hw } {

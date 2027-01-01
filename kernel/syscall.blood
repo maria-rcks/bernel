@@ -728,11 +728,18 @@ fn fcntl(fd: u64, what: u64, value: u64) -> u64 needs { Hw } fails { Errno } {
         4 => {
             let f = fd_file(fd)?
             let can = O_APPEND | O_NONBLOCK
+            // A kind without news doesn't mind being asked for them.
+            let r = try async_set(f, fd, value & O_ASYNC != 0)
+            if r is .Err(e) {
+                file_drop(f)
+                fail e
+            }
             Hw.vw64(f + O_FLAGS, (file_flags(f) & (can ^ 0xffff_ffff_ffff_ffff)) | (value & can))
             file_drop(f)
             0
         }
         5 | 6 | 7 | 36 | 37 | 38 => lock_control(fd, what, value)?,
+        8 | 9 | 10 | 11 | 15 | 16 => async_control(fd, what, value)?,
         1031 | 1032 => {
             let f = fd_file(fd)?
             let p = match file_kind(f) {

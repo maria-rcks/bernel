@@ -157,6 +157,10 @@ fn ask_do(f: u64, mut a: Ask) -> u64 needs { Hw } fails { Errno } {
     let now = a.flags & MSG_DONTWAIT != 0 || file_flags(f) & O_NONBLOCK != 0
     while true {
         let r = ask_try(mut a)
+        if write && file_flags(f) & O_ASYNC != 0 && r is .Err(e) && e.code == EAGAIN.code {
+            async_full(f)
+            r = ask_try(mut a)
+        }
         if now || !(r is .Err(e) && e.code == EAGAIN.code) { return unpack(r)? }
         let queue = if write { a.room } else { a.s + S_READERS }
         let events: u64 = if write { OUT } else { IN }
@@ -934,6 +938,17 @@ pub fn socket_ioctl(f: u64, what: u64, at: u64) -> u64 needs { Hw } fails { Errn
     match what & 0xffff_ffff {
         0x541b => put_user32(at, (if is_unix(s) { unix_waiting(s)? } else { inet_waiting(s)? }).to_u32())?,
         0x5411 => put_user32(at, (if is_unix(s) { unix_unread(s) } else { inet_unread(s) }).to_u32())?,
+        // Who hears of it, by an older way.
+        0x8901 | 0x8902 => {
+            let n = get_user32(at)?.to_u64()
+            if n == 0x8000_0000 { fail EINVAL }
+            if n < 0x8000_0000 { async_owner_set(f, 2, n)? } else { async_owner_set(f, 3, 0x1_0000_0000 - n)? }
+        }
+        0x8903 | 0x8904 => {
+            let kind: u64 = 0
+            let id = async_owner(f, mut kind)
+            put_user32(at, (if kind == 3 { past_zero(id) & 0xffff_ffff } else { id }).to_u32())?
+        }
         n if n >> 8 == 0x89 => interface_ioctl(n, at)?,
         _ => fail ENOTTY,
     }

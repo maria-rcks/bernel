@@ -1,0 +1,297 @@
+/// Files that send a signal when they have news: `O_ASYNC`, and who gets it.
+///
+/// Such a file has an item like one that an epoll file watches, only that it belongs to none. It waits in the file's queues. What
+/// wakes it holds a queue's lock, under which no signal may be sent, so it only puts the item on a list. The thread that sends
+/// the signals of timers sends these, too.
+namespace bernel
+
+pub const O_ASYNC: u64 = 0x2000
+
+// In the place of what only epoll needs. Under the mutex over who watches what, but for the last two.
+/// 1 for a thread, 2 for a process, 3 for a group of them, 0 for nobody.
+const CA_KIND: u64 = 152
+const CA_ID: u64 = 160
+/// The process it was, as its number may come again.
+const CA_SERIAL: u64 = 184
+/// Which signal, or 0 for `SIGIO` without more words.
+const CA_SIGNAL: u64 = 192
+/// Who said so, by the real and the effective user, 4 bytes each: that is whose right it takes to signal them.
+const CA_USERS: u64 = 232
+/// What it has heard since its last signal.
+const CA_HEARD: u64 = 240
+/// 1 once somebody found no room to write. Only then is new room news.
+const CA_FULL: u64 = 248
+
+/// A spin lock over the list, and its first item. In the rest of the line of [[V_TEST_LOCK]], which only tests use.
+const V_CALLERS: u64 = 4256
+const V_CALLERS_FIRST: u64 = 4272
+
+const SIGIO: u64 = 29
+
+/// The item of a file that calls, or 0. With the mutex.
+fn caller_of(f: u64) -> u64 needs { Hw } {
+    let w = Hw.r64(f + O_WATCHED)
+    while w != 0 && Hw.r64(w + WA_EPOLL) != 0 { w = Hw.r64(w + WA_SAME_NEXT) }
+    w
+}
+
+fn caller_made(f: u64) -> u64 needs { Hw } fails { Errno } {
+    let w = caller_of(f)
+    if w != 0 { return w }
+    w = object_new(K_WATCH)?
+    Hw.w64(w + WA_FILE, f)
+    let same = Hw.r64(f + O_WATCHED)
+    Hw.w64(w + WA_SAME_NEXT, same)
+    if same != 0 { Hw.w64(same + WA_SAME_BEFORE, w) }
+    Hw.vw64(f + O_WATCHED, w)
+    w
+}
+
+/// The file closes, or stops to call. With the mutex. What it has heard and not said is forgotten.
+fn caller_stop(w: u64) needs { Hw } {
+    watch_leave(w)
+    let flags = lock_irq(Hw.at_k_vars() + V_CALLERS)
+    if Hw.r64(w + WA_ON) != 0 {
+        let at = Hw.at_k_vars() + V_CALLERS_FIRST
+        while Hw.r64(at) != w { at = Hw.r64(at) + WA_READY_NEXT }
+        Hw.w64(at, Hw.r64(w + WA_READY_NEXT))
+        Hw.w64(w + WA_ON, 0)
+    }
+    unlock(Hw.at_k_vars() + V_CALLERS, flags)
+}
+
+/// A queue woke it. That queue is locked, and interrupts are off.
+fn caller_fired(w: u64, events: u64) needs { Hw } {
+    if events & PASSED_ON != 0 { return }
+    if events & OUT != 0 && Hw.swap64(w + CA_FULL, 0) == 0 && events & (OUT ^ NONE) == 0 { return }
+    let flags = lock(Hw.at_k_vars() + V_CALLERS)
+    Hw.w64(w + CA_HEARD, Hw.r64(w + CA_HEARD) | events)
+    if Hw.r64(w + WA_ON) == 0 {
+        Hw.w64(w + WA_ON, 1)
+        Hw.w64(w + WA_READY_NEXT, global(V_CALLERS_FIRST))
+        set_global(V_CALLERS_FIRST, w)
+    }
+    unlock(Hw.at_k_vars() + V_CALLERS, flags)
+    timers_watcher_wake()
+}
+
+/// Send what waits. Only the thread of the timers does.
+pub fn callers_send() needs { Hw } {
+    while global(V_CALLERS_FIRST) != 0 {
+        let flags = lock_irq(Hw.at_k_vars() + V_CALLERS)
+        let w = global(V_CALLERS_FIRST)
+        // Copied, because without the lock the file may close.
+        let kind: u64 = 0
+        let id: u64 = 0
+        let serial: u64 = 0
+        let sig: u64 = 0
+        let users: u64 = 0
+        let heard: u64 = 0
+        let fd: u64 = 0
+        if w != 0 {
+            set_global(V_CALLERS_FIRST, Hw.r64(w + WA_READY_NEXT))
+            Hw.w64(w + WA_ON, 0)
+            heard = Hw.r64(w + CA_HEARD)
+            Hw.w64(w + CA_HEARD, 0)
+            kind = Hw.r64(w + CA_KIND)
+            id = Hw.r64(w + CA_ID)
+            serial = Hw.r64(w + CA_SERIAL)
+            sig = Hw.r64(w + CA_SIGNAL)
+            users = Hw.r64(w + CA_USERS)
+            fd = Hw.r64(w + WA_FD)
+        }
+        unlock(Hw.at_k_vars() + V_CALLERS, flags)
+        if kind == 0 { continue }
+        let family = family_lock()
+        if kind == 3 {
+            let r = process_first()
+            while r != 0 {
+                if Hw.r64(r + R_GROUP) == id { caller_tell(r, 0, sig, users, heard, fd) }
+                r = process_after(r)
+            }
+        } else {
+            let t: u64 = if kind == 1 { thread_find(id) } else { 0 }
+            let r = if kind == 1 { if t == 0 { 0 } else { Hw.r64(t + T_PROCESS) } } else { process_find(id) }
+            if r != 0 && Hw.r64(r + R_SERIAL) == serial { caller_tell(r, t, sig, users, heard, fd) }
+        }
+        family_unlock(family)
+    }
+}
+
+/// One signal. With the family locked.
+fn caller_tell(r: u64, t: u64, sig: u64, users: u64, heard: u64, fd: u64) needs { Hw } {
+    let real = users & 0xffff_ffff
+    let now = users >> 32
+    let its = Hw.vr64(r + R_UID) & 0xffff_ffff
+    let saved = Hw.vr64(r + R_SUID) & 0xffff_ffff
+    if now != 0 && now != its && now != saved && real != its && real != saved { return }
+    if sig == 0 {
+        signal_post(r, t, SIGIO, 0x80, 0, 0)
+        return
+    }
+    // What happened, as a number and as the bits of `poll`.
+    let why: u64 = 1
+    let band: u64 = 0x41
+    if heard & IN == 0 {
+        if heard & OUT != 0 { why = 2; band = 0x304 }
+        if heard & HUP != 0 { why = 6; band = 0x18 } else { if heard & ERR != 0 { why = 4; band = 8 } }
+    }
+    // Signals with a meaning of their own say that it isn't meant here.
+    let own = sig != SIGIO && (0x8000_0000u64 | 1 << 3 | 1 << 4 | 1 << 6 | 1 << 7 | 1 << 10 | 1 << 16 | 1 << 30) >> (sig - 1) & 1 == 1
+    signal_post(r, t, sig, if own { 0xffff_fffb } else { why }, band, fd)
+}
+
+// ---- calls
+
+/// Switch it on or off for a file that descriptor `fd` names. 0 for a kind that has no news.
+pub fn async_set(f: u64, fd: u64, on: bool) -> u64 needs { Hw } fails { Errno } {
+    if (file_flags(f) & O_ASYNC != 0) == on { return 1 }
+    let can = match file_kind(f) { KIND_SOCKET | KIND_PIPE | KIND_FIFO | KIND_TERMINAL | KIND_PTY | KIND_NOTIFY => true, _ => false }
+    if !can { return 0 }
+    watch_lock()
+    let r: Result<u64, Errno> = try {
+        let w = caller_made(f)?
+        caller_stop(w)
+        if on {
+            Hw.w64(w + WA_FD, fd)
+            let _ = Hw.or64(f + O_FLAGS, O_ASYNC)
+            // Each end of a pipe has news of its own side only.
+            let access = file_flags(f) & 3
+            let sides: u64 = 0
+            if access != O_WRONLY {
+                wait_add(kind_queue(f, false), w + WA_READ, IN | RDHUP, (w + WA_READ) | 1)
+                sides = 1
+            }
+            if access != 0 {
+                wait_add(kind_queue(f, true), w + WA_WRITE, OUT, (w + WA_WRITE) | 1)
+                sides = sides | 2
+            }
+            Hw.w64(w + WA_JOINED, sides)
+        } else { let _ = Hw.and64(f + O_FLAGS, O_ASYNC ^ NONE) }
+        0
+    }
+    watch_unlock()
+    let _ = unpack(r)?
+    1
+}
+
+/// `F_SETOWN` and its relatives: who hears of a file. `kind` as in [[CA_KIND]], and number 0 for nobody.
+pub fn async_owner_set(f: u64, kind: u64, id: u64) needs { Hw } fails { Errno } {
+    let serial: u64 = 0
+    let there = id == 0
+    if id != 0 {
+        let family = family_lock()
+        if kind == 3 {
+            let r = process_first()
+            while r != 0 && !there {
+                there = Hw.r64(r + R_GROUP) == id
+                r = process_after(r)
+            }
+        } else {
+            let t: u64 = if kind == 1 { thread_find(id) } else { 0 }
+            let r = if kind == 1 { if t == 0 { 0 } else { Hw.r64(t + T_PROCESS) } } else { process_find(id) }
+            there = r != 0
+            if there { serial = Hw.r64(r + R_SERIAL) }
+        }
+        family_unlock(family)
+    }
+    if !there { fail ESRCH }
+    watch_lock()
+    let r: Result<u64, Errno> = try {
+        let w = caller_made(f)?
+        let flags = lock_irq(Hw.at_k_vars() + V_CALLERS)
+        Hw.w64(w + CA_KIND, if id == 0 { 0 } else { kind })
+        Hw.w64(w + CA_ID, id)
+        Hw.w64(w + CA_SERIAL, serial)
+        let me = this_process()
+        Hw.w64(w + CA_USERS, (Hw.vr64(me + R_UID) & 0xffff_ffff) | Hw.vr64(me + R_EUID) << 32)
+        unlock(Hw.at_k_vars() + V_CALLERS, flags)
+        0
+    }
+    watch_unlock()
+    let _ = unpack(r)?
+}
+
+/// The number, and in `kind` what it is of.
+pub fn async_owner(f: u64, mut kind: u64) -> u64 needs { Hw } {
+    watch_lock()
+    let w = caller_of(f)
+    let id: u64 = 0
+    let serial: u64 = 0
+    if w != 0 {
+        kind = Hw.r64(w + CA_KIND)
+        id = Hw.r64(w + CA_ID)
+        serial = Hw.r64(w + CA_SERIAL)
+    }
+    watch_unlock()
+    if kind == 2 {
+        let family = family_lock()
+        let r = process_find(id)
+        if r == 0 || Hw.r64(r + R_SERIAL) != serial { id = 0 }
+        family_unlock(family)
+    }
+    id
+}
+
+pub fn async_signal(f: u64, set: bool, sig: u64) -> u64 needs { Hw } fails { Errno } {
+    if set && sig > 64 { fail EINVAL }
+    watch_lock()
+    let r: Result<u64, Errno> = try {
+        let w = if set { caller_made(f)? } else { caller_of(f) }
+        if set { Hw.w64(w + CA_SIGNAL, sig) }
+        if set || w == 0 { 0 } else { Hw.r64(w + CA_SIGNAL) }
+    }
+    watch_unlock()
+    unpack(r)?
+}
+
+/// A write to a file that calls found no room.
+@inline(never)
+pub fn async_full(f: u64) needs { Hw } {
+    watch_lock()
+    let w = caller_of(f)
+    if w != 0 { Hw.vw64(w + CA_FULL, 1) }
+    watch_unlock()
+}
+
+/// What `fcntl` is asked about it.
+pub fn async_control(fd: u64, what: u64, value: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let r: Result<u64, Errno> = try {
+        match what {
+            8 => {
+                let n = value & 0xffff_ffff
+                if n == 0x8000_0000 { fail EINVAL }
+                if n < 0x8000_0000 { async_owner_set(f, 2, n)? } else { async_owner_set(f, 3, 0x1_0000_0000 - n)? }
+                0
+            }
+            9 => {
+                let kind: u64 = 0
+                let id = async_owner(f, mut kind)
+                if kind == 3 { past_zero(id) } else { id }
+            }
+            10 => async_signal(f, true, value & 0xffff_ffff)?,
+            11 => async_signal(f, false, 0)?,
+            15 => {
+                let kind = get_user32(value)?.to_u64()
+                let id = get_user32(value + 4)?.to_u64()
+                if kind > 2 { fail EINVAL }
+                async_owner_set(f, kind + 1, id)?
+                0
+            }
+            _ => {
+                let kind: u64 = 0
+                let id = async_owner(f, mut kind)
+                put_user32(value, (if kind == 0 { 0 } else { kind - 1 }).to_u32())?
+                put_user32(value + 4, id.to_u32())?
+                0
+            }
+        }
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+/// A number below zero.
+@overflow(wrap)
+fn past_zero(n: u64) -> u64 { 0 - n }

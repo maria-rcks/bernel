@@ -80,6 +80,12 @@ pub fn watched_file_ends(f: u64) needs { Hw } {
     while Hw.r64(f + O_WATCHED) != 0 {
         let w = Hw.r64(f + O_WATCHED)
         let e = Hw.r64(w + WA_EPOLL)
+        if e == 0 {
+            caller_stop(w)
+            watched_less(f, w)
+            object_free(K_WATCH, w)
+            continue
+        }
         // Whoever reads the ready list holds this, so nobody looks at the file any more afterwards.
         mutex_lock(e + EP_MUTEX)
         watch_end(w)
@@ -120,12 +126,17 @@ fn watch_end(w: u64) needs { Hw } {
     let before = Hw.r64(w + WA_BEFORE)
     Hw.w64(if before == 0 { e + EP_ITEMS } else { before + WA_NEXT }, next)
     if next != 0 { Hw.w64(next + WA_BEFORE, before) }
-    let same = Hw.r64(w + WA_SAME_NEXT)
-    let same_before = Hw.r64(w + WA_SAME_BEFORE)
-    Hw.w64(if same_before == 0 { f + O_WATCHED } else { same_before + WA_SAME_NEXT }, same)
-    if same != 0 { Hw.w64(same + WA_SAME_BEFORE, same_before) }
+    watched_less(f, w)
     if Hw.r64(w + WA_HELD) != 0 { signals_let_go(Hw.r64(w + WA_HELD)) }
     object_free(K_WATCH, w)
+}
+
+/// Out of the list of the file it watched.
+fn watched_less(f: u64, w: u64) needs { Hw } {
+    let same = Hw.r64(w + WA_SAME_NEXT)
+    let before = Hw.r64(w + WA_SAME_BEFORE)
+    Hw.w64(if before == 0 { f + O_WATCHED } else { before + WA_SAME_NEXT }, same)
+    if same != 0 { Hw.w64(same + WA_SAME_BEFORE, before) }
 }
 
 fn watch_find(e: u64, f: u64, fd: u64) -> u64 needs { Hw } {
@@ -209,11 +220,15 @@ fn ready_cut(e: u64, w: u64) needs { Hw } {
 }
 
 /// A queue woke the waiter at `who`, which has bit 0 set. The queue is locked, and interrupts are off.
-pub fn epoll_fired(who: u64) needs { Hw } {
+pub fn epoll_fired(who: u64, events: u64) needs { Hw } {
     let waiter = who ^ 1
     // Items are 256 bytes and lie on a multiple of that, so the waiter's place says which one it belongs to.
     let w = round_down(waiter, WATCH_SIZE)
     let e = Hw.r64(w + WA_EPOLL)
+    if e == 0 {
+        caller_fired(w, events)
+        return
+    }
     if ready_put_watch(e, w) { wake(e + EP_QUEUE, IN, 1) }
 }
 

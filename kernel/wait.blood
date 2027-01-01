@@ -41,6 +41,8 @@ const WRNORM: u64 = 0x100
 pub fn events_usual(wants: u64) -> u64 { wants | (if wants & RDNORM != 0 { IN } else { 0 }) | (if wants & WRNORM != 0 { OUT } else { 0 }) }
 /// Of the waiters with this, a wake-up picks as many as it was told. Those without it all wake.
 pub const EXCLUSIVE: u64 = 0x1000_0000
+/// Said with a wake-up that only passes something on: there is more of what was heard of before, so who counts news hears nothing.
+pub const PASSED_ON: u64 = 0x2000_0000
 pub const EVERYONE: u64 = 0xffff_ffff
 
 /// Put `waiter` in `queue` for any of `events`. Errors and hang-ups always count.

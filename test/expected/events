@@ -1,3 +1,133 @@
+-- unix stream
+owner at first: 0 
+on: 0 
+flags: 1 
+no owner: nothing
+read: nothing
+own: 0 
+owner is me: 1 
+owner si_set: nothing
+one byte: signal 29 code 128
+another: signal 29 code 128
+read: nothing
+signal: 0 
+which: 1 
+with words: signal 36 code 1 band 41 fd given
+signal usual: 0 
+with words, usual: signal 29 code 1 band 41 fd given
+signal of its own: 0 
+SIGCHLD: signal 17 code -5 band 41 fd given
+off: 0 
+off: nothing
+on by flags: 0 
+on by flags: signal 29 code 128
+emptied: nothing
+filled 1
+full: nothing
+room again: signal 29 code 128
+the other closes: signal 29 code 128
+closed: nothing
+-- unix datagrams
+owner at first: 0 
+on: 0 
+flags: 1 
+no owner: nothing
+read: nothing
+own: 0 
+owner is me: 1 
+owner si_set: nothing
+one byte: signal 29 code 128
+another: signal 29 code 128
+read: nothing
+signal: 0 
+which: 1 
+with words: signal 36 code 1 band 41 fd given
+signal usual: 0 
+with words, usual: signal 29 code 1 band 41 fd given
+signal of its own: 0 
+SIGCHLD: signal 17 code -5 band 41 fd given
+off: 0 
+off: nothing
+on by flags: 0 
+on by flags: signal 29 code 128
+emptied: nothing
+the other closes: nothing
+closed: nothing
+-- pipe
+owner at first: 0 
+on: 0 
+flags: 1 
+no owner: nothing
+read: nothing
+own: 0 
+owner is me: 1 
+owner si_set: nothing
+one byte: signal 29 code 128
+another: signal 29 code 128
+read: nothing
+signal: 0 
+which: 1 
+with words: signal 36 code 1 band 41 fd given
+signal usual: 0 
+with words, usual: signal 29 code 1 band 41 fd given
+signal of its own: 0 
+SIGCHLD: signal 17 code -5 band 41 fd given
+off: 0 
+off: nothing
+on by flags: 0 
+on by flags: signal 29 code 128
+emptied: nothing
+the other closes: signal 29 code 128
+closed: nothing
+-- listening
+somebody comes: signal 29 code 128
+accepted: nothing
+the new one's flags: 0 
+the new one's owner: 0 
+tcp, a byte: signal 29 code 128
+tcp, closed: signal 29 code 128
+-- owners
+the group: 0 
+is it: 0 
+group: signal 29 code 128
+nobody: 0 
+who: 0 
+nobody: nothing
+no such: -1 No such process
+no such group: -1 No such process
+lowest: -1 Invalid argument
+a thread: 0 
+asked: 0 
+type 0 mine 1
+thread: signal 29 code 128
+strange type: -1 Invalid argument
+strange signal: -1 Invalid argument
+below: -1 Invalid argument
+a group: 0 
+by the old call: 0 
+FIOSETOWN: 0 
+SIOCGPGRP: 0 
+me 1
+SIOCSPGRP: 0 
+FIOGETOWN: 0 
+group 1
+-- who may
+a user names root: 0
+root heard 0
+-- kinds
+a file: -1 Not a tty
+by flags: 0 
+owner of a file: 0 
+is me: 1 
+eventfd: -1 Not a tty
+inotify: 0 
+something made: signal 29 code 128
+null: -1 Not a tty
+no descriptor: -1 Bad file descriptor
+bad address: -1 Bad address
+-- copies
+one of two closed: nothing
+by the other: signal 29 code 128
 closes on exec: 1
 mode 600
 flags: -1 Invalid argument

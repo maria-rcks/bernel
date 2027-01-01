@@ -498,7 +498,7 @@ pub fn unix_accept(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
         fail EAGAIN
     }
     wake(s + S_WRITERS, OUT, 1)
-    if Hw.vr64(s + U_FIRST) != 0 { wake(s + S_READERS, IN, 1) }
+    if Hw.vr64(s + U_FIRST) != 0 { wake(s + S_READERS, IN | PASSED_ON, 1) }
     new
 }
 
@@ -835,7 +835,7 @@ pub fn unix_receive(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
         // Those who send wait at the other end of a connection, or at this very socket.
         let o = Hw.vr64(s + U_OTHER)
         if kind != SOCK_DGRAM { if o != 0 { wake(o + S_WRITERS, OUT, 1) } } else { room_made(s) }
-        if Hw.vr64(s + U_FIRST) != 0 { wake(s + S_READERS, IN, 1) }
+        if Hw.vr64(s + U_FIRST) != 0 { wake(s + S_READERS, IN | PASSED_ON, 1) }
     }
     n
 }
