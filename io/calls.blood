@@ -763,7 +763,8 @@ pub fn place_text_held(p: Place, page: u64) -> Bytes needs { Hw } fails { Errno 
             continue
         }
         let t = name_text(at.name)
-        if start - page < t.len + 1 || Hw.vr64(at.name + NM_FLAGS) & NAME_GONE != 0 { ok = false } else {
+        // Only its own name counts: what is above may be gone when that is a process that ended.
+        if start - page < t.len + 1 || (at.name == p.name && Hw.vr64(at.name + NM_FLAGS) & NAME_GONE != 0) { ok = false } else {
             start -= t.len + 1
             Hw.w8(start, '/')
             Hw.copy(start + 1, t.at, t.len)

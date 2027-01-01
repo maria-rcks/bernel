@@ -413,6 +413,7 @@ fn writer_run() needs { Hw } {
         let _ = wait_remove(thread_waiter())
         let urgent = Hw.swap64(Hw.at_k_vars() + V_WRITER_ASKED, 0) == 2
         mounts_end()
+        procs_flush()
         rest = flying_turn()
         let now = nanos()
         let many = urgent || tally_about(TALLY_DIRTY) > global(V_DIRTY_MOST) / 2

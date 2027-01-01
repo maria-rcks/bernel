@@ -474,8 +474,13 @@ fn early_at(at: u64) needs { Hw } {
 }
 
 /// Another processor put a thread in this one's list and sent an interrupt, or changed where the running one may be.
-pub fn thread_called() needs { Hw } {
+pub fn thread_called(frame: u64) needs { Hw } {
     let t = this_cpu(C_THREAD)
+    // Outside the kernel it sees nothing that others want to free. Inside, it is asked again.
+    if this_cpu(C_LETS_GO) != 0 {
+        set_this_cpu(C_LETS_GO, 0)
+        if t != 0 && (t == this_cpu(C_IDLE) || Hw.r64(frame + F_CS) & 3 != 0) { set_this_cpu(C_GAVE_WAY, nanos()) }
+    }
     if t == 0 || t == this_cpu(C_IDLE) { return }
     if this_cpu(C_QUIET) != 0 && Hw.vr64(Hw.cpu() + C_READY + 32) != 0 { timer_wake() }
     if !pinned_here(t) { set_this_cpu(C_YIELD, YIELD_TURN) }
@@ -762,6 +767,9 @@ fn idle_call() needs { Hw } {
     if Hw.cas64(cpu + C_LOOKS, 1, 2) == 1 { return }
     apic_send(Hw.r64(cpu + C_APIC), VECTOR_WAKE)
 }
+
+/// Interrupt processor `i`.
+pub fn processor_call(i: u64) needs { Hw } { apic_send(Hw.r64(cpu_at(i) + C_APIC), VECTOR_WAKE) }
 
 /// The number of the lowest set bit.
 pub fn lowest(bits: u64) -> u64 {

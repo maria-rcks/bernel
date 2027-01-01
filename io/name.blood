@@ -32,6 +32,8 @@ const NAME_DEAD: u64 = 0x8000_0000_0000_0000
 
 /// No longer in the directory. Goes with its last user.
 const NAME_GONE: u64 = 1
+/// What it stood for is over. It still has its place for who is in there, and goes with its last user as well.
+const NAME_ENDED: u64 = 16
 /// Something is mounted here.
 const NAME_MOUNTED: u64 = 2
 const NAME_USED: u64 = 4
@@ -121,7 +123,7 @@ fn name_try_keep(nm: u64) -> bool needs { Hw } {
 
 /// Give up a reference. The name stays in the cache, unless it is gone from its directory.
 pub fn name_drop(nm: u64) needs { Hw } {
-    if Hw.add64(nm + NM_COUNT, NONE) != 1 || Hw.vr64(nm + NM_FLAGS) & NAME_GONE == 0 { return }
+    if Hw.add64(nm + NM_COUNT, NONE) != 1 || Hw.vr64(nm + NM_FLAGS) & (NAME_GONE | NAME_ENDED) == 0 { return }
     if Hw.cas64(nm + NM_COUNT, 0, NAME_DEAD) == 0 { name_free(nm) }
 }
 
@@ -155,7 +157,7 @@ pub fn kids_forget(parent: u64) needs { Hw } {
         let nm = Hw.r64(dir + N_KIDS)
         let dead: u64 = 0
         while nm != 0 && dead == 0 {
-            if Hw.vr64(nm + NM_FLAGS) & NAME_GONE == 0 {
+            if Hw.vr64(nm + NM_FLAGS) & (NAME_GONE | NAME_ENDED) == 0 {
                 if Hw.cas64(nm + NM_COUNT, 0, NAME_DEAD) == 0 { dead = nm } else {
                     // Someone is just looking at it. Now it goes with them. A name that is dying already isn't harmed.
                     let _ = Hw.add64(nm + NM_COUNT, 1)
@@ -171,11 +173,8 @@ pub fn kids_forget(parent: u64) needs { Hw } {
         let ours = dead != 0 && Hw.vr64(dead + NM_COUNT) == NAME_DEAD
         unlock(dir + N_KIDS_LOCK, flags)
         if dead == 0 { return }
-        chain_remove(dead)
-        if ours { name_free(dead) } else {
-            let _ = Hw.or64(dead + NM_FLAGS, NAME_GONE)
-            name_drop(dead)
-        }
+        name_unfind(dead, NAME_GONE)
+        if ours { name_free(dead) } else { name_drop(dead) }
         give_way()
     }
 }
@@ -345,6 +344,42 @@ fn names_let_go(fs: u64) -> bool needs { Hw } {
 /// The file system a name belongs to. The caller has it, or its chain.
 fn name_fs(nm: u64) -> u64 needs { Hw } { Hw.r64(Hw.r64(Hw.r64(nm + NM_PARENT) + NM_NODE) + N_FS) }
 
+/// The name `t` in directory `parent` if it is in the cache, with a reference, or 0. The caller holds the directory's `N_LOCK`.
+pub fn name_cached(parent: u64, t: Bytes) -> u64 needs { Hw } {
+    let hash = text_hash(parent, t)
+    let chain = chain_of(hash)
+    let flags = lock(chain.guard)
+    let nm = name_find(parent, t, hash)
+    let kept = nm != 0 && name_try_keep(nm)
+    unlock(chain.guard, flags)
+    if kept { nm } else { 0 }
+}
+
+/// Nobody finds a name any more, for the reason `why`. Of several who say so at once, the first takes it out of its chain.
+fn name_unfind(nm: u64, why: u64) needs { Hw } { if Hw.or64(nm + NM_FLAGS, why) & (NAME_GONE | NAME_ENDED) == 0 { chain_remove(nm) } }
+
+/// What a name stands for is over, and with it all that is below. Each goes at once, or with its last user. The caller holds `nm`.
+pub fn name_forget_all(nm: u64) needs { Hw } {
+    kids_end(nm)
+    if Hw.vr64(nm + NM_FLAGS) & (NAME_GONE | NAME_ENDED) == 0 { name_leave(nm) }
+}
+
+fn kids_end(nm: u64) needs { Hw } {
+    let dir = Hw.r64(nm + NM_NODE)
+    if dir != 0 && node_kind(dir) == S_IFDIR {
+        while true {
+            let flags = lock(dir + N_KIDS_LOCK)
+            let kid = Hw.r64(dir + N_KIDS)
+            while kid != 0 && (Hw.vr64(kid + NM_FLAGS) & (NAME_GONE | NAME_ENDED) != 0 || !name_try_keep(kid)) { kid = Hw.r64(kid + NM_KID_NEXT) }
+            unlock(dir + N_KIDS_LOCK, flags)
+            if kid == 0 { break }
+            kids_end(kid)
+            name_unfind(kid, NAME_ENDED)
+            name_drop(kid)
+        }
+    }
+}
+
 /// The name `t` in directory `parent`, looked up on the disk if it isn't cached. With a reference; its node is 0 when
 /// there is no such file. The caller holds the directory's `N_LOCK`.
 pub fn name_look(parent: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
@@ -394,8 +429,7 @@ pub fn name_fill(nm: u64, node: u64) needs { Hw } {
 
 /// A name left its directory. The caller holds a reference and drops it afterwards.
 pub fn name_leave(nm: u64) needs { Hw } {
-    chain_remove(nm)
-    let _ = Hw.or64(nm + NM_FLAGS, NAME_GONE)
+    name_unfind(nm, NAME_GONE)
     let dir = Hw.r64(Hw.r64(nm + NM_PARENT) + NM_NODE)
     if Hw.r64(nm + NM_NODE) != 0 && node_flags(dir) & NODE_IN_MEMORY != 0 { memory_leave(dir, nm) }
 }

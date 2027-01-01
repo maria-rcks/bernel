@@ -245,6 +245,8 @@ pub const C_LOOKS: u64 = 2016
 pub const C_PAUSES: u64 = 2024
 /// 1 while this processor takes in packets and is about to look for a thread: one woken by them can run here at once.
 pub const C_TAKES: u64 = 2032
+/// 1 when it was asked to say when it sees nothing in the kernel, see [[retired_ask]].
+pub const C_LETS_GO: u64 = 2040
 /// 1 while a handler of an interrupt runs, which has nothing to do with the thread it came in.
 pub const C_INTERRUPT: u64 = 1944
 /// How many ticks came since a thread last gave way here.

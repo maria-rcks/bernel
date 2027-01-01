@@ -365,6 +365,41 @@ fn proc_node(fs: u64, what: u64, mode: u64, pid: u64, serial: u64, extra: u64) -
     n
 }
 
+/// Ended processes whose names may still be in the cache, linked by [[R_ALL_NEXT]].
+const V_PROCS_LEFT: u64 = 1840
+
+/// Process `r` is out of the family, and somebody looked for it here. With the family locked.
+pub fn proc_left(r: u64) needs { Hw } {
+    Hw.w64(r + R_ALL_NEXT, global(V_PROCS_LEFT))
+    set_global(V_PROCS_LEFT, r)
+}
+
+/// Take the names of processes that ended out of the cache. Files that are open there stay, and say that it is gone. Whoever
+/// asks for a child does this, or else the thread that writes back. May sleep.
+pub fn procs_flush() needs { Hw } {
+    while Hw.vr64(Hw.at_k_vars() + V_PROCS_LEFT) != 0 {
+        let flags = family_lock()
+        let r = global(V_PROCS_LEFT)
+        if r != 0 { set_global(V_PROCS_LEFT, Hw.r64(r + R_ALL_NEXT)) }
+        family_unlock(flags)
+        if r == 0 { return }
+        let root = Hw.r64(global(V_PROC_FILES) + FS_ROOT)
+        let text = word_room()
+        let t = number_text(text, Hw.r64(r + R_ID))
+        let dir = Hw.r64(root + NM_NODE)
+        mutex_lock(dir + N_LOCK)
+        let nm = name_cached(root, t)
+        if nm != 0 {
+            let n = Hw.r64(nm + NM_NODE)
+            // The number may belong to another one by now.
+            if n != 0 && Hw.r64(n + N_SERIAL) == Hw.r64(r + R_SERIAL) & 0xffff_ffff { name_forget_all(nm) }
+            name_drop(nm)
+        }
+        mutex_unlock(dir + N_LOCK)
+        object_free(K_PROCESS, r)
+    }
+}
+
 /// The files of a process are its user's. Those of one that doesn't want to be looked into are root's, but the folder and
 /// its descriptors still show the user, because it may look at those itself.
 fn proc_owner(n: u64, r: u64) needs { Hw } {
@@ -449,6 +484,7 @@ pub fn proc_lookup(dir: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
             let r = process_find(v)
             // A thread's number works as well, but isn't listed.
             if r == 0 { r = thread_process(v) }
+            if r != 0 { Hw.w64(r + R_SEEN, 1) }
             let found = r != 0
             let id: u64 = if found { Hw.r64(r + R_ID) } else { 0 }
             let number: u64 = if found { Hw.r64(r + R_SERIAL) & 0xffff_ffff } else { 0 }
@@ -500,6 +536,12 @@ pub fn proc_names(dir: u64, mut at: u64, mut l: Listing) needs { Hw } fails { Er
     if what == E_G_FOLDER { return cg_names(dir, mut at, mut l)? }
     let base = Hw.r64(dir + N_NUMBER) & (0xff ^ NONE)
     let word = this_thread() + T_WORD
+    if Hw.r64(dir + N_PID) != 0 {
+        let flags = family_lock()
+        let there = process_known(Hw.r64(dir + N_PID), Hw.r64(dir + N_SERIAL)) != 0
+        family_unlock(flags)
+        if !there { fail ENOENT }
+    }
     let count: u64 = 0
     while entry_of(what, count) != 0 { count += 1 }
     // Places 0 and 1 are "." and "..".

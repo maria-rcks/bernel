@@ -103,6 +103,8 @@ pub const R_GOES_ON: u64 = 632
 pub const R_KEYS: u64 = 640
 pub const R_KEYS_OWN: u64 = 648
 pub const R_KEYS_TO: u64 = 656
+/// 1 once somebody looked for it in `/proc`.
+pub const R_SEEN: u64 = 712
 /// Real and effective user and group.
 pub const R_UID: u64 = 280
 pub const R_EUID: u64 = 288
@@ -694,7 +696,7 @@ fn process_forget(r: u64) needs { Hw } {
     group_drop(Hw.r64(r + R_CGROUP))
     handle_drop(Hw.r64(r + R_HANDLE))
     object_free(K_LIMITS, Hw.r64(r + R_LIMITS))
-    object_free(K_PROCESS, r)
+    if Hw.r64(r + R_SEEN) == 0 { object_free(K_PROCESS, r) } else { proc_left(r) }
 }
 
 // ---- waiting for children
@@ -808,7 +810,10 @@ fn child_wait(kind: u64, who: u64, options: u64) -> Found needs { Hw } fails { E
         let stopped = wait && signal_waits()
         if wait && !stopped { wait_sleep(thread_waiter(), NEVER) } else { sleep_cancel() }
         let _ = wait_remove(thread_waiter())
-        if found.id != 0 { return found }
+        if found.id != 0 {
+            procs_flush()
+            return found
+        }
         if !any { fail ECHILD }
         if options & WNOHANG != 0 { return nothing }
         if stopped { fail RESTART }

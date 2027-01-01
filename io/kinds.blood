@@ -363,6 +363,7 @@ pub fn io_settle() needs { Hw } {
     tcp_settle()
     neighbors_settle()
     netcards_settle()
+    procs_flush()
     mounts_end()
 }
 

@@ -166,8 +166,27 @@ pub fn retire(kind: u64, at: u64) needs { Hw } {
     Hw.w64(list + 8, at)
     let n = Hw.r64(list + 16) + 1
     Hw.w64(list + 16, n)
-    if n >= 128 && n % 32 == 0 { retired_free(list) }
+    if n >= 128 && n % 32 == 0 {
+        retired_free(list)
+        if n % 256 == 0 && Hw.r64(list + 16) >= RETIRED_MANY { retired_ask() }
+    }
     Hw.irq_restore(flags)
+}
+
+/// With so many waiting, the processors are asked to let go of what they see. What is freed stays memory of its kind, so a
+/// program that opens and closes as fast as it can would otherwise take megabytes for good: a processor that runs one
+/// thread gives way at every tick only if that finds it outside the kernel.
+const RETIRED_MANY: u64 = 1024
+
+/// Have each processor note a moment when it sees nothing: this one on its way out of the kernel, the others now if they aren't in
+/// it. Nobody waits for that. Interrupts are off.
+fn retired_ask() needs { Hw } {
+    let now = nanos()
+    for i in 0..global(V_CPUS) {
+        // One that did so lately will be believed soon.
+        if (i != 0 && !cpu_serves(i)) || Hw.vr64(cpu_at(i) + C_GAVE_WAY) + 1_000_000 > now { continue }
+        if i == this_cpu(C_INDEX) { set_this_cpu(C_YIELD, 1) } else { if Hw.swap64(cpu_at(i) + C_LETS_GO, 1) == 0 { processor_call(i) } }
+    }
 }
 
 fn retired_free(list: u64) needs { Hw } {
