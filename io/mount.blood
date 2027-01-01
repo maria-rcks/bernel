@@ -23,6 +23,10 @@ const MT_NEXT: u64 = 56
 const MT_USERS: u64 = 64
 /// The count of a detached one.
 const MT_LEFT: u64 = 96
+/// A number no other mount ever had. What was a mount may be another one by the time somebody comes back to it.
+const MT_SERIAL: u64 = 120
+/// How many there ever were.
+const V_MOUNT_SERIALS: u64 = 1992
 
 /// Being taken away: nobody new may use it.
 const MOUNT_LEAVING: u64 = 1
@@ -158,11 +162,33 @@ pub fn mount_add(fs: u64, root: u64, at: Place, flags: u64) -> u64 needs { Hw } 
         fail e
     } }
     tree_lock()
-    Hw.w64(m + MT_PARENT, at.mount)
-    Hw.w64(m + MT_POINT, at.name)
-    mount_link(m)
+    let d = point_lock(at.name)
+    let there = at.name == 0 || name_is_there(at.name)
+    if there {
+        Hw.w64(m + MT_PARENT, at.mount)
+        Hw.w64(m + MT_POINT, at.name)
+        mount_link(m)
+    }
+    if d != 0 { mutex_unlock(d + N_LOCK) }
     tree_unlock()
+    if !there {
+        name_drop(root)
+        let _ = Hw.add64(fs + FS_MOUNTS, NONE)
+        mount_unmake(m)
+        place_let_go(at)
+        fail ENOENT
+    }
     m
+}
+
+/// Lock the folder that `name` is in, and return it, or 0 for one at the top. Whoever removes a name holds that lock while it asks
+/// whether something is mounted there. The tree is locked, so the name stays in that folder.
+fn point_lock(name: u64) -> u64 needs { Hw } {
+    let parent: u64 = if name == 0 { 0 } else { Hw.r64(name + NM_PARENT) }
+    if parent == 0 { return 0 }
+    let d = Hw.r64(parent + NM_NODE)
+    mutex_lock(d + N_LOCK)
+    d
 }
 
 fn mount_new(fs: u64, root: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
@@ -179,6 +205,7 @@ fn mount_new(fs: u64, root: u64, flags: u64) -> u64 needs { Hw } fails { Errno }
     Hw.w64(m + MT_FS, fs)
     Hw.w64(m + MT_ROOT, root)
     Hw.w64(m + MT_FLAGS, flags)
+    Hw.w64(m + MT_SERIAL, Hw.add64(Hw.at_k_vars() + V_MOUNT_SERIALS, 1) + 1)
     let _ = Hw.add64(fs + FS_MOUNTS, 1)
     m
 }
@@ -245,13 +272,18 @@ fn mount_free(m: u64) needs { Hw } {
 }
 
 /// Take mount `m` out of the tree. With `lazy` also when it is in use, together with all on it; else that is `EBUSY`.
-pub fn mount_remove(m: u64, lazy: bool) needs { Hw } fails { Errno } {
+/// `serial` is its [[MT_SERIAL]], as the caller doesn't hold it: another one may have taken it away meanwhile.
+pub fn mount_remove(m: u64, serial: u64, lazy: bool) needs { Hw } fails { Errno } {
     if Hw.r64(m + MT_PARENT) == 0 { fail EBUSY }
     if lazy {
-        mount_detach_all(m)
+        if !mount_detach_all(m, serial) { fail EINVAL }
         return
     }
     tree_lock()
+    if !mount_is_there(m, serial) {
+        tree_unlock()
+        fail EINVAL
+    }
     let busy = Hw.or64(m + MT_FLAGS, MOUNT_LEAVING) & (MOUNT_LEAVING | MOUNT_DETACHED) != 0
     if !busy {
         // Who took a reference without seeing the flag has counted it by the time every processor gave way.
@@ -265,9 +297,23 @@ pub fn mount_remove(m: u64, lazy: bool) needs { Hw } fails { Errno } {
     mount_free(m)
 }
 
-fn mount_detach_all(top: u64) needs { Hw } {
+/// Whether `m` is still the mount with that serial, and in the tree. The tree is locked.
+fn mount_is_there(m: u64, serial: u64) -> bool needs { Hw } {
+    if Hw.r64(m + MT_SERIAL) != serial { return false }
+    let c = mounts_first()
+    while c != 0 && c != m { c = mount_next(c) }
+    c == m
+}
+
+/// False when it was gone before.
+fn mount_detach_all(top: u64, serial: u64) -> bool needs { Hw } {
+    let any = false
     while true {
         tree_lock()
+        if !mount_is_there(top, serial) {
+            tree_unlock()
+            return any
+        }
         // One with nothing on it, until it is the top itself.
         let m = mounts_first()
         while m != 0 && !(mount_under(m, top) && !has_mounts(m)) { m = mount_next(m) }
@@ -277,12 +323,14 @@ fn mount_detach_all(top: u64) needs { Hw } {
             let _ = Hw.or64(m + MT_FLAGS, MOUNT_DETACHED)
         }
         tree_unlock()
-        if m == 0 { return }
+        if m == 0 { return any }
+        any = true
         // Now nobody counts on a processor of its own any more, and that sum is final.
         everyone_gave_way()
         mount_settle(m)
-        if m == top { return }
+        if m == top { return true }
     }
+    any
 }
 
 @overflow(wrap)
@@ -298,14 +346,18 @@ pub fn mount_move(m: u64, to: Place) needs { Hw } fails { Errno } {
     let fine = on != 0 && Hw.vr64(m + MT_FLAGS) & MOUNT_DETACHED == 0
     let circle = mount_under(to.mount, m)
     let was = Place { mount: on, name: Hw.r64(m + MT_POINT) }
-    if fine && !circle {
+    let d = point_lock(to.name)
+    let there = name_is_there(to.name)
+    if fine && !circle && there {
         mount_unlink(m)
         mount_put(m, to)
         mount_link(m)
     }
+    if d != 0 { mutex_unlock(d + N_LOCK) }
     tree_unlock()
-    if !fine || circle {
+    if !fine || circle || !there {
         place_let_go(to)
+        if !there { fail ENOENT }
         if circle { fail ELOOP }
         fail EINVAL
     }
@@ -329,12 +381,16 @@ pub fn mounts_pivot(new: Place, old: Place) needs { Hw } fails { Errno } {
     let m = new.mount
     let was = root.mount
     tree_lock()
+    let d = point_lock(old.name)
     let on = Hw.r64(m + MT_PARENT)
     let r: Result<u64, Errno> = try {
+        if !name_is_there(old.name) { fail ENOENT }
         // Neither may be on the root's own mount, both must be mounts, and the old one must be found from the new.
         if m == was || old.mount == was { fail EBUSY }
         if new.name != Hw.r64(m + MT_ROOT) || root.name != Hw.r64(was + MT_ROOT) || on == 0 { fail EINVAL }
         if !place_under(old, new) { fail EINVAL }
+        // The new one must lie below the root, or the root would be put on something that sits on it.
+        if !place_under(new, root) { fail EINVAL }
         if (Hw.vr64(m + MT_FLAGS) | Hw.vr64(was + MT_FLAGS)) & MOUNT_DETACHED != 0 { fail EINVAL }
         // The first mount of all has no place that the new one could take.
         if Hw.r64(was + MT_PARENT) == 0 && was == global(V_FIRST_MOUNT) { fail EINVAL }
@@ -351,6 +407,7 @@ pub fn mounts_pivot(new: Place, old: Place) needs { Hw } fails { Errno } {
         mount_link(was)
         place_hold(new)
     }
+    if d != 0 { mutex_unlock(d + N_LOCK) }
     tree_unlock()
     let _ = unpack(r)?
     place_let_go(point)
@@ -567,7 +624,13 @@ fn call_mount(source: u64, at: u64, kind: u64, given: u64, data: u64) -> u64 nee
     } }
     let r: Result<u64, Errno> = try { mount_add(fs, Hw.r64(fs + FS_ROOT), to, own)?; 0 }
     // From here on the mount holds it.
-    if Hw.r64(fs + FS_KIND) == FS_EXT4 { fs_end(fs) }
+    if Hw.r64(fs + FS_KIND) == FS_EXT4 { fs_end(fs) } else {
+        // What was made for this alone goes again when it got no place.
+        if r is .Err(_) {
+            let _ = Hw.add64(fs + FS_MOUNTS, 1)
+            fs_end(fs)
+        }
+    }
     unpack(r)?
 }
 
@@ -685,11 +748,15 @@ fn call_umount(at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     let m = p.mount
     let is_root = p.name == Hw.r64(m + MT_ROOT)
     let fs = Hw.r64(m + MT_FS)
-    place_let_go(p)
-    if !is_root { fail EINVAL }
+    let serial = Hw.r64(m + MT_SERIAL)
+    if !is_root {
+        place_let_go(p)
+        fail EINVAL
+    }
     // A disk that can't be written any more must still be let go.
     let _ = try { fs_sync(fs)?; true } catch { Errno { .. } => false }
-    mount_remove(m, flags & UMOUNT_LAZY != 0)?
+    place_let_go(p)
+    mount_remove(m, serial, flags & UMOUNT_LAZY != 0)?
     0
 }
 

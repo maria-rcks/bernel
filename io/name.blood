@@ -324,6 +324,9 @@ pub fn name_cached(parent: u64, t: Bytes) -> u64 needs { Hw } {
     if kept { nm } else { 0 }
 }
 
+/// Whether a name still stands for something in its folder, whose `N_LOCK` the caller holds.
+pub fn name_is_there(nm: u64) -> bool needs { Hw } { Hw.vr64(nm + NM_FLAGS) & (NAME_GONE | NAME_ENDED) == 0 }
+
 /// Nobody finds a name any more, for the reason `why`. Of several who say so at once, the first takes it out of its chain.
 fn name_unfind(nm: u64, why: u64) needs { Hw } { if Hw.or64(nm + NM_FLAGS, why) & (NAME_GONE | NAME_ENDED) == 0 { chain_remove(nm) } }
 
