@@ -529,7 +529,12 @@ pub fn looks_run() needs { Hw } {
     // It never ends, so nobody may wait for that.
     let _ = Hw.add64(Hw.at_k_vars() + V_THREADS, NONE)
     let at = nanos() / SLOT
+    let disks: u64 = 0
     while true {
+        if nanos() >= disks {
+            disks = nanos() + 1_000 * MILLISECOND
+            disks_look()
+        }
         // Only slots that have passed, so everything in them is due.
         let now = nanos() / SLOT
         // After a long pause of the host one round is enough.
