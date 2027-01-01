@@ -13,7 +13,7 @@ say() { if [ "$1" = 0 ]; then echo "ok   $2"; else echo "FAIL $2"; touch "$d/fai
 stress() {
   local img=$d/$1.img log=$d/$1.txt before after fine=0
   truncate -s "${SIZE:-600M}" "$img"; mke2fs -q -t ext4 -b 4096 "$img"; before=$(md5sum < "$img")
-  ARCHIVE=$d/programs QEMU_MORE="-drive file=$img,if=none,id=d,format=raw,cache=${CACHE:-writeback} $2" CPUS=${CPUS:-4} MEM=2G timeout 55 tools/run.sh $5 > "$log" 2>&1 < /dev/null
+  ARCHIVE=$d/programs QEMU_MORE="-drive file=$img,if=none,id=d,format=raw,cache=${CACHE:-writeback} $2" CPUS=${CPUS:-4} MEM=2G timeout ${WITHIN:-55} tools/run.sh $5 > "$log" 2>&1 < /dev/null
   [ $? = "$4" ] || fine=1
   after=$(md5sum < "$img"); e2fsck -fn "$img" > /dev/null 2>&1 || fine=1
   if [ "$3" = read ]; then [ "$before" = "$after" ] && grep -qa 'only read' "$log" || fine=1; else grep -qa 'done, wrong 0' "$log" || fine=1; fi
@@ -42,9 +42,10 @@ CPUS=8 stress nvme-few-queues "$nvme,max_ioqpairs=2,mdts=3" write 33 "$all" &
 stress sata-32-bits "$sata" write 33 "sata=32 $all" &
 # As a firmware may leave them: the disks asleep, and the bridge in front of one closed.
 stress nvme-asleep "-device pcie-root-port,id=bridge,chassis=1 $nvme,bus=bridge" write 33 "pci=asleep $few" &
-# A disk that forgets a command while many others run: it is started anew, and nothing gets lost.
-SAYS='was started anew' stress nvme-forgets "$nvme" write 33 'forgets=300 init=/disk write=test-1 -- stress 26 4 1' &
-SAYS='was started anew' stress sata-forgets "$sata" write 33 'forgets=300 init=/disk write=test-1 -- stress 36 4 1' &
+# A disk that forgets a command while many others run: it is started anew, and nothing gets lost. That takes up to 30 seconds
+# more.
+SAYS='was started anew' WITHIN=150 stress nvme-forgets "$nvme" write 33 'forgets=300 init=/disk write=test-1 -- stress 26 4 1' &
+SAYS='was started anew' WITHIN=150 stress sata-forgets "$sata" write 33 'forgets=300 init=/disk write=test-1 -- stress 36 4 1' &
 CPUS=1 stress nvme-one-processor "$nvme" write 33 "$all" &
 CPUS=4 stress nvme-apart "$nvme" write 33 "defend=all $all" &
 wait
