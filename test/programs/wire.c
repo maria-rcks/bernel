@@ -46,6 +46,7 @@ static int both(int s, unsigned long n, int out_is, int in_is, unsigned seed) {
 }
 
 static void serve(void) {
+    setpgid(0, 0);
     // datagrams come back turned around
     int echo = fork(); if (!echo) { int s = socket(AF_INET, SOCK_DGRAM, 0); struct sockaddr_in a = at("0.0.0.0", 7000), from; socklen_t n; bind(s, (void *)&a, sizeof a); for (;;) { n = sizeof from; long z = recvfrom(s, buf, sizeof buf, 0, (void *)&from, &n); for (long i = 0; i < z / 2; i++) { char c = buf[i]; buf[i] = buf[z - 1 - i], buf[z - 1 - i] = c; } sendto(s, buf, z, 0, (void *)&from, n); } }
     // port 7001: both directions at once; 7002: a byte back; 7003: bytes in; 7004: bytes out
@@ -54,7 +55,7 @@ static void serve(void) {
     puts("serves");
     for (;;) {
         struct pollfd p[5]; for (int i = 0; i < 4; i++) p[i] = (struct pollfd){l[i], POLLIN}; p[4] = (struct pollfd){stop, POLLIN}; poll(p, 5, -1);
-        if (p[4].revents) { close(accept(stop, 0, 0)); break; }
+        if (p[4].revents) break;
         for (int i = 0; i < 4; i++) if (p[i].revents) { int s = accept(l[i], 0, 0), one = 1; if (s < 0) { say("accept", -1); continue; } if (!fork()) {
             setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, 4); unsigned h[2]; char c;
             if (i == 0) { if (full(s, h, 8) || both(s, h[0], h[1] + 1, h[1], h[1])) puts("WRONG: a stream at the server"); }
@@ -63,7 +64,11 @@ static void serve(void) {
             if (i == 3) { signal(SIGPIPE, SIG_IGN); while (write(s, buf, 1 << 17) > 0); }
             _exit(0); } close(s); }
     }
-    kill(echo, 9), puts("served");
+    // A last packet that is lost has to be sent again, and a machine that stops at once doesn't. So the end waits until the other
+    // side has it, and nobody here waits for the end of a stream that the other machine took with it.
+    signal(SIGTERM, SIG_IGN), kill(0, SIGTERM), kill(echo, 9);
+    int s = accept(stop, 0, 0); struct linger wait = {1, 30}; setsockopt(s, SOL_SOCKET, SO_LINGER, &wait, sizeof wait);
+    double t = now(); close(s), printf("the end took %.1f s\nserved\n", now() - t);
 }
 // for a kernel that damages what it gets: as many tries as fit, whatever comes of them
 static void bother(void) {
@@ -88,7 +93,7 @@ static void ask(double seconds) {
         all = 0, s = joins(7004), t = now(); while (now() - t < seconds && (z = read(s, buf, sizeof buf)) > 0) all += z; printf("row in %.0f MB/s\n", all / (now() - t) / 1e6), close(s);
     }
     // Until the other end has seen it: a machine that stops at once takes its last packets with it.
-    s = joins(7009), read(s, buf, 1), close(s), puts("wire done");
+    s = joins(7009), read(s, buf, 1), close(s), puts("wire done"), fflush(stdout), sleep(3);
 }
 // The cable is pulled out and put back in the middle of a stream: the card says so, and the stream goes on.
 static int runs(void) { int s = socket(AF_INET, SOCK_DGRAM, 0); struct ifreq r = {0}; strcpy(r.ifr_name, "eth0"), ioctl(s, SIOCGIFFLAGS, &r), close(s); return !!(r.ifr_flags & IFF_RUNNING); }
