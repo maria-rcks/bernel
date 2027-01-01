@@ -667,6 +667,11 @@ pub fn message_hang(to: u64, m: u64) -> bool needs { Hw } {
 pub fn unix_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
     let s = a.s
     if a.flags & MSG_OOB != 0 { fail ENOTSUP }
+    // On a connection that is over this comes first. That the other side left without reading all is for who reads to hear.
+    if Hw.r64(s + S_TYPE) != SOCK_DGRAM {
+        let other = Hw.vr64(s + U_OTHER)
+        if Hw.vr64(s + S_SHUT) & SHUT_WRITE != 0 || (other != 0 && Hw.vr64(other + S_SHUT) & SHUT_READ != 0) { fail EPIPE }
+    }
     socket_error(s)?
     if Hw.vr64(s + S_SHUT) & SHUT_WRITE != 0 { fail EPIPE }
     if Hw.r64(s + S_TYPE) == SOCK_DGRAM { return datagram_send(mut a)? }
