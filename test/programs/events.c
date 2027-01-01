@@ -165,7 +165,7 @@ int main(void) {
     pid = fork(); if (!pid) { if (!fork()) { usleep(30000), _exit(getppid() == 1 ? 1 : 2); } _exit(0); }
     waitpid(pid, 0, 0), pid = wait(&off), printf("an orphan came: %d, status %d\n", pid > 0, WEXITSTATUS(off));
     int tell[2]; pipe(tell); pid = fork();
-    if (!pid) { if (!fork()) { prctl(PR_SET_PDEATHSIG, SIGTERM), write(tell[1], "x", 1), pause(), printf("the parent ended: %d\n", got[SIGTERM]), _exit(0); } read(tell[0], room, 1), _exit(0); }
+    if (!pid) { if (!fork()) { prctl(PR_SET_PDEATHSIG, SIGTERM), write(tell[1], "x", 1); while (!got[SIGTERM]) usleep(1000); printf("the parent ended: %d\n", got[SIGTERM]), _exit(0); } read(tell[0], room, 1), _exit(0); }
     waitpid(pid, 0, 0), wait(0);
     char name[17] = {0}; prctl(PR_SET_NAME, "a name that is too long"), prctl(PR_GET_NAME, name), puts(name);
     printf("new rights %d", prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)), prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), printf(" %d\n", prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)), say("no such thing", prctl(12345, 0, 0, 0, 0));
