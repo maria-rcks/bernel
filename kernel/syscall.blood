@@ -535,8 +535,12 @@ fn prctl(what: u64, a: u64) -> u64 needs { Hw } fails { Errno } {
             if a > 1 { fail EINVAL }
             Hw.vw64(r + R_HIDDEN, 1 - a)
         }
-        // Keeping rights over a change of user: kept as it is.
-        7 | 8 => {}
+        // Keeping rights over a change of user. They are gone after one, so nobody is told that they stay.
+        7 => {}
+        8 => {
+            if a > 1 { fail EINVAL }
+            if a == 1 { fail EPERM }
+        }
         15 => {
             let name = thread_name(this_thread(), true)
             let word = this_thread() + T_WORD

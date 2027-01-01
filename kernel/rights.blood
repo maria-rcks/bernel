@@ -273,13 +273,16 @@ pub fn caps_get(head: u64, to: u64) needs { Hw } fails { Errno } {
     }
 }
 
-/// Only what is so already can be asked for. Saying yes to anything else would be a promise nobody keeps.
+/// Only what is so already can be asked for: root has all of them, effective and permitted, and nobody has any to hand on. Saying yes
+/// to anything else would be a promise nobody keeps.
 pub fn caps_set(head: u64, from: u64) needs { Hw } fails { Errno } {
     caps_version(head)?
+    let id = get_user32(head + 4)?.to_u64()
+    if id != 0 && id != Hw.r64(this_thread() + T_ID) { fail EPERM }
     let has: u64 = if is_root() { ALL_CAPS } else { 0 }
-    let asked: u64 = 0
-    let first = get_user64(from)?
-    asked = first & 0xffff_ffff
-    asked = asked | (get_user32(from + 12)?.to_u64() << 32)
-    if asked != has { fail EPERM }
+    for half in 0..2 {
+        let want = ((has >> (half * 32)) & 0xffff_ffff).to_u32()
+        let at = from + half * 12
+        if get_user32(at)? != want || get_user32(at + 4)? != want || get_user32(at + 8)? != 0 { fail EPERM }
+    }
 }
