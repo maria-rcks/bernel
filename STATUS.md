@@ -5,7 +5,7 @@
 ## Works
 
 - PVH boot under QEMU with KVM and with plain emulation, on all processors
-- UEFI boot from a USB stick, so far only in QEMU: a console on the screen, USB and PS/2 keyboards, NVMe and SATA disks, restart and power off, and a report about the machine. Intel's and Realtek's network cards have drivers, but programs can't use them yet. [docs/metal.md](docs/metal.md)
+- UEFI boot from a USB stick, so far only in QEMU: a console on the screen, USB and PS/2 keyboards, NVMe and SATA disks, restart and power off, and a report about the machine. Intel's and Realtek's network cards, for programs too. [docs/metal.md](docs/metal.md)
 - memory map, frame allocator, page tables with 4 KiB, 2 MiB and 1 GiB pages, write or execute but never both
 - exceptions, a 250 Hz timer on every processor, of which an idle one leaves out up to 11 ticks in a row, and a panic that names the source line and the callers
 - queued spin locks, sleeping mutexes, wait queues, timed sleep
@@ -62,7 +62,6 @@
 
 ## Not there yet
 
-- a network for programs on real machines: only virtio cards become `eth0`, those of Intel and Realtek don't
 - nothing in `/sys` but the place for control groups, no IPv6 over a card: [docs/network.md](docs/network.md) has the plan
 - of files: `fallocate` and extended attributes; `nosuid`, `nodev` and `noexec` are accepted but do nothing yet
 - timers on processor time, real-time signals that queue, real-time policies and namespaces
@@ -156,7 +155,7 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 - One lock covers all descriptors that wait in messages, and while the search for lost sockets runs, none can be sent or received. It gets at most one part in 32 of the time.
 - On a processor without RDRAND, `getrandom` and `/dev/urandom` give numbers that can be guessed. The boot warns of it. Intel's have it since 2012 and AMD's since 2015, but a virtual machine may hide it.
 - TCP has no timestamps, congestion control only as in RFC 5681, and no urgent data. A flood of half-open connections is only limited, without cookies.
-- Over a virtio card: IPv4 only, and no datagrams longer than a packet, in or out. What was sent last keeps its memory until something else is sent or comes in.
+- Over a card: IPv4 only, and no datagrams longer than a packet, in or out. On a virtio card, what was sent last keeps its memory until something else is sent or comes in.
 - The options for multicast, for the largest packet on a path, and for errors of a UDP socket are missing or do nothing.
 - Netlink doesn't tell of changes by itself: groups are accepted, but nothing is sent to them. `SO_BINDTODEVICE` is kept and shown, but packets of other cards still arrive, and filters on packet sockets do nothing, so a program gets more than it asked for.
 - A socket has no `SO_PEERPIDFD`, `SO_ATTACH_FILTER` or out-of-band bytes.

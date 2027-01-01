@@ -26,6 +26,8 @@ const CD_NUMBER: u64 = 144
 const CD_SORT: u64 = 168
 /// Entries in each of its rings, for sending and on Realtek's cards for both.
 const CD_SIZE: u64 = 184
+/// Whether its interrupts arrive. Without, whoever waits has to look by himself.
+const CD_CALLS: u64 = 192
 /// Two frames with the address behind each entry, 8 bytes each: those to fill, and those to send.
 const CD_IN_FRAMES: u64 = 152
 const CD_OUT_FRAMES: u64 = 160
@@ -209,12 +211,14 @@ fn card_start(dev: u64, sort: u64) needs { Hw } fails { Errno } {
     }
 
     let heard = try { message_plain(dev, c, IS_CARD)?; true } catch { Errno { .. } => false }
-    if heard { card_w(c, if new { 0x1508 } else { 0xd0 }, 0x95) } else { log("a network card without message interrupts") }
+    if heard { card_w(c, if new { 0x1508 } else { 0xd0 }, 0x95); Hw.w64(c + CD_CALLS, 1) } else { log("a network card without message interrupts") }
     card_enter(c, dev, "Intel ")
 }
 
-/// A card that works joins the list.
+/// A card that works joins the list, and programs get a link for it, `eth0` and on. That is down until one switches it on, and
+/// nothing is sent or taken in before.
 fn card_enter(c: u64, dev: u64, maker: str) needs { Hw } {
+    if link_new(LINK_METAL, c, Hw.r64(c + CD_ADDRESS), 1500) == 0 { log("more network cards than there are links: this one stays without") }
     Hw.w64(c + CD_NUMBER, metal(M_CARD_COUNT))
     Hw.w64(c + CD_NEXT, metal(M_CARDS))
     set_metal(M_CARDS, c)
@@ -328,6 +332,25 @@ pub fn card_take(c: u64) -> (u64, u64) needs { Hw } {
     (got, len)
 }
 
+/// Whether a packet waits for [[card_take]].
+pub fn card_has(c: u64) -> bool needs { Hw } {
+    let e = Hw.r64(c + CD_IN) + Hw.vr64(c + CD_IN_AT) * 16
+    if is_realtek(c) { return Hw.load_acq32(e) >> 31 == 0 }
+    Hw.load_acq32(e + (if Hw.r64(c + CD_NEW) == 1 { 8 } else { 12 })) & 1 == 1
+}
+
+/// Whether it calls when something comes.
+pub fn card_calls(c: u64) -> bool needs { Hw } { Hw.r64(c + CD_CALLS) != 0 }
+
+/// Let go of what was sent. True when something is still on its way out.
+pub fn card_sends(c: u64) -> bool needs { Hw } {
+    let flags = lock_irq(c + CD_LOCK)
+    card_reap(c)
+    let more = Hw.r64(c + CD_OUT_DONE) != Hw.r64(c + CD_OUT_AT)
+    unlock(c + CD_LOCK, flags)
+    more
+}
+
 /// Send `len` bytes at the start of the frame `pa`, which is the card's from here on. False when there is no room, and then
 /// it still is the caller's.
 pub fn card_send(c: u64, pa: u64, len: u64) -> bool needs { Hw } {
@@ -416,6 +439,8 @@ pub fn cards_test() needs { Hw } {
             if Hw.r16(p + 12) == 0x0608 { if len >= 42 && Hw.r16(p + 20) == 0x0200 && Hw.r32(p + 28) == 0x0202_000a && Hw.r32(p + 32) == (me & 0xffff_ffff).to_u32() { good += 1 } else { bad += 1 } }
             frame_free(f)
         }
+        // The last ones may still be on their way, and whoever counts frames after this misses them.
+        while card_sends(c) && nanos() < end { usb_sleep(1) }
         let flags = log_start()
         put("card ")
         put_dec(Hw.r64(c + CD_NUMBER))

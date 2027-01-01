@@ -1,5 +1,5 @@
 // Two machines on one cable: each end is bernel or Linux, and either may serve. test/wire.sh runs it.
-//   wire serve|ask|bother OWN-ADDRESS OTHER-ADDRESS [seconds of bulk, in tenths [longest packet]]
+//   wire serve|ask|bother|pulled OWN-ADDRESS OTHER-ADDRESS [seconds of bulk, in tenths [longest packet]]
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -90,9 +90,19 @@ static void ask(double seconds) {
     // Until the other end has seen it: a machine that stops at once takes its last packets with it.
     s = joins(7009), read(s, buf, 1), close(s), puts("wire done");
 }
+// The cable is pulled out and put back in the middle of a stream: the card says so, and the stream goes on.
+static int runs(void) { int s = socket(AF_INET, SOCK_DGRAM, 0); struct ifreq r = {0}; strcpy(r.ifr_name, "eth0"), ioctl(s, SIOCGIFFLAGS, &r), close(s); return !!(r.ifr_flags & IFF_RUNNING); }
+static void pulled(void) {
+    double t = now(); while (!runs() && now() - t < 10) usleep(10000);
+    int s = -1; while (s < 0 && now() - t < 60) s = joins(7001); if (s < 0) { puts("WRONG: nobody there"); return; }
+    puts("a stream begins"); int is = -1, x, done = 0; t = now();
+    pid_t p = fork(); if (!p) { int w = 0; unsigned h[2] = {300000, 5}; for (int i = 0; now() - t < 6 && !w; i++) { int c = i ? joins(7001) : s; w = c < 0 || write(c, h, 8) != 8 || both(c, h[0], 5, 6, i); close(c); } _exit(w); }
+    while (now() - t < 60 && !done) { int r = runs(); if (r != is) puts(r ? "cable in" : "cable out"); is = r; done = waitpid(p, &x, WNOHANG) == p; usleep(20000); }
+    printf("a stream over that, wrong: %d\n", done ? WEXITSTATUS(x) : 99); s = joins(7009), read(s, buf, 1), close(s);
+}
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0); if (argc < 4) return 2; own = argv[2], other = argv[3]; if (argc > 5) longest = atoi(argv[5]);
     if (strcmp(own, "-")) up("lo", 0), up("eth0", own);
-    if (!strcmp(argv[1], "serve")) serve(); else if (!strcmp(argv[1], "bother")) bother(); else ask(argc > 4 ? atoi(argv[4]) / 10.0 : 0);
+    if (!strcmp(argv[1], "serve")) serve(); else if (!strcmp(argv[1], "bother")) bother(); else if (!strcmp(argv[1], "pulled")) pulled(); else ask(argc > 4 ? atoi(argv[4]) / 10.0 : 0);
     tcdrain(1); return 0;
 }

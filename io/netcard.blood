@@ -192,17 +192,25 @@ pub fn netcard_run(l: u64) needs { Hw } {
     // It never ends, so nobody may wait for that.
     let _ = Hw.add64(Hw.at_k_vars() + V_THREADS, NONE)
     let c = Hw.r64(l + LK_CARD)
+    let was_up = false
     while true {
-        let n = metal_work(l, c)
+        let up = link_is_up(l)
+        // What came while the link was down is old by now.
+        if up && !was_up { while card_has(c) { let (f, _) = card_take(c); if f != 0 { frame_free(f) } } }
+        was_up = up
+        let n = if up { metal_work(l, c) } else { 0 }
         net_run()
         if n != 0 {
             give_way()
             continue
         }
+        link_cable(l)
+        let _ = card_sends(c)
         wait_add(card_queue(c), thread_waiter(), IN, this_thread())
         sleep_prepare()
-        // The driver doesn't say whether there is more without taking it. So it is looked at again in a while.
-        wait_sleep(thread_waiter(), nanos() + 10_000_000)
+        // A call may get lost, and some cards have none.
+        let rest: u64 = if !up { 1_000_000_000 } else { if card_calls(c) { 10_000_000 } else { 1_000_000 } }
+        if up && card_has(c) { sleep_cancel() } else { wait_sleep(thread_waiter(), nanos() + rest) }
         let _ = wait_remove(thread_waiter())
     }
 }
@@ -355,6 +363,7 @@ pub fn netcard_send_frame(l: u64, f: u64, len: u64) -> bool needs { Hw } {
 pub fn netcards_settle() needs { Hw } {
     let end = nanos() + 100_000_000
     for i in 1..links_count() {
+        if Hw.r64(link_at(i) + LK_KIND) == LINK_METAL { while card_sends(Hw.r64(link_at(i) + LK_CARD)) && nanos() < end { thread_yield() } }
         if Hw.r64(link_at(i) + LK_KIND) != LINK_VIRTIO { continue }
         let c = Hw.r64(link_at(i) + LK_CARD)
         // Others may go on sending. From here on nobody takes that in.

@@ -318,7 +318,19 @@ pub fn addr_cuts(to: Addr) -> bool needs { Hw } {
 }
 
 pub fn link_up(l: u64, up: bool) needs { Hw } {
-    if up { let _ = Hw.or64(l + LK_FLAGS, LINK_UP | LINK_RUNS) } else { let _ = Hw.and64(l + LK_FLAGS, (LINK_UP | LINK_RUNS) ^ NONE) }
+    if up { let _ = Hw.or64(l + LK_FLAGS, LINK_UP) } else { let _ = Hw.and64(l + LK_FLAGS, (LINK_UP | LINK_RUNS) ^ NONE) }
+    link_cable(l)
+    // Its thread sleeps long while it is down.
+    if up && Hw.r64(l + LK_KIND) == LINK_METAL { wake(card_queue(Hw.r64(l + LK_CARD)), IN, EVERYONE) }
+}
+
+/// A link that is up also runs when its cable carries something. Only a real card can say that it doesn't.
+pub fn link_cable(l: u64) needs { Hw } {
+    let flags = Hw.vr64(l + LK_FLAGS)
+    if flags & LINK_UP == 0 { return }
+    let runs = Hw.r64(l + LK_KIND) != LINK_METAL || card_link(Hw.r64(l + LK_CARD)) != 0
+    if runs == (flags & LINK_RUNS != 0) { return }
+    if runs { let _ = Hw.or64(l + LK_FLAGS, LINK_RUNS) } else { let _ = Hw.and64(l + LK_FLAGS, LINK_RUNS ^ NONE) }
 }
 
 // ---- the old calls: `struct ifreq` is a name of 16 bytes and 24 more

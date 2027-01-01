@@ -151,7 +151,7 @@ fn rt_start(dev: u64) needs { Hw } fails { Errno } {
     rt_w16(c, RT_WHY, 0xffff)
     let heard = try { message_plain(dev, c, IS_CARD)?; true } catch { Errno { .. } => false }
     // Packets in and out, errors, no room, and the cable.
-    if heard { rt_w16(c, RT_MASK, 0x3f) } else { note("a network card without message interrupts") }
+    if heard { rt_w16(c, RT_MASK, 0x3f); Hw.w64(c + CD_CALLS, 1) } else { note("a network card without message interrupts") }
     card_enter(c, dev, "Realtek ")
 }
 

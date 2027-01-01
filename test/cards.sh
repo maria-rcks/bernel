@@ -1,5 +1,6 @@
 #!/bin/bash
-# Network cards: asks QEMU's network 2000 questions through each and checks every answer. Of Realtek's, QEMU only has the
+# Network cards: asks QEMU's network 2000 questions through each driver and checks every answer. Then programs use each card: two
+# machines on one cable, an address by DHCP, and a cable that is pulled out. That needs out/vmlinuz and a static busybox. Of Realtek's, QEMU only has the
 # old 8139C+. Run tools/build.sh and tools/archive.sh first.
 cd "$(dirname "$0")/.."
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
@@ -20,4 +21,6 @@ wait
 for c in e1000e igb rtl8139; do ACCEL=tcg one $c-emulated 1 "$(card a $c)" & done
 CPUS=1 one one-processor 1 "$(card a e1000e)" &
 wait
+[ -r out/vmlinuz ] || { echo "FAIL programs: no out/vmlinuz"; exit 1; }
+for c in e1000e igb rtl8139; do for t in "wire.sh" "dhcp.sh" "wire.sh pulled"; do CARD=$c sh test/$t || touch "$d/failed"; done; done
 [ ! -e "$d/failed" ]
