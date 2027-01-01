@@ -142,11 +142,15 @@ fn refill(cpu: u64) needs { Hw } {
         }
     }
     if !ahead { Hw.w64(vars + V_FRAMES_FREE, Hw.r64(vars + V_FRAMES_FREE) - got) }
+    if Hw.r64(vars + V_FRAMES_FREE) < FRAMES_SHORT { Hw.w64(cpu + C_SHORT, 1) }
     unlock(vars + V_FRAME_LOCK, flags)
     if more { ahead_call() }
     Hw.w64(cpu + C_FRAMES, head)
     Hw.w64(cpu + C_FRAMES_LEN, got)
 }
+
+/// With fewer free frames than this, 4 MiB, those who can wait make room before they take more.
+pub const FRAMES_SHORT: u64 = 1024
 
 // ---- fresh memory, touched ahead
 //

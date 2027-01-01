@@ -53,6 +53,8 @@ const V_PAGE_QUEUES: u64 = V_IO + 104
 /// Below this many free frames the cache gives some back.
 const V_PAGES_LOW: u64 = V_IO + 112
 const PAGE_QUEUES: u64 = 256
+/// Until then [[files_give]] doesn't look again for who can do without: it found nothing.
+const V_GIVE_NEXT: u64 = V_IO + 248
 
 fn pages_start() needs { Hw } {
     let pa = frames_run(PAGE_QUEUES * QUEUE_SIZE / PAGE)
@@ -415,6 +417,35 @@ fn page_bury(p: u64) needs { Hw } {
 
 /// Drop up to `want` clean pages nobody used lately. Returns how many.
 pub fn pages_trim(want: u64) -> u64 needs { Hw } { pages_drop_some(want, 0) }
+
+/// Drop some clean pages because others need memory. With none left, and if the caller can wait, have changed ones written
+/// first, and give that a moment. False when nothing came of it.
+pub fn files_give(waits: bool) -> bool needs { Hw } {
+    let next = Hw.at_k_vars() + V_GIVE_NEXT
+    if !waits && nanos() < Hw.vr64(next) { return false }
+    if pages_trim(GIVE) != 0 { return true }
+    Hw.vw64(next, nanos() + 10_000_000)
+    if !waits { return false }
+    for _ in 0..50 {
+        if tally_about(TALLY_DIRTY) == 0 { return false }
+        writer_urge()
+        sleep_prepare()
+        sleep_until(nanos() + 1_000_000)
+        if pages_trim(GIVE) != 0 { return true }
+    }
+    false
+}
+
+const GIVE: u64 = 256
+
+/// This processor saw that memory runs short. The caller holds nothing that somebody needs who writes files.
+@inline(never)
+pub fn memory_short() needs { Hw } {
+    set_this_cpu(C_SHORT, 0)
+    let free = Hw.at_k_vars() + V_FRAMES_FREE
+    // Up to twice the mark, so that not every call comes here.
+    while Hw.vr64(free) < FRAMES_SHORT * 2 { if !files_give(Hw.vr64(free) < FRAMES_SHORT / 2) { return } }
+}
 
 /// The same for pages a control group pays for, or one below it.
 pub fn pages_trim_of(g: u64) -> u64 needs { Hw } { pages_drop_some(64, g) }

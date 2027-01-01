@@ -29,6 +29,8 @@ run_guest back 'a group with a limit keeps no copies'
 run_guest crowd 'copies make room'
 run_guest contend12 'copies make room'
 run_guest full 'a group with a limit beside a full disk'
+truncate -s 160M "$work/files"
+(export QEMU_MORE="${QEMU_MORE:-} -drive file=$work/files,format=raw,if=virtio"; run_guest filesonly 'files go without a disk'; run_guest ways 'files go for everything that needs memory')
 run_guest leave12 'the disk goes while pages change'
 CPUS=16 run_guest leave12 'the disk goes while pages change'
 # Room for a copy of every page, or most would give up theirs.

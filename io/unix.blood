@@ -579,6 +579,8 @@ fn other_held(s: u64) -> u64 needs { Hw } {
 
 /// Room for `len` bytes, with the sender's credentials.
 pub fn message_new(a: Ask, len: u64) -> u64 needs { Hw } fails { Errno } {
+    // One call can send many.
+    if this_cpu(C_SHORT) != 0 { memory_short() }
     let m = message_make(len)?
     Hw.w64(m + MS_PID, a.pid)
     Hw.w64(m + MS_UID, a.uid)

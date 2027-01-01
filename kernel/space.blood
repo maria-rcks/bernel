@@ -870,6 +870,9 @@ pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> Fault needs 
     if va >= USER_END { return .NoArea }
     let at = round_down(va, PAGE)
     let free = Hw.at_k_vars() + V_FRAMES_FREE
+    // Without a disk for the pages of programs, what is left of files goes, or a program would be killed while the rest of
+    // the memory is full of them.
+    if Hw.vr64(free) < FRAMES_SHORT && !swap_room() { memory_short() }
     if Hw.vr64(free) < 1024 && swap_room() {
         let _ = reclaim_one(space, at, false)
         // The pages that stay may use up half of that reserve, and no more: calls need the rest. Many threads can come at
@@ -881,7 +884,7 @@ pub fn space_fault(space: u64, va: u64, write: bool, exec: bool) -> Fault needs 
     let r = fault_once(space, va, write, exec)
     // Another thread may take what this one has made room for. Then there is more to be had, as long as something goes.
     let tries: u64 = 0
-    while r == .NoMemory && tries < FAULT_TRIES && swap_room() && (reclaim_one(space, at, false) || reclaim_one(space, at, true)) {
+    while r == .NoMemory && tries < FAULT_TRIES && ((swap_room() && (reclaim_one(space, at, false) || reclaim_one(space, at, true))) || files_give(true)) {
         r = fault_once(space, va, write, exec)
         tries += 1
     }
@@ -1061,9 +1064,21 @@ fn next_touched(space: u64, va: u64, to: u64) -> u64 needs { Hw } {
 }
 
 /// Let others run now and then on a long way through the pages, which `at` goes along one by one. Whoever has the space
-/// alone may sleep.
+/// alone may sleep. And make room as they go, because a large space needs many tables.
 @inline
-fn stroll(at: u64) needs { Hw } { if at & (64 * PAGE - 1) == 0 { give_way() } }
+fn stroll(at: u64) needs { Hw } {
+    if at & (64 * PAGE - 1) == 0 {
+        give_way()
+        if this_cpu(C_SHORT) != 0 { room_on_the_way() }
+    }
+}
+
+/// The caller has a space alone. So this doesn't wait for the disk.
+@inline(never)
+fn room_on_the_way() needs { Hw } {
+    set_this_cpu(C_SHORT, 0)
+    let _ = files_give(false)
+}
 
 /// Pages on their way out: taken from the tables, but maybe still known to some processor. A list of frames with their
 /// addresses, 511 each and the next frame, and the only one so far in a word of its own.
@@ -1645,6 +1660,7 @@ fn fill(space: u64, a: Area) -> bool needs { Hw } {
     while va < a.to {
         // The first use of a frame may cost a virtual machine many microseconds.
         give_way()
+        if this_cpu(C_SHORT) != 0 { room_on_the_way() }
         let slot = page_slot(space, va, true)
         if slot == 0 { return false }
         if Hw.r64(slot) == 0 {

@@ -16,6 +16,9 @@
 #include <sys/swap.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -430,6 +433,98 @@ static void full(void) {
     for (int i = 0; i < n; i++) if (block[i]) for (size_t j = 0; j < 256; j++) CHECK(block[i][j * 512] == word(i * 256 + j));
 }
 
+// No disk at all, and the rest of the memory is full of a file. A program that needs it gets it.
+static void filesonly(void) {
+    static char buffer[1 << 16]; int fd = open("/dev/vdb", O_RDONLY);
+    CHECK(fd >= 0 && !swapoff(DISK));
+    for (int n = 0; n < 2; n++) { CHECK(!lseek(fd, 0, SEEK_SET)); while (read(fd, buffer, sizeof buffer) > 0) ; }
+    printf("(%ld KiB cached, %ld free)\n", field("/proc/meminfo", "Cached:"), field("/proc/meminfo", "MemFree:"));
+    takes(80 * 256);
+    CHECK(!swapon(DISK, 0));
+}
+
+// The same for everything else that takes memory of the kernel. Before each the cache is full again. Each takes much more than is free.
+static void refill(int fd) { static char b[1 << 16]; for (int n = 0; n < 2; n++) { CHECK(!lseek(fd, 0, SEEK_SET)); while (read(fd, b, sizeof b) > 0) ; } }
+static void fill_pipes(void) { static char b[1 << 16]; for (int i = 0; i < 400; i++) { int p[2]; CHECK(!pipe(p) && write(p[1], b, sizeof b) == sizeof b); } }
+static void fill_unix(void) { static char b[1 << 15]; for (int i = 0; i < 300; i++) { int p[2]; CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, p)); for (int k = 0; k < 3; k++) CHECK(send(p[1], b, sizeof b, MSG_DONTWAIT) == sizeof b); } }
+static void fill_tcp(void) {
+    static char b[1 << 15]; struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}; socklen_t n = sizeof a; int l = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(l >= 0 && !bind(l, (void *)&a, sizeof a) && !listen(l, 64) && !getsockname(l, (void *)&a, &n));
+    for (int i = 0; i < 300; i++) { int c = socket(AF_INET, SOCK_STREAM, 0), s; CHECK(c >= 0 && !connect(c, (void *)&a, sizeof a) && (s = accept(l, 0, 0)) >= 0); for (int k = 0; k < 3; k++) CHECK(send(c, b, sizeof b, 0) == sizeof b); }
+}
+static void fill_tables(void) { char *p = mmap(NULL, 6ul << 30, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); CHECK(p != MAP_FAILED); for (size_t i = 0; i < 3072; i++) p[i << 21] = 1; for (size_t i = 0; i < 3072; i++) CHECK(p[i << 21] == 1); }
+static void fill_forks(void) {
+    // Each child needs tables of its own, and copies of what it changes.
+    size_t n = 12 * 256; uint64_t *p = mmap(NULL, n * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); int w[2]; char c; CHECK(p != MAP_FAILED && !pipe(w));
+    for (size_t i = 0; i < n; i++) p[i * 512] = word(i);
+    pid_t k[60]; for (int i = 0; i < 60; i++) { k[i] = fork(); CHECK(k[i] >= 0); if (!k[i]) { close(w[1]); for (size_t j = i; j < n; j += 16) { CHECK(p[j * 512] == word(j)); p[j * 512] = 7; } _exit(read(w[0], &c, 1)); } }
+    close(w[1]); for (int i = 0; i < 60; i++) wait_ok(k[i]);
+}
+static void fill_execs(void) {
+    static char long_[120000]; char *v[10]; memset(long_, 'x', sizeof long_ - 1); int w[2]; char c; CHECK(!pipe(w));
+    v[0] = "probe", v[1] = "waits"; for (int i = 2; i < 9; i++) v[i] = long_; v[9] = NULL;
+    pid_t k[40]; for (int i = 0; i < 40; i++) { int up[2]; CHECK(!pipe(up)); k[i] = fork(); CHECK(k[i] >= 0); if (!k[i]) { dup2(w[0], 0), dup2(up[1], 1), close(w[1]), close(up[0]), close(up[1]); execv("/probe", v); _exit(9); } close(up[1]); CHECK(read(up[0], &c, 1) == 1); close(up[0]); }
+    close(w[1]); for (int i = 0; i < 40; i++) wait_ok(k[i]);
+}
+static void fill_shared(void) { char *p = mmap(NULL, 48 << 20, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); CHECK(p != MAP_FAILED); pid_t k = fork(); CHECK(k >= 0); if (!k) { for (size_t i = 0; i < 48 << 20; i += PAGE) p[i] = 3; _exit(0); } wait_ok(k); for (size_t i = 0; i < 48 << 20; i += PAGE) CHECK(p[i] == 3); }
+static void fill_file(const char *name, size_t mib) { static uint64_t b[8192]; int f = open(name, O_RDWR | O_CREAT, 0600); CHECK(f >= 0); for (size_t i = 0; i < mib * 16; i++) { b[0] = word(i); CHECK(write(f, b, sizeof b) == sizeof b); } for (size_t i = 0; i < mib * 16; i++) CHECK(pread(f, b, 8, i * sizeof b) == 8 && b[0] == word(i)); close(f); }
+static void fill_tmpfs(void) { mkdir("/t", 0755); CHECK(!mount("t", "/t", "tmpfs", 0, "size=64m")); fill_file("/t/f", 48); CHECK(!umount("/t")); }
+// Much of a file is changed and not written yet when a program wants memory. Nothing of that may be lost.
+static void fill_changed(void) { fill_file("/dev/vdb", 64); takes(70 * 256); static uint64_t b[8192]; int f = open("/dev/vdb", O_RDONLY); for (size_t i = 0; i < 64 * 16; i++) CHECK(pread(f, b, 8, i * sizeof b) == 8 && b[0] == word(i)); close(f); }
+// One call each that needs much more than is free, after it has begun.
+#define AT_ONCE ((size_t)64 << 20)
+static char *untouched(int more) { char *p = mmap(NULL, AT_ONCE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | more, -1, 0); CHECK(p != MAP_FAILED); return p; }
+static void all_there(char *p) { static unsigned char in[AT_ONCE / PAGE]; CHECK(!mincore(p, AT_ONCE, in)); for (size_t i = 0; i < sizeof in; i++) CHECK(in[i] & 1); }
+// bernel takes `MAP_POPULATE` and fills the pages when they are touched. This call fills them at once.
+static void once_populate(void) { char *p = untouched(MAP_POPULATE); CHECK(!madvise(p, AT_ONCE, 23)); all_there(p); }
+static void once_mlock(void) { char *p = untouched(0); CHECK(!mlock(p, AT_ONCE)); all_there(p); }
+static void once_read(void) { char *p = untouched(0); int f = open("/dev/vdb", O_RDONLY), z = open("/dev/zero", O_RDONLY); CHECK(f >= 0); CHECK(read(f, p, AT_ONCE) == (ssize_t)AT_ONCE); all_there(p); if (z >= 0) { munmap(p, AT_ONCE); p = untouched(0); CHECK(read(z, p, AT_ONCE) == (ssize_t)AT_ONCE); all_there(p); } }
+#define VECTORS 32
+#define ENOUGH ((size_t)24 << 20)
+static char big_[1 << 20];
+static ssize_t in_one(int f) { struct iovec v[VECTORS]; for (int i = 0; i < VECTORS; i++) v[i].iov_base = big_, v[i].iov_len = sizeof big_; return writev(f, v, VECTORS); }
+static void once_pipe(void) {
+    size_t all = 0; for (int i = 0; i < 20; i++) { int p[2]; CHECK(!pipe2(p, O_NONBLOCK)); for (int n = 21; n > 15 && fcntl(p[1], F_SETPIPE_SZ, 1 << n) < 0; n--) ; ssize_t n = in_one(p[1]); CHECK(n > 0 && n == fcntl(p[1], F_GETPIPE_SZ)); all += n; }
+    CHECK(all >= (size_t)20 << 20);
+}
+static void once_socket(int kind) {
+    int i = 0; size_t all = 0; for (; all < ENOUGH; i++) { int p[2], size = 4 << 20; CHECK(!socketpair(AF_UNIX, kind, 0, p)); setsockopt(p[1], SOL_SOCKET, SO_SNDBUFFORCE, &size, sizeof size), setsockopt(p[0], SOL_SOCKET, SO_RCVBUFFORCE, &size, sizeof size), fcntl(p[1], F_SETFL, O_NONBLOCK); ssize_t n = in_one(p[1]); CHECK(n >= 8 << 20); all += n; }
+    printf("(one call each put %zu KiB into %d sockets)\n", all >> 10, i);
+}
+static void once_stream(void) { once_socket(SOCK_STREAM); }
+static void once_tcp(void) {
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}; socklen_t n = sizeof a; int l = socket(AF_INET, SOCK_STREAM, 0), size = 4 << 20; size_t all = 0;
+    setsockopt(l, SOL_SOCKET, SO_RCVBUFFORCE, &size, sizeof size); CHECK(l >= 0 && !bind(l, (void *)&a, sizeof a) && !listen(l, 64) && !getsockname(l, (void *)&a, &n));
+    int i = 0; for (; all < ENOUGH; i++) { int c = socket(AF_INET, SOCK_STREAM, 0); setsockopt(c, SOL_SOCKET, SO_SNDBUFFORCE, &size, sizeof size); CHECK(c >= 0 && !connect(c, (void *)&a, sizeof a) && accept(l, 0, 0) >= 0); fcntl(c, F_SETFL, O_NONBLOCK); ssize_t k = in_one(c); CHECK(k >= 8 << 20); all += k; }
+    printf("(one call each put %zu KiB into %d connections)\n", all >> 10, i);
+}
+// 16 that begin at the same time, each with one large call. None may fail because the others were faster.
+static void together(void) {
+    int w[2]; char c; pid_t k[16]; CHECK(!pipe(w));
+    for (int i = 0; i < 16; i++) { k[i] = fork(); CHECK(k[i] >= 0); if (!k[i]) {
+        close(w[1]); CHECK(!read(w[0], &c, 1));
+        if (i % 4 == 0) CHECK(mmap(NULL, 4 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0) != MAP_FAILED);
+        else if (i % 4 == 1) { int p[2]; CHECK(!pipe2(p, O_NONBLOCK)); for (int n = 21; n > 15 && fcntl(p[1], F_SETPIPE_SZ, 1 << n) < 0; n--) ; CHECK(in_one(p[1]) == fcntl(p[1], F_GETPIPE_SZ)); }
+        else if (i % 4 == 2) { for (int j = 0; j < 4; j++) { int p[2], size = 1 << 20; CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, p)); setsockopt(p[1], SOL_SOCKET, SO_SNDBUFFORCE, &size, sizeof size), fcntl(p[1], F_SETFL, O_NONBLOCK); CHECK(in_one(p[1]) > 0); } }
+        else { char *p = mmap(NULL, 1ul << 30, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); CHECK(p != MAP_FAILED); for (size_t j = 0; j < 512; j++) p[j << 21] = 1; }
+        _exit(0); } }
+    usleep(50000), close(w[0]), close(w[1]); for (int i = 0; i < 16; i++) wait_ok(k[i]);
+}
+static void ways(void) {
+    struct { const char *name; void (*run)(void); } all[] = {{"pipes", fill_pipes}, {"unix sockets", fill_unix}, {"tcp", fill_tcp}, {"tables", fill_tables}, {"forks", fill_forks}, {"new programs", fill_execs}, {"shared memory", fill_shared}, {"tmpfs", fill_tmpfs}, {"changed files", fill_changed},
+        {"one populate", once_populate}, {"one mlock", once_mlock}, {"one read", once_read}, {"one writev to a pipe", once_pipe}, {"one writev to a unix socket", once_stream}, {"one writev to tcp", once_tcp}, {"16 at once", together}};
+    struct rlimit r = {4096, 4096}; int fd = open("/dev/vdb", O_RDONLY), bad = 0; CHECK(fd >= 0 && !swapoff(DISK) && !setrlimit(RLIMIT_NOFILE, &r));
+    // In memory from the start, or its own faults would make room in the middle of a call.
+    memset(big_, 1, sizeof big_);
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) {
+        refill(fd); long cached = field("/proc/meminfo", "Cached:"), before = field("/proc/meminfo", "MemFree:");
+        pid_t k = fork(); CHECK(k >= 0); if (!k) { all[i].run(); _exit(0); }
+        int s; CHECK(waitpid(k, &s, 0) == k); if (s) bad++;
+        printf("(%s: %s, %ld KiB cached before, %ld free, %ld cached after)\n", all[i].name, s ? "FAILED" : "fine", cached, before, field("/proc/meminfo", "Cached:"));
+    }
+    CHECK(!bad && !swapon(DISK, 0));
+}
+
 // Nothing is only on the disk, and threads change pages that are there as well. So slots are on their way back while the disk
 // is given up, and that must do.
 #define LEFT (32 * 256)
@@ -505,6 +600,8 @@ static void broken_reads(void) {
 
 int main(int argc, char **argv) {
     setbuf(stdout, NULL);
+    // One of those that [[fill_execs]] starts.
+    if (argc > 2 && !strcmp(argv[1], "waits")) { char c = 1; return write(1, &c, 1) != 1 || read(0, &c, 1); }
     mkdir("/dev", 0755);
     mkdir("/proc", 0755);
     CHECK(!mount("dev", "/dev", "devtmpfs", 0, NULL));
@@ -545,6 +642,8 @@ int main(int argc, char **argv) {
         else if (back) limited_back();
         else if (!strcmp(argv[1], "kept")) kept();
         else if (!strcmp(argv[1], "full")) full();
+        else if (!strcmp(argv[1], "filesonly")) filesonly();
+        else if (!strcmp(argv[1], "ways")) ways();
         else if (!strcmp(argv[1], "broken")) broken_reads();
         else if (!strncmp(argv[1], "leave", 5)) leave(atoi(argv[1] + 5));
         else if (!strcmp(argv[1], "crowd")) crowd();
@@ -568,6 +667,6 @@ int main(int argc, char **argv) {
     CHECK(!swapoff(DISK));
     CHECK(field("/proc/meminfo", "SwapTotal:") == 0);
     CHECK(!swapon(DISK, 0) && !swapoff(DISK));
-    puts(*argv[1] == 'f' ? "a group with a limit beside a full disk" : !strcmp(argv[1], "broken") ? "only what was lost is an error" : *argv[1] == 'l' && argv[1][1] == 'e' ? "the disk goes while pages change" : read_error ? "failed read signalled" : write_error ? "failed writes rolled back" : limited ? "limit kept" : near ? "room under a limit kept" : !strncmp(argv[1], "squeezed", 8) ? "six pages at once" : back ? "a group with a limit keeps no copies" : *argv[1] == 'c' ? "copies make room" : group ? "group round trip passed" : "swap round trip passed");
+    puts(!strcmp(argv[1], "ways") ? "files go for everything that needs memory" : !strcmp(argv[1], "filesonly") ? "files go without a disk" : *argv[1] == 'f' ? "a group with a limit beside a full disk" : !strcmp(argv[1], "broken") ? "only what was lost is an error" : *argv[1] == 'l' && argv[1][1] == 'e' ? "the disk goes while pages change" : read_error ? "failed read signalled" : write_error ? "failed writes rolled back" : limited ? "limit kept" : near ? "room under a limit kept" : !strncmp(argv[1], "squeezed", 8) ? "six pages at once" : back ? "a group with a limit keeps no copies" : *argv[1] == 'c' ? "copies make room" : group ? "group round trip passed" : "swap round trip passed");
     return 0;
 }

@@ -1814,6 +1814,7 @@ pub fn tcp_send(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
             let k = tcp_fill(mut a, t, n, most)?
             if k != 0 { return k }
         }
+        if this_cpu(C_SHORT) != 0 { memory_short() }
         // In the middle of a stream there will be more to put behind it.
         c = chunk_new(if stream && Hw.vr64(t + TC_CHUNKS_LAST) != 0 { most } else { n })?
         let r: Result<u64, Errno> = try { chunk_fill(c, 0, n, mut a.v)?; 0 }

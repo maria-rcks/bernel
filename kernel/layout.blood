@@ -205,6 +205,8 @@ pub const C_FOUND: u64 = 1040
 pub const C_WORD: u64 = 88
 /// When the timer fires next, in TSC ticks.
 pub const C_NEXT_TICK: u64 = 96
+/// 1 when this processor fetched free frames and few were left: the next call makes room first, see [[memory_short]].
+pub const C_SHORT: u64 = 104
 /// Ticks that came so late that the next was already due, and the latest one ever, in TSC ticks.
 pub const C_LOST: u64 = 112
 pub const C_LATEST: u64 = 120

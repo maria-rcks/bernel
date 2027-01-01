@@ -471,6 +471,7 @@ fn group_stacks(g: u64, threads: u64, begin: bool) needs { Hw } {
 
 /// A frame for the kernel's use on behalf of the running program, paid for by its group. 0 when memory is out. It may wait.
 pub fn frame_for_program(clean: bool, kind: u64) -> u64 needs { Hw } {
+    if this_cpu(C_SHORT) != 0 { memory_short() }
     let f = if clean { frame_try() } else { frame_unclean() }
     if f != 0 { frame_wait_paid(f, kind) }
     f

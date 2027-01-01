@@ -98,6 +98,7 @@ pub fn io_frame_get(clean: bool) -> u64 needs { Hw } {
     let tries: u64 = 0
     while f == 0 && tries < 50 {
         if pages_trim(32) == 0 {
+            writer_urge()
             sleep_prepare()
             sleep_until(nanos() + 1_000_000)
         }

@@ -8,6 +8,9 @@ const ENOSYS_RESULT: u64 = 0xffff_ffff_ffff_ffda
 pub fn syscall(frame: u64) needs { Hw } {
     let tracing = global(V_TRACE) == 1
     if tracing { trace_call(frame) }
+    // Nothing is held here. So this is the place to make room for whatever the call takes, in most cases less than the
+    // reserve. Those that can take more look again on the way: page faults, `fork`, pipes and sockets.
+    if this_cpu(C_SHORT) != 0 { memory_short() }
     let result = try { serve(frame, Hw.r64(frame + F_ERROR))? } catch { Errno { code } => negative(code) }
     if tracing { trace_result(result) }
     Hw.w64(frame + F_RAX, result)
