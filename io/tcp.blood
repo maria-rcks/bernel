@@ -534,6 +534,7 @@ pub fn looks_run() needs { Hw } {
         if nanos() >= disks {
             disks = nanos() + 1_000 * MILLISECOND
             disks_look()
+            cpus_look()
         }
         // Only slots that have passed, so everything in them is due.
         let now = nanos() / SLOT

@@ -636,6 +636,7 @@ fn place_near(home: u64, first: bool) -> u64 needs { Hw } {
     let fewest = Hw.vr64(cpu_at(home) + C_READY + 32)
     for i in 1..smaller(n, 8) {
         let at = (home + i) % n
+        if !cpu_serves(at) { continue }
         let cpu = cpu_at(at)
         if first { if Hw.vr64(cpu + C_EARLY_LAST) == 0 { return at } } else {
             let waiting = Hw.vr64(cpu + C_READY + 32)
@@ -681,7 +682,8 @@ fn pinned_place(t: u64, home: u64) -> u64 needs { Hw } {
     for i in 0..global(V_CPUS) {
         if !pinned_to(t, i) { continue }
         if is_idle(i) { return i }
-        let n = Hw.vr64(cpu_at(i) + C_READY + 32)
+        // One that isn't there only if there is no other.
+        let n = if cpu_serves(i) { Hw.vr64(cpu_at(i) + C_READY + 32) } else { NEVER - 1 }
         if n < fewest || (n == fewest && i == home) {
             fewest = n
             best = i
@@ -703,7 +705,10 @@ fn pinned_waits(list: u64) -> bool needs { Hw } {
 /// The processors there are, 64 of them in word `i`.
 fn processors(i: u64) -> u64 needs { Hw } {
     let n = global(V_CPUS)
-    if n <= i * 64 { 0 } else { if n - i * 64 >= 64 { NEVER } else { (1 << (n - i * 64)) - 1 } }
+    if n <= i * 64 { return 0 }
+    let all = if n - i * 64 >= 64 { NEVER } else { (1 << (n - i * 64)) - 1 }
+    if global(V_MISSING) > 1 { for k in 0..smaller(n - i * 64, 64) { if !cpu_serves(i * 64 + k) { all = all & ((1 << k) ^ NEVER) } } }
+    all
 }
 
 /// Which of them a thread may run on.
@@ -718,7 +723,7 @@ pub fn allowed_copy(t: u64, from: u64) needs { Hw } {
     Hw.w32(t + T_PINNED, Hw.vr32(from + T_PINNED))
 }
 
-/// Change that. False when no processor would be left. A thread that runs on another one leaves it soon: see [[thread_poke]].
+/// Change that. False when no processor would be left that is there: a thread for one that doesn't start would wait for good. A thread that runs on another one leaves it soon: see [[thread_poke]].
 pub fn allowed_set(t: u64, words: [u64; 4]) -> bool needs { Hw } {
     let any: u64 = 0
     let fewer = false
@@ -728,6 +733,9 @@ pub fn allowed_set(t: u64, words: [u64; 4]) -> bool needs { Hw } {
         if words[i] & there != there { fewer = true }
     }
     if any == 0 { return false }
+    let runs = false
+    for i in 0..global(V_CPUS) { if (words[i / 64] >> (i % 64)) & 1 == 1 && cpu_serves(i) { runs = true } }
+    if !runs { return false }
     for i in 0..4 { Hw.vw64(t + T_ALLOWED + i * 8, words[i] & processors(i)) }
     Hw.store_rel32(t + T_PINNED, if fewer { 1 } else { 0 })
     true
@@ -1006,6 +1014,7 @@ fn even_out() needs { Hw } {
 pub fn threads_tick(tick: bool) needs { Hw } {
     let t = this_cpu(C_THREAD)
     if t == 0 { return }
+    late_look()
     set_this_cpu(C_EARLY_AT, 0)
     set_this_cpu(C_INTERRUPT, INTERRUPT_TIMER)
     sleepers_wake()

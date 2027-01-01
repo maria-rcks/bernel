@@ -601,7 +601,7 @@ fn sysinfo(to: u64) needs { Hw } fails { Errno } {
     // Loads in parts of 65536, as they are kept.
     for i in 0..3 { put_user64(to + 8 + i * 8, Hw.vr64(global(V_FIGURES) + FG_LOADS + i * 8))? }
     // Threads are what is counted here, in 16 bits.
-    put_user32(to + 80, (past(objects_live(K_THREAD), global(V_CPUS)) & 0xffff).to_u32())?
+    put_user32(to + 80, (past(objects_live(K_THREAD), global(V_SERVING)) & 0xffff).to_u32())?
     put_user64(to + 104, 1)?
 }
 

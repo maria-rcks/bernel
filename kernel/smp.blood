@@ -86,16 +86,83 @@ pub fn cpus_start() needs { Hw } {
     // Real processors want time between the two, and may miss the first start. KVM's need neither.
     let real = !on_kvm()
     if real { wait_micros(10000) }
-    for i in 1..n { apic_send(Hw.r64(cpu_at(i) + C_FOUND), 0x4600 | (start >> 12)) }
-    if real {
-        wait_micros(200)
-        for i in 1..n { apic_send(Hw.r64(cpu_at(i) + C_FOUND), 0x4600 | (start >> 12)) }
+    let turns: u64 = if real { 2 } else { 1 }
+    for turn in 0..turns {
+        if turn != 0 { wait_micros(200) }
+        for i in 1..n {
+            let apic = Hw.r64(cpu_at(i) + C_FOUND)
+            if late_by(apic) == 0 { apic_send(apic, 0x4600 | (start >> 12)) } else { set_metal(M_LATE, 1) }
+        }
     }
 }
 
+/// Set while processors are held back.
+const M_LATE: u64 = 1640
+
+/// For tests: `late=2:50,1:1000` starts the processor with number 2 in its interrupt controller 50 ms after the kernel, and that
+/// with number 1 after a second, as on a host that doesn't let them run. Returns when in ms, or 0.
+fn late_by(apic: u64) -> u64 needs { Hw } {
+    let b = option("late=")
+    let which: u64 = 0
+    let n: u64 = 0
+    for i in 0..b.len + 1 {
+        let c: u8 = if i == b.len { ',' } else { Hw.r8(b.at + i) }
+        match c {
+            ':' => {
+                which = n
+                n = 0
+            }
+            ',' => {
+                if b.len != 0 && which == apic { return n }
+                n = 0
+            }
+            _ => n = (n * 10 + c.to_u64() % 16) & 0xffff_ffff,
+        }
+    }
+    0
+}
+
+/// At each tick of the first processor: start those whose time has come.
+pub fn late_look() needs { Hw } {
+    if metal(M_LATE) == 0 || this_cpu(C_INDEX) != 0 { return }
+    let now = nanos() / 1_000_000
+    let left = false
+    for i in 1..global(V_CPUS) {
+        let apic = Hw.r64(cpu_at(i) + C_FOUND)
+        let when = late_by(apic)
+        if when == 0 { continue }
+        // The last look was before that time.
+        if when > metal(M_LATE) && when <= now {
+            apic_send(apic, 0x4600 | (trampoline() >> 12))
+            log_num("started late: processor with number ", apic, "")
+        }
+        if when > now { left = true }
+    }
+    set_metal(M_LATE, if left { larger(now, 1) } else { 0 })
+}
+
+/// How long processors may take to start. A busy host can keep one for seconds.
+const CPUS_PATIENCE: u64 = 10_000_000_000
+
+/// Once a second: say how many processors are missing when they had time enough, and again when one comes after all.
+pub fn cpus_look() needs { Hw } {
+    if nanos() < CPUS_PATIENCE { return }
+    let said = global(V_MISSING)
+    let missing = global(V_CPUS) - Hw.load_acq64(Hw.at_k_vars() + V_SERVING)
+    if said == missing + 1 { return }
+    if said != 0 { log_num("a processor started late, still missing: ", missing, "") } else { if missing != 0 { log_num("processors that didn't start: ", missing, "") } }
+    set_global(V_MISSING, missing + 1)
+}
+
+/// Whether programs are told of processor `i`. Of all there are, until it is known that some don't start.
+pub fn cpu_counts(i: u64) -> bool needs { Hw } { global(V_MISSING) <= 1 || cpu_serves(i) }
+
+/// How many those are.
+pub fn cpus_count() -> u64 needs { Hw } { if global(V_MISSING) <= 1 { global(V_CPUS) } else { global(V_SERVING) } }
+
 /// Wait until every processor is there, for tests that want all of them. Says so if one doesn't come.
 pub fn cpus_wait(which: u64) -> bool needs { Hw } {
-    let end = nanos() + 2_000_000_000
+    let end = nanos() + CPUS_PATIENCE
     while Hw.load_acq64(Hw.at_k_vars() + which) < global(V_CPUS) {
         if nanos() > end {
             log_num("processors that didn't start: ", global(V_CPUS) - global(which), "")

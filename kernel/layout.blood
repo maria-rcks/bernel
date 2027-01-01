@@ -98,6 +98,8 @@ pub const V_STUCK: u64 = 4744
 /// Processors that serve threads, and frames in the kernel's own page tables.
 pub const V_SERVING: u64 = 4752
 pub const V_TABLE_FRAMES: u64 = 4760
+/// One more than how many processors were missing when that was last said, or 0 before the first look, see [[cpus_look]].
+pub const V_MISSING: u64 = 4768
 /// Fresh memory touched ahead of who needs it, see [[ahead_clean]]: a frame with a list of runs, how many it has, how many
 /// there should be, when a processor last took fresh memory, and how many runs are being cleared now.
 pub const V_AHEAD: u64 = 4544

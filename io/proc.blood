@@ -942,7 +942,7 @@ fn proc_text(x: u64, n: u64) needs { Hw } fails { Errno } {
             }
             say_dec(x, threads_wanting())
             out(x, '/')
-            say_dec(x, past(objects_live(K_THREAD), global(V_CPUS)))
+            say_dec(x, past(objects_live(K_THREAD), global(V_SERVING)))
             out(x, 32)
             say_line(x, global(V_NEXT_ID))
         }
@@ -1104,6 +1104,7 @@ fn promised() -> u64 needs { Hw } {
 fn stat_text(x: u64) needs { Hw } {
     let n = global(V_CPUS)
     for line in 0..n + 1 {
+        if line != 0 && !cpu_counts(line - 1) { continue }
         let user: u64 = 0
         let kernel: u64 = 0
         let idle: u64 = 0
@@ -1163,6 +1164,7 @@ fn cpuinfo_text(x: u64) needs { Hw } {
     let words: (u64, u64, u64, u64, u64) = (one >> 32, one & 0xffff_ffff, Hw.cpuid_ab(7, 0) >> 32, Hw.cpuid_cd(0x8000_0001, 0) >> 32, Hw.cpuid_cd(0x8000_0001, 0) & 0xffff_ffff)
     let khz = global(V_TSC_KHZ)
     for i in 0..global(V_CPUS) {
+        if !cpu_counts(i) { continue }
         say(x, "processor\t: ")
         say_line(x, i)
         say(x, "vendor_id\t: ")
@@ -1191,11 +1193,11 @@ fn cpuinfo_text(x: u64) needs { Hw } {
         out(x, '.')
         say_wide(x, khz % 1000, 3)
         say(x, "\nphysical id\t: 0\nsiblings\t: ")
-        say_line(x, global(V_CPUS))
+        say_line(x, cpus_count())
         say(x, "core id\t\t: ")
         say_line(x, i)
         say(x, "cpu cores\t: ")
-        say_line(x, global(V_CPUS))
+        say_line(x, cpus_count())
         say(x, "apicid\t\t: ")
         say_line(x, Hw.r64(cpu_at(i) + C_APIC))
         say(x, "flags\t\t:")

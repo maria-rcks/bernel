@@ -267,12 +267,12 @@ const FEW_PAGES: u64 = 32
 /// Every other processor that runs in the space passes a fence.
 pub fn space_barrier(space: u64) needs { Hw } { forget_pages(space, 0, 0) }
 
-/// And every other one there is.
+/// And every other one that runs threads. One that starts later has done so by itself before its first.
 pub fn barrier_everywhere() needs { Hw } {
     Hw.fence()
     for round in 0..2 {
         for i in 0..global(V_CPUS) {
-            if i == this_cpu(C_INDEX) { continue }
+            if i == this_cpu(C_INDEX) || !cpu_serves(i) { continue }
             let cpu = cpu_at(i)
             if round == 0 {
                 let _ = Hw.add64(cpu + C_FORGET, 1)
