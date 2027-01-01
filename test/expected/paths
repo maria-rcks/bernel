@@ -71,6 +71,11 @@ e: mode 40755 links 3 size 0 uid 0 gid 0
 .: mode 41777 links 4 size 0 uid 0 gid 0
 e/b/f2 holds 'hello'
 no replace: -1 File exists
+advice about a pipe: 29 
+about nothing: 9 
+about a file: 0 
+none there is: 22 
+less than nothing: 22 
 exchange: 0 
 x/f holds 'two'
 y/g holds 'one'

@@ -80,7 +80,7 @@ pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         196 => call_flistxattr(low(a))?,
         x if x >= 188 && x <= 199 => fail ENOTSUP,
         217 => call_getdents(low(a), b, low(c))?,
-        221 => 0,
+        221 => call_advise(low(a), c, low(d))?,
         235 => call_times(AT_HERE, a, b, true)?,
         248 => call_add_key(a, b, c, d, e)?,
         249 => call_request_key(a, b, c, d)?,

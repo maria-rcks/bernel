@@ -166,6 +166,16 @@ fn call_readahead(fd: u64, at: u64, count: u64) -> u64 needs { Hw } fails { Errn
     unpack(r)?
 }
 
+/// What a program says about how it will read a file. Nothing is done with it.
+fn call_advise(fd: u64, len: u64, what: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let kind = file_kind(f)
+    file_drop(f)
+    if kind == KIND_PIPE || kind == KIND_FIFO { fail ESPIPE }
+    if len >= 1 << 63 || what > 5 { fail EINVAL }
+    0
+}
+
 const RANGE_WAIT_BEFORE: u64 = 1
 const RANGE_WRITE: u64 = 2
 const RANGE_WAIT_AFTER: u64 = 4

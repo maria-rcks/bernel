@@ -120,6 +120,7 @@ int main(int argc, char **argv) {
     say("into itself", rename("a", "a/b/c")), mkdir("a/sub", 0755), say("really into itself", rename("a", "a/sub/x"));
     mkdir("e", 0755), say("over an empty directory", rename("a/sub", "e")), show("a"), say("over a full one", rename("e", "b"));
     say("move a directory", rename("b", "e/b")), show("e"), show("."), get("e/b/f2"), say("no replace", syscall(SYS_renameat2, AT_FDCWD, "s", AT_FDCWD, "d", 1));
+    int ends[2]; pipe(ends), say("advice about a pipe", posix_fadvise(ends[0], 0, 0, 4)), say("about nothing", posix_fadvise(99, 0, 0, 4)), close(ends[0]), close(ends[1]), ends[0] = open("e/b/f2", O_RDONLY), say("about a file", posix_fadvise(ends[0], 0, 0, 4)), say("none there is", posix_fadvise(ends[0], 0, 0, 6)), say("less than nothing", posix_fadvise(ends[0], 0, -1, 4)), close(ends[0]);
     // two names that change places
     #define SWAP(a, b, how) syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, how)
     #define LONG "a name of more than forty bytes, which lies in an object of its own"
