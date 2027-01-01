@@ -19,6 +19,8 @@ const OP_RUNS: u64 = 96
 pub const OP_MISSES: u64 = 112
 /// 1 when opening it also cut it, which who watches hears after the opening.
 pub const OP_CUT: u64 = 104
+/// In the same word, for one that `fanotify` opened: nobody hears what is done with it.
+pub const CUT_UNTOLD: u64 = 2
 
 /// Open `at` as `flags` say. Takes over its references. `made` says this caller just created it, so its mode doesn't
 /// matter yet.

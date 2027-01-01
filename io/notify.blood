@@ -65,7 +65,7 @@ const IN_ONESHOT: u64 = 0x8000_0000
 /// Events that wait at one instance, as many as on Linux.
 const EVENTS_MOST: u64 = 16384
 
-/// A frame: how many watches there are, the last number that tied two halves of a rename, the lock, a mutex for who changes
+/// A frame: how many watches there are, with the marks of io/fanotify.blood, the last number that tied two halves of a rename, the lock, a mutex for who changes
 /// watches, and the first of all watches.
 const V_NOTIFY: u64 = V_IO + 96
 const NW_COUNT: u64 = 0
@@ -78,7 +78,7 @@ const NO_NAME: Bytes = Bytes { at: 0, len: 0 }
 
 pub fn notify_start() needs { Hw } { set_global(V_NOTIFY, DIRECT + frame()) }
 
-/// Whether anyone watches anything.
+/// Whether anyone watches anything, or has marked it.
 @inline
 pub fn watching() -> bool needs { Hw } { Hw.vr64(global(V_NOTIFY)) != 0 }
 
@@ -86,7 +86,14 @@ pub fn watching() -> bool needs { Hw } { Hw.vr64(global(V_NOTIFY)) != 0 }
 
 /// To a file that is open.
 @inline
-pub fn told_file(f: u64, what: u64) needs { Hw } { if watching() && open_of(f) != 0 && file_kind(f) != KIND_PATH { told_name(Hw.r64(open_of(f) + OP_NAME), file_node(f), what) } }
+pub fn told_file(f: u64, what: u64) needs { Hw } { if watching() { told_open(f, what) } }
+
+@inline(never)
+fn told_open(f: u64, what: u64) needs { Hw } {
+    if open_of(f) == 0 || file_kind(f) == KIND_PATH || Hw.r64(open_of(f) + OP_CUT) & CUT_UNTOLD != 0 { return }
+    told_name(Hw.r64(open_of(f) + OP_NAME), file_node(f), what & (FAN_OPEN_EXEC ^ NONE))
+    fan_told(f, what)
+}
 
 /// To the file behind a cached name: who watches its directory hears it with the name, who watches the file without.
 @inline(never)
@@ -234,7 +241,11 @@ pub fn watched_node_left(n: u64) needs { Hw } {
 }
 
 /// A file system goes, and so do the watches in it.
-pub fn watches_unmounted(fs: u64) needs { Hw } { if watching() { watches_end(fs, 0, IN_UNMOUNT) } }
+pub fn watches_unmounted(fs: u64) needs { Hw } {
+    if !watching() { return }
+    watches_end(fs, 0, IN_UNMOUNT)
+    fan_fs_ends(fs)
+}
 
 /// End all watches in a file system, or all of an instance, and tell why if `what` isn't 0.
 fn watches_end(fs: u64, i: u64, what: u64) needs { Hw } {

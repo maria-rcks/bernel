@@ -77,3 +77,85 @@ all gone: -1 Directory not empty
 events 16385, said that some are lost: 1
 goes on: [1 create 'f' 16]
 made 4800, moved 1600, wrong 0
+asked before: -1 Invalid argument
+a strange way to open: -1 Invalid argument
+creating: -1 Invalid argument
+init: 0 
+closed on exec: 1 
+seek: 0 
+nothing wanted: -1 Invalid argument
+nothing to do: -1 Invalid argument
+two things: -1 Invalid argument
+mount and system: -1 Invalid argument
+names: -1 Invalid argument
+no such file: -1 No such file or directory
+not a folder: -1 Not a directory
+not one of these: -1 Invalid argument
+nothing open: -1 Bad file descriptor
+not marked: -1 No such file or directory
+a bad address: -1 Bad address
+flush with a mask: -1 Invalid argument
+a file: 0 
+at first: 0, then Resource temporarily unavailable
+read: [31 /f/a] 1, then Resource temporarily unavailable
+written: [2b /f/a] 1, then Resource temporarily unavailable
+twice is one: [31 /f/a] 1, then Resource temporarily unavailable
+by a child: [31 /f/a] [31 /f/a by another] 2, then Resource temporarily unavailable
+less: 0 
+no opening: [11 /f/a] 1, then Resource temporarily unavailable
+away: 0 
+nothing: 0, then Resource temporarily unavailable
+a folder: 0 
+only itself, and not as a folder: 0, then Resource temporarily unavailable
+as a folder: 0 
+itself: [20 /f/d] 1, then Resource temporarily unavailable
+what is in it: 0 
+one level: [20 /f/d/b] [20 /f/d/e] 2, then Resource temporarily unavailable
+flush: 0 
+nothing: 0, then Resource temporarily unavailable
+a file system: 0 
+everywhere: [31 /f/a] [29 /f/d/b] [31 /f/d/e/c] 3, then Resource temporarily unavailable
+open: [20 /f/a] 1, then Resource temporarily unavailable
+by a descriptor: 0 
+one not opened: [11 /f/a] [31 /f/d/b] 2, then Resource temporarily unavailable
+changed: [9 /f/a] 1, then Resource temporarily unavailable
+so it is told again: [31 /f/a] 1, then Resource temporarily unavailable
+stays: 0 
+never: 0, then Resource temporarily unavailable
+no such mark: -1 No such file or directory
+flush others: 0 
+still: [31 /f/d/b] 1, then Resource temporarily unavailable
+flush: 0 
+nothing: 0, then Resource temporarily unavailable
+a mount: 0 
+one view: [20 /f2/a] 1, then Resource temporarily unavailable
+the system: 0 
+both: [20 /f/a] [20 /f2/a] 2, then Resource temporarily unavailable
+an event holds it: -1 Resource busy
+after that: [20 /f2/a] 1, then Resource temporarily unavailable
+goes: 0 
+the rest: [20 /f/a] 1, then Resource temporarily unavailable
+a copy: [20 /f/prog] 1, then Resource temporarily unavailable
+ended with 0
+started: [1020 /f/prog by another] 1, then Resource temporarily unavailable
+deleted 24, 0
+too small: -1 Invalid argument
+a bad place: -1 Bad address
+lost by that: 0, then Resource temporarily unavailable
+waiting 48
+poll: 1 
+says 1
+write: -1 Invalid argument
+two: [20 /f/a] [20 /f/d/b] 2, then Resource temporarily unavailable
+poll: 0 
+says 0
+one that waits: 0 
+got 24, 8
+it is that one 1, flags 2
+write through it: 2 
+own changes aren't told: 0, then Resource temporarily unavailable
+a second one: [20 /f/a] 1, then Resource temporarily unavailable
+the first: 0, then Resource temporarily unavailable
+a user: -1 Operation not permitted
+unmount: 0 
+gone: 0, then Resource temporarily unavailable

@@ -114,6 +114,8 @@ pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         326 => call_copy_range(low(a), b, low(c), d, e, low(g))?,
         327 => call_pieces(low(a), b, c, d, g & 0xffff_ffff, false)?,
         328 => call_pieces(low(a), b, c, d, g & 0xffff_ffff, true)?,
+        300 => call_fanotify_init(low(a), low(b))?,
+        301 => call_fanotify_mark(low(a), low(b), c, d, e)?,
         332 => call_statx(low(a), b, low(c), e)?,
         439 => call_access(low(a), b, low(c), low(d))?,
         452 => call_chmod_flags(low(a), b, low(c), low(d))?,
@@ -310,7 +312,7 @@ fn call_watch_add(fd: u64, at: u64, wants: u64) -> u64 needs { Hw } fails { Errn
 fn open_path(from: u64, path: Bytes, flags: u64, mode: u64) -> u64 needs { Hw } fails { Errno } {
     let f = open_walk(from, path, flags, mode)?
     if watching() {
-        told_file(f, IN_OPEN)
+        told_file(f, IN_OPEN | (if flags & O_RUNS != 0 { FAN_OPEN_EXEC } else { 0 }))
         if open_of(f) != 0 && Hw.r64(open_of(f) + OP_CUT) != 0 { told_file(f, IN_MODIFY) }
     }
     f
@@ -1178,7 +1180,7 @@ fn call_seek(fd: u64, by: u64, from: u64) -> u64 needs { Hw } fails { Errno } {
     let f = fd_file(fd)?
     let r: Result<u64, Errno> = try {
         if from > 4 { fail EINVAL }
-        if file_kind(f) == KIND_NOTIFY || kind_is_made(f) {
+        if file_kind(f) == KIND_NOTIFY || file_kind(f) == KIND_FANOTIFY || kind_is_made(f) {
             // These have no position, but that is no error, as on Linux.
             file_drop(f)
             return 0
@@ -1310,9 +1312,10 @@ fn call_ioctl(fd: u64, what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
         return unpack(r)?
     }
     let kind = file_kind(f)
-    if what & 0xffff_ffff == 0x541b && (kind == KIND_NOTIFY || kind == KIND_PIPE || kind == KIND_FIFO) {
+    if what & 0xffff_ffff == 0x541b && (kind == KIND_NOTIFY || kind == KIND_FANOTIFY || kind == KIND_PIPE || kind == KIND_FIFO) {
         let left = match kind {
             KIND_NOTIFY => notify_waiting(file_data(f)),
+            KIND_FANOTIFY => fan_waiting(file_data(f)),
             KIND_PIPE => pipe_waiting(file_data(f)),
             _ => pipe_waiting(fifo_pipe(f)),
         }

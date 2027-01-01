@@ -31,6 +31,7 @@ pub fn kind_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno 
         KIND_PIPE => pipe_read(file_data(f), mut b)?,
         KIND_FIFO => pipe_read(fifo_pipe(f), mut b)?,
         KIND_NOTIFY => notify_read(file_data(f), mut b)?,
+        KIND_FANOTIFY => fan_read(file_data(f), mut b)?,
         KIND_SOCKET => socket_read(f, mut b)?,
         KIND_ARCHIVE => archive_read(f, mut b, at)?,
         KIND_FILE => open_read(f, mut b, at)?,
@@ -72,7 +73,7 @@ pub fn kind_queue(f: u64, write: bool) -> u64 needs { Hw } {
     match file_kind(f) {
         KIND_PIPE => pipe_queue(file_data(f), write),
         KIND_FIFO => pipe_queue(fifo_pipe(f), write),
-        KIND_NOTIFY => file_data(f),
+        KIND_NOTIFY | KIND_FANOTIFY => file_data(f),
         KIND_TERMINAL | KIND_PTY => terminal_queue(f, write),
         KIND_EPOLL => epoll_queue(file_data(f)),
         KIND_EVENT => event_queue(file_data(f), write),
@@ -92,7 +93,7 @@ pub fn kind_queue(f: u64, write: bool) -> u64 needs { Hw } {
 /// Whether [[kind_queue]] has an answer: false for files that are always ready.
 pub fn kind_waits(f: u64) -> bool needs { Hw } {
     match file_kind(f) {
-        KIND_PIPE | KIND_FIFO | KIND_NOTIFY | KIND_TERMINAL | KIND_PTY | KIND_EPOLL | KIND_EVENT | KIND_TIMER | KIND_SIGNALS | KIND_SOCKET => true,
+        KIND_PIPE | KIND_FIFO | KIND_NOTIFY | KIND_FANOTIFY | KIND_TERMINAL | KIND_PTY | KIND_EPOLL | KIND_EVENT | KIND_TIMER | KIND_SIGNALS | KIND_SOCKET => true,
         KIND_PROC => proc_waits(f),
         KIND_PIDFD => true,
         _ => false,
@@ -131,6 +132,7 @@ fn kind_state(f: u64) -> u64 needs { Hw } {
         KIND_PIPE => pipe_poll(file_data(f), file_flags(f) & O_WRONLY != 0),
         KIND_FIFO => fifo_poll(f),
         KIND_NOTIFY => notify_poll(file_data(f)),
+        KIND_FANOTIFY => fan_poll(file_data(f)),
         KIND_TERMINAL | KIND_PTY => terminal_poll(f),
         KIND_EPOLL => epoll_poll(file_data(f)),
         KIND_EVENT => event_poll(file_data(f)),
@@ -153,6 +155,7 @@ pub fn kind_close(f: u64) needs { Hw } {
             pipe_close(file_data(f), file_flags(f) & O_WRONLY != 0)
         }
         KIND_NOTIFY => notify_close(file_data(f)),
+        KIND_FANOTIFY => fan_close(file_data(f)),
         KIND_FIFO => {
             fifo_close(f)
             open_close(f)

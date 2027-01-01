@@ -56,6 +56,7 @@
 - locks on files: records of a process and of an open file, `flock`, waiting with a look for circles
 - pipes with names in the file system, and pipes that hold as much as a program asks for, up to 2 MiB
 - `inotify`, for files, directories and what is unmounted
+- `fanotify` that only tells, for files, mounts and whole file systems, with ignored ones and the files it opens
 - rings of keys: `add_key`, `request_key` and `keyctl` with the kinds `keyring`, `user` and `logon`, for threads, processes, sessions and users
 - `readv`, `writev` and their four relatives; up to 4 KiB is written in one go, so lines of two programs don't mix
 
@@ -174,6 +175,7 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 - Reclaim runs in the faulting address space. It skips locked pages, files, shared pages and tables, and pages charged to a control group with a memory limit, its own or one above it, because `memory.swap.max` isn't enforced. A program can still run out of memory with free swap. `test/swap.sh` exercises this in disposable guests, including disk errors.
 - `mlock` brings pages in, and a program's own stay, but pages of files can still go when memory is short. Future locked areas are filled on demand. `personality` is remembered, but changes nothing.
 - On a processor without a deadline timer, timed sleep ends at the next tick, so up to 4 ms late.
+- `fanotify` can't be asked for permission, and names files only by a descriptor, not by handle or name.
 - Keys have no `/proc/keys`, no helper program that fetches a missing one, no lasting rings and no handing of a session to the parent. The ring a thread makes for its process is there for all its threads at once.
 - Every change of what an `epoll` watches takes one lock for the whole system.
 - A frame freed to a list never becomes part of a larger block again.

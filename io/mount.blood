@@ -227,6 +227,7 @@ fn mount_free(m: u64) needs { Hw } {
     let fs = Hw.r64(m + MT_FS)
     let on = Hw.r64(m + MT_PARENT)
     let point = Hw.r64(m + MT_POINT)
+    fan_mount_ends(m)
     name_drop(Hw.r64(m + MT_ROOT))
     mount_unmake(m)
     fs_end(fs)
