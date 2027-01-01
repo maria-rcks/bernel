@@ -31,8 +31,11 @@ pub fn threads_check(seconds: u64) -> bool needs { Hw } {
             test_start(shared, ROLE_STREAM_OUT, w)?
             test_start(shared, ROLE_STREAM_IN, r)?
         }
-        // One pipe with many at both ends.
+        // One pipe with many at both ends. It is held until all have begun: when the host gives no time, the first two are done
+        // before the next ones start.
         let (r, w) = pipe_new(0)?
+        file_keep(r)
+        file_keep(w)
         for i in 0..n {
             if i != 0 {
                 file_keep(r)
@@ -41,6 +44,8 @@ pub fn threads_check(seconds: u64) -> bool needs { Hw } {
             test_start(shared, ROLE_RECORD_OUT, w)?
             test_start(shared, ROLE_RECORD_IN, r)?
         }
+        file_drop(r)
+        file_drop(w)
         for _ in 0..n * 2 { test_start(shared, ROLE_LOCK, 0)? }
         for _ in 0..n { test_start(shared, ROLE_SLEEP, 0)? }
         true
