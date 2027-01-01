@@ -987,6 +987,9 @@ pub fn threads_tick(tick: bool) needs { Hw } {
     early_look()
 }
 
+/// Whether processor `cpu` has joined and runs threads.
+pub fn cpu_serves(cpu: u64) -> bool needs { Hw } { Hw.vr64(cpu_at(cpu) + C_THREAD) != 0 }
+
 /// Make what runs now this processor's idle thread, and serve threads for good.
 pub fn threads_serve() needs { Hw } {
     Hw.cli()
@@ -1001,6 +1004,7 @@ pub fn threads_serve() needs { Hw } {
     set_this_cpu(C_THREAD, idle)
     let _ = Hw.add64(Hw.at_k_vars() + V_SERVING, 1)
     let index = this_cpu(C_INDEX)
+    msix_take(index)
     let word = Hw.at_k_vars() + V_IDLE + index / 64 * 8
     let bit: u64 = 1 << (index % 64)
     while true {

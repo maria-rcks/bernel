@@ -9,6 +9,8 @@ const NC_LINK: u64 = 8
 /// How many pairs of rings it has, one for each processor if it can, and whether taking packets in should stop.
 const NC_PAIRS: u64 = 16
 const NC_STOP: u64 = 24
+/// A bit for each pair whose interrupt came to a processor that isn't the pair's own.
+const NC_ELSEWHERE: u64 = 32
 /// The pairs, 64 bytes each.
 const NC_FIRST_PAIR: u64 = 256
 const PAIRS_MOST: u64 = 32
@@ -121,10 +123,14 @@ fn netcard_give(q: u64, i: u64, f: u64) -> bool needs { Hw } {
     ok
 }
 
-/// Something came for this processor. Quiet until that is taken in.
+/// Something came for this processor. Quiet until that is taken in. While a pair's own processor isn't up, another one has its
+/// interrupts, see [[msix_route]], and then takes in what came there as well: a quiet pair says nothing more by itself.
 pub fn netcard_interrupt(q: u64) needs { Hw } {
     ring_loud(Hw.r64(q + NP_IN), false)
-    io_note(link_number(Hw.r64(Hw.r64(q + NP_CARD) + NC_LINK)) - 1)
+    let c = Hw.r64(q + NP_CARD)
+    let i = (q - pair_at(c, 0)) / 64
+    if Hw.r64(c + NC_PAIRS) > 1 && i != this_cpu(C_INDEX) { let _ = Hw.or64(c + NC_ELSEWHERE, 1 << i) }
+    io_note(link_number(Hw.r64(c + NC_LINK)) - 1)
 }
 
 /// Take in a part of what a card brought to this processor. True when there is more.
@@ -132,10 +138,26 @@ pub fn netcard_turn(l: u64) -> bool needs { Hw } {
     let c = Hw.r64(l + LK_CARD)
     let pairs = Hw.r64(c + NC_PAIRS)
     let i = if pairs == 1 { 0 } else { this_cpu(C_INDEX) }
-    if i >= pairs { return false }
-    let q = pair_at(c, i)
+    let more = i < pairs && pair_turn(l, c, pair_at(c, i))
+    if Hw.vr64(c + NC_ELSEWHERE) != 0 {
+        let others = Hw.swap64(c + NC_ELSEWHERE, 0)
+        while others != 0 {
+            let other = lowest(others)
+            others = others & (others - 1)
+            if pair_turn(l, c, pair_at(c, other)) {
+                let _ = Hw.or64(c + NC_ELSEWHERE, 1 << other)
+                more = true
+            }
+        }
+    }
+    more
+}
+
+/// The same for one pair. Its own processor may just have joined and be at it: a packet can take several buffers, so only one
+/// of them takes packets in, and the other comes again.
+fn pair_turn(l: u64, c: u64, q: u64) -> bool needs { Hw } {
     let into = Hw.r64(q + NP_IN)
-    Hw.vw64(q + NP_AT_WORK, 1)
+    if Hw.cas64(q + NP_AT_WORK, 0, 1) != 0 { return true }
     // Seen by who asks it to stop before this looks whether it should.
     Hw.fence()
     let more = false

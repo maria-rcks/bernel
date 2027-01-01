@@ -125,9 +125,18 @@ pub fn vector_new(owner: u64) -> u64 needs { Hw } fails { Errno } {
     VECTOR_IO + n
 }
 
+// Interrupts for a processor that isn't up yet. Behind the owners of all vectors, in the same frame: for each the place in its
+// device's table, and the processor it is for, 1 byte.
+const WAITING: u64 = 1536
+const WAITING_FOR: u64 = 3072
+
 /// Send interrupt `i` of the table to processor `cpu`, where it means `owner`.
+///
+/// One that isn't up yet can't take any, and which of the machine's processors gets that number shows only when it joins. So
+/// until then the first one has them.
 pub fn msix_route(table: u64, i: u64, cpu: u64, owner: u64) needs { Hw } fails { Errno } {
-    let apic = Hw.r64(cpu_at(cpu) + C_APIC)
+    let there = cpu == 0 || cpu_serves(cpu)
+    let apic = Hw.r64(cpu_at(if there { cpu } else { 0 }) + C_APIC)
     // The message has room for 8 bits of the processor's id.
     if apic > 255 { fail ENOSPC }
     let vector = vector_new(owner)?
@@ -136,6 +145,31 @@ pub fn msix_route(table: u64, i: u64, cpu: u64, owner: u64) needs { Hw } fails {
     Hw.vw32(entry + 4, 0)
     Hw.vw32(entry + 8, vector.to_u32())
     Hw.vw32(entry + 12, 0)
+    if there { return }
+    let n = vector - VECTOR_IO
+    Hw.w8(global(V_VECTORS) + WAITING_FOR + n, cpu.to_u8())
+    Hw.store_rel64(global(V_VECTORS) + WAITING + n * 8, entry)
+    // It may have joined just before it could find this.
+    Hw.fence()
+    if cpu_serves(cpu) { msix_take(cpu) }
+}
+
+/// Processor `cpu` is up: interrupts for it go there from now on. Answers may be under way meanwhile. While its entry is
+/// masked the device keeps an interrupt and sends it after, and one that is on its way to the first processor is as good: who
+/// takes an answer off a ring holds its lock, wherever that runs.
+pub fn msix_take(cpu: u64) needs { Hw } {
+    let all = global(V_VECTORS)
+    let apic = Hw.r64(cpu_at(cpu) + C_APIC)
+    if all == 0 || apic > 255 { return }
+    for n in 0..VECTOR_IGNORED - VECTOR_IO {
+        let at = all + WAITING + n * 8
+        let entry = Hw.load_acq64(at)
+        // The processor itself and who sets up the device may both come here. One of them moves it.
+        if entry == 0 || Hw.r8(all + WAITING_FOR + n).to_u64() != cpu || Hw.cas64(at, entry, 0) != entry { continue }
+        Hw.vw32(entry + 12, 1)
+        Hw.vw32(entry, (0xfee0_0000 | (apic << 12)).to_u32())
+        Hw.vw32(entry + 12, 0)
+    }
 }
 
 /// What [[msix_route]] was told about a vector, or 0.
