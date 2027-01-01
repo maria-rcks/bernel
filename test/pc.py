@@ -128,7 +128,8 @@ def typing():
     together(one('usb'), one('hub', KEYBOARD='hub'), one('ps2', KEYBOARD='ps2'), one('one-processor', CPUS=1), one('emulated', ACCEL='tcg', CPUS=2))
     # The first keys come with the prompt itself: none may be lost while devices are still being set up.
     soon = lambda n, **e: dict(name='soon-' + n, env={'IMAGE': i, **e}, steps=[('wait', '# '), ('type', 'echo typed=$((20+3))\n'), ('wait', 'typed=23')], limit=30)
-    together(soon('usb'), soon('hub', KEYBOARD='hub'))
+    # With more memory the boot program puts the first files higher than a direct start can: they have to be found there too.
+    together(soon('usb'), soon('hub', KEYBOARD='hub'), one('4-gb', MEM='4G'))
     # From when the keyboard works, while the stick is still being set up, and beside a stick that never answers a read.
     e = {'IMAGE': stick('shell-loud', SHELL)}
     text = 'echo typed=$((20+3))\n'

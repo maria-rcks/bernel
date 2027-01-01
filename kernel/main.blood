@@ -67,6 +67,7 @@ pub fn run() needs { Hw } {
     vdso_start()
     mark(MARK_CLOCK)
     note_num("clock at ", global(V_TSC_KHZ) / 1000, " MHz")
+    archive_say()
     cpus_find()
     mark(MARK_FOUND)
     timer_start()
@@ -112,7 +113,7 @@ pub fn main_thread() needs { Hw } {
     if seconds != 0 && !threads_check(seconds) { finish(false) }
     let fuzz = option_number("fuzz=", 0)
     if fuzz != 0 && !programs_fuzz(fuzz) { finish(false) }
-    if global(V_ARCHIVE_LEN) == 0 && option("root=").len == 0 { finish(true) }
+    if global(V_ARCHIVE_LEN) == 0 && option("root=").len == 0 { finish(metal(M_FILES_WHY) == 0) }
     finish(programs_run())
 }
 
@@ -134,28 +135,63 @@ pub fn finish(ok: bool) needs { Hw } {
     power_off(if ok { 0x10 } else { 0x11 })
 }
 
+/// So much of its end may be gone.
+const ARCHIVE_CUT: u64 = 256 << 10
+
+/// Why there are no first files although the loader passed some, one of the next ones, and how many bytes of their end are gone.
+const M_FILES_WHY: u64 = 1624
+const M_FILES_CUT: u64 = 1632
+const FILES_NOWHERE: u64 = 1
+const FILES_OUTSIDE: u64 = 2
+const FILES_OTHER: u64 = 3
+
 /// Keep the archive that the loader passed, if there is one.
 ///
 /// Without one QEMU doesn't write that part of the start information. It has whatever was in memory: nothing sensible, or
 /// the archive of the machine that had this memory before. So look whether it can be true, and ask QEMU itself.
 fn archive_keep(info: u64, map_at: u64, entries: u64, ours: bool) needs { Hw } {
+    let why = archive_take(info, map_at, entries, ours)
+    // No clock yet: [[archive_say]] tells it. Another loader than QEMU may have left old memory here, so for that one nothing is said.
+    if why != 0 && (if ours { Hw.r32(info + 12) != 0 } else { qemu_archive() != 0 }) { set_metal(M_FILES_WHY, why) }
+}
+
+/// 0 when it is kept, else why not.
+fn archive_take(info: u64, map_at: u64, entries: u64, ours: bool) -> u64 needs { Hw } {
     let count = Hw.r32(info + 12)
     let list = Hw.r64(info + 16)
-    // The tables of the start map the first GiB.
-    if count == 0 || count > 32 || list == 0 || list > (1 << 30) - 32 { return }
+    // Started directly, the tables map the first GiB. The boot program's map all memory, and it puts this as high as it can.
+    if count == 0 || count > 32 || list == 0 || (!ours && list > (1 << 30) - 32) { return FILES_NOWHERE }
     let at = Hw.r64(DIRECT + list)
     let len = Hw.r64(DIRECT + list + 8)
-    if len == 0 || at >= 1 << 52 || len >= 1 << 52 { return }
-    let there = false
+    if len == 0 || at >= 1 << 52 || len >= 1 << 52 { return FILES_NOWHERE }
+    let kept: u64 = 0
     for i in 0..entries {
         let e = map_at + i * 24
         let from = Hw.r64(e)
-        if Hw.r32(e + 16) == 1 && at >= from && at - from <= Hw.r64(e + 8) && len <= Hw.r64(e + 8) - (at - from) { there = true }
+        if Hw.r32(e + 16) != 1 || at < from || at - from >= Hw.r64(e + 8) { continue }
+        // QEMU puts it where usable memory ends, and its firmware may then take the last pages for a disk. What is left is
+        // most of it, and whoever packs an archive can leave some room at its end.
+        let most = Hw.r64(e + 8) - (at - from)
+        if len <= most || (!ours && len - most <= ARCHIVE_CUT) { kept = smaller(len, most) }
     }
-    if !there || (!ours && !qemu_agrees(len)) { return }
+    if kept == 0 { return FILES_OUTSIDE }
+    if !ours && !qemu_agrees(len) { return FILES_OTHER }
+    set_metal(M_FILES_CUT, len - kept)
     set_global(V_ARCHIVE, DIRECT + at)
-    set_global(V_ARCHIVE_LEN, len)
-    frames_keep(at, at + len)
+    set_global(V_ARCHIVE_LEN, kept)
+    frames_keep(at, at + kept)
+    0
+}
+
+/// Files that were passed are never left out without a word, also when nothing else is said.
+fn archive_say() needs { Hw } {
+    if metal(M_FILES_CUT) != 0 { log_num("the end of the first files is missing, bytes: ", metal(M_FILES_CUT), "") }
+    match metal(M_FILES_WHY) {
+        0 => {}
+        FILES_NOWHERE => log("the first files are NOT used: what the loader says about their place makes no sense"),
+        FILES_OUTSIDE => log("the first files are NOT used: they don't lie in memory that may be used"),
+        _ => log("the first files are NOT used: QEMU passed some of another length"),
+    }
 }
 
 const CONFIG_KEY: u16 = 0x510
@@ -170,6 +206,9 @@ fn config_word(key: u16) -> u64 needs { Hw } {
     for i in 0..4 { v = v | (Hw.in8(CONFIG_DATA).to_u64() << (i * 8)) }
     v
 }
+
+/// How long the archive is that QEMU passed, 0 for none or when this isn't QEMU.
+fn qemu_archive() -> u64 needs { Hw } { if config_word(CONFIG_IS_QEMU) == 0x554d_4551 { config_word(CONFIG_ARCHIVE_LEN) } else { 0 } }
 
 /// Whether QEMU passed an archive of `len` bytes. Anyone else is believed.
 fn qemu_agrees(len: u64) -> bool needs { Hw } { config_word(CONFIG_IS_QEMU) != 0x554d_4551 || config_word(CONFIG_ARCHIVE_LEN) == len & 0xffff_ffff }

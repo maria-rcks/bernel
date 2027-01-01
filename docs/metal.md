@@ -6,7 +6,7 @@ Not tried on a real machine yet. Everything here was checked in QEMU with OVMF o
 
 | Command | What it does |
 |---|---|
-| `test/pc.py` | starts the stick on 34 virtual PCs: types on them, also the moment the prompt appears and while the stick is set up, holds a key, pulls a keyboard out with keys down, looks at the signs on the screen, plugs keyboards and hubs in and out, restarts and switches off, and checks that the stick writes nothing but its report |
+| `test/pc.py` | starts the stick on 35 virtual PCs: types on them, also the moment the prompt appears and while the stick is set up, holds a key, pulls a keyboard out with keys down, looks at the signs on the screen, plugs keyboards and hubs in and out, restarts and switches off, and checks that the stick writes nothing but its report |
 | `test/disks.sh` | NVMe and SATA under the ext4 stress test, a disk that runs full from several sides, files that are saved and named at the same moment, disks that fail, answer late or never, and that a disk nobody named isn't written |
 | `test/cards.sh` | 2000 questions through the driver of each network card QEMU has. It asks the driver itself, not through programs |
 | `test/apart.py` | what a program's page tables show of the kernel, seen from outside, and NMIs between the two tables |
@@ -17,6 +17,8 @@ Not tried on a real machine yet. Everything here was checked in QEMU with OVMF o
     ARCHIVE=out/programs.cpio tools/stick.sh
     sudo dd if=out/stick.img of=/dev/sdX bs=4M conv=fsync     # sdX is the stick. Everything on it is lost
 
+**Make the stick from a version after `8ec3366`.** Up to that one the kernel ignores the programs on a stick, without a word, when the machine has more than about 1 GB of memory.
+
 Switch Secure Boot off in the machine's setup, plug the stick and a keyboard into USB ports, and choose the stick in the boot menu (often F12). In about 15 seconds the screen says what the machine is, what works, and what has no driver, and ends with **DONE**. A photo of that screen is enough to go on with. The full report is on the stick, in `bernel/report.txt`.
 
 **It writes to no disk of the machine.** Disks are only read. On the stick itself it writes to one file, which `tools/stick.sh` made for it: the kernel looks for a stick whose `report.txt` has the number the boot program read, and refuses to write any sector outside that file. Serial numbers of the machine are not read; those of its disks are in the report.
@@ -26,6 +28,7 @@ If it doesn't get that far:
 | What the screen shows | What it means |
 |---|---|
 | the machine's own menu again, or a message about security | the firmware didn't start the stick |
+| `the first files are NOT used` and a reason | the stick has programs, and the kernel couldn't take them from the boot program. Please send a photo of it |
 | `can't start:` and a reason | the boot program gave up; it goes back to the firmware after half a minute |
 | `starting it` and nothing more | the kernel died before its first line |
 | lines, and then `panic` | a photo of it says why. After Ctrl+Alt+Del or the reset button, not the power switch, the next start repeats it and puts it in the report |
