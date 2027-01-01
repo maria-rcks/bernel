@@ -130,6 +130,7 @@ An update of the processor's microcode is applied before the kernel asks what th
 ## What only real machines do
 
 - **USB ports on the wrong controller.** Intel's chipsets of 2012 to 2014 give their ports to an older controller first. Each port that may be moved is moved, and no other bit is touched. Read twice against the data sheets of the 7 and the mobile 8 series, never run.
+- **Devices asleep, and bridges closed.** Firmware may leave a device in its deep sleep, and may take away a bridge's right to pass on what devices behind it read and write. Then a disk or a card answers a little or not at all. Every bridge on the way is opened, and each device that has a driver is woken. Tried in QEMU with `pci=asleep`, which makes it so first. QEMU doesn't mind when a bridge may not pass on reads and writes of memory by devices, so that half only shows on a real machine.
 - **Memory closed to devices.** Some firmware leaves the protection of memory from devices, and the redirection of their interrupts, switched on. Tried with a kernel that switches both on by itself first: without the way out, disk and network are dead, with it both work. A third mechanism, protected ranges, is in the code as the specification has it, but QEMU doesn't have it.
 
 ## What isn't Blood, and why
@@ -153,6 +154,7 @@ Opened while writing:
 | SATA | the register names and numbers in FreeBSD's `sys/dev/ahci/ahci.h` (BSD-2-Clause, Alexander Motin and Søren Schmidt); its `ahci.c` (the same) for controllers that know 32 bits of an address |
 | Intel's network cards | FreeBSD's `sys/dev/e1000` and `sys/dev/igc` (BSD-3-Clause, Intel; `if_em.c`, `if_igc.c` and `igc_txrx.c` BSD-2-Clause): headers, resets, rings, link and corrections. No code was taken over, but the order of steps and the numbers are theirs |
 | Realtek's | *RTL8111B/RTL8168B Registers Datasheet* 1.0; FreeBSD's `sys/dev/re/if_re.c` (BSD-4-Clause, Bill Paul) and `sys/dev/rl/if_rlreg.h` (BSD), for the revisions after B |
+| PCI | FreeBSD's `sys/dev/pci/pci.c`, `pci_pci.c` and `pcireg.h` (BSD-2-Clause), for how long a device takes to wake and what it forgets |
 | Chipsets | Intel's *7 Series / C216 Chipset Family PCH Datasheet* 326776-003, 17.1.33 to 17.1.36, and the *Mobile 4th Generation Core I/O Datasheet*, 13.1.33 to 13.1.36 |
 | Devices and memory | Intel's *Virtualization Technology for Directed I/O* 2.2 (D51397-006), 8.3, 10.4.4, 10.4.5 and 10.4.16 |
 | Microcode | two pages of Intel's manual, volume 3, 9.11.3 to 9.11.6; FreeBSD's `sys/x86/x86/ucode.c` and `ucode.h` (BSD-2-Clause) |

@@ -336,6 +336,7 @@ pub fn io_start() needs { Hw } {
     let timers = try { thread_start(thread_new(RUN_TIMERS, 0)?); true } catch { Errno { .. } => false }
     if !timers { panic("no memory for the thread of the timers") }
     if metal(M_MAGIC) != 0 { remapping_off() }
+    if has_word("pci=asleep") { pci_asleep(0) }
     pci_scan(0)
     // Before the first read: its thread is what ends a request that a real disk fails or never answers.
     metal_start()

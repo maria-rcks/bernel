@@ -70,7 +70,9 @@ const U_DOUBT: u64 = 552
 
 /// A device on PCI that `metal/` has a driver for? Called for each, before anything else runs.
 pub fn metal_found(dev: u64) needs { Hw } {
-    match pci_r32(dev, 8) >> 8 {
+    let class = pci_r32(dev, 8) >> 8
+    match class { 0x01_0802 | 0x01_0601 | 0x02_0000 | 0x0c_0330 => pci_wake(dev), _ => {} }
+    match class {
         0x01_0802 => nvme_found(dev),
         0x01_0601 => ahci_found(dev),
         0x02_0000 => card_found(dev),

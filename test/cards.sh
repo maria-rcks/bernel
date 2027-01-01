@@ -13,6 +13,8 @@ one e1000e 1 "$(card a e1000e)" &
 one igb 1 "$(card a igb)" &
 one rtl8139 1 "$(card a rtl8139)" &
 one three 3 "$(card a e1000e) $(card b igb) $(card c rtl8139)" &
+# As a firmware may leave it: the card asleep, and the bridge in front of it closed.
+MORE=pci=asleep one asleep 1 "-device pcie-root-port,id=bridge,chassis=1 $(card a e1000e,bus=bridge)" &
 MORE=defend=all one apart 1 "$(card a e1000e)" &
 wait
 for c in e1000e igb rtl8139; do ACCEL=tcg one $c-emulated 1 "$(card a $c)" & done

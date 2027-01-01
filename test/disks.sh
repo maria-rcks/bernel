@@ -39,6 +39,8 @@ ACCEL=tcg CPUS=2 stress nvme-emulated "$nvme" write 33 "$few" &
 ACCEL=tcg CPUS=2 stress sata-emulated "$sata" write 33 "$few" &
 CPUS=8 stress nvme-few-queues "$nvme,max_ioqpairs=2,mdts=3" write 33 "$all" &
 stress sata-32-bits "$sata" write 33 "sata=32 $all" &
+# As a firmware may leave them: the disks asleep, and the bridge in front of one closed.
+stress nvme-asleep "-device pcie-root-port,id=bridge,chassis=1 $nvme,bus=bridge" write 33 "pci=asleep $few" &
 CPUS=1 stress nvme-one-processor "$nvme" write 33 "$all" &
 CPUS=4 stress nvme-apart "$nvme" write 33 "defend=all $all" &
 wait

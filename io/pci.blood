@@ -40,11 +40,52 @@ pub fn pci_scan(bus: u64) needs { Hw } {
                 if header & 0x7f == 1 {
                     // Buses are numbered away from the first, so a bridge that says otherwise can't make a loop.
                     let behind = pci_r8(dev, 0x19)
-                    if behind > bus { pci_scan(behind) }
+                    if behind > bus {
+                        // What lies behind it is only reached, and only reaches memory, when the bridge passes both on. The firmware
+                        // may have left that off.
+                        pci_wake(dev)
+                        pci_w32(dev, 4, (pci_r32(dev, 4) & 0xffff) | 6)
+                        pci_scan(behind)
+                    }
                 }
                 if header & 0x7f == 0 { device_found(dev, id & 0xffff, id >> 16) }
             }
             fun += 1
+        }
+    }
+}
+
+/// Bring a device out of its sleep, if the firmware left it in one: in the deep one it answers only here and not at its
+/// registers. It may forget on the way where those are, so that is kept.
+pub fn pci_wake(dev: u64) needs { Hw } {
+    let cap = pci_capability(dev, 1, 0)
+    if cap == 0 { return }
+    let state = pci_r32(dev, cap + 4)
+    if state & 3 == 0 { return }
+    let kept: [u64; 12] = [0; 12]
+    for i in 0..12 { kept[i] = pci_r32(dev, 0x10 + i * 4) }
+    pci_w32(dev, cap + 4, state & 0x7ffc)
+    // It needs 10 ms to wake, and behind a bridge everything starts anew.
+    usb_sleep(if pci_r8(dev, 14) & 0x7f == 1 { 100 } else { 10 })
+    for i in 0..12 { if pci_r32(dev, 0x10 + i * 4) != kept[i] { pci_w32(dev, 0x10 + i * 4, kept[i]) } }
+    note("a device was asleep and is awake now")
+}
+
+/// For `pci=asleep`, to test with: leave everything as a firmware may, bridges closed and real devices asleep.
+pub fn pci_asleep(bus: u64) needs { Hw } {
+    for slot in 0..32 {
+        for fun in 0..8 {
+            let dev = (bus << 8) | (slot << 3) | fun
+            let id = pci_r32(dev, 0)
+            if id & 0xffff == 0xffff || id & 0xffff == 0x1af4 { continue }
+            let behind = pci_r8(dev, 0x19)
+            if pci_r8(dev, 14) & 0x7f == 1 && behind > bus {
+                pci_asleep(behind)
+                pci_w32(dev, 4, pci_r32(dev, 4) & 0xfff9)
+                continue
+            }
+            let cap = pci_capability(dev, 1, 0)
+            if cap != 0 { pci_w32(dev, cap + 4, pci_r32(dev, cap + 4) & 0x7fff | 3) }
         }
     }
 }
