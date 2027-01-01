@@ -310,7 +310,7 @@ fn path_split(n: u64, p: Path, place: u64) needs { Hw } fails { Errno } {
     if level == 0 {
         // Everything is full: the top's entries move to a block of their own.
         if p.levels == LEVELS_MOST { fail EFBIG }
-        let block = record_take(fs, near)?
+        let block = record_take(fs, near, node_kind(n) == S_IFREG)?
         let page = record_new(fs, block, HOLDS_TREE | Hw.r64(n + N_NUMBER))?
         let top = n + E4_TREE
         let new = page_data(page)
@@ -332,7 +332,7 @@ fn path_split(n: u64, p: Path, place: u64) needs { Hw } fails { Errno } {
     if count < 2 { fail EUCLEAN }
     part_change(n, p, level)?
     part_change(n, p, level - 1)?
-    let block = record_take(fs, near)?
+    let block = record_take(fs, near, node_kind(n) == S_IFREG)?
     let page = record_new(fs, block, HOLDS_TREE | Hw.r64(n + N_NUMBER))?
     // A file that grows at its end leaves full parts behind it, instead of half-empty ones.
     let at: u64 = if level == p.levels { place } else { p.slot[level] + 1 }
@@ -709,7 +709,11 @@ fn taken_place(n: u64, t: Taken, news: u64) -> bool needs { Hw } {
         }
         let written = batch_wait(b)
         if !written { ok = false }
-        if !news_add(n, news, made, written) { ok = false }
+        if !news_add(n, news, made, written) {
+            ok = false
+            // Some have no block now. Who writes to them again asks for one.
+            for j in i..done { page_clear(taken_page(t, j), PAGE_PLACED) }
+        }
         i = done
     }
     ok
@@ -737,7 +741,10 @@ fn promises_used(n: u64, t: Taken, i: u64, k: u64) needs { Hw } {
     let without: u64 = 0
     for j in i..i + k { if Hw.and64(taken_page(t, j) + PG_FLAGS, PAGE_PROMISED ^ NONE) & PAGE_PROMISED == 0 { without += 1 } }
     // They count as promised until the file has them, see [[news_add]].
-    if without != 0 { ext4_promised(n, without) }
+    if without != 0 {
+        room_use(x4(n), without)
+        ext4_promised(n, without)
+    }
 }
 
 /// They can't be kept. The next write asks again.

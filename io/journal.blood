@@ -220,8 +220,12 @@ pub fn blocks_freed(fs: u64, first: u64, count: u64, records: bool) needs { Hw }
     }
 }
 
-/// Whether the running transaction has freed anything that saving it would make usable.
-pub fn frees_wait(fs: u64) -> bool needs { Hw } { Hw.vr64(journal_of(fs) + J_FREED) != 0 }
+/// Whether the running transaction has freed anything that saving it would make usable, or the one before it may have and
+/// is just being saved.
+pub fn frees_wait(fs: u64) -> bool needs { Hw } {
+    let j = journal_of(fs)
+    Hw.vr64(j + J_FREED) != 0 || Hw.vr64(j + J_SAFE) + 1 < Hw.vr64(j + J_NUMBER)
+}
 
 // ---- saving a transaction
 

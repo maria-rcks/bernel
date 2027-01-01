@@ -4,6 +4,7 @@
 //   disk crash STEPS SEED                steps that each end in a sync, and then a mark behind the file system
 //   disk check STEP SEED                 after a power cut: everything up to STEP is there, and no foreign bytes
 //   disk together SECONDS PAIRS SEED    one saves a file while another names it: what does the disk say after the next mount
+//   disk full SECONDS THREADS SEED        a disk that runs full from several sides: is what was written there after the next mount
 //   disk digest                          one line per file, to compare two systems
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -281,6 +282,77 @@ static void together(double seconds, int pairs, u64 seed) {
     for (int i = 0; i < pairs; i++) pair_check(&p[i]);
     printf("together: %ld files, wrong %d\n", all, bad);
 }
+// ---- a full disk. One file takes all there is and gives a little back. Then each thread makes files, directories and long links, and takes some away again, until the time is over.
+// "No space" is a right answer to all of that, but not once `write` has taken the bytes: those are there after the next
+// mount. When all is deleted, there is as much room as at the start.
+struct kept { unsigned char kind, step; unsigned short blocks; };   // kind: 0 nothing, 1 a file, 2 a directory, 3 a link
+struct filler { int me, n; double until; u64 seed; struct kept *k; long full; };
+#define KEPT 60000
+static void full_name(char *to, int me, int i) { sprintf(to, "%s/full/%d/%d/%d", base, me, i / 500, i); }
+static void full_block(char *b, int me, int i, int j) { u64 v = mix(((u64)me << 50) ^ ((u64)i << 20) ^ j); for (int k = 0; k < 512; k++) ((u64 *)b)[k] = v + k; }
+static int refused(struct filler *t, int r, const char *what) { if (r >= 0) return 0; if (errno != ENOSPC) WRONG("%s: %s", what, strerror(errno)); t->full++; return 1; }
+static void full_away(struct filler *t, int i) { char a[300]; full_name(a, t->me, i); if (t->k[i].kind == 2) MUST(rmdir(a)); else if (t->k[i].kind) MUST(unlink(a)); t->k[i].kind = 0; }
+static long big(const char *a) {
+    char b[4096]; long n = 0; int d = open(a, O_CREAT | O_RDWR, 0644); MUST(d);
+    while (full_block(b, 99, 0, n), write(d, b, 4096) == 4096) n++;
+    if (errno != ENOSPC) WRONG("write: %s", strerror(errno));
+    n -= n / 8; MUST(ftruncate(d, n * 4096)); close(d); return n;
+}
+static void big_check(const char *a, long n) {
+    char b[4096], c[4096]; long lost = 0; int d = open(a, O_RDONLY); MUST(d);
+    for (long i = 0; i < n; i++) { full_block(b, 99, 0, i), memset(c, 0, 4096); if (pread(d, c, 4096, i * 4096) != 4096 || memcmp(b, c, 4096)) lost++; }
+    close(d); if (lost) WRONG("%s: %ld of %ld blocks lost", a, lost, n);
+}
+static void *fills(void *x) {
+    struct filler *t = x; u64 s = t->seed; char a[300], b[4096], text[200]; memset(text, 't', 150), text[150] = 0;
+    while (t->n < KEPT && clock_() < t->until) {
+        u64 w = mix(s += 977); int i = t->n, what = w % 100; struct kept *k = &t->k[i];
+        if (i % 500 == 0) { sprintf(a, "%s/full/%d/%d", base, t->me, i / 500); if (access(a, F_OK) && refused(t, mkdir(a, 0755), "mkdir")) { for (int j = 0; j < 20; j++) full_away(t, mix(s += 7) % (i + 1)); continue; } }
+        full_name(a, t->me, i);
+        if (what < 55) {
+            int d = open(a, O_CREAT | O_EXCL | O_RDWR, 0644); if (refused(t, d, "open")) { full_away(t, mix(w) % (i + 1)); continue; }
+            int most = w >> 8 & 15 ? 1 + (w >> 16) % 12 : 1 + (w >> 16) % 400; k->kind = 1, k->step = 1 + (w >> 40) % 3;
+            for (; k->blocks < most; k->blocks++) { full_block(b, t->me, i, k->blocks); long r = pwrite(d, b, 4096, (long)k->blocks * k->step * 4096); if (refused(t, r, "write")) break; if (r != 4096) { WRONG("write: %ld", r); break; } }
+            if (w >> 50 & 1) { k->blocks /= 2; MUST(ftruncate(d, (long)k->blocks * k->step * 4096)); }
+            if ((w >> 51) % 8 == 0) MUST(fsync(d));
+            close(d), t->n++;
+        } else if (what < 75) { if (!refused(t, mkdir(a, 0755), "mkdir")) k->kind = 2; t->n++; }
+        else if (what < 80) { if (!refused(t, symlink(text, a), "symlink")) k->kind = 3; t->n++; }
+        else if (i) full_away(t, mix(w) % i);
+    }
+    return 0;
+}
+static void full_check(struct filler *t) {
+    char a[300], b[4096], c[4096]; struct stat s;
+    for (int i = 0; i < t->n; i++) {
+        struct kept *k = &t->k[i]; full_name(a, t->me, i); int r = lstat(a, &s);
+        if (!k->kind) { if (!r) WRONG("%s is there", a); continue; }
+        if (r) { WRONG("%s: %s", a, strerror(errno)); continue; }
+        if (k->kind != 1) continue;
+        int d = open(a, O_RDONLY), lost = 0;
+        for (int j = 0; j < k->blocks; j++) { full_block(b, t->me, i, j), memset(c, 0, 4096); if (pread(d, c, 4096, (long)j * k->step * 4096) != 4096 || memcmp(b, c, 4096)) lost++; }
+        close(d); if (lost) WRONG("%s: %d of %d blocks lost", a, lost, k->blocks);
+    }
+}
+static void *empties(void *x) { struct filler *t = x; char a[300]; for (int i = 0; i < t->n; i++) full_away(t, i); for (int i = 0; i <= t->n; i += 500) sprintf(a, "%s/full/%d/%d", base, t->me, i / 500), rmdir(a); sprintf(a, "%s/full/%d", base, t->me); MUST(rmdir(a)); return 0; }
+static void full(double seconds, int threads, u64 seed) {
+    struct filler *t = calloc(threads, sizeof *t); pthread_t p[64]; struct statvfs v, u; char a[300], g[300]; long all = 0, refusals = 0, n; int d = open(base, O_RDONLY);
+    MUST(syncfs(d)); MUST(statvfs(base, &v)); sprintf(a, "%s/full", base); MUST(mkdir(a, 0755));
+    for (int i = 0; i < threads; i++) { t[i] = (struct filler){i, 0, clock_() + seconds, mix(seed * 64 + i), calloc(KEPT + 1, sizeof(struct kept)), 0}; sprintf(a, "%s/full/%d", base, i); MUST(mkdir(a, 0755)); }
+    sprintf(g, "%s/full/big", base); n = big(g);
+    for (int i = 0; i < threads; i++) t[i].until = clock_() + seconds, pthread_create(&p[i], 0, fills, &t[i]);
+    for (int i = 0; i < threads; i++) pthread_join(p[i], 0), all += t[i].n, refusals += t[i].full;
+    if (syncfs(d)) WRONG("syncfs: %s", strerror(errno));
+    close(d); MUST(umount("/w")); MUST(mount("/dev/vda", "/w", "ext4", 0, 0));
+    big_check(g, n); MUST(unlink(g));
+    for (int i = 0; i < threads; i++) full_check(&t[i]);
+    for (int i = 0; i < threads; i++) pthread_create(&p[i], 0, empties, &t[i]);
+    for (int i = 0; i < threads; i++) pthread_join(p[i], 0);
+    sprintf(a, "%s/full", base); MUST(rmdir(a)); d = open(base, O_RDONLY); MUST(syncfs(d)); close(d); MUST(statvfs(base, &u));
+    if (u.f_bavail != v.f_bavail || u.f_bfree != v.f_bfree || u.f_ffree != v.f_ffree) WRONG("room at the start %ld blocks, %ld usable, %ld files, at the end %ld, %ld, %ld", (long)v.f_bfree, (long)v.f_bavail, (long)v.f_ffree, (long)u.f_bfree, (long)u.f_bavail, (long)u.f_ffree);
+    if (refusals < 10) WRONG("it never ran full");
+    printf("full: %ld made, %ld refused, wrong %d\n", all, refusals, bad);
+}
 static void digest(const char *p, int top) {
     struct stat s; MUST(lstat(p, &s));
     u64 h = 14695981039346656037u; static char b[65536]; long r = 0;
@@ -301,6 +373,7 @@ int main(int argc, char **argv) {
     const char *what = argv[1]; u64 x = argc > 2 ? atol(argv[2]) : 0, y = argc > 3 ? atol(argv[3]) : 0, z = argc > 4 ? atol(argv[4]) : 0;
     if (!strcmp(what, "crash")) { crash(x, y); tcdrain(1); if (own) sleep(1); return 0; }
     if (!strcmp(what, "check")) check(x, y);
+    if (!strcmp(what, "full")) full(x, y ? y : 4, z);
     if (!strcmp(what, "together")) together(x, y ? y : 4, z);
     if (!strcmp(what, "stress")) {
         for (u64 i = 0; i < y; i++) if (!fork()) stress_one(x, i, z);

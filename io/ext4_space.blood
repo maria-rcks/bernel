@@ -139,9 +139,10 @@ pub fn groups_open(fs: u64) needs { Hw } fails { Errno } {
         free += n
         give_way()
     }
-    // Some stay back for extent trees and directories, which can't be promised in advance.
-    let back = smaller(free / 50, 4096)
-    Hw.w64(fs + X4_ROOM, free - back)
+    // Some stay back for the extent trees of what was promised: how many blocks those take shows only when it is written.
+    // With fewer than that left the room starts below zero.
+    Hw.w64(fs + X4_ROOM, free)
+    room_use(fs, smaller(Hw.r64(fs + X4_BLOCKS) / 50, 4096))
 }
 
 pub fn groups_free(fs: u64) needs { Hw } {
@@ -167,7 +168,10 @@ pub fn groups_count(fs: u64) -> (u64, u64) needs { Hw } fails { Errno } {
     (blocks, inodes)
 }
 
-// ---- promises to dirty pages
+// ---- promises
+//
+// A program's write succeeds before its bytes have a block. So whoever takes one for anything else, a directory or a long
+// link, asks here as well, and finds the disk full while there are still blocks that are only promised.
 
 /// Promise one block. False when there is no room.
 fn room_take(fs: u64) -> bool needs { Hw } {
@@ -182,9 +186,10 @@ fn room_take(fs: u64) -> bool needs { Hw } {
 
 pub fn room_give(fs: u64, count: u64) needs { Hw } { let _ = Hw.add64(fs + X4_ROOM, count) }
 
-/// A block for records can't be refused for lack of promises. The room may go below zero, as far as what stayed back
-/// allows.
-fn room_use(fs: u64) needs { Hw } { let _ = Hw.add64(fs + X4_ROOM, NONE) }
+/// `count` blocks for what was promised already and can't be refused now. The room may go below zero, as far as what stayed
+/// back allows.
+@overflow(wrap)
+fn room_use(fs: u64, count: u64) needs { Hw } { let _ = Hw.add64(fs + X4_ROOM, 0 - count) }
 
 // ---- bitmaps
 
@@ -534,11 +539,15 @@ pub fn space_mark(fs: u64, first: u64, count: u64, used: bool, records: bool) ne
     }
 }
 
-/// One block for records, marked as used. Its page is [[record_new]].
-pub fn record_take(fs: u64, near: u64) -> u64 needs { Hw } fails { Errno } {
+/// One block for records, marked as used. Its page is [[record_new]]. `promised` says that it is for a file's bytes that
+/// have a promise, so it may be one of those that stayed back.
+pub fn record_take(fs: u64, near: u64, promised: bool) -> u64 needs { Hw } fails { Errno } {
+    if promised { room_use(fs, 1) } else { if !room_take(fs) { fail ENOSPC } }
     let got: u64 = 0
-    let block = space_take(fs, near, 1, mut got)?
-    room_use(fs)
+    let block = try { space_take(fs, near, 1, mut got)? } catch { e => {
+        room_give(fs, 1)
+        fail e
+    } }
     let r: Result<u64, Errno> = try { space_mark(fs, block, 1, true, false)?; 0 }
     if r is .Err(e) {
         space_release(fs, block, 1)

@@ -12,7 +12,7 @@ say() { if [ "$1" = 0 ]; then echo "ok   $2"; else echo "FAIL $2"; touch "$d/fai
 # name, device, "write" or "read", exit status, command line
 stress() {
   local img=$d/$1.img log=$d/$1.txt before after fine=0
-  truncate -s 600M "$img"; mke2fs -q -t ext4 -b 4096 "$img"; before=$(md5sum < "$img")
+  truncate -s "${SIZE:-600M}" "$img"; mke2fs -q -t ext4 -b 4096 "$img"; before=$(md5sum < "$img")
   ARCHIVE=$d/programs QEMU_MORE="-drive file=$img,if=none,id=d,format=raw,cache=${CACHE:-writeback} $2" CPUS=${CPUS:-4} MEM=2G timeout 55 tools/run.sh $5 > "$log" 2>&1 < /dev/null
   [ $? = "$4" ] || fine=1
   after=$(md5sum < "$img"); e2fsck -fn "$img" > /dev/null 2>&1 || fine=1
@@ -26,6 +26,9 @@ stress nvme-unnamed "$nvme" read 35 'init=/disk -- stress 2 4 1' &
 stress sata-unnamed "$sata" read 35 'init=/disk -- stress 2 4 1' &
 stress nvme-nearly-named "$nvme" read 35 'init=/disk write=test- -- stress 2 4 1' &
 wait
+# It runs full from several sides, and what was written stays.
+SIZE=100M CACHE=unsafe CPUS=8 stress nvme-full "$nvme" write 33 'init=/disk write=test-1 -- full 6 8 1' &
+SIZE=60M CACHE=unsafe CPUS=2 stress sata-full "$sata" write 33 'init=/disk write=test-1 -- full 6 3 2' &
 # One thread saves a file while another names it, and both write its inode.
 CACHE=unsafe CPUS=4 stress nvme-together "$nvme" write 33 'init=/disk write=test-1 -- together 10 2 1' &
 CACHE=unsafe CPUS=2 stress sata-together "$sata" write 33 'init=/disk write=test-1 -- together 10 1 2' &

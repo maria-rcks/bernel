@@ -7,7 +7,7 @@ Not tried on a real machine yet. Everything here was checked in QEMU with OVMF o
 | Command | What it does |
 |---|---|
 | `test/pc.py` | starts the stick on 34 virtual PCs: types on them, also the moment the prompt appears and while the stick is set up, holds a key, pulls a keyboard out with keys down, looks at the signs on the screen, plugs keyboards and hubs in and out, restarts and switches off, and checks that the stick writes nothing but its report |
-| `test/disks.sh` | NVMe and SATA under the ext4 stress test, disks that fail, answer late or never, and that a disk nobody named isn't written |
+| `test/disks.sh` | NVMe and SATA under the ext4 stress test, a disk that runs full from several sides, files that are saved and named at the same moment, disks that fail, answer late or never, and that a disk nobody named isn't written |
 | `test/cards.sh` | 2000 questions through each network card QEMU has |
 | `test/apart.py` | what a program's page tables show of the kernel, seen from outside, and NMIs between the two tables |
 

@@ -354,7 +354,7 @@ fn names_append(dir: u64, mut i: u64) -> u64 needs { Hw } fails { Errno } {
     let near = file_near(dir, i, 0, 0)
     // The text of a long link comes here too.
     let kind = if node_kind(dir) == S_IFDIR { HOLDS_NAMES } else { HOLDS_LINK }
-    let block = record_take(fs, near)?
+    let block = record_take(fs, near, false)?
     mutex_lock(dir + E4_MAP)
     let r: Result<u64, Errno> = try { map_add(dir, i, Run { block, count: 1, what: WRITTEN })?; 0 }
     if r is .Ok(_) { node_blocks(dir, 1) }
@@ -650,7 +650,22 @@ fn links_less(dir: u64) needs { Hw } {
 /// Whether another subdirectory can be counted.
 fn links_fit(dir: u64) -> bool needs { Hw } { Hw.r64(dir + N_LINKS) < LINKS_MOST_4 - 1 || Hw.r64(x4(dir) + X4_WRITABLE) & WRITE_LINKS != 0 }
 
+/// Whether it is worth trying again after `e`: something freed a moment ago can be had once that is safe. Not inside a
+/// change.
+fn room_came(fs: u64, e: Errno) -> bool needs { Hw } fails { Errno } {
+    if e.code != ENOSPC.code || !frees_wait(fs) { return false }
+    journal_save_all(fs)?
+    true
+}
+
 pub fn ext4_make(dir: u64, t: Bytes, mode: u64, device: u64, target: Bytes) -> u64 needs { Hw } fails { Errno } {
+    try { make_once(dir, t, mode, device, target)? } catch { e => {
+        if !room_came(x4(dir), e)? { fail e }
+        make_once(dir, t, mode, device, target)?
+    } }
+}
+
+fn make_once(dir: u64, t: Bytes, mode: u64, device: u64, target: Bytes) -> u64 needs { Hw } fails { Errno } {
     let fs = x4(dir)
     if Hw.r64(dir + E4_FLAGS) & EXTENTS_FLAG == 0 { fail EROFS }
     if mode & S_IFMT == S_IFDIR && !links_fit(dir) { fail EMLINK }
@@ -768,6 +783,13 @@ fn link_text(n: u64, t: Bytes) needs { Hw } fails { Errno } {
 }
 
 pub fn ext4_link(dir: u64, t: Bytes, n: u64) needs { Hw } fails { Errno } {
+    link_once(dir, t, n) catch { e => {
+        if !room_came(x4(dir), e)? { fail e }
+        link_once(dir, t, n)?
+    } }
+}
+
+fn link_once(dir: u64, t: Bytes, n: u64) needs { Hw } fails { Errno } {
     let fs = x4(dir)
     if Hw.r64(n + N_LINKS) >= LINKS_MOST_4 { fail EMLINK }
     if Hw.r64(n + N_LINKS) == 0 { fail EUCLEAN }
@@ -841,6 +863,13 @@ pub fn ext4_unlink(dir: u64, t: Bytes, n: u64) needs { Hw } fails { Errno } {
 }
 
 pub fn ext4_rename(from: u64, was: Bytes, to: u64, t: Bytes, n: u64, old: u64) needs { Hw } fails { Errno } {
+    rename_once(from, was, to, t, n, old) catch { e => {
+        if !room_came(x4(from), e)? { fail e }
+        rename_once(from, was, to, t, n, old)?
+    } }
+}
+
+fn rename_once(from: u64, was: Bytes, to: u64, t: Bytes, n: u64, old: u64) needs { Hw } fails { Errno } {
     let fs = x4(from)
     let directory = node_kind(n) == S_IFDIR
     let moves = directory && from != to

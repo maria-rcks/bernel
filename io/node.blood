@@ -609,7 +609,9 @@ fn page_place(n: u64, index: u64, p: u64) needs { Hw } fails { Errno } {
         return
     }
     let promised = fs_place(n, index)?
-    let _ = page_set(p, PAGE_PLACED | (if promised { PAGE_PROMISED } else { 0 }))
+    let was = page_set(p, PAGE_PLACED | (if promised { PAGE_PROMISED } else { 0 }))
+    // Someone else may have been faster here too, and one promise is enough.
+    if promised && was & PAGE_PROMISED != 0 { fs_unpromise(n, 1) }
 }
 
 fn page_give_back(n: u64, p: u64) needs { Hw } {
