@@ -80,6 +80,8 @@ pub fn netcard_start(dev: u64) needs { Hw } fails { Errno } {
     Hw.w64(c + NC_PAIRS, if control != 0 && netcard_spread(control, pairs) { pairs } else { 1 })
     for k in 0..Hw.r64(c + NC_PAIRS) {
         let q = pair_at(c, k)
+        // A card may interrupt before it has anything. Until here nobody would have made the pair loud again after that.
+        ring_loud(Hw.r64(q + NP_IN), true)
         for i in 0..ring_size(Hw.r64(q + NP_IN)) {
             let f = frame_unclean()
             if f == 0 || !netcard_give(q, i, f) { break }
