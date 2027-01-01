@@ -75,6 +75,23 @@ static void fsids(void) {
     AS(fg(5), fu(5); pthread_t t; pthread_create(&t, 0, beside, 0), pthread_join(t, 0), ids("the thread that made it"), say("its file", open("/theirs/five", O_RDONLY) > 0)); AS(printf("dumped %d", prctl(PR_GET_DUMPABLE)), fu(0), printf(" %d", prctl(PR_GET_DUMPABLE)), fg(3), printf(" %d\n", prctl(PR_GET_DUMPABLE)));
     AS(say("strange", fu(0x7fffffff)), ids("then"), printf("%ld\n", fu(0xfffffffe)), printf("%ld\n", fu(-1)), say("rubbish above", fu(0x100000005)), printf("%ld\n", fu(-1))); umount("/proc");
 }
+// ---- times: each way to set them, on files of several kinds of owner, by who asks. One number each: 0, or the error
+static void stamps(const char *who) {
+    static const struct { const char *what; struct timespec t[2]; } how[] = {{"explicit", {{1000, 0}, {2000, 0}}}, {"both now", {{0, UTIME_NOW}, {0, UTIME_NOW}}}, {"now and omit", {{0, UTIME_NOW}, {0, UTIME_OMIT}}}, {"omit and now", {{0, UTIME_OMIT}, {0, UTIME_NOW}}}, {"omit and explicit", {{0, UTIME_OMIT}, {2000, 0}}}, {"now and explicit", {{0, UTIME_NOW}, {2000, 0}}}, {"both omit", {{0, UTIME_OMIT}, {0, UTIME_OMIT}}}};
+    static const char *file[] = {"own", "shut", "read", "write", "group", "link", "ownlink", "none"}; printf("%s, on %s", who, "own shut read write group link ownlink none\n");
+    #define ALL(name, call) do { printf("  %s:", name); for (int i = 0; i < 8; i++) { const char *p = file[i]; errno = 0; long r = call; printf(" %d", r ? errno : 0); } puts(""); } while (0)
+    #define OPENED(call) ({ int f = open(p, O_RDONLY); if (f < 0) f = open(p, O_WRONLY); long r = -1; if (f >= 0) { r = call; int e = errno; close(f), errno = e; } r; })
+    ALL("utimensat, no times", syscall(SYS_utimensat, AT_FDCWD, p, 0, 0)); ALL("the link itself", syscall(SYS_utimensat, AT_FDCWD, p, 0, AT_SYMLINK_NOFOLLOW)); ALL("descriptor, no times", OPENED(syscall(SYS_utimensat, f, 0, 0, 0)));
+    for (int k = 0; k < 7; k++) { printf(" %s\n", how[k].what); ALL("path", syscall(SYS_utimensat, AT_FDCWD, p, how[k].t, 0)); ALL("the link itself", syscall(SYS_utimensat, AT_FDCWD, p, how[k].t, AT_SYMLINK_NOFOLLOW)); ALL("descriptor", OPENED(syscall(SYS_utimensat, f, 0, how[k].t, 0))); ALL("descriptor, empty path", OPENED(syscall(SYS_utimensat, f, "", how[k].t, AT_EMPTY_PATH))); }
+    struct timeval v[2] = {{5, 6}, {7, 8}}; long u[2] = {5, 6};
+    ALL("utimes", syscall(SYS_utimes, p, v)); ALL("utimes, no times", syscall(SYS_utimes, p, 0)); ALL("utime", syscall(SYS_utime, p, u)); ALL("utime, no times", syscall(SYS_utime, p, 0)); ALL("futimesat", syscall(SYS_futimesat, AT_FDCWD, p, v)); ALL("futimesat, no times", syscall(SYS_futimesat, AT_FDCWD, p, 0)); ALL("futimesat, descriptor", OPENED(syscall(SYS_futimesat, f, 0, v)));
+}
+static void put_times(const char *p, int mode, int user, int group) { close(open(p, O_CREAT | O_WRONLY, 0600)), chown(p, user, group), chmod(p, mode); }
+static void times_of(void) {
+    mkdir("/times", 0755), chdir("/times"), put_times("own", 0400, 5, 5), put_times("shut", 0600, 0, 0), put_times("read", 0644, 0, 0), put_times("write", 0666, 0, 0), put_times("group", 0660, 7, 6), symlink("write", "link"), symlink("read", "ownlink"), lchown("ownlink", 5, 5);
+    stamps("root"); AS(setgroups(0, 0), setgid(5), setuid(5), stamps("the owner of some")); AS(gid_t g = 6; setgroups(1, &g), setgid(9), setuid(9), stamps("the owner of none, in the group")); AS(seteuid(5), stamps("root for a while as 5")); AS(setresuid(5, 0, 0), stamps("root with another real user"));
+    struct stat s; struct timespec t[2] = {{1000, 5}, {2000, 6}}; AS(setuid(5), utimensat(AT_FDCWD, "own", t, 0)); stat("own", &s), printf("the owner's: %ld %ld\n", s.st_atim.tv_sec, s.st_mtim.tv_sec), stat("read", &s), t[0].tv_sec = s.st_mtim.tv_sec; AS(setuid(9), utimensat(AT_FDCWD, "read", t, 0)); stat("read", &s), printf("another's is as it was: %d\n", t[0].tv_sec == s.st_mtim.tv_sec), chdir("/");
+}
 // ---- keys
 static long key(int what, ...) { va_list v; va_start(v, what); long a[4]; for (int i = 0; i < 4; i++) a[i] = va_arg(v, long); va_end(v); return syscall(SYS_keyctl, what, a[0], a[1], a[2], a[3]); }
 static long key_add(const char *t, const char *n, const void *d, long len, long ring) { return syscall(SYS_add_key, t, n, d, len, ring); }
@@ -168,6 +185,6 @@ int main(int argc, char **argv) {
     AS(setuid(6), say("a stranger", kill(p, 0)), say("root's", kill(1, SIGTERM)), say("nobody", kill(30000, 0)));
     AS(setuid(5), say("the same user", kill(p, 0)), say("first", kill(1, 0)), say("ends it", kill(p, SIGTERM)));
     int s; waitpid(p, &s, 0), printf("ended by %d\n", WTERMSIG(s));
-    logins(), fsids(), keys(), rights(), puts("done"), tcdrain(1);
+    logins(), fsids(), times_of(), keys(), rights(), puts("done"), tcdrain(1);
     return 0;
 }

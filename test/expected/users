@@ -291,6 +291,238 @@ then: Uid:	0	0	0	2147483647 Gid:	0	0	0	0 asks as 2147483647 0
 4294967294
 rubbish above: 4294967294 
 5
+root, on own shut read write group link ownlink none
+  utimensat, no times: 0 0 0 0 0 0 0 2
+  the link itself: 0 0 0 0 0 0 0 2
+  descriptor, no times: 0 0 0 0 0 0 0 2
+ explicit
+  path: 0 0 0 0 0 0 0 2
+  the link itself: 0 0 0 0 0 0 0 2
+  descriptor: 0 0 0 0 0 0 0 2
+  descriptor, empty path: 0 0 0 0 0 0 0 2
+ both now
+  path: 0 0 0 0 0 0 0 2
+  the link itself: 0 0 0 0 0 0 0 2
+  descriptor: 0 0 0 0 0 0 0 2
+  descriptor, empty path: 0 0 0 0 0 0 0 2
+ now and omit
+  path: 0 0 0 0 0 0 0 2
+  the link itself: 0 0 0 0 0 0 0 2
+  descriptor: 0 0 0 0 0 0 0 2
+  descriptor, empty path: 0 0 0 0 0 0 0 2
+ omit and now
+  path: 0 0 0 0 0 0 0 2
+  the link itself: 0 0 0 0 0 0 0 2
+  descriptor: 0 0 0 0 0 0 0 2
+  descriptor, empty path: 0 0 0 0 0 0 0 2
+ omit and explicit
+  path: 0 0 0 0 0 0 0 2
+  the link itself: 0 0 0 0 0 0 0 2
+  descriptor: 0 0 0 0 0 0 0 2
+  descriptor, empty path: 0 0 0 0 0 0 0 2
+ now and explicit
+  path: 0 0 0 0 0 0 0 2
+  the link itself: 0 0 0 0 0 0 0 2
+  descriptor: 0 0 0 0 0 0 0 2
+  descriptor, empty path: 0 0 0 0 0 0 0 2
+ both omit
+  path: 0 0 0 0 0 0 0 0
+  the link itself: 0 0 0 0 0 0 0 0
+  descriptor: 0 0 0 0 0 0 0 2
+  descriptor, empty path: 0 0 0 0 0 0 0 2
+  utimes: 0 0 0 0 0 0 0 2
+  utimes, no times: 0 0 0 0 0 0 0 2
+  utime: 0 0 0 0 0 0 0 2
+  utime, no times: 0 0 0 0 0 0 0 2
+  futimesat: 0 0 0 0 0 0 0 2
+  futimesat, no times: 0 0 0 0 0 0 0 2
+  futimesat, descriptor: 0 0 0 0 0 0 0 2
+the owner of some, on own shut read write group link ownlink none
+  utimensat, no times: 0 13 13 0 13 0 13 2
+  the link itself: 0 13 13 0 13 0 0 2
+  descriptor, no times: 0 13 13 0 13 0 13 2
+ explicit
+  path: 0 1 1 1 1 1 1 2
+  the link itself: 0 1 1 1 1 1 0 2
+  descriptor: 0 13 1 1 13 1 1 2
+  descriptor, empty path: 0 13 1 1 13 1 1 2
+ both now
+  path: 0 13 13 0 13 0 13 2
+  the link itself: 0 13 13 0 13 0 0 2
+  descriptor: 0 13 13 0 13 0 13 2
+  descriptor, empty path: 0 13 13 0 13 0 13 2
+ now and omit
+  path: 0 1 1 1 1 1 1 2
+  the link itself: 0 1 1 1 1 1 0 2
+  descriptor: 0 13 1 1 13 1 1 2
+  descriptor, empty path: 0 13 1 1 13 1 1 2
+ omit and now
+  path: 0 1 1 1 1 1 1 2
+  the link itself: 0 1 1 1 1 1 0 2
+  descriptor: 0 13 1 1 13 1 1 2
+  descriptor, empty path: 0 13 1 1 13 1 1 2
+ omit and explicit
+  path: 0 1 1 1 1 1 1 2
+  the link itself: 0 1 1 1 1 1 0 2
+  descriptor: 0 13 1 1 13 1 1 2
+  descriptor, empty path: 0 13 1 1 13 1 1 2
+ now and explicit
+  path: 0 1 1 1 1 1 1 2
+  the link itself: 0 1 1 1 1 1 0 2
+  descriptor: 0 13 1 1 13 1 1 2
+  descriptor, empty path: 0 13 1 1 13 1 1 2
+ both omit
+  path: 0 0 0 0 0 0 0 0
+  the link itself: 0 0 0 0 0 0 0 0
+  descriptor: 0 13 0 0 13 0 0 2
+  descriptor, empty path: 0 13 0 0 13 0 0 2
+  utimes: 0 1 1 1 1 1 1 2
+  utimes, no times: 0 13 13 0 13 0 13 2
+  utime: 0 1 1 1 1 1 1 2
+  utime, no times: 0 13 13 0 13 0 13 2
+  futimesat: 0 1 1 1 1 1 1 2
+  futimesat, no times: 0 13 13 0 13 0 13 2
+  futimesat, descriptor: 0 13 1 1 13 1 1 2
+the owner of none, in the group, on own shut read write group link ownlink none
+  utimensat, no times: 13 13 13 0 0 0 13 2
+  the link itself: 13 13 13 0 0 0 0 2
+  descriptor, no times: 13 13 13 0 0 0 13 2
+ explicit
+  path: 1 1 1 1 1 1 1 2
+  the link itself: 1 1 1 1 1 1 1 2
+  descriptor: 13 13 1 1 1 1 1 2
+  descriptor, empty path: 13 13 1 1 1 1 1 2
+ both now
+  path: 13 13 13 0 0 0 13 2
+  the link itself: 13 13 13 0 0 0 0 2
+  descriptor: 13 13 13 0 0 0 13 2
+  descriptor, empty path: 13 13 13 0 0 0 13 2
+ now and omit
+  path: 1 1 1 1 1 1 1 2
+  the link itself: 1 1 1 1 1 1 1 2
+  descriptor: 13 13 1 1 1 1 1 2
+  descriptor, empty path: 13 13 1 1 1 1 1 2
+ omit and now
+  path: 1 1 1 1 1 1 1 2
+  the link itself: 1 1 1 1 1 1 1 2
+  descriptor: 13 13 1 1 1 1 1 2
+  descriptor, empty path: 13 13 1 1 1 1 1 2
+ omit and explicit
+  path: 1 1 1 1 1 1 1 2
+  the link itself: 1 1 1 1 1 1 1 2
+  descriptor: 13 13 1 1 1 1 1 2
+  descriptor, empty path: 13 13 1 1 1 1 1 2
+ now and explicit
+  path: 1 1 1 1 1 1 1 2
+  the link itself: 1 1 1 1 1 1 1 2
+  descriptor: 13 13 1 1 1 1 1 2
+  descriptor, empty path: 13 13 1 1 1 1 1 2
+ both omit
+  path: 0 0 0 0 0 0 0 0
+  the link itself: 0 0 0 0 0 0 0 0
+  descriptor: 13 13 0 0 0 0 0 2
+  descriptor, empty path: 13 13 0 0 0 0 0 2
+  utimes: 1 1 1 1 1 1 1 2
+  utimes, no times: 13 13 13 0 0 0 13 2
+  utime: 1 1 1 1 1 1 1 2
+  utime, no times: 13 13 13 0 0 0 13 2
+  futimesat: 1 1 1 1 1 1 1 2
+  futimesat, no times: 13 13 13 0 0 0 13 2
+  futimesat, descriptor: 13 13 1 1 1 1 1 2
+root for a while as 5, on own shut read write group link ownlink none
+  utimensat, no times: 0 13 13 0 13 0 13 2
+  the link itself: 0 13 13 0 13 0 0 2
+  descriptor, no times: 0 13 13 0 13 0 13 2
+ explicit
+  path: 0 1 1 1 1 1 1 2
+  the link itself: 0 1 1 1 1 1 0 2
+  descriptor: 0 13 1 1 13 1 1 2
+  descriptor, empty path: 0 13 1 1 13 1 1 2
+ both now
+  path: 0 13 13 0 13 0 13 2
+  the link itself: 0 13 13 0 13 0 0 2
+  descriptor: 0 13 13 0 13 0 13 2
+  descriptor, empty path: 0 13 13 0 13 0 13 2
+ now and omit
+  path: 0 1 1 1 1 1 1 2
+  the link itself: 0 1 1 1 1 1 0 2
+  descriptor: 0 13 1 1 13 1 1 2
+  descriptor, empty path: 0 13 1 1 13 1 1 2
+ omit and now
+  path: 0 1 1 1 1 1 1 2
+  the link itself: 0 1 1 1 1 1 0 2
+  descriptor: 0 13 1 1 13 1 1 2
+  descriptor, empty path: 0 13 1 1 13 1 1 2
+ omit and explicit
+  path: 0 1 1 1 1 1 1 2
+  the link itself: 0 1 1 1 1 1 0 2
+  descriptor: 0 13 1 1 13 1 1 2
+  descriptor, empty path: 0 13 1 1 13 1 1 2
+ now and explicit
+  path: 0 1 1 1 1 1 1 2
+  the link itself: 0 1 1 1 1 1 0 2
+  descriptor: 0 13 1 1 13 1 1 2
+  descriptor, empty path: 0 13 1 1 13 1 1 2
+ both omit
+  path: 0 0 0 0 0 0 0 0
+  the link itself: 0 0 0 0 0 0 0 0
+  descriptor: 0 13 0 0 13 0 0 2
+  descriptor, empty path: 0 13 0 0 13 0 0 2
+  utimes: 0 1 1 1 1 1 1 2
+  utimes, no times: 0 13 13 0 13 0 13 2
+  utime: 0 1 1 1 1 1 1 2
+  utime, no times: 0 13 13 0 13 0 13 2
+  futimesat: 0 1 1 1 1 1 1 2
+  futimesat, no times: 0 13 13 0 13 0 13 2
+  futimesat, descriptor: 0 13 1 1 13 1 1 2
+root with another real user, on own shut read write group link ownlink none
+  utimensat, no times: 0 0 0 0 0 0 0 2
+  the link itself: 0 0 0 0 0 0 0 2
+  descriptor, no times: 0 0 0 0 0 0 0 2
+ explicit
+  path: 0 0 0 0 0 0 0 2
+  the link itself: 0 0 0 0 0 0 0 2
+  descriptor: 0 0 0 0 0 0 0 2
+  descriptor, empty path: 0 0 0 0 0 0 0 2
+ both now
+  path: 0 0 0 0 0 0 0 2
+  the link itself: 0 0 0 0 0 0 0 2
+  descriptor: 0 0 0 0 0 0 0 2
+  descriptor, empty path: 0 0 0 0 0 0 0 2
+ now and omit
+  path: 0 0 0 0 0 0 0 2
+  the link itself: 0 0 0 0 0 0 0 2
+  descriptor: 0 0 0 0 0 0 0 2
+  descriptor, empty path: 0 0 0 0 0 0 0 2
+ omit and now
+  path: 0 0 0 0 0 0 0 2
+  the link itself: 0 0 0 0 0 0 0 2
+  descriptor: 0 0 0 0 0 0 0 2
+  descriptor, empty path: 0 0 0 0 0 0 0 2
+ omit and explicit
+  path: 0 0 0 0 0 0 0 2
+  the link itself: 0 0 0 0 0 0 0 2
+  descriptor: 0 0 0 0 0 0 0 2
+  descriptor, empty path: 0 0 0 0 0 0 0 2
+ now and explicit
+  path: 0 0 0 0 0 0 0 2
+  the link itself: 0 0 0 0 0 0 0 2
+  descriptor: 0 0 0 0 0 0 0 2
+  descriptor, empty path: 0 0 0 0 0 0 0 2
+ both omit
+  path: 0 0 0 0 0 0 0 0
+  the link itself: 0 0 0 0 0 0 0 0
+  descriptor: 0 0 0 0 0 0 0 2
+  descriptor, empty path: 0 0 0 0 0 0 0 2
+  utimes: 0 0 0 0 0 0 0 2
+  utimes, no times: 0 0 0 0 0 0 0 2
+  utime: 0 0 0 0 0 0 0 2
+  utime, no times: 0 0 0 0 0 0 0 2
+  futimesat: 0 0 0 0 0 0 0 2
+  futimesat, no times: 0 0 0 0 0 0 0 2
+  futimesat, descriptor: 0 0 0 0 0 0 0 2
+the owner's: 1000 2000
+another's is as it was: 1
 no ring of its own: -1 Required key not available
 nor the process: -1 Required key not available
 two rings of a user: 1 

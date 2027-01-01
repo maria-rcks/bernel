@@ -1026,6 +1026,8 @@ fn access_ask(fd: u64, at: u64, want: u64, flags: u64) -> u64 needs { Hw } fails
 const CHANGE_MODE: u64 = 1
 const CHANGE_OWNER: u64 = 2
 const CHANGE_TIMES: u64 = 3
+/// Both times become now, which who may write to a file may do as well.
+const CHANGE_TO_NOW: u64 = 4
 
 /// Mode, owner and group, or times, as a program asked. All ones leave one as it is.
 fn attributes(m: u64, n: u64, what: u64, x: u64, y: u64) needs { Hw } fails { Errno } {
@@ -1063,6 +1065,10 @@ fn attributes_set(n: u64, what: u64, x: u64, y: u64) needs { Hw } fails { Errno 
                 }
             }
             _ => {
+                if !owns(n) {
+                    if what != CHANGE_TO_NOW { fail EPERM }
+                    if !may(n, MAY_WRITE) { fail EACCES }
+                }
                 if x != NONE { Hw.w64(n + N_ACCESSED, x) }
                 if y != NONE { Hw.w64(n + N_MODIFIED, y) }
             }
@@ -1137,13 +1143,17 @@ fn stamp_in(at: u64) -> u64 needs { Hw } fails { Errno } {
 fn call_utimens(fd: u64, at: u64, times: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     let x = wall_nanos()
     let y = x
+    let what = CHANGE_TO_NOW
     if times != 0 {
         if !user_range(times, 32) { fail EFAULT }
         x = stamp_in(times)?
         y = stamp_in(times + 16)?
+        // With neither to change, Linux doesn't even look for the file.
+        if x == NONE && y == NONE { return 0 }
+        if get_user64(times + 8)? != TIME_NOW || get_user64(times + 24)? != TIME_NOW { what = CHANGE_TIMES }
     }
-    if at == 0 { return attributes_fd(fd, CHANGE_TIMES, x, y)? }
-    attributes_at(fd, at, flags, CHANGE_TIMES, x, y)?
+    if at == 0 { return attributes_fd(fd, what, x, y)? }
+    attributes_at(fd, at, flags, what, x, y)?
 }
 
 fn resize(n: u64, size: u64) -> u64 needs { Hw } fails { Errno } {

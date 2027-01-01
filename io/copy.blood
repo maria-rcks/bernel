@@ -219,8 +219,9 @@ fn call_times(fd: u64, at: u64, times: u64, long: bool) -> u64 needs { Hw } fail
         x = moment_in(times, long)?
         y = moment_in(times + (if long { 16 } else { 8 }), long)?
     }
-    if at == 0 && long { return attributes_fd(fd, CHANGE_TIMES, x, y)? }
-    attributes_at(fd, at, 0, CHANGE_TIMES, x, y)?
+    let what = if times == 0 { CHANGE_TO_NOW } else { CHANGE_TIMES }
+    if at == 0 && long { return attributes_fd(fd, what, x, y)? }
+    attributes_at(fd, at, 0, what, x, y)?
 }
 
 fn moment_in(at: u64, long: bool) -> u64 needs { Hw } fails { Errno } {
