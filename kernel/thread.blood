@@ -860,12 +860,16 @@ fn schedule_at(ready: bool, now: u64) needs { Hw } {
     let kept = this_cpu(C_KEEPS) > now
     set_this_cpu(C_KEEPS, 0)
     // Packets first: they may wake the thread to run next, also the one that is about to sleep here.
-    if io_pending() {
+    if io_pending() && packets_due(goes_on) {
         // They have nothing to do with the thread that happens to run, so whom they wake isn't its doing either.
         set_this_cpu(C_INTERRUPT, INTERRUPT_NONE)
         // With shares to keep, [[next_shared]] decides who is next, and not who gets packets.
         if !goes_on && global(V_SHARING) | global(V_NICED) == 0 { set_this_cpu(C_TAKES, 1) }
+        let since = time_had()
         io_work()
+        let done = time_had()
+        set_this_cpu(C_PACKETS_AT, done)
+        set_this_cpu(C_PACKETS_TOOK, if done > since { smaller(done - since, PACKETS_LONGEST) } else { 0 })
         set_this_cpu(C_TAKES, 0)
         set_this_cpu(C_INTERRUPT, 0)
     }
@@ -890,6 +894,35 @@ fn schedule_at(ready: bool, now: u64) needs { Hw } {
     if new != idle && Hw.vr64(Hw.cpu() + C_EARLY_LAST) != 0 { early_at(now + TURN_EARLY) }
     if new != idle && this_cpu(C_QUIET) != 0 && Hw.vr64(Hw.cpu() + C_READY + 32) != 0 { timer_wake() }
     switch_to(old, new)
+}
+
+/// The longest turn programs get before packets may go first again, in ns.
+const PACKETS_LONGEST: u64 = 10_000_000
+/// Packets that took less than this don't count, in ns.
+const PACKETS_SHORT: u64 = 100_000
+
+/// The time this processor has had until now, without what the host kept from it.
+fn time_had() -> u64 needs { Hw } {
+    let now = nanos()
+    let stolen = steal_time()
+    if now > stolen { now - stolen } else { 0 }
+}
+
+/// Whether packets may go first again. Each time takes up to 64 of them, and when they come faster than that is done, or the
+/// host gives this processor little time, the next are always there already. So when a thread wants to run, it first gets as
+/// long as the last packets took. `goes_on` says that the one running now wants to.
+///
+/// A few packets never hold up the next: the card may be silent until somebody has looked again, and an
+/// answer would lie there until the tick.
+fn packets_due(goes_on: bool) -> bool needs { Hw } {
+    let took = this_cpu(C_PACKETS_TOOK)
+    if took < PACKETS_SHORT || (!goes_on && Hw.vr64(Hw.cpu() + C_READY + 32) == 0) { return true }
+    let at = this_cpu(C_PACKETS_AT)
+    let had = time_had()
+    if had < at || had - at >= took { return true }
+    // Not at the tick, which can be a good while after that.
+    early_at(nanos() + took - (had - at))
+    false
 }
 
 fn switch_to(old: u64, new: u64) needs { Hw } {
@@ -983,7 +1016,7 @@ pub fn threads_tick(tick: bool) needs { Hw } {
         // The tick can follow almost at once on the start of an early one, which would then wait for all others.
         if this_cpu(C_EARLY) == 0 || nanos() >= this_cpu(C_TURN) + TURN_EARLY { set_this_cpu(C_YIELD, YIELD_TURN) }
     }
-    if io_pending() || !pinned_here(t) { set_this_cpu(C_YIELD, YIELD_TURN) }
+    if (io_pending() && packets_due(t != this_cpu(C_IDLE))) || !pinned_here(t) { set_this_cpu(C_YIELD, YIELD_TURN) }
     early_look()
 }
 

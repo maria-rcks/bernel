@@ -269,6 +269,10 @@ pub const C_KEEPS: u64 = 1128
 pub const C_TURN_STEAL: u64 = 1136
 /// 1 while this processor, idle, clears memory ahead.
 pub const C_CLEANS: u64 = 1160
+/// When this processor was last done with packets, and how long that took. Both in the time it really had, see
+/// [[packets_due]].
+pub const C_PACKETS_AT: u64 = 1200
+pub const C_PACKETS_TOOK: u64 = 1208
 /// 1 when the list may hold a thread that waits until it is early.
 pub const C_OWING: u64 = 1144
 /// 1 while this processor does without most of its ticks: from when it is idle until a second thread wants it, or the timer
