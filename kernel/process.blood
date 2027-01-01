@@ -655,9 +655,11 @@ fn process_end(r: u64) needs { Hw } {
     let parent = Hw.r64(r + R_PARENT)
     let told = Hw.r64(r + R_EXIT_SIGNAL)
     handle_over(r)
+    // Before it may be free.
+    let who = signer(r)
     if parent == 0 || (told == SIGCHLD && signal_unwanted_child(parent)) { process_forget(r) } else { Hw.w64(r + R_ZOMBIE, 1) }
     if parent != 0 {
-        if told != 0 { signal_post(parent, 0, told, if status & 0x7f == 0 { 1 } else { 2 }, signer(r), status) }
+        if told != 0 { signal_post(parent, 0, told, if status & 0x7f == 0 { 1 } else { 2 }, who, status) }
         wake(parent + R_CHILD_QUEUE, IN, EVERYONE)
     }
     family_unlock(flags)
