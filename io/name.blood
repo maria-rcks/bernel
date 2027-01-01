@@ -388,6 +388,10 @@ fn kids_end(nm: u64) needs { Hw } {
 /// there is no such file. The caller holds the directory's `N_LOCK`.
 pub fn name_look(parent: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
     if t.len > NAME_MOST { fail ENAMETOOLONG }
+    // Before the cache, which may still have names that stand for nothing. Whoever waited for the lock while the folder was removed
+    // would fill one of them, and that file would be in no folder.
+    let dir = Hw.r64(parent + NM_NODE)
+    if node_flags(dir) & NODE_GONE != 0 { fail ENOENT }
     let hash = text_hash(parent, t)
     let chain = chain_of(hash)
     while true {
@@ -408,8 +412,6 @@ pub fn name_look(parent: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
         if nm == 0 { break }
         thread_yield()
     }
-    let dir = Hw.r64(parent + NM_NODE)
-    if node_flags(dir) & NODE_GONE != 0 { fail ENOENT }
     let node = fs_lookup(dir, t)?
     let nm = name_new(parent, t, node)?
     if node_flags(dir) & NODE_LIVE != 0 { Hw.w64(nm + NM_FLAGS, NAME_LIVE) }
