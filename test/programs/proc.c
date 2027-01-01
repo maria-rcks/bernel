@@ -88,6 +88,8 @@ int main(int argc, char **argv) {
     printf("stat: %.*s %c %d, %d fields, ends the line %d\n", (int)(end - text + 1), text, state, ppid, fields, text[strlen(text) - 1] == '\n');
     f = open("/proc/self/comm", O_RDWR), say("rename", write(f, "written\n", 8)), show("/proc/self/comm"), prctl(PR_GET_NAME, b), puts(b);
     f = open("/proc/self/oom_score_adj", O_RDWR | O_TRUNC), say("adjust", write(f, "-500\n", 5)), show("/proc/self/oom_score_adj"), say("too much", write(f, "2000", 4)), say("no number", write(f, "x", 1)), write(f, "0", 1);
+    // Somebody without rights may only go up, and back to what somebody with them said last.
+    write(f, "-200", 4), fflush(stdout); if (!fork()) { setuid(9); const char *v[] = {"500", "-200", "-201", "-1000", "0", "-199"}; for (int i = 0; i < 6; i++) printf("user 9, %s", v[i]), say("", write(f, v[i], strlen(v[i]))); if (!fork()) say("its child", write(f, "-300", 4)), fflush(stdout), _exit(0); wait(0), fflush(stdout), _exit(0); } wait(0), show("/proc/self/oom_score_adj"), write(f, "0", 1);
     long pages[7]; slurp("/proc/self/statm"), printf("statm: %d\n", sscanf(text, "%ld %ld %ld %ld %ld %ld %ld", pages, pages + 1, pages + 2, pages + 3, pages + 4, pages + 5, pages + 6));
     f = open("/proc/sys/kernel/hostname", O_WRONLY | O_TRUNC), say("host", write(f, "a-name\n", 7)), gethostname(b, 99), puts(b), show("/proc/sys/kernel/hostname");
 

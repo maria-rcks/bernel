@@ -62,8 +62,10 @@ pub const R_SERIAL: u64 = 408
 pub const R_STARTED: u64 = 416
 /// Where the program's arguments and environment are in its memory: from, to, from, to.
 pub const R_WORDS: u64 = 424
-/// How gladly it is ended when memory is short, plus 1000.
+/// How gladly it is ended when memory is short, plus 1000, and the least of that which it may set without rights: what somebody
+/// with the right said last. 4 bytes each.
 pub const R_OOM: u64 = 456
+pub const R_OOM_LEAST: u64 = 460
 /// Saved user and group, and a frame of further groups or 0: see [[kernel/rights.blood]].
 pub const R_SUID: u64 = 464
 pub const R_SGID: u64 = 472
@@ -201,7 +203,8 @@ fn process_new(from: u64, space: u64) -> u64 needs { Hw } fails { Errno } {
     }
     Hw.w64(r + R_EXIT_SIGNAL, SIGCHLD)
     if from == 0 {
-        Hw.w64(r + R_OOM, 1000)
+        Hw.w32(r + R_OOM, 1000)
+        Hw.w32(r + R_OOM_LEAST, 1000)
         limits_first(r)
         return r
     }

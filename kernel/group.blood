@@ -616,7 +616,7 @@ fn group_end_one(crowded: u64) -> (bool, u64) needs { Hw } {
             if Hw.r64(r + R_ENDING) != 0 || Hw.r64(r + R_PENDING) & (1 << (SIGKILL - 1)) != 0 { ends = true } else {
                 let space = Hw.r64(r + R_SPACE)
                 // -1000 means never.
-                if Hw.r64(r + R_OOM) != 0 && space != 0 {
+                if Hw.vr32(r + R_OOM) != 0 && space != 0 {
                     let n = space_pages(space) + 1
                     if n > most {
                         most = n

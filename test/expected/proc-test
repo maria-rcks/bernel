@@ -77,6 +77,14 @@ adjust: 5
 /proc/self/oom_score_adj: -500
 too much: -1 Invalid argument
 no number: -1 Invalid argument
+user 9, 500: 3 
+user 9, -200: 4 
+user 9, -201: -1 Permission denied
+user 9, -1000: -1 Permission denied
+user 9, 0: 1 
+user 9, -199: 4 
+its child: -1 Permission denied
+/proc/self/oom_score_adj: -199
 statm: 7
 host: 7 
 a-name

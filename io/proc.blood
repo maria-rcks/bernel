@@ -1315,7 +1315,7 @@ fn process_text(x: u64, n: u64) needs { Hw } fails { Errno } {
             E_P_MOUNTINFO => mounts_text(x, true)?,
             E_P_MOUNTS => mounts_text(x, false)?,
             E_P_OOM_ADJ => {
-                let v = Hw.r64(r + R_OOM)
+                let v = Hw.vr32(r + R_OOM).to_u64()
                 if v < 1000 { out(x, '-') }
                 say_line(x, if v < 1000 { 1000 - v } else { v - 1000 })
             }
@@ -1869,8 +1869,14 @@ fn proc_set(n: u64, t: Bytes) needs { Hw } fails { Errno } {
     }
     let flags = family_lock()
     let r = process_known(Hw.r64(n + N_PID), Hw.r64(n + N_SERIAL))
+    let denied = false
     if r != 0 {
-        if what == E_P_OOM_ADJ { Hw.vw64(r + R_OOM, v) }
+        if what == E_P_OOM_ADJ {
+            // Anybody may say that his own goes first, and take it back. To spare it takes a right.
+            denied = !is_root() && v < Hw.vr32(r + R_OOM_LEAST).to_u64()
+            if !denied { Hw.vw32(r + R_OOM, v.to_u32()) }
+            if is_root() { Hw.vw32(r + R_OOM_LEAST, v.to_u32()) }
+        }
         if what == E_P_COMM {
             let extra = proc_extra(n)
             let t2 = thread_find(if extra == 0 { Hw.r64(r + R_ID) } else { extra })
@@ -1881,4 +1887,5 @@ fn proc_set(n: u64, t: Bytes) needs { Hw } fails { Errno } {
     }
     family_unlock(flags)
     if r == 0 { fail ESRCH }
+    if denied { fail EACCES }
 }
