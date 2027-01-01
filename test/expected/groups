@@ -202,6 +202,14 @@ rmdir: 0
 a file of a group that is gone: still a file
 and away: 1
 tables for 1000 places: 1, and none left 1
+given group's pids.max owner 0
+1000 sets the given group's limit: -1 Permission denied
+1000 makes one below: 0 
+1000 sets its limit: 0 
+made group's pids.max owner 1000
+1000 sets it after the folder is given away: 0 
+rmdir n: 0 
+rmdir d: 0 
 two at once: 0 
 seen there: 0 
 and gone: -1 No such file or directory

@@ -107,6 +107,12 @@ int main(void) {
     int go[2], back[2]; char c; pipe(go), pipe(back), mkdir(G "/k/t", 0755), fflush(stdout), p = fork();
     if (!p) { put(G "/k/t/cgroup.procs", "0"); static char *all[1000]; for (long i = 0; i < 1000; i++) all[i] = mmap((void *)(0x100000000000 + (i << 30)), 4096, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), *all[i] = 1; write(back[1], "x", 1), read(go[0], &c, 1); for (int i = 0; i < 1000; i++) munmap(all[i], 4096); write(back[1], "x", 1), read(go[0], &c, 1), _exit(0); }
     read(back[0], &c, 1); for (right = 0; right < 300 && after(G "/k/t/memory.stat", "pagetables ") < 7 << 20; right++) usleep(10000); printf("tables for 1000 places: %d", right < 300); write(go[1], "x", 1), read(back[0], &c, 1); for (right = 0; right < 300 && after(G "/k/t/memory.stat", "pagetables ") > 1 << 20; right++) usleep(10000); printf(", and none left %d\n", right < 300), write(go[1], "x", 1), end(p), rmdir(G "/k/t"), rmdir(G "/k");
+    // A group's limit files belong to whoever made it, not to whoever was given it.
+    mkdir(G "/d", 0755), put(G "/d/cgroup.subtree_control", "+pids"), chown(G "/d", 1000, 1000), chown(G "/d/cgroup.procs", 1000, 1000), chown(G "/d/cgroup.subtree_control", 1000, 1000), stat(G "/d/pids.max", &st), printf("given group's pids.max owner %d\n", (int)st.st_uid), fflush(stdout), p = fork();
+    if (!p) { setgid(1000), setuid(1000), say("1000 sets the given group's limit", put(G "/d/pids.max", "3")), say("1000 makes one below", mkdir(G "/d/n", 0755)), say("1000 sets its limit", put(G "/d/n/pids.max", "5")), stat(G "/d/n/pids.max", &st), printf("made group's pids.max owner %d\n", (int)st.st_uid), fflush(stdout), _exit(0); }
+    end(p), chown(G "/d/n", 2000, 2000), fflush(stdout), p = fork();
+    if (!p) { setgid(1000), setuid(1000), say("1000 sets it after the folder is given away", put(G "/d/n/pids.max", "7")), fflush(stdout), _exit(0); }
+    end(p), say("rmdir n", rmdir(G "/d/n")), say("rmdir d", rmdir(G "/d"));
     mkdir("/two", 0755), say("two at once", mount("cgroup2", "/two", "cgroup2", 0, 0)), mkdir(G "/seen", 0755), say("seen there", stat("/two/seen", &st)), rmdir("/two/seen"), say("and gone", stat(G "/seen", &st)), umount("/two"), say("umount", umount(G)), puts("done"), tcdrain(1);
     return 0;
 }

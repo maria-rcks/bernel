@@ -42,6 +42,10 @@ pub const G_USER: u64 = 152
 pub const G_KERNEL: u64 = 160
 /// Owner and group of its folder and of three files, see `io/cgroup.blood`.
 pub const G_OWNERS: u64 = 168
+/// Who made the group, the user and the group above it. The files that aren't given out for dividing it stay this one's, so a
+/// user who was given a group can't lift the limits set for it, and only what they make below it is theirs. A chown of the
+/// folder changes [[G_OWNERS]], not this, and it outlives the nodes leaving the cache.
+pub const G_MAKER: u64 = 200
 /// Pages in use, at most, the most there were, how often that was reached, and how many processes were ended for it.
 pub const G_PAGES: u64 = 256
 pub const G_PAGES_MAX: u64 = 264
