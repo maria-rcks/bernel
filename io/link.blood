@@ -374,7 +374,11 @@ pub fn link_runs(l: u64) -> bool needs { Hw } { Hw.vr64(l + LK_FLAGS) & LINK_RUN
 /// A link that is up also runs when its cable carries something. Only a real card can say that it doesn't.
 pub fn link_cable(l: u64) needs { Hw } {
     let flags = Hw.vr64(l + LK_FLAGS)
-    if flags & LINK_UP == 0 { return }
+    if flags & LINK_UP == 0 {
+        // It was switched off while another processor looked at the cable.
+        if flags & LINK_RUNS != 0 { let _ = Hw.and64(l + LK_FLAGS, LINK_RUNS ^ NONE) }
+        return
+    }
     let runs = Hw.r64(l + LK_KIND) != LINK_METAL || card_link(Hw.r64(l + LK_CARD)) != 0
     if runs == (flags & LINK_RUNS != 0) { return }
     if runs { let _ = Hw.or64(l + LK_FLAGS, LINK_RUNS) } else { let _ = Hw.and64(l + LK_FLAGS, LINK_RUNS ^ NONE) }
