@@ -500,7 +500,11 @@ fn wait_for_memory() needs { Hw } {
 pub fn taken_new() -> Taken needs { Hw } {
     while true {
         let f = frame_try()
-        if f != 0 { return Taken { list: DIRECT + f, count: 0 } }
+        if f != 0 {
+            // Held until the disk has answered, which can be seconds: it counts as a page of files meanwhile.
+            let _ = Hw.add64(mine() + L_FRAMES, 1)
+            return Taken { list: DIRECT + f, count: 0 }
+        }
         wait_for_memory()
     }
     Taken { list: 0, count: 0 }
@@ -569,4 +573,4 @@ pub fn taken_done(t: Taken) needs { Hw } {
     taken_free(t)
 }
 
-fn taken_free(t: Taken) needs { Hw } { frame_free(t.list - DIRECT) }
+fn taken_free(t: Taken) needs { Hw } { io_frame_free(t.list - DIRECT) }
