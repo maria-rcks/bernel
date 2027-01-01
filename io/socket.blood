@@ -160,13 +160,13 @@ fn ask_do(f: u64, mut a: Ask) -> u64 needs { Hw } fails { Errno } {
         if now || !(r is .Err(e) && e.code == EAGAIN.code) { return unpack(r)? }
         let queue = if write { a.room } else { a.s + S_READERS }
         let events: u64 = if write { OUT } else { IN }
-        wait_add(queue, thread_waiter(), events | EXCLUSIVE, this_thread())
+        wait_add(queue, try_waiter(), events | EXCLUSIVE, this_thread())
         sleep_prepare()
         r = ask_try(mut a)
         let again = r is .Err(e) && e.code == EAGAIN.code
         let stopped = signal_waits()
-        if again && !stopped { wait_sleep(thread_waiter(), end) } else { sleep_cancel() }
-        let fired = wait_remove(thread_waiter())
+        if again && !stopped { wait_sleep(try_waiter(), end) } else { sleep_cancel() }
+        let fired = wait_remove(try_waiter())
         if !again { return unpack(r)? }
         if stopped || nanos() >= end {
             // Picked, but leaving: someone else may have use for it.

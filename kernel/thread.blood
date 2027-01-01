@@ -103,6 +103,11 @@ pub fn this_thread() -> u64 needs { Hw } { this_cpu(C_THREAD) }
 /// The running thread's own waiter, for one queue at a time.
 pub fn thread_waiter() -> u64 needs { Hw } { this_cpu(C_THREAD) + T_WAITER }
 
+/// Another one, for who joins a queue and then tries the whole operation once more before it sleeps. That can wait for other
+/// things: a page of a file, or a connection that is closed with what was received. Those use [[thread_waiter]], and a
+/// waiter must not be in two queues.
+pub fn try_waiter() -> u64 needs { Hw } { this_cpu(C_THREAD) + T_TRY_WAITER }
+
 /// Start a thread that calls [[thread_run]] with `what` and `arg`.
 pub fn thread_new(what: u64, arg: u64) -> u64 needs { Hw } fails { Errno } {
     let t = object_new(K_THREAD)?

@@ -136,15 +136,15 @@ pub fn file_move(f: u64, whole: Buf, at: u64, write: bool) -> u64 needs { Hw } f
         if r is .Err(e) && e.code == EAGAIN.code && file_flags(f) & O_NONBLOCK == 0 {
             let queue = kind_queue(f, write)
             let events: u64 = if write { OUT } else { IN }
-            wait_add(queue, thread_waiter(), events | EXCLUSIVE, this_thread())
+            wait_add(queue, try_waiter(), events | EXCLUSIVE, this_thread())
             sleep_prepare()
             r = file_try(f, mut b, place, write)
             let stopped = signal_waits()
             if r is .Err(e) && e.code == EAGAIN.code && !stopped {
                 if began == 0 { began = nanos() }
-                wait_sleep(thread_waiter(), if limit != 0 { began + limit } else { if write { NEVER } else { kind_until(f, began) } })
+                wait_sleep(try_waiter(), if limit != 0 { began + limit } else { if write { NEVER } else { kind_until(f, began) } })
             } else { sleep_cancel() }
-            let fired = wait_remove(thread_waiter())
+            let fired = wait_remove(try_waiter())
             if r is .Err(e) && e.code == EAGAIN.code {
                 if !stopped && (limit == 0 || nanos() < began + limit) {
                     if !write && kind_slept(f, began)? { return done }

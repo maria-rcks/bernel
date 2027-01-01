@@ -18,6 +18,8 @@ pub const T_TIME: u64 = 544
 const T_IO_PRIORITY: u64 = 624
 /// The ring of keys of a thread alone, see io/keys.blood.
 pub const T_KEYS: u64 = 640
+/// The waiter of [[try_waiter]], 48 bytes.
+pub const T_TRY_WAITER: u64 = 648
 /// The signals it waits for in `rt_sigtimedwait`.
 pub const T_SIGWAIT: u64 = 552
 
