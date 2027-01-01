@@ -1,5 +1,5 @@
 // Two machines on one cable: each end is bernel or Linux, and either may serve. test/wire.sh runs it.
-//   wire serve|ask|bother OWN-ADDRESS OTHER-ADDRESS [seconds of bulk, in tenths]
+//   wire serve|ask|bother OWN-ADDRESS OTHER-ADDRESS [seconds of bulk, in tenths [longest packet]]
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -20,7 +20,7 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
-static const char *own, *other; static char buf[1 << 18];
+static const char *own, *other; static int longest; static char buf[1 << 18];
 static void say(const char *what, long r) { if (r < 0) printf("%s: %ld %s\n", what, r, strerror(errno)); else printf("%s: %ld \n", what, r); }
 static struct sockaddr_in at(const char *a, int port) { struct sockaddr_in s = {AF_INET, htons(port)}; inet_pton(AF_INET, a, &s.sin_addr); return s; }
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
@@ -28,6 +28,7 @@ static unsigned char pat(unsigned long i, int k) { return i * 7 + i / 251 + k; }
 static void up(const char *card, const char *address) {
     int s = socket(AF_INET, SOCK_DGRAM, 0); struct ifreq r = {0}; strcpy(r.ifr_name, card);
     if (address) { *(struct sockaddr_in *)&r.ifr_addr = at(address, 0); if (ioctl(s, SIOCSIFADDR, &r)) say("address", -1); *(struct sockaddr_in *)&r.ifr_netmask = at("255.255.255.0", 0); if (ioctl(s, SIOCSIFNETMASK, &r)) say("mask", -1); }
+    if (address && longest) { r.ifr_mtu = longest; if (ioctl(s, SIOCSIFMTU, &r)) say("mtu", -1); }
     ioctl(s, SIOCGIFFLAGS, &r), r.ifr_flags |= IFF_UP; if (ioctl(s, SIOCSIFFLAGS, &r)) say("up", -1); close(s);
 }
 static int joins(int port) { int s = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in a = at(other, port); if (connect(s, (void *)&a, sizeof a)) { close(s); return -1; } return s; }
@@ -73,7 +74,7 @@ static void ask(double seconds) {
     int s = socket(AF_INET, SOCK_DGRAM, 0), x, bad = 0; struct sockaddr_in a = at(other, 7000); struct timeval tv = {1, 0}; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     int tries = 0; do sendto(s, "hello", 5, 0, (void *)&a, sizeof a); while (recv(s, buf, 99, 0) != 5 && ++tries < 30); if (tries == 30) { puts("WRONG: nobody there"); return; } usleep(100000); while (recv(s, buf, sizeof buf, MSG_DONTWAIT) > 0);
     connect(s, (void *)&a, sizeof a); int lost = 0, wrong = 0; static char sent[1500];
-    for (int i = 0; i < 1472; i += 1 + i / 40) { for (int k = 0; k < i; k++) sent[k] = pat(k, i); if (send(s, sent, i, 0) != i) wrong++; long z = recv(s, buf, sizeof buf, 0); if (z < 0) { lost++; continue; } if (z != i) wrong++; for (long k = 0; k < z; k++) if (buf[k] != sent[z - 1 - k]) { wrong++; break; } }
+    for (int i = 0; i < (longest ? longest - 28 : 1472); i += 1 + i / 40) { for (int k = 0; k < i; k++) sent[k] = pat(k, i); if (send(s, sent, i, 0) != i) wrong++; long z = recv(s, buf, sizeof buf, 0); if (z < 0) { lost++; continue; } if (z != i) wrong++; for (long k = 0; k < z; k++) if (buf[k] != sent[z - 1 - k]) { wrong++; break; } }
     printf("datagrams, wrong: %d\n", wrong); if (lost) printf("(lost %d)\n", lost); close(s);
     // nobody has that port
     s = socket(AF_INET, SOCK_DGRAM, 0), a = at(other, 7999), connect(s, (void *)&a, sizeof a), setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv), send(s, "x", 1, 0), say("nobody there", recv(s, buf, 9, 0)), close(s), say("nobody listens", joins(7999));
@@ -90,7 +91,7 @@ static void ask(double seconds) {
     s = joins(7009), read(s, buf, 1), close(s), puts("wire done");
 }
 int main(int argc, char **argv) {
-    setvbuf(stdout, 0, _IOLBF, 0); if (argc < 4) return 2; own = argv[2], other = argv[3];
+    setvbuf(stdout, 0, _IOLBF, 0); if (argc < 4) return 2; own = argv[2], other = argv[3]; if (argc > 5) longest = atoi(argv[5]);
     if (strcmp(own, "-")) up("lo", 0), up("eth0", own);
     if (!strcmp(argv[1], "serve")) serve(); else if (!strcmp(argv[1], "bother")) bother(); else ask(argc > 4 ? atoi(argv[4]) / 10.0 : 0);
     tcdrain(1); return 0;

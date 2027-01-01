@@ -655,6 +655,12 @@ fn tcp_timer(t: u64, now: u64) needs { Hw } {
         if next < Hw.r64(t + TC_WRITTEN) + Hw.r64(t + TC_ENDS) { tcp_probe(t) } else { Hw.w64(t + TC_AGAIN_AT, 0) }
         return
     }
+    // The way may take less than when the connection began. Then nothing longer gets through.
+    let now_most = tcp_mss_of(t)
+    if now_most < Hw.r64(t + TC_MSS) {
+        Hw.w64(t + TC_MSS, now_most)
+        Hw.w64(t + TC_LONGEST, now_most)
+    }
     if tries == 1 { Hw.w64(t + TC_SLOW_FROM, larger(tcp_underway(t) / 2, 2 * Hw.r64(t + TC_MSS))) }
     Hw.w64(t + TC_UNDERWAY_MOST, Hw.r64(t + TC_MSS))
     // What the other side said it has beyond a hole it may have thrown away since.
@@ -844,8 +850,22 @@ fn tcp_out(t: u64, push: bool) needs { Hw } {
 
 /// Send `n` bytes at a position, or as many as one packet and one chunk allow. False when there was no memory.
 fn tcp_send_at(t: u64, at: u64, n: u64, flags: u64) -> bool needs { Hw } {
+    let p = tcp_packet_new(t, ACK, at)
+    if p == 0 {
+        if Hw.r64(t + TC_AGAIN_AT) == 0 { time_set(t, TC_AGAIN_AT, nanos() + AGAIN_LEAST) }
+        return false
+    }
     let again = at < Hw.r64(t + TC_NEXT_OUT)
-    let len = smaller(n, Hw.r64(t + TC_LONGEST))
+    // What it says about holes makes the header longer, so the bytes have to be fewer, or the packet is too long for the network
+    // each time it is sent (RFC 6691). The same for each piece when the card cuts it.
+    let longest = Hw.r64(t + TC_LONGEST)
+    let mss = Hw.r64(t + TC_MSS)
+    let tells = ranges_size(p)
+    if tells * 2 > mss { Hw.w64(p + P_SACKS, 0) } else {
+        if longest == mss { longest = mss - tells }
+        Hw.w64(p + P_CUT, mss - tells)
+    }
+    let len = smaller(n, longest)
     let c: u64 = 0
     let off: u64 = 0
     if len != 0 {
@@ -861,11 +881,7 @@ fn tcp_send_at(t: u64, at: u64, n: u64, flags: u64) -> bool needs { Hw } {
     let last = at + len == Hw.r64(t + TC_WRITTEN)
     // The end goes along with the last bytes.
     let end: u64 = if flags & FIN != 0 || last && Hw.r64(t + TC_ENDS) != 0 && (!again || at + len < Hw.r64(t + TC_NEXT_OUT)) { 1 } else { 0 }
-    let p = tcp_packet_new(t, ACK | (if last && len != 0 { PSH } else { 0 }) | (if end != 0 { FIN } else { 0 }), at)
-    if p == 0 {
-        if Hw.r64(t + TC_AGAIN_AT) == 0 { time_set(t, TC_AGAIN_AT, nanos() + AGAIN_LEAST) }
-        return false
-    }
+    Hw.w64(p + P_FLAGS, ACK | (if last && len != 0 { PSH } else { 0 }) | (if end != 0 { FIN } else { 0 }))
     if len != 0 { packet_load(p, c, off, len) }
     let now = nanos()
     let after = at + len + end
