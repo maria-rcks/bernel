@@ -680,12 +680,16 @@ fn rename_locked(a: Spot, b: Spot, x: u64, y: u64, flags: u64) needs { Hw } fail
     if n == old { return }
     // New contents must be on the disk before the name says so, or a power cut leaves an empty file.
     if old != 0 && !directory { fs_write_back(n, 0, NONE, true) }
+    // Its `..` is in the same block as names that somebody may be making in it. Neither of the two is above the other.
+    let moves = directory && da != db
+    if moves { mutex_lock(n + N_LOCK) }
     if old != 0 { mutex_lock(old + N_LOCK) }
     let r: Result<u64, Errno> = try {
         fs_rename(da, a.name, db, b.name, n, old)?
         0
     }
     if old != 0 { mutex_unlock(old + N_LOCK) }
+    if moves { mutex_unlock(n + N_LOCK) }
     let _ = unpack(r)?
     told_moved(da, a.name, db, b.name, n, old)
     name_move(x, b.dir.name, b.name, y)?

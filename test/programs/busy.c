@@ -54,6 +54,25 @@ static int old(void) {
     puts("old ends"), tcdrain(1), reboot(RB_AUTOBOOT);
 }
 
+// Directories that move at the moment somebody makes a file in them: each once, so that nobody puts a wrong checksum right again.
+static int moves(void) {
+    enum { MOST = 8000 }; char a[40], b[40]; int st, bad = 0; mkdir("/w/from", 0755), mkdir("/w/to", 0755);
+    for (int i = 0; i < MOST; i++) sprintf(a, "/w/from/%d", i), bad += mkdir(a, 0755) != 0;
+    int *at = mmap(0, 4096, 3, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    for (int k = 0; k < 2; k++) if (!fork()) {
+        for (int i = 0; i < MOST; i++) {
+            sprintf(a, "/w/from/%d", i), sprintf(b, "/w/to/%d", i); int d = open(a, O_RDONLY | O_DIRECTORY);
+            __atomic_add_fetch(&at[i % 2], 1, __ATOMIC_SEQ_CST); while (__atomic_load_n(&at[i % 2], __ATOMIC_SEQ_CST) < 2 * (i / 2 + 1)) ;
+            for (volatile int j = (k ? i % 97 : i / 97 % 97) * 20; j > 0; j--) ;
+            if (k) { int f = openat(d, "f", O_CREAT | O_WRONLY, 0644); if (f < 0) bad++; close(f); } else bad += rename(a, b) != 0;
+            close(d);
+        }
+        _exit(bad != 0);
+    }
+    while (wait(&st) > 0) bad += st != 0;
+    return bad;
+}
+
 int main(int argc, char **argv) {
     mkdir("/w", 0755), mkdir("/v", 0755), mkdir("/dev", 0755), mount("dev", "/dev", "devtmpfs", 0, 0);
     setvbuf(stdout, 0, _IOLBF, 0);
@@ -71,6 +90,8 @@ int main(int argc, char **argv) {
     }
     while (wait(&st) > 0) bad += st != 0;
     printf("made read-only in the middle: %s, wrong %ld, workers that failed %d\n", times > 20 ? "often" : "too seldom", wrong, bad); if (times <= 20) printf("  %ld times\n", times);
+
+    printf("directories that move while they get a file: %d failed\n", moves());
 
     // ---- what stands in the way
     int f = open("/w/f", O_CREAT | O_RDWR, 0644); write(f, "0123456789", 10);
