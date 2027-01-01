@@ -112,24 +112,33 @@ fn machine_text(kind: u8, field: u64) -> Bytes needs { Hw } {
 
 /// Compare our clock with the one that runs on a battery, over two of its seconds. Parts in a thousand it is off by.
 fn clock_check() -> u64 needs { Hw } {
-    let from: u64 = 0
     let second = clock_register(0)
+    // When the last two seconds began, and how many were seen.
+    let before: u64 = 0
+    let last: u64 = 0
     let seen: u64 = 0
+    let best: u64 = 999
     let end = nanos() + 5_000_000_000
     while nanos() < end {
         let now = clock_register(0)
         if now != second && clock_register(10) & 0x80 == 0 {
             second = now
+            let at = nanos()
             seen += 1
-            if seen == 1 { from = nanos() }
-            if seen == 3 {
-                let took = nanos() - from
-                return (if took > 2_000_000_000 { took - 2_000_000_000 } else { 2_000_000_000 - took }) / 2_000_000
+            // A machine that has other things to do sees a second begin too late. Then the next ones are asked as well: a clock
+            // that is wrong stays wrong.
+            if seen == 1 { end = at + 8_000_000_000 }
+            if seen >= 3 {
+                let took = at - before
+                best = smaller(best, (if took > 2_000_000_000 { took - 2_000_000_000 } else { 2_000_000_000 - took }) / 2_000_000)
+                if best < 5 { return best }
             }
+            before = last
+            last = at
         }
         usb_sleep(1)
     }
-    999
+    best
 }
 
 /// Write numbers to 64 MiB of free memory and read them back. How many pages were wrong.
