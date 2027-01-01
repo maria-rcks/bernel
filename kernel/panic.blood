@@ -159,10 +159,15 @@ pub fn blood_trap(site: u64, a: u64, b: u64, kind: u64) needs { Hw } {
     die_end()
 }
 
-/// A site is three signed 32-bit words: the function's name, a marker, and the place, both relative to the site.
+/// A site is three signed 32-bit words: the function's name, a mark, and the place, the first and the last relative to the site. The
+/// place is a file, and the mark is -2 less the line. Up to Blood 0.0.28 the line was in the text, and the mark just -2.
 fn put_site(site: u64) needs { Hw } {
     if !mapped(site) { return }
-    if Hw.r32(site + 4) == 0xffff_fffe { put(" at "); put_at(site_text(site, 8), 80) }
+    let mark = Hw.r32(site + 4).to_u64()
+    if mark < 0x8000_0000 || mark > 0xffff_fffe { return }
+    put(" at ")
+    put_at(site_text(site, 8), 80)
+    if mark != 0xffff_fffe { put(":"); put_dec(0xffff_fffe - mark) }
 }
 
 @overflow(wrap)
