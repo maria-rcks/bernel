@@ -185,6 +185,18 @@ fn room_take(fs: u64) -> bool needs { Hw } {
     false
 }
 
+/// Promise up to `want` blocks at once. Returns how many.
+fn room_take_some(fs: u64, want: u64) -> u64 needs { Hw } {
+    let n = Hw.vr64(fs + X4_ROOM)
+    while n > 0 && n < 1 << 63 {
+        let k = smaller(n, want)
+        let was = Hw.cas64(fs + X4_ROOM, n, n - k)
+        if was == n { return k }
+        n = was
+    }
+    0
+}
+
 pub fn room_give(fs: u64, count: u64) needs { Hw } { let _ = Hw.add64(fs + X4_ROOM, count) }
 
 /// `count` blocks for what was promised already and can't be refused now. The room may go below zero, as far as what stayed

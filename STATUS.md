@@ -43,6 +43,7 @@
 - about 230 system calls
 - `sendfile` and `copy_file_range`, without a copy when a file goes to a TCP connection
 - ext4 on virtio disks, read and written, with its journal: what `mke2fs` makes today, 4 KiB blocks only. Either system can recover the other's disk
+- `fallocate` on ext4 and `tmpfs`: room ahead, also past the end, and holes; on ext4 zeros that keep their room, too
 - a page cache for all files, `tmpfs`, `/dev` with the simple devices, hard and symbolic links, and paths walked without a lock
 - partitions, from a GPT or an MBR with its chain of logical ones, as `/dev/vda1` and on; `BLKRRPART` reads a changed table
 - a root on a disk or a partition (`root=/dev/vda1` or `root=PARTUUID=...`, writable with `rw`), `chroot`, `pivot_root`, bind mounts, moving, remounting and lazy unmounting, as Linux 7 does them
@@ -63,7 +64,7 @@
 ## Not there yet
 
 - nothing in `/sys` but the place for control groups, no IPv6 over a card: [docs/network.md](docs/network.md) has the plan
-- of files: `fallocate`
+- of `fallocate`: to take a piece out of a file or push one in, and disks as files
 - extended attributes, of any kind and on any file system: every call refuses them with `EOPNOTSUPP`, and only `flistxattr` says "none" for a file without any. **`cp -a` and `tar` lose them.** Those on a disk from Linux stay as they are, but nobody sees them here, so a program whose rights are kept that way (`security.capability`) runs without them
 - timers on processor time, real-time signals that queue, real-time policies and namespaces
 

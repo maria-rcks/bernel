@@ -606,7 +606,7 @@ fn page_place(n: u64, index: u64, p: u64) needs { Hw } fails { Errno } {
     if node_flags(n) & NODE_IN_MEMORY != 0 {
         if !memory_page_comes(n) { fail ENOSPC }
         // Someone else may have been faster.
-        if page_set(p, PAGE_PLACED) & PAGE_PLACED == 0 { tally(TALLY_MEMORY, 1) } else { memory_page_goes(n) }
+        if page_set(p, PAGE_PLACED) & PAGE_PLACED == 0 { memory_counts(n, 1) } else { memory_page_goes(n) }
         return
     }
     let promised = fs_place(n, index)?
@@ -615,11 +615,18 @@ fn page_place(n: u64, index: u64, p: u64) needs { Hw } fails { Errno } {
     if promised && was & PAGE_PROMISED != 0 { fs_unpromise(n, 1) }
 }
 
+/// A file in memory has `count` pages more that were written to or asked for. One that was only read is a hole, and doesn't count.
+@overflow(wrap)
+pub fn memory_counts(n: u64, count: u64) needs { Hw } {
+    tally(TALLY_MEMORY, count)
+    let _ = Hw.add64(n + N_SECTORS, count * 8)
+}
+
 fn page_give_back(n: u64, p: u64) needs { Hw } {
     let flags = page_flags_now(p)
     if flags & PAGE_PROMISED != 0 { fs_unpromise(n, 1) }
     if flags & PAGE_PLACED != 0 && node_flags(n) & NODE_IN_MEMORY != 0 {
-        tally(TALLY_MEMORY, NONE)
+        memory_counts(n, NONE)
         memory_page_goes(n)
     }
 }
@@ -645,6 +652,8 @@ pub fn node_resize(n: u64, size: u64) needs { Hw } fails { Errno } {
     fs_may_resize(n)?
     let was = Hw.r64(n + N_SIZE)
     if size >= was {
+        // Cutting to the same size gives back what was asked for ahead.
+        if size == was { fs_end_cut(n)? }
         node_zero_tail(n, was)?
         Hw.store_rel64(n + N_SIZE, size)
         fs_resized(n, was)?
@@ -676,4 +685,50 @@ pub fn node_resize(n: u64, size: u64) needs { Hw } fails { Errno } {
     Hw.w64(n + N_MODIFIED, now)
     Hw.w64(n + N_CHANGED, now)
     node_changed(n)
+}
+
+// ---- fallocate
+
+pub const ROOM_KEEP_SIZE: u64 = 1
+pub const ROOM_PUNCH: u64 = 2
+pub const ROOM_ZERO: u64 = 16
+
+/// Zero the bytes `from..to`, which lie in one page, unless there is nothing but zeros.
+fn node_zero_part(n: u64, from: u64, to: u64) needs { Hw } fails { Errno } {
+    let index = from / PAGE
+    if from == to || from >= Hw.r64(n + N_SIZE) || fs_is_empty(n, index)? { return }
+    let p = page_ready(n, index, 1, 0)?
+    if p == 0 { return }
+    let r: Result<u64, Errno> = try { page_place(n, index, p)?; 0 }
+    if r is .Ok(_) {
+        Hw.zero(page_data(p) + from % PAGE, to - from)
+        page_dirty(p)
+        node_list(n)
+    }
+    page_drop(p)
+    let _ = unpack(r)?
+}
+
+/// Give the bytes `at..end` of a file room, or take it, as `mode` says. The caller holds `N_LOCK`.
+pub fn node_room(n: u64, mode: u64, at: u64, end: u64) needs { Hw } fails { Errno } {
+    fs_may_resize(n)?
+    let size = Hw.r64(n + N_SIZE)
+    let grows = mode & ROOM_KEEP_SIZE == 0 && end > size
+    if mode & (ROOM_PUNCH | ROOM_ZERO) != 0 {
+        // The pages at both ends stay, and lose only their part.
+        let first = (at + PAGE - 1) / PAGE
+        let last = end / PAGE
+        if first > last { node_zero_part(n, at, end)? } else {
+            node_zero_part(n, at, first * PAGE)?
+            node_zero_part(n, last * PAGE, end)?
+            fs_clear(n, first, last, mode & ROOM_ZERO != 0)?
+        }
+    }
+    if mode & ROOM_PUNCH == 0 { fs_reserve(n, at / PAGE, (end + PAGE - 1) / PAGE)? }
+    if grows { node_resize(n, end)? } else {
+        let now = wall_nanos()
+        Hw.w64(n + N_MODIFIED, now)
+        Hw.w64(n + N_CHANGED, now)
+        node_changed(n)
+    }
 }

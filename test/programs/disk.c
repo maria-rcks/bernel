@@ -61,7 +61,7 @@ static int safe(int d, u64 step) { return step % 3 ? fsync(d) : syncfs(d); }
 static void step(u64 seed, u64 i, int real, int *a, int *b, int *gone) {
     *gone = -1;
     state = mix(seed) + i * 77777;
-    int slot = draw() % SLOTS, other = draw() % SLOTS, what = draw() % 16;
+    int slot = draw() % SLOTS, other = draw() % SLOTS, what = draw() % 20;
     u64 at = draw() % 4 ? draw() % 300 : draw() % (WORDS / 2), n = 1 + (draw() % 3 ? draw() % 2000 : draw() % (WORDS / 2));
     char p[300], q[300];
     name(p, slot), name(q, other), *a = slot, *b = slot;
@@ -91,6 +91,13 @@ static void step(u64 seed, u64 i, int real, int *a, int *b, int *gone) {
         if (!n) at = 0, n = 1;
         if (real) { MUST(unlink(p)); int d = open(q, O_CREAT | O_WRONLY, 0644); MUST(d); put(d, other, i, at, n); MUST(safe(d, i)); close(d); sync_dir(slot); }
         m->exists = 0, model_put(&f[other], other, i, at, n), *b = other, *gone = slot;
+    } else if (what > 15) {                                 // room ahead, a hole, or zeros that keep their room
+        int kind = draw() % 3, keep = draw() % 3 == 0;
+        if (real) { int d = open(p, O_WRONLY); MUST(d); MUST(fallocate(d, kind == 1 ? 3 : (kind == 2 ? 16 : 0) | keep, at * 8, n * 8)); MUST(safe(d, i)); close(d); }
+        u64 end = at + n > m->words && (kind == 1 || keep) ? m->words : at + n;
+        for (u64 k = m->words; k < end; k++) m->step[k] = 0;
+        if (kind) for (u64 k = at; k < end; k++) m->step[k] = 0;
+        if (end > m->words) m->words = end;
     } else if (slot != other && m->exists) {                // move it over another
         if (real) { MUST(rename(p, q)); sync_dir(slot), sync_dir(other); }
         f[other] = *m, m->exists = 0, *b = other;
@@ -189,7 +196,7 @@ static void stress_one(u64 seconds, int me, u64 seed) {
     long end = t.tv_sec + seconds; u64 ops = 0;
     for (;; ops++) {
         if (ops % 16 == 0) { clock_gettime(CLOCK_MONOTONIC, &t); if (t.tv_sec >= end) break; }
-        int i = draw() % N, j = draw() % N, what = draw() % 20;
+        int i = draw() % N, j = draw() % N, what = draw() % 23;
         sprintf(p, "%s/f%d", dir, i), sprintf(q, "%s/f%d", dir, j);
         if (size[i] < 0 || what < 7) {
             int d = open(p, O_CREAT | O_RDWR | (what == 0 ? O_TRUNC : 0), 0644); MUST(d);
@@ -209,6 +216,11 @@ static void stress_one(u64 seconds, int me, u64 seed) {
             long n = draw() % 2 ? draw() % (size[i] + 1) : draw() % MOST; MUST(truncate(p, n));
             if (n < size[i]) memset(want[i] + n, 0, size[i] - n);
             size[i] = n;
+        } else if (what > 19) {
+            long at = draw() % (MOST / 2), n = 1 + draw() % (draw() % 2 ? MOST / 2 - 1 : 6000), keep = draw() % 2, end = at + n;
+            int mode = what == 20 ? keep : what == 21 ? 3 : 16 | keep, d = open(p, O_WRONLY); MUST(d); MUST(fallocate(d, mode, at, n)); close(d);
+            if (what != 20) memset(want[i] + at, 0, n);
+            if (!(mode & 1) && end > size[i]) size[i] = end;
         } else if (what < 17) { MUST(unlink(p)); size[i] = -1; }
         else if (what < 18 && i != j) { MUST(rename(p, q)); memcpy(want[j], want[i], MOST); size[j] = size[i], size[i] = -1; }
         else if (what == 18) {

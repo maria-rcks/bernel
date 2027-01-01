@@ -406,7 +406,7 @@ fn page_bury(p: u64) needs { Hw } {
     let was = Hw.and64(p + PG_FLAGS, PAGE_DIRTY ^ NONE)
     if was & PAGE_DIRTY != 0 { tally(TALLY_DIRTY, NONE) }
     if page_only_copy(p) {
-        tally(TALLY_MEMORY, NONE)
+        memory_counts(Hw.r64(p + PG_NODE), NONE)
         memory_page_goes(Hw.r64(p + PG_NODE))
     }
     if was & PAGE_PROMISED != 0 { fs_unpromise(Hw.r64(p + PG_NODE), 1) }
@@ -531,6 +531,30 @@ pub fn pages_cut(n: u64, from: u64) needs { Hw } {
             sleep_prepare()
             sleep_until(nanos() + 1_000_000)
         }
+        page_bury(p)
+        give_way()
+    }
+}
+
+/// Drop pages `from..to` from the middle of a file, and take them from every program that maps them. What is behind them has
+/// changed already, so whoever asks for one again gets the new. Waits for those in use.
+pub fn pages_cut_between(n: u64, from: u64, to: u64) needs { Hw } {
+    let at = from
+    while true {
+        let flags = lock(n + N_TREE_LOCK)
+        let index = tree_next(n, at, false)
+        unlock(n + N_TREE_LOCK, flags)
+        if index == NONE || index >= to { return }
+        at = index
+        let p = page_find(n, index)
+        if p == 0 { continue }
+        page_wait(p, PAGE_LOCKED | PAGE_WRITING)
+        while Hw.cas64(p + PG_COUNT, 1, PAGE_DEAD) != 1 {
+            sleep_prepare()
+            sleep_until(nanos() + 1_000_000)
+        }
+        // Dead, so no fault can take it again, and those before have it where this finds it.
+        maps_leave(n, index, Hw.r64(p + PG_FRAME))
         page_bury(p)
         give_way()
     }

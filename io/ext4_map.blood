@@ -3,7 +3,7 @@
 /// The top of the tree is in the inode, with room for 4 entries; every other part is a block with 340. An entry is 12
 /// bytes: in the lowest level (first page, length, block) of a run, above it (first page, block) of the next part.
 ///
-/// Only [[ext4_write_back]] and [[ext4_cut]] change a tree, and both hold the file's `N_WRITING`. `E4_MAP` keeps
+/// Only [[ext4_write_back]], [[ext4_cut]] and what `fallocate` asks for change a tree, and all hold the file's `N_WRITING`. `E4_MAP` keeps
 /// readers out while they do.
 namespace bernel
 
@@ -288,8 +288,11 @@ fn map_try(n: u64, p: Path, index: u64, run: Run) -> bool needs { Hw } fails { E
 }
 
 /// The first entry of the lowest part now starts at `index`: say so above it, as far up as it is the first there too.
-fn path_first(n: u64, p: Path, index: u64) needs { Hw } {
-    let level = p.levels
+fn path_first(n: u64, p: Path, index: u64) needs { Hw } { path_first_from(n, p, p.levels, index) }
+
+/// The same for the part at `from`.
+fn path_first_from(n: u64, p: Path, from: u64, index: u64) needs { Hw } {
+    let level = from
     while level > 0 {
         level -= 1
         let part = part_at(n, p, level)
@@ -360,8 +363,10 @@ fn path_split(n: u64, p: Path, place: u64) needs { Hw } fails { Errno } {
 @overflow(wrap)
 fn node_blocks(n: u64, count: u64) needs { Hw } { Hw.vw64(n + N_SECTORS, Hw.r64(n + N_SECTORS) + count * 8) }
 
-/// Say that `count` pages from `index` on, which had blocks nobody wrote to, are written now.
-fn map_written(n: u64, index: u64, count: u64) needs { Hw } fails { Errno } {
+/// Say that `count` pages from `index` on, which all have blocks of the other kind, are `what` now: written, or nothing was
+/// written to them yet.
+fn map_flip(n: u64, index: u64, count: u64, what: u64) needs { Hw } fails { Errno } {
+    let other = if what == WRITTEN { UNWRITTEN } else { WRITTEN }
     let p = path_to(n, index)?
     let part = part_at(n, p, p.levels)
     let e = entry(part, if p.slot[p.levels] == NONE { 0 } else { p.slot[p.levels] })
@@ -369,24 +374,72 @@ fn map_written(n: u64, index: u64, count: u64) needs { Hw } fails { Errno } {
     let len = run_length(e)
     let block = entry_block(e, true)
     let r: Result<u64, Errno> = try {
-        if p.slot[p.levels] == NONE || run_what(e) != UNWRITTEN || index < first || index + count > first + len { fail EUCLEAN }
+        if p.slot[p.levels] == NONE || run_what(e) != other || index < first || index + count > first + len { fail EUCLEAN }
         for level in 0..p.levels + 1 { part_change(n, p, level)? }
         // Shorten or turn the run that is there, then add what was cut off it.
-        if index == first { run_put(e, first, Run { block, count, what: WRITTEN }) } else { run_put(e, first, Run { block, count: index - first, what: UNWRITTEN }) }
+        if index == first { run_put(e, first, Run { block, count, what }) } else { run_put(e, first, Run { block, count: index - first, what: other }) }
         part_changed(n, p, p.levels)
         0
     }
     path_free(p)
     let _ = unpack(r)?
     let r2: Result<u64, Errno> = try {
-        if index != first { map_add(n, index, Run { block: block + (index - first), count, what: WRITTEN })? }
+        if index != first { map_add(n, index, Run { block: block + (index - first), count, what })? }
         let end = first + len
-        if index + count < end { map_add(n, index + count, Run { block: block + (index + count - first), count: end - index - count, what: UNWRITTEN })? }
+        if index + count < end { map_add(n, index + count, Run { block: block + (index + count - first), count: end - index - count, what: other })? }
         0
     }
     // Half of it done would lose blocks.
     if r2 is .Err(_) { journal_break(x4(n), "a run of blocks can't be split") }
     let _ = unpack(r2)?
+    map_join(n, index + count)?
+    if index != 0 { map_join(n, index)? }
+}
+
+/// If a run begins at page `index` and goes on where the one before it ends, make one of the two. Only within one part.
+fn map_join(n: u64, index: u64) needs { Hw } fails { Errno } {
+    let p = path_to(n, index)?
+    let low = p.levels
+    let part = part_at(n, p, low)
+    let slot = p.slot[low]
+    let r: Result<u64, Errno> = try {
+        if slot != NONE && slot != 0 && le32(entry(part, slot)) == index {
+            let a = entry(part, slot - 1)
+            let b = entry(part, slot)
+            let what = run_what(b)
+            let count = run_length(a) + run_length(b)
+            let most: u64 = if what == UNWRITTEN { RUN_MOST - 1 } else { RUN_MOST }
+            if run_what(a) == what && le32(a) + run_length(a) == index && entry_block(a, true) + run_length(a) == entry_block(b, true) && count <= most {
+                for level in 0..low + 1 { part_change(n, p, level)? }
+                run_put(a, le32(a), Run { block: entry_block(a, true), count, what })
+                path_remove(n, p)?
+            }
+        }
+        0
+    }
+    path_free(p)
+    let _ = unpack(r)?
+}
+
+/// A tree of one block whose entries fit into the inode again goes there.
+fn map_lower(n: u64) needs { Hw } fails { Errno } {
+    let top = n + E4_TREE
+    if le16(top + 6) != 1 || count_of(top) != 1 { return }
+    let p = path_to(n, 0)?
+    let part = part_at(n, p, 1)
+    let count = count_of(part)
+    let r: Result<u64, Errno> = try {
+        if count <= 4 {
+            record_free(x4(n), Hw.r64(p.page[1] + PG_INDEX), HOLDS_TREE | Hw.r64(n + N_NUMBER))?
+            Hw.copy(entry(top, 0), entry(part, 0), count * 12)
+            count_put(top, count)
+            put16(top + 6, 0)
+            blocks_away(n, 1)
+        }
+        0
+    }
+    path_free(p)
+    let _ = unpack(r)?
 }
 
 /// Take away the end of the file's last run, down to page `from`, or all of the run. True when nothing is left to do.
@@ -437,12 +490,14 @@ fn round_group(block: u64, per: u64) -> u64 { block / per * per }
 @overflow(wrap)
 fn blocks_away(n: u64, count: u64) needs { Hw } { node_blocks(n, 0 - count) }
 
-/// Remove the last entry of the path's lowest part, and parts that become empty with it.
+/// Remove the entry the path leads to, and parts that become empty with it.
 fn path_remove(n: u64, p: Path) needs { Hw } fails { Errno } {
     let level = p.levels
     while true {
         let part = part_at(n, p, level)
         let count = count_of(part) - 1
+        let slot = p.slot[level]
+        Hw.copy(entry(part, slot), entry(part, slot + 1), (count - slot) * 12)
         Hw.zero(entry(part, count), 12)
         count_put(part, count)
         part_changed(n, p, level)
@@ -451,11 +506,47 @@ fn path_remove(n: u64, p: Path) needs { Hw } fails { Errno } {
             if count == 0 { put16(part + 6, 0) }
             return
         }
-        if count != 0 { return }
+        if count != 0 {
+            if slot == 0 { path_first_from(n, p, level, le32(entry(part, 0))) }
+            return
+        }
         record_free(x4(n), Hw.r64(p.page[level] + PG_INDEX), HOLDS_TREE | Hw.r64(n + N_NUMBER))?
         blocks_away(n, 1)
         level -= 1
     }
+}
+
+/// Take blocks away from the run at page `from`, no further than `to`. Returns where to go on. One turn is in one group.
+fn map_punch(n: u64, from: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
+    let fs = x4(n)
+    let r = map_find(n, from)?
+    if r.what == HOLE { return smaller(to, from + r.count) }
+    let per = Hw.r64(fs + X4_GROUP_BLOCKS)
+    let count = smaller(smaller(r.count, to - from), per - r.block % per)
+    let p = path_to(n, from)?
+    let low = p.levels
+    let part = part_at(n, p, low)
+    let e = entry(part, p.slot[low])
+    let first = le32(e)
+    let block = entry_block(e, true)
+    let before = from - first
+    let after = run_length(e) - before - count
+    let what = run_what(e)
+    let done: Result<u64, Errno> = try {
+        for level in 0..low + 1 { part_change(n, p, level)? }
+        space_mark(fs, r.block, count, false, false)?
+        blocks_away(n, count)
+        if before == 0 && after == 0 { path_remove(n, p)? } else {
+            if before == 0 { run_put(e, from + count, Run { block: block + count, count: after, what }) } else { run_put(e, first, Run { block, count: before, what }) }
+            part_changed(n, p, low)
+            if before == 0 && p.slot[low] == 0 { path_first(n, p, from + count) }
+        }
+        0
+    }
+    path_free(p)
+    let _ = unpack(done)?
+    if before != 0 && after != 0 { map_add(n, from + count, Run { block: block + before + count, count: after, what })? }
+    from + count
 }
 
 /// An empty tree for a new file.
@@ -670,7 +761,7 @@ const NO_WAIT: u64 = 100_000_000
 pub fn ext4_place(n: u64, index: u64) -> bool needs { Hw } fails { Errno } {
     let fs = x4(n)
     if Hw.r64(n + E4_FLAGS) & EXTENTS_FLAG == 0 { fail EROFS }
-    if index * PAGE < Hw.r64(n + E4_SIZE) && map_look(n, index)?.what != HOLE { return false }
+    if (index * PAGE < Hw.r64(n + E4_SIZE) || ext4_past_end(n)) && map_look(n, index)?.what != HOLE { return false }
     if Hw.vr64(n + E4_HELD) != 0 && index * PAGE < Hw.vr64(n + N_SIZE) && room_held(n) {
         ext4_promised(n, 1)
         return true
@@ -701,6 +792,77 @@ pub fn ext4_place(n: u64, index: u64) -> bool needs { Hw } fails { Errno } {
     if waits { Hw.vw64(fs + X4_NO_WAIT, nanos() + NO_WAIT) }
     fail ENOSPC
 }
+
+// ---- blocks asked for ahead, and blocks given back from the middle. The caller holds `N_LOCK` and `N_WRITING`
+
+/// Whether a file may have blocks past its end. The blocks of its tree count as well, so this can say yes too often.
+pub fn ext4_past_end(n: u64) -> bool needs { Hw } { Hw.r64(n + N_SECTORS) / 8 > (Hw.r64(n + E4_SIZE) + PAGE - 1) / PAGE }
+
+/// Give every page from `at` up to `to` that has no block one that nothing was written to. `at` is then where it stopped.
+pub fn ext4_reserve(n: u64, mut at: u64, to: u64) needs { Hw } fails { Errno } {
+    let fs = x4(n)
+    while at < to {
+        let r = map_find(n, at)?
+        if r.what != HOLE {
+            at = smaller(to, at + r.count)
+            continue
+        }
+        let want = smaller(smaller(r.count, to - at), RUN_MOST - 1)
+        let had = room_take_some(fs, want)
+        if had == 0 { fail ENOSPC }
+        let got: u64 = 0
+        let block = try { space_take(fs, file_near(n, at, 0, 0), had, mut got)? } catch { e => {
+            room_give(fs, had)
+            fail e
+        } }
+        room_give(fs, had - got)
+        let room = add_room(n) + 6
+        let started = try { change_start(fs, room)?; true } catch { Errno { .. } => false }
+        if !started {
+            space_release(fs, block, got)
+            fail EROFS
+        }
+        let ok = new_add(n, at, got, block, false, UNWRITTEN)
+        let w: Result<u64, Errno> = try { inode_write(n)?; 0 }
+        if w is .Err(_) { journal_break(fs, "an inode can't be written") }
+        let _ = change_end(fs, room)
+        if !ok { fail ENOSPC }
+        at += got
+        give_way()
+    }
+}
+
+/// Take the blocks of pages `from..to` away, or with `stay` keep them and say that nothing was written to them.
+pub fn ext4_clear(n: u64, from: u64, to: u64, stay: bool) needs { Hw } fails { Errno } {
+    let fs = x4(n)
+    let at = from
+    while at < to {
+        let room = CUT_ROOM + add_room(n) * 2 + 7
+        change_start(fs, room)?
+        mutex_lock(n + E4_MAP)
+        let r: Result<u64, Errno> = try {
+            if stay {
+                let r = map_find(n, at)?
+                let count = smaller(smaller(r.count, to - at), RUN_MOST - 1)
+                if r.what == WRITTEN { map_flip(n, at, count, UNWRITTEN)? }
+                at = smaller(to, at + (if r.what == WRITTEN { count } else { r.count }))
+            } else { at = map_punch(n, at, to)? }
+            map_lower(n)?
+            0
+        }
+        Hw.w64(n + E4_LAST + 16, 0)
+        mutex_unlock(n + E4_MAP)
+        let w: Result<u64, Errno> = try { inode_write(n)?; 0 }
+        if r is .Err(_) || w is .Err(_) { journal_break(fs, "blocks can't be taken from the middle of a file") }
+        let _ = change_end(fs, room)
+        let _ = unpack(r)?
+        let _ = unpack(w)?
+        give_way()
+    }
+}
+
+/// Whether page `index` reads as zeros because nothing was ever written there.
+pub fn ext4_is_empty(n: u64, index: u64) -> bool needs { Hw } fails { Errno } { map_look(n, index)?.what != WRITTEN }
 
 // ---- writing back
 
@@ -782,6 +944,8 @@ fn taken_place(n: u64, t: Taken, news: u64) -> bool needs { Hw } {
                 done += k
                 continue
             }
+            // Blocks came by `fallocate` after the promise was made, so it isn't needed.
+            if r.what == UNWRITTEN { promises_back(n, t, done, k) }
             if r.what != WRITTEN {
                 Hw.w64(news + made * 24, index)
                 Hw.w64(news + made * 24 + 8, k | (r.what << 32))
@@ -831,6 +995,11 @@ fn promises_used(n: u64, t: Taken, i: u64, k: u64) needs { Hw } {
     }
 }
 
+/// They had blocks already.
+fn promises_back(n: u64, t: Taken, i: u64, k: u64) needs { Hw } {
+    for j in i..i + k { if Hw.and64(taken_page(t, j) + PG_FLAGS, PAGE_PROMISED ^ NONE) & PAGE_PROMISED != 0 { ext4_unpromise(n, 1) } }
+}
+
 /// They can't be kept. The next write asks again.
 fn promises_break(n: u64, t: Taken, i: u64, k: u64) needs { Hw } {
     for j in i..i + k {
@@ -848,7 +1017,7 @@ fn news_add(n: u64, news: u64, made: u64, written: bool) -> bool needs { Hw } {
     while i < made {
         // Several to one change, as many as surely fit.
         let turns = smaller(made - i, 4)
-        let room = turns * (add_room(n) * 2 + 4) + 1
+        let room = turns * (add_room(n) * 2 + 7) + 1
         let started = written && ok && (try { change_start(fs, room)?; true } catch { Errno { .. } => false })
         for j in i..i + turns {
             let index = Hw.r64(news + j * 24)
@@ -864,7 +1033,7 @@ fn news_add(n: u64, news: u64, made: u64, written: bool) -> bool needs { Hw } {
                 ok = false
                 continue
             }
-            let added = new_add(n, index, count, block, word >> 32 == UNWRITTEN)
+            let added = new_add(n, index, count, block, word >> 32 == UNWRITTEN, WRITTEN)
             if word >> 32 == HOLE { ext4_promised(n, 0 - count) }
             if !added { ok = false } else {
                 // The size grows with the blocks: one without the other is a damaged file.
@@ -885,16 +1054,19 @@ fn news_add(n: u64, news: u64, made: u64, written: bool) -> bool needs { Hw } {
     ok
 }
 
-/// Add one run, or see that its blocks become free again.
-fn new_add(n: u64, index: u64, count: u64, block: u64, was_unwritten: bool) -> bool needs { Hw } {
+/// Add one run that is `what`, or see that its blocks become free again.
+fn new_add(n: u64, index: u64, count: u64, block: u64, was_unwritten: bool, what: u64) -> bool needs { Hw } {
     let fs = x4(n)
     mutex_lock(n + E4_MAP)
     let marked = false
     let ok = try {
-        if was_unwritten { map_written(n, index, count)? } else {
+        if was_unwritten {
+            map_flip(n, index, count, WRITTEN)?
+            map_lower(n)?
+        } else {
             space_mark(fs, block, count, true, false)?
             marked = true
-            map_add(n, index, Run { block, count, what: WRITTEN })?
+            map_add(n, index, Run { block, count, what })?
             node_blocks(n, count)
         }
         true

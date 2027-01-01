@@ -89,6 +89,7 @@ pub fn io_call(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         254 => call_watch_add(low(a), b, low(c))?,
         255 => call_watch_remove(low(a), low(b))?,
         257 => call_open(low(a), b, low(c), low(d))?,
+        285 => call_fallocate(low(a), low(b), c, d)?,
         294 => call_inotify(low(a))?,
         258 => call_mknod(low(a), b, S_IFDIR | (c & 0x3ff), 0)?,
         259 => call_mknod(low(a), b, low(c), low(d))?,
@@ -894,7 +895,7 @@ fn stat_out(n: u64, f: u64, to: u64) needs { Hw } fails { Errno } {
 pub fn node_sectors(n: u64) -> u64 needs { Hw } {
     if node_flags(n) & NODE_IN_MEMORY != 0 {
         // The text of a short link isn't in a page of its own on Linux.
-        return if node_kind(n) == S_IFLNK && Hw.vr64(n + N_SIZE) < 128 { 0 } else { Hw.vr64(n + N_PAGES) * 8 }
+        return if node_kind(n) == S_IFLNK && Hw.vr64(n + N_SIZE) < 128 { 0 } else { Hw.vr64(n + N_SECTORS) }
     }
     Hw.vr64(n + N_SECTORS) + node_promised(n) * 8
 }
@@ -1198,6 +1199,36 @@ fn call_ftruncate(fd: u64, size: u64) -> u64 needs { Hw } fails { Errno } {
             let _ = resize(file_node(f), size)?
             told_file(f, IN_MODIFY)
         }
+        0
+    }
+    file_drop(f)
+    unpack(r)?
+}
+
+/// `fallocate`: room ahead (mode 0), also past the end, a hole, or zeros that keep their room.
+fn call_fallocate(fd: u64, mode: u64, at: u64, len: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let r: Result<u64, Errno> = try {
+        if at >= 1 << 63 || len == 0 || len >= 1 << 63 { fail EINVAL }
+        let what = mode & (ROOM_KEEP_SIZE ^ NONE)
+        if file_flags(f) & 3 == 0 { fail EBADF }
+        if (what != 0 && what != ROOM_PUNCH && what != ROOM_ZERO) || mode == ROOM_PUNCH { fail ENOTSUP }
+        let kind = file_kind(f)
+        if kind == KIND_PIPE || kind == KIND_FIFO { fail ESPIPE }
+        let n = if kind == KIND_FILE { file_node(f) } else { 0 }
+        if n == 0 { fail ENODEV }
+        if node_kind(n) == S_IFBLK { fail ENOTSUP }
+        if node_kind(n) != S_IFREG { fail ENODEV }
+        if at + len > fs_size_most(n) { fail EFBIG }
+        // Linux has no such thing in memory.
+        if kind_of(n) != FS_EXT4 && (kind_of(n) != FS_MEMORY || what == ROOM_ZERO) { fail ENOTSUP }
+        // In memory the limit holds for what is kept past the end, too.
+        if (mode & ROOM_KEEP_SIZE == 0 || (what == 0 && kind_of(n) == FS_MEMORY)) && at + len > Hw.vr64(n + N_SIZE) { let _ = limit_file(at + len - 1, 1)? }
+        mutex_lock(n + N_LOCK)
+        let r: Result<u64, Errno> = try { node_room(n, mode, at, at + len)?; 0 }
+        mutex_unlock(n + N_LOCK)
+        let _ = unpack(r)?
+        told_file(f, IN_MODIFY)
         0
     }
     file_drop(f)

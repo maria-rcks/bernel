@@ -271,6 +271,62 @@ pub fn fs_resized(n: u64, was: u64) needs { Hw } fails { Errno } {
     if kind_of(n) == FS_EXT4 && Hw.r64(n + N_SIZE) < was { ext4_cut(n, Hw.r64(n + N_SIZE))? }
 }
 
+/// Give back blocks past the end of a file, if it may have some.
+pub fn fs_end_cut(n: u64) needs { Hw } fails { Errno } {
+    if kind_of(n) == FS_MEMORY { pages_cut(n, round_up(Hw.r64(n + N_SIZE), PAGE) / PAGE) }
+    if kind_of(n) != FS_EXT4 || !ext4_past_end(n) { return }
+    mutex_lock(n + N_WRITING)
+    let r: Result<u64, Errno> = try { ext4_cut(n, Hw.r64(n + N_SIZE))?; 0 }
+    mutex_unlock(n + N_WRITING)
+    let _ = unpack(r)?
+}
+
+/// See that pages `at..to` of a file have room, whether it is that long or not.
+fn fs_reserve(n: u64, from: u64, to: u64) needs { Hw } fails { Errno } {
+    if kind_of(n) == FS_MEMORY {
+        memory_reserve(n, from, to)?
+        return
+    }
+    let at = from
+    let again = true
+    while at < to {
+        mutex_lock(n + N_WRITING)
+        let r: Result<u64, Errno> = try { ext4_reserve(n, mut at, to)?; 0 }
+        mutex_unlock(n + N_WRITING)
+        if r is .Err(e) {
+            // What was freed a moment ago, or is held for other files, may still be had. That writes files back, so without the lock.
+            if e.code != ENOSPC.code || !again || !room_gather(Hw.r64(n + N_FS))? { fail e }
+            again = false
+        }
+    }
+}
+
+/// Empty pages `from..to`. With `stay` they keep their blocks.
+fn fs_clear(n: u64, from: u64, to: u64, stay: bool) needs { Hw } fails { Errno } {
+    if from >= to { return }
+    let disk = kind_of(n) == FS_EXT4
+    if disk { mutex_lock(n + N_WRITING) }
+    let r: Result<u64, Errno> = try {
+        // First the blocks: who reads a page anew while the old ones go must find it empty.
+        if disk { ext4_clear(n, from, to, stay)? }
+        pages_cut_between(n, from, to)
+        0
+    }
+    if disk { mutex_unlock(n + N_WRITING) }
+    let _ = unpack(r)?
+}
+
+/// Whether there is nothing at page `index` but zeros that nobody wrote.
+fn fs_is_empty(n: u64, index: u64) -> bool needs { Hw } fails { Errno } {
+    let p = page_find(n, index)
+    if p != 0 {
+        let placed = page_flags_now(p) & PAGE_PLACED != 0
+        page_drop(p)
+        if placed { return false }
+    }
+    kind_of(n) == FS_MEMORY || ext4_is_empty(n, index)?
+}
+
 /// `fsync`: come back when the file is safe from a power cut. With `only_data`, its times may still be lost.
 pub fn fs_sync_node(n: u64, f: u64, only_data: bool) needs { Hw } fails { Errno } {
     let before = Hw.vr32(n + N_LOST)

@@ -56,6 +56,18 @@ static void list(const char *p) {
     for (int i = 0; i < k; i++) free(n[i]);
 }
 static char big[300000], back[300000];
+// Room ahead, holes, and zeros that keep their room. `disk` is whether this is a file system that can do the last.
+static void room(int disk) {
+    #define BLOCKS(what) fstat(f, &s), printf("%s: size %ld blocks %ld\n", what, (long)s.st_size, (long)s.st_blocks)
+    #define BYTES(what, a, b, c) printf("%s: %d %d %d\n", what, (pread(f, t, 1, a), t[0]), (pread(f, t, 1, b), t[0]), (pread(f, t, 1, c), t[0]))
+    struct stat s; char t[9]; int f = open("room", O_CREAT | O_RDWR, 0644), q[2], r; for (int i = 0; i < (int)sizeof big; i++) big[i] = 'x';
+    say("room ahead", fallocate(f, 0, 0, 200000)), BLOCKS("ahead"), say("past the end", fallocate(f, 1, 200000, 100000)), BLOCKS("kept"), say("cut to the same", ftruncate(f, 200000)), BLOCKS("cut"), say("write", pwrite(f, big, 200000, 0)), fsync(f), BLOCKS("written");
+    say("a hole", fallocate(f, 3, 10000, 50000)), fsync(f), BLOCKS("hole"), BYTES("its edges", 9999, 10000, 12288), BYTES("the others", 57344, 59999, 60000), say("in one page", fallocate(f, 3, 100001, 7)), BYTES("its edges", 100000, 100001, 100008), say("over the end", fallocate(f, 3, 190000, 1 << 20)), fsync(f), BLOCKS("over the end"), say("fill it", fallocate(f, 0, 0, 200000)), fsync(f), BLOCKS("filled"), BYTES("still", 9999, 10000, 60000);
+    r = fallocate(f, 16, 70000, 20000); if (disk) say("zeros", r), BYTES("their edges", 69999, 70000, 90000); else say("zeros", r);
+    char *m = mmap(0, 200000, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0); m[20000] = 'm', say("a hole under a mapping", fallocate(f, 3, 16384, 8192)), printf("seen %d %d\n", m[20000], m[16383]), munmap(m, 200000);
+    say("a hole that cuts", fallocate(f, 2, 0, 1)), say("no such thing", fallocate(f, 64, 0, 1)), say("two at once", fallocate(f, 19, 0, 1)), say("of no length", fallocate(f, 0, 0, 0)), say("from below", fallocate(f, 0, -1, 9)), say("too far", fallocate(f, 0, 0x7ffffffffffffff0, 99)), close(f), f = open("room", O_RDONLY), say("open to read", fallocate(f, 0, 0, 1)), close(f), say("none", fallocate(99, 0, 0, 1));
+    f = open(".", O_RDONLY), say("a directory", fallocate(f, 0, 0, 1)), close(f), pipe(q), say("a pipe", fallocate(q[1], 0, 0, 1)), close(q[0]), close(q[1]), f = open("/dev/null", O_RDWR), say("a device", fallocate(f, 0, 0, 1)), close(f), unlink("room");
+}
 // The same questions to every character device.
 static void device(const char *name) {
     printf("== %s\n", name); struct stat s; static char b[8192]; long r; int f = open(name, O_RDWR | O_NONBLOCK | O_NOCTTY); if (f < 0) { say("open", f); return; }
@@ -120,6 +132,7 @@ int main(int argc, char **argv) {
     say("into itself", rename("a", "a/b/c")), mkdir("a/sub", 0755), say("really into itself", rename("a", "a/sub/x"));
     mkdir("e", 0755), say("over an empty directory", rename("a/sub", "e")), show("a"), say("over a full one", rename("e", "b"));
     say("move a directory", rename("b", "e/b")), show("e"), show("."), get("e/b/f2"), say("no replace", syscall(SYS_renameat2, AT_FDCWD, "s", AT_FDCWD, "d", 1));
+    room(argc > 1);
     int ends[2]; pipe(ends), say("advice about a pipe", posix_fadvise(ends[0], 0, 0, 4)), say("about nothing", posix_fadvise(99, 0, 0, 4)), close(ends[0]), close(ends[1]), ends[0] = open("e/b/f2", O_RDONLY), say("about a file", posix_fadvise(ends[0], 0, 0, 4)), say("none there is", posix_fadvise(ends[0], 0, 0, 6)), say("less than nothing", posix_fadvise(ends[0], 0, -1, 4)), close(ends[0]);
     // two names that change places
     #define SWAP(a, b, how) syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, how)

@@ -300,6 +300,41 @@ pub fn memory_page_comes(n: u64) -> bool needs { Hw } { node_kind(n) == S_IFLNK 
 /// One that came is gone.
 pub fn memory_page_goes(n: u64) needs { Hw } { if node_kind(n) != S_IFLNK || link_is_large(n) { limit_give(Hw.r64(n + N_FS), LIMIT_PAGES) } }
 
+/// Pages `from..to` of a file exist from now on, also past its end. What doesn't fit at all isn't begun.
+fn memory_reserve(n: u64, from: u64, to: u64) needs { Hw } fails { Errno } {
+    let (most, used) = limit_used(Hw.r64(n + N_FS), LIMIT_PAGES)
+    if most != 0 && to - from > most { fail ENOSPC }
+    for i in from..to {
+        let p = page_find(n, i)
+        let fresh = p == 0
+        if fresh {
+            p = page_new(n, true, true)?
+            let _ = page_set(p, PAGE_READY)
+        }
+        let r: Result<u64, Errno> = try {
+            page_wait(p, PAGE_LOCKED)
+            page_place(n, i, p)?
+            // Somebody who read it meanwhile was faster: then once more with theirs.
+            if fresh && !page_insert(n, i, p)? { fail EAGAIN }
+            0
+        }
+        if r is .Ok(_) { page_drop(p) } else { if fresh {
+            page_give_back(n, p)
+            page_discard(p)
+        } else { page_drop(p) } }
+        if r is .Err(e) {
+            if e.code != EAGAIN.code { fail e }
+            let p = page_find(n, i)
+            if p != 0 {
+                let r: Result<u64, Errno> = try { page_place(n, i, p)?; 0 }
+                page_drop(p)
+                let _ = unpack(r)?
+            }
+        }
+        give_way()
+    }
+}
+
 /// Another name for a file, which counts like a file.
 pub fn memory_link(n: u64) needs { Hw } fails { Errno } {
     if !limit_take(Hw.r64(n + N_FS), LIMIT_NODES) { fail ENOSPC }

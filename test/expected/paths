@@ -71,6 +71,39 @@ e: mode 40755 links 3 size 0 uid 0 gid 0
 .: mode 41777 links 4 size 0 uid 0 gid 0
 e/b/f2 holds 'hello'
 no replace: -1 File exists
+room ahead: 0 
+ahead: size 200000 blocks 392
+past the end: 0 
+kept: size 200000 blocks 592
+cut to the same: 0 
+cut: size 200000 blocks 392
+write: 200000 
+written: size 200000 blocks 392
+a hole: 0 
+hole: size 200000 blocks 304
+its edges: 120 0 0
+the others: 0 0 120
+in one page: 0 
+its edges: 120 0 120
+over the end: 0 
+over the end: size 200000 blocks 288
+fill it: 0 
+filled: size 200000 blocks 392
+still: 120 0 120
+zeros: -1 Not supported
+a hole under a mapping: 0 
+seen 0 0
+a hole that cuts: -1 Not supported
+no such thing: -1 Not supported
+two at once: -1 Not supported
+of no length: -1 Invalid argument
+from below: -1 Invalid argument
+too far: -1 File too large
+open to read: -1 Bad file descriptor
+none: -1 Bad file descriptor
+a directory: -1 Bad file descriptor
+a pipe: -1 Invalid seek
+a device: -1 No such device
 advice about a pipe: 29 
 about nothing: 9 
 about a file: 0 
