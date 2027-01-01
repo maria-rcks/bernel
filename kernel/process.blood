@@ -97,6 +97,10 @@ pub const R_HIDDEN: u64 = 616
 pub const R_LOGIN: u64 = 624
 /// How often SIGCONT or SIGKILL came. With the process locked.
 pub const R_GOES_ON: u64 = 632
+/// Its session's ring of keys, its own, and where it wants keys that are made for it, see io/keys.blood.
+pub const R_KEYS: u64 = 640
+pub const R_KEYS_OWN: u64 = 648
+pub const R_KEYS_TO: u64 = 656
 /// Real and effective user and group.
 pub const R_UID: u64 = 280
 pub const R_EUID: u64 = 288
@@ -216,6 +220,8 @@ fn process_new(from: u64, space: u64) -> u64 needs { Hw } fails { Errno } {
     Hw.w64(r + R_NO_NEW_RIGHTS, Hw.r64(from + R_NO_NEW_RIGHTS))
     Hw.copy(r + R_WORDS, from + R_WORDS, 40)
     Hw.copy(r + R_BARRIERS, from + R_BARRIERS, 24)
+    keys_fork(r, from)
+    Hw.w64(r + R_KEYS_TO, Hw.r64(from + R_KEYS_TO))
     if !grouped || !copied {
         process_empty(r)
         signals_let_go(queue)
@@ -244,6 +250,8 @@ fn process_empty(r: u64) needs { Hw } {
     if Hw.r64(r + R_ALARM) != 0 { timer_close(Hw.r64(r + R_ALARM)) }
     timers_end(r)
     if Hw.r64(r + R_GROUPS) != 0 { frame_free(Hw.r64(r + R_GROUPS) - DIRECT) }
+    keys_leave(r + R_KEYS_OWN)
+    keys_leave(r + R_KEYS)
 }
 
 /// Put a thread, and a new process, into the family. Fails when there is no number left. `into` is the control group of
@@ -524,6 +532,7 @@ pub fn thread_exit(status: u64) needs { Hw } {
     let r = this_process()
     robust_end(t)
     thread_leaves(t, r)
+    keys_leave(t + T_KEYS)
     Hw.w64(t + T_SPACE, 0)
     space_enter(0)
     let flags = family_lock()
@@ -965,6 +974,8 @@ fn process_become(file: u64, name: Bytes, words: u64, start: Start) needs { Hw }
     let shown = may(file_node(file), MAY_READ) && (start.open == 0 || may(file_node(start.open), MAY_READ))
     Hw.vw64(r + R_HIDDEN, if gained || !shown { 1 } else { 0 })
     fds_exec(r)
+    keys_leave(t + T_KEYS)
+    keys_leave(r + R_KEYS_OWN)
     let given = NONE
     if start.open != 0 {
         file_keep(start.open)

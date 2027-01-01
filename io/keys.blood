@@ -1,0 +1,868 @@
+/// The kernel's rings of keys: `add_key`, `request_key` and `keyctl`. A program leaves something small and secret here, and
+/// others find it by its kind and its name if they may.
+///
+/// A ring is a key whose contents are other keys. A thread, a process, a session and a user each have one, and who starts
+/// at those and gets to a key possesses it. What one may do with a key depends on that, or on who owns it.
+///
+/// One mutex guards everything here: none of it is done often. A key is a frame, with its name in it.
+namespace bernel
+
+// ---- a key
+
+const KY_NUMBER: u64 = 0
+/// How many rings, processes and threads hold it. The rings of users are held for good.
+const KY_COUNT: u64 = 8
+const KY_UID: u64 = 16
+const KY_GID: u64 = 24
+const KY_RIGHTS: u64 = 32
+const KY_KIND: u64 = 40
+/// When it ends, as [[nanos]] tells it, or 0.
+const KY_END: u64 = 48
+const KY_STATE: u64 = 56
+const KY_NAME_LEN: u64 = 64
+/// The bytes of what is in it, and the frames they are in, or for a ring how many keys, and the first of its lists.
+const KY_LEN: u64 = 72
+const KY_DATA: u64 = 80
+/// The next in its row of [[V_KEYS]], or in a list of those to free.
+const KY_NEXT: u64 = 144
+/// Whether its owner's share pays for it, and for how many bytes.
+const KY_PAID: u64 = 152
+const KY_NAME: u64 = 256
+const KEY_NAME_MOST: u64 = PAGE - KY_NAME - 1
+
+const KEY_RING: u64 = 1
+const KEY_USER: u64 = 2
+/// Like [[KEY_USER]], but only the kernel may read it.
+const KEY_LOGON: u64 = 3
+
+const KEY_REVOKED: u64 = 1
+/// Made invalid: nobody finds it any more.
+const KEY_GONE: u64 = 2
+/// The ring of a user, which a process without a session's own uses.
+const KEY_OF_USER: u64 = 4
+
+/// A list of a ring's keys: 511 of them, and the next list.
+const RING_EACH: u64 = 511
+/// Rings lie in rings at most so deep.
+const RING_DEEP: u64 = 6
+const KEY_DATA_MOST: u64 = 32767
+
+// Rights, for who possesses it. The same ones follow 8, 16 and 24 bits lower for its owner, its group and others.
+const KEY_VIEW: u64 = 1
+const KEY_READ: u64 = 2
+const KEY_WRITE: u64 = 4
+const KEY_SEARCH: u64 = 8
+const KEY_LINK: u64 = 16
+const KEY_SETATTR: u64 = 32
+const KEY_ALL: u64 = 0x3f3f_3f3f
+
+/// How much a user who isn't root may have.
+const KEYS_MOST: u64 = 200
+const KEY_BYTES_MOST: u64 = 20000
+
+/// Rows of keys by number: a frame, whose last words are the mutex. And the same for users: their two rings, how many keys
+/// they have and how many bytes.
+const V_KEYS: u64 = V_IO + 224
+const V_KEY_USERS: u64 = V_IO + 232
+const KEY_ROWS: u64 = 256
+const KEYS_MUTEX: u64 = KEY_ROWS * 8
+
+// a user, 64 bytes: its number plus 1, its ring, the one for sessions, and what it has. The last word leads to more
+const KU_USER: u64 = 0
+const KU_RING: u64 = 8
+const KU_SESSION: u64 = 16
+const KU_KEYS: u64 = 24
+const KU_BYTES: u64 = 32
+const KEY_USERS_EACH: u64 = 63
+
+pub fn keys_ready() needs { Hw } {
+    set_global(V_KEYS, DIRECT + frame_for_good())
+    set_global(V_KEY_USERS, DIRECT + frame_for_good())
+}
+
+fn keys_lock() needs { Hw } { mutex_lock(global(V_KEYS) + KEYS_MUTEX) }
+
+fn keys_unlock() needs { Hw } { mutex_unlock(global(V_KEYS) + KEYS_MUTEX) }
+
+fn key_name(k: u64) -> Bytes needs { Hw } { Bytes { at: k + KY_NAME, len: Hw.r64(k + KY_NAME_LEN) } }
+
+fn key_user(uid: u64) -> u64 needs { Hw } fails { Errno } {
+    let page = global(V_KEY_USERS)
+    while true {
+        for i in 0..KEY_USERS_EACH {
+            let u = page + i * 64
+            if Hw.r64(u + KU_USER) == uid + 1 { return u }
+            if Hw.r64(u + KU_USER) == 0 {
+                Hw.w64(u + KU_USER, uid + 1)
+                return u
+            }
+        }
+        let more = page + KEY_USERS_EACH * 64
+        if Hw.r64(more) == 0 {
+            let f = frame_try()
+            if f == 0 { fail ENOMEM }
+            let _ = Hw.add64(Hw.at_k_vars() + V_TABLE_FRAMES, 1)
+            Hw.w64(more, DIRECT + f)
+        }
+        page = Hw.r64(more)
+    }
+    0
+}
+
+// ---- making and freeing
+
+/// The owner's share pays for `bytes` more, or for less. Root has no limit worth counting to.
+fn key_pay(k: u64, bytes: u64) needs { Hw } fails { Errno } {
+    let u = key_user(Hw.r64(k + KY_UID))?
+    let paid = Hw.r64(k + KY_PAID)
+    let sum = past(Hw.r64(u + KU_BYTES), paid) + bytes
+    if Hw.r64(k + KY_UID) != 0 && bytes > paid && (sum > KEY_BYTES_MOST || (paid == 0 && Hw.r64(u + KU_KEYS) >= KEYS_MOST)) { fail EDQUOT }
+    Hw.w64(u + KU_BYTES, sum)
+    if paid == 0 { Hw.w64(u + KU_KEYS, Hw.r64(u + KU_KEYS) + 1) }
+    Hw.w64(k + KY_PAID, bytes)
+}
+
+/// A key without contents, held once.
+fn key_new(kind: u64, name: Bytes, uid: u64, gid: u64, rights: u64, pays: bool) -> u64 needs { Hw } fails { Errno } {
+    if name.len > KEY_NAME_MOST { fail EINVAL }
+    let f = frame_try()
+    if f == 0 { fail ENOMEM }
+    let k = DIRECT + f
+    Hw.w64(k + KY_COUNT, 1)
+    Hw.w64(k + KY_UID, uid)
+    Hw.w64(k + KY_GID, gid)
+    Hw.w64(k + KY_RIGHTS, rights)
+    Hw.w64(k + KY_KIND, kind)
+    Hw.w64(k + KY_NAME_LEN, name.len)
+    Hw.copy(k + KY_NAME, name.at, name.len)
+    let paid = try { if pays { key_pay(k, name.len + 1)? }; true } catch { e => {
+        frame_free(f)
+        fail e
+    } }
+    let number: u64 = 0
+    while paid && (number < 3 || key_by_number(number) != 0) { number = random64() & 0x3fff_ffff }
+    Hw.w64(k + KY_NUMBER, number)
+    let row = global(V_KEYS) + number % KEY_ROWS * 8
+    Hw.w64(k + KY_NEXT, Hw.r64(row))
+    Hw.w64(row, k)
+    k
+}
+
+fn key_text(kind: u64, name: str, number: u64, uid: u64, gid: u64, rights: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = frame_try()
+    if f == 0 { fail ENOMEM }
+    let n: u64 = 0
+    for i in 0..name.len() { Hw.w8(DIRECT + f + i, name.byte(i)) }
+    n = name.len()
+    if number != NONE {
+        let d = number_text(DIRECT + f + 64, number)
+        Hw.copy(DIRECT + f + n, d.at, d.len)
+        n += d.len
+    }
+    let r = try key_new(kind, Bytes { at: DIRECT + f, len: n }, uid, gid, rights, number == NONE)
+    frame_free(f)
+    unpack(r)?
+}
+
+fn key_by_number(number: u64) -> u64 needs { Hw } {
+    let k = Hw.r64(global(V_KEYS) + number % KEY_ROWS * 8)
+    while k != 0 && Hw.r64(k + KY_NUMBER) != number { k = Hw.r64(k + KY_NEXT) }
+    k
+}
+
+fn key_hold(k: u64) needs { Hw } { Hw.w64(k + KY_COUNT, Hw.r64(k + KY_COUNT) + 1) }
+
+/// Let go of a key. With the last one it is freed, and a ring lets go of what is in it: one after the other, because rings
+/// can lie in rings.
+fn key_drop(first: u64) needs { Hw } {
+    let list: u64 = 0
+    let k = first
+    while k != 0 {
+        let n = Hw.r64(k + KY_COUNT) - 1
+        Hw.w64(k + KY_COUNT, n)
+        if n == 0 {
+            let at = global(V_KEYS) + Hw.r64(k + KY_NUMBER) % KEY_ROWS * 8
+            while Hw.r64(at) != k { at = Hw.r64(at) + KY_NEXT }
+            Hw.w64(at, Hw.r64(k + KY_NEXT))
+            Hw.w64(k + KY_NEXT, list)
+            list = k
+        }
+        // The next one in a ring that goes, or the next that goes.
+        k = 0
+        while list != 0 && k == 0 {
+            if Hw.r64(list + KY_KIND) == KEY_RING { k = keyring_take_any(list) }
+            if k == 0 {
+                let gone = list
+                list = Hw.r64(gone + KY_NEXT)
+                key_free(gone)
+            }
+        }
+    }
+}
+
+fn key_free(k: u64) needs { Hw } {
+    if Hw.r64(k + KY_KIND) != KEY_RING { data_free(k) }
+    if Hw.r64(k + KY_PAID) != 0 {
+        let u = try { key_user(Hw.r64(k + KY_UID))? } catch { Errno { .. } => 0 }
+        if u != 0 {
+            Hw.w64(u + KU_BYTES, past(Hw.r64(u + KU_BYTES), Hw.r64(k + KY_PAID)))
+            Hw.w64(u + KU_KEYS, past(Hw.r64(u + KU_KEYS), 1))
+        }
+    }
+    // It may have been a secret.
+    Hw.zero(k, PAGE)
+    frame_free(k - DIRECT)
+}
+
+fn data_free(k: u64) needs { Hw } {
+    for i in 0..8 {
+        let d = Hw.r64(k + KY_DATA + i * 8)
+        if d != 0 {
+            Hw.zero(d, PAGE)
+            frame_free(d - DIRECT)
+            Hw.w64(k + KY_DATA + i * 8, 0)
+        }
+    }
+    Hw.w64(k + KY_LEN, 0)
+}
+
+/// Give a key new contents from user address `at`. The old ones stay if that fails.
+fn data_set(k: u64, at: u64, len: u64) needs { Hw } fails { Errno } {
+    if len == 0 || len > KEY_DATA_MOST { fail EINVAL }
+    let new: [u64; 8] = [0; 8]
+    let n = blocks_for(len, PAGE)
+    let ok = try {
+        for i in 0..n {
+            let f = frame_try()
+            if f == 0 { fail ENOMEM }
+            new[i] = DIRECT + f
+            copy_in(DIRECT + f, at + i * PAGE, smaller(PAGE, len - i * PAGE))?
+        }
+        key_pay(k, Hw.r64(k + KY_NAME_LEN) + 1 + len)?
+        true
+    } catch { e => {
+        for i in 0..n { if new[i] != 0 { frame_free(new[i] - DIRECT) } }
+        fail e
+    } }
+    if ok { data_free(k) }
+    for i in 0..n { Hw.w64(k + KY_DATA + i * 8, new[i]) }
+    Hw.w64(k + KY_LEN, len)
+}
+
+// ---- rings
+
+/// Where entry `i` of a ring is.
+fn keyring_at(ring: u64, i: u64) -> u64 needs { Hw } {
+    let page = Hw.r64(ring + KY_DATA)
+    for _ in 0..i / RING_EACH { page = Hw.r64(page + RING_EACH * 8) }
+    page + i % RING_EACH * 8
+}
+
+/// Take the last key out of a ring, with its hold, or 0.
+fn keyring_take_any(ring: u64) -> u64 needs { Hw } {
+    let n = Hw.r64(ring + KY_LEN)
+    if n == 0 { return 0 }
+    keyring_take(ring, n - 1)
+}
+
+/// Take out entry `i`. The others keep their order.
+fn keyring_take(ring: u64, i: u64) -> u64 needs { Hw } {
+    let n = Hw.r64(ring + KY_LEN)
+    let k = Hw.r64(keyring_at(ring, i))
+    for j in i..n - 1 { Hw.w64(keyring_at(ring, j), Hw.r64(keyring_at(ring, j + 1))) }
+    Hw.w64(ring + KY_LEN, n - 1)
+    // Its list was the last one's only use.
+    if (n - 1) % RING_EACH == 0 {
+        if n == 1 {
+            frame_free(Hw.r64(ring + KY_DATA) - DIRECT)
+            Hw.w64(ring + KY_DATA, 0)
+        } else {
+            let before = keyring_at(ring, n - 2) - (n - 2) % RING_EACH * 8 + RING_EACH * 8
+            frame_free(Hw.r64(before) - DIRECT)
+            Hw.w64(before, 0)
+        }
+    }
+    k
+}
+
+/// The place of the key of that kind and name in a ring itself, or [[NONE]].
+fn keyring_named(ring: u64, kind: u64, name: Bytes) -> u64 needs { Hw } {
+    for i in 0..Hw.r64(ring + KY_LEN) {
+        let k = Hw.r64(keyring_at(ring, i))
+        if Hw.r64(k + KY_KIND) == kind && Hw.r64(k + KY_NAME_LEN) == name.len && text_same(k + KY_NAME, name.at, name.len) { return i }
+    }
+    NONE
+}
+
+fn keyring_has(ring: u64, k: u64) -> u64 needs { Hw } {
+    for i in 0..Hw.r64(ring + KY_LEN) { if Hw.r64(keyring_at(ring, i)) == k { return i } }
+    NONE
+}
+
+/// Whether `ring` holds `k` somewhere below it, and how deep rings lie in it.
+fn keyring_reaches(ring: u64, k: u64, deep: u64, mut most: u64) -> bool needs { Hw } {
+    if ring == k { return true }
+    if deep > most { most = deep }
+    if deep > RING_DEEP { return false }
+    for i in 0..Hw.r64(ring + KY_LEN) {
+        let e = Hw.r64(keyring_at(ring, i))
+        if Hw.r64(e + KY_KIND) == KEY_RING && keyring_reaches(e, k, deep + 1, mut most) { return true }
+    }
+    false
+}
+
+/// Put a key into a ring. One of the same kind and name makes room for it.
+fn keyring_add(ring: u64, k: u64) needs { Hw } fails { Errno } {
+    if Hw.r64(k + KY_KIND) == KEY_RING {
+        let most: u64 = 0
+        if keyring_reaches(k, ring, 1, mut most) { fail EDEADLK }
+        if most >= RING_DEEP { fail ELOOP }
+    }
+    let i = keyring_named(ring, Hw.r64(k + KY_KIND), key_name(k))
+    if i != NONE {
+        let old = Hw.r64(keyring_at(ring, i))
+        if old == k { return }
+        key_hold(k)
+        Hw.w64(keyring_at(ring, i), k)
+        key_drop(old)
+        return
+    }
+    let n = Hw.r64(ring + KY_LEN)
+    if n % RING_EACH == 0 {
+        let f = frame_try()
+        if f == 0 { fail ENOMEM }
+        if n == 0 { Hw.w64(ring + KY_DATA, DIRECT + f) } else { Hw.w64(keyring_at(ring, n - 1) + 8, DIRECT + f) }
+    }
+    key_hold(k)
+    Hw.w64(keyring_at(ring, n), k)
+    Hw.w64(ring + KY_LEN, n + 1)
+}
+
+fn keyring_clear(ring: u64) needs { Hw } {
+    while true {
+        let k = keyring_take_any(ring)
+        if k == 0 { return }
+        key_drop(k)
+    }
+}
+
+// ---- who may
+
+fn key_may(k: u64, own: bool, want: u64) -> bool needs { Hw } {
+    let r = Hw.r64(k + KY_RIGHTS)
+    let has = if Hw.r64(k + KY_UID) == file_uid() { r >> 16 } else { if r & 0x3f00 != 0 && in_group(Hw.r64(k + KY_GID)) { r >> 8 } else { r } }
+    if own { has = has | (r >> 24) }
+    has & want == want
+}
+
+/// Whether a key still counts.
+fn key_counts(k: u64) needs { Hw } fails { Errno } {
+    let state = Hw.r64(k + KY_STATE)
+    if state & KEY_GONE != 0 { fail ENOKEY }
+    if state & KEY_REVOKED != 0 { fail EKEYREVOKED }
+    if Hw.r64(k + KY_END) != 0 && nanos() >= Hw.r64(k + KY_END) { fail EKEYEXPIRED }
+}
+
+/// What a search looks for: a key itself, or a kind and a name. And why it found none. With `passes` one whose time is over
+/// is no reason, as if it weren't there.
+@derive(Copy)
+struct Sought { key: u64, kind: u64, name: Bytes, why: Errno, passes: bool }
+
+fn sought_is(s: Sought, k: u64) -> bool needs { Hw } {
+    if s.key != 0 { return s.key == k }
+    Hw.r64(k + KY_KIND) == s.kind && Hw.r64(k + KY_NAME_LEN) == s.name.len && text_same(k + KY_NAME, s.name.at, s.name.len)
+}
+
+/// Look in a ring that may be searched, and in the rings in it that may be. First what is in it, then deeper.
+fn keyring_search(ring: u64, own: bool, mut s: Sought, deep: u64) -> u64 needs { Hw } {
+    let n = Hw.r64(ring + KY_LEN)
+    for i in 0..n {
+        let k = Hw.r64(keyring_at(ring, i))
+        if !sought_is(s, k) { continue }
+        if s.key == 0 {
+            let ok = try { key_counts(k)?; true } catch { e => {
+                if e.code != ENOKEY.code && !(s.passes && e.code == EKEYEXPIRED.code) { s.why = e }
+                false
+            } }
+            if !ok { continue }
+        }
+        if !key_may(k, own, KEY_SEARCH) {
+            s.why = EACCES
+            continue
+        }
+        return k
+    }
+    if deep >= RING_DEEP { return 0 }
+    for i in 0..n {
+        let k = Hw.r64(keyring_at(ring, i))
+        if Hw.r64(k + KY_KIND) != KEY_RING || !key_may(k, own, KEY_SEARCH) || Hw.r64(k + KY_STATE) & (KEY_REVOKED | KEY_GONE) != 0 { continue }
+        let found = keyring_search(k, own, mut s, deep + 1)
+        if found != 0 { return found }
+    }
+    0
+}
+
+/// The same from the rings that the running thread has: its own, its process's, and that of the session or else the user.
+fn own_search(mut s: Sought) -> u64 needs { Hw } {
+    let r = this_process()
+    let session = Hw.r64(r + R_KEYS)
+    if session == 0 {
+        let u = try { key_user(my_uid())? } catch { Errno { .. } => 0 }
+        if u != 0 { session = Hw.r64(u + KU_SESSION) }
+    }
+    for ring in [Hw.r64(this_thread() + T_KEYS), Hw.r64(r + R_KEYS_OWN), session] {
+        if ring == 0 || Hw.r64(ring + KY_STATE) & (KEY_REVOKED | KEY_GONE) != 0 { continue }
+        if s.key == ring { return ring }
+        if !key_may(ring, true, KEY_SEARCH) { continue }
+        let k = keyring_search(ring, true, mut s, 1)
+        if k != 0 { return k }
+    }
+    0
+}
+
+/// A user's two rings, made when they are first asked for.
+fn user_rings(uid: u64) -> u64 needs { Hw } fails { Errno } {
+    let u = key_user(uid)?
+    if Hw.r64(u + KU_RING) == 0 {
+        let ring = key_text(KEY_RING, "_uid.", uid, uid, NONE & 0xffff_ffff, 0x1f3f_0000)?
+        Hw.w64(ring + KY_STATE, KEY_OF_USER)
+        Hw.w64(u + KU_RING, ring)
+    }
+    if Hw.r64(u + KU_SESSION) == 0 {
+        let ring = key_text(KEY_RING, "_uid_ses.", uid, uid, NONE & 0xffff_ffff, 0x1f3f_0000)?
+        Hw.w64(ring + KY_STATE, KEY_OF_USER)
+        let r: Result<u64, Errno> = try { keyring_add(ring, Hw.r64(u + KU_RING))?; 0 }
+        if r is .Err(e) {
+            key_drop(ring)
+            fail e
+        }
+        Hw.w64(u + KU_SESSION, ring)
+    }
+    u
+}
+
+/// The key a program means by `id`: a number, or one of its own rings by a negative one. `own` says whether it possesses
+/// the key. With `make`, a ring that isn't there yet is made. `want` are the rights it needs. Only with `any` one that has
+/// ended will do.
+fn key_meant(id: u64, make: bool, any: bool, want: u64, mut own: bool) -> u64 needs { Hw } fails { Errno } {
+    let r = this_process()
+    let k: u64 = 0
+    own = true
+    match id & 0xffff_ffff {
+        0xffff_ffff => {
+            k = Hw.r64(this_thread() + T_KEYS)
+            if k == 0 {
+                if !make { fail ENOKEY }
+                k = key_text(KEY_RING, "_tid", NONE, my_uid(), my_gid(), 0x3f01_0000)?
+                Hw.w64(this_thread() + T_KEYS, k)
+            }
+        }
+        0xffff_fffe => {
+            k = Hw.r64(r + R_KEYS_OWN)
+            if k == 0 {
+                if !make { fail ENOKEY }
+                k = key_text(KEY_RING, "_pid", NONE, my_uid(), my_gid(), 0x3f01_0000)?
+                Hw.w64(r + R_KEYS_OWN, k)
+            }
+        }
+        0xffff_fffd => {
+            k = Hw.r64(r + R_KEYS)
+            if k == 0 || (make && Hw.r64(k + KY_STATE) & KEY_OF_USER != 0) {
+                let u = user_rings(my_uid())?
+                if make { k = session_new()? } else { k = Hw.r64(u + KU_SESSION); key_hold(k); session_set(k) }
+            }
+        }
+        0xffff_fffc => k = Hw.r64(user_rings(my_uid())? + KU_RING),
+        0xffff_fffb => k = Hw.r64(user_rings(my_uid())? + KU_SESSION),
+        0xffff_fffa => fail EINVAL,
+        0xffff_fff9 => fail ENOKEY,
+        n => {
+            if n == 0 || n >> 31 != 0 { fail EINVAL }
+            k = key_by_number(n)
+            if k == 0 || Hw.r64(k + KY_STATE) & KEY_GONE != 0 { fail ENOKEY }
+            own = own_search(mut Sought { key: k, kind: 0, name: Bytes { at: 0, len: 0 }, why: ENOKEY, passes: false }) != 0
+        }
+    }
+    if !any { key_counts(k)? }
+    if want != 0 && !key_may(k, own, want) { fail EACCES }
+    k
+}
+
+/// Such a one that must be a ring.
+fn keyring_meant(id: u64, make: bool, want: u64) -> u64 needs { Hw } fails { Errno } {
+    let own = false
+    let k = key_meant(id, make, false, want, mut own)?
+    if Hw.r64(k + KY_KIND) != KEY_RING { fail ENOTDIR }
+    k
+}
+
+// ---- processes and their rings
+
+fn session_new() -> u64 needs { Hw } fails { Errno } {
+    let k = key_text(KEY_RING, "_ses", NONE, my_uid(), my_gid(), 0x3f03_0000)?
+    session_set(k)
+    k
+}
+
+/// The running process has this one from now on, and takes over its hold.
+fn session_set(k: u64) needs { Hw } {
+    let r = this_process()
+    let old = Hw.r64(r + R_KEYS)
+    Hw.w64(r + R_KEYS, k)
+    if old != 0 { key_drop(old) }
+}
+
+/// A forked process has the same session's ring, and none of its own.
+pub fn keys_fork(r: u64, from: u64) needs { Hw } {
+    if Hw.vr64(from + R_KEYS) == 0 { return }
+    keys_lock()
+    let k = Hw.r64(from + R_KEYS)
+    if k != 0 {
+        key_hold(k)
+        Hw.w64(r + R_KEYS, k)
+    }
+    keys_unlock()
+}
+
+/// Let go of the ring at `at`, in a thread or a process that ends or becomes another program.
+pub fn keys_leave(at: u64) needs { Hw } {
+    if Hw.vr64(at) == 0 { return }
+    keys_lock()
+    let k = Hw.r64(at)
+    Hw.w64(at, 0)
+    if k != 0 { key_drop(k) }
+    keys_unlock()
+}
+
+/// No process is left: nobody needs the rings of users. Whatever is lost shows then.
+pub fn keys_settle() needs { Hw } {
+    keys_lock()
+    let page = global(V_KEY_USERS)
+    while page != 0 {
+        for i in 0..KEY_USERS_EACH {
+            for which in [KU_RING, KU_SESSION] {
+                let ring = Hw.r64(page + i * 64 + which)
+                Hw.w64(page + i * 64 + which, 0)
+                if ring != 0 { key_drop(ring) }
+            }
+        }
+        page = Hw.r64(page + KEY_USERS_EACH * 64)
+    }
+    keys_unlock()
+}
+
+// ---- the system calls
+
+/// The kind a program names at user address `at`.
+fn kind_asked(at: u64) -> u64 needs { Hw } fails { Errno } {
+    let t = path_take(at)?
+    let kind: u64 = if bytes_are(t, "keyring") { KEY_RING } else { if bytes_are(t, "user") { KEY_USER } else { if bytes_are(t, "logon") { KEY_LOGON } else { 0 } } }
+    let e = if t.len == 0 || t.len >= 32 { EINVAL } else { if Hw.r8(t.at) == '.' { EPERM } else { ENODEV } }
+    frame_free(t.at - DIRECT)
+    if kind == 0 { fail e }
+    kind
+}
+
+pub fn call_add_key(kind_at: u64, name_at: u64, at: u64, len: u64, ring: u64) -> u64 needs { Hw } fails { Errno } {
+    if len > 1024 * 1024 - 1 { fail EINVAL }
+    let kind = kind_asked(kind_at)?
+    if name_at == 0 { fail EINVAL }
+    let name = path_take(name_at)?
+    keys_lock()
+    let r: Result<u64, Errno> = try { key_add(kind, name, at, len, ring)? }
+    keys_unlock()
+    frame_free(name.at - DIRECT)
+    unpack(r)?
+}
+
+fn key_add(kind: u64, name: Bytes, at: u64, len: u64, id: u64) -> u64 needs { Hw } fails { Errno } {
+    if name.len == 0 { fail EINVAL }
+    if kind == KEY_RING && Hw.r8(name.at) == '.' { fail EPERM }
+    let ring = keyring_meant(id, true, KEY_WRITE)?
+    if kind == KEY_RING && len != 0 { fail EINVAL }
+    if kind != KEY_RING && (len == 0 || len > KEY_DATA_MOST) { fail EINVAL }
+    if kind == KEY_LOGON {
+        // Its name says whose it is: something, a colon, and more.
+        let i: u64 = 0
+        while i < name.len && Hw.r8(name.at + i) != ':' { i += 1 }
+        if i == 0 || i == name.len { fail EINVAL }
+    }
+    let i = if kind == KEY_RING { NONE } else { keyring_named(ring, kind, name) }
+    if i != NONE {
+        let old = Hw.r64(keyring_at(ring, i))
+        let counts = try { key_counts(old)?; true } catch { Errno { .. } => false }
+        if counts {
+            if !key_may(old, true, KEY_WRITE) { fail EACCES }
+            data_set(old, at, len)?
+            Hw.w64(old + KY_END, 0)
+            return Hw.r64(old + KY_NUMBER)
+        }
+    }
+    let k = key_new(kind, name, file_uid(), file_gid(), if kind == KEY_LOGON { 0x3d01_0000 } else { 0x3f01_0000 }, true)?
+    let r: Result<u64, Errno> = try {
+        if kind != KEY_RING { data_set(k, at, len)? }
+        keyring_add(ring, k)?
+        Hw.r64(k + KY_NUMBER)
+    }
+    key_drop(k)
+    unpack(r)?
+}
+
+/// Nothing here can make a key that isn't there: for that, Linux asks a program.
+pub fn call_request_key(kind_at: u64, name_at: u64, more: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
+    let kind = kind_asked(kind_at)?
+    let name = path_take(name_at)?
+    keys_lock()
+    let r: Result<u64, Errno> = try {
+        let ring = if to & 0xffff_ffff != 0 { keyring_meant(to, true, KEY_WRITE)? } else { 0 }
+        let s = Sought { key: 0, kind, name, why: ENOKEY, passes: true }
+        let k = own_search(mut s)
+        if k == 0 { fail s.why }
+        if ring != 0 {
+            if !key_may(k, true, KEY_LINK) { fail EACCES }
+            keyring_add(ring, k)?
+        }
+        Hw.r64(k + KY_NUMBER)
+    }
+    keys_unlock()
+    frame_free(name.at - DIRECT)
+    unpack(r)?
+}
+
+pub fn call_keyctl(what: u64, a: u64, b: u64, c: u64, d: u64) -> u64 needs { Hw } fails { Errno } {
+    // What has a text is copied before the lock.
+    let name = Bytes { at: 0, len: 0 }
+    let kind: u64 = 0
+    if what == 1 && a != 0 { name = path_take(a)? }
+    if what == 10 {
+        kind = kind_asked(b)?
+        name = path_take(c)?
+    }
+    keys_lock()
+    let r: Result<u64, Errno> = try { key_control(what, a, b, c, d, name, kind)? }
+    keys_unlock()
+    if name.at != 0 { frame_free(name.at - DIRECT) }
+    unpack(r)?
+}
+
+fn key_control(what: u64, a: u64, b: u64, c: u64, d: u64, name: Bytes, kind: u64) -> u64 needs { Hw } fails { Errno } {
+    let own = false
+    match what {
+        // The number of a ring.
+        0 => Hw.r64(key_meant(a, b & 0xffff_ffff != 0, false, KEY_SEARCH, mut own)? + KY_NUMBER),
+        1 => session_join(name)?,
+        2 => {
+            let k = key_meant(a, false, false, KEY_WRITE, mut own)?
+            if c > PAGE { fail EINVAL }
+            if Hw.r64(k + KY_KIND) == KEY_RING { fail ENOTSUP }
+            data_set(k, b, c)?
+            Hw.w64(k + KY_END, 0)
+            0
+        }
+        3 => {
+            // Who may set its rights may end it as well.
+            let k = try { key_meant(a, false, false, KEY_WRITE, mut own)? } catch { e => {
+                if e.code != EACCES.code { fail e }
+                key_meant(a, false, false, KEY_SETATTR, mut own)?
+            } }
+            Hw.w64(k + KY_STATE, Hw.r64(k + KY_STATE) | KEY_REVOKED)
+            if Hw.r64(k + KY_KIND) == KEY_RING { keyring_clear(k) }
+            0
+        }
+        4 => {
+            let uid = b & 0xffff_ffff
+            let gid = c & 0xffff_ffff
+            if uid == 0xffff_ffff && gid == 0xffff_ffff { return 0 }
+            let k = key_meant(a, true, false, KEY_SETATTR, mut own)?
+            if my_uid() != 0 && ((uid != 0xffff_ffff && uid != Hw.r64(k + KY_UID)) || (gid != 0xffff_ffff && gid != Hw.r64(k + KY_GID) && !in_group(gid))) { fail EACCES }
+            if uid != 0xffff_ffff && uid != Hw.r64(k + KY_UID) {
+                // The new owner pays from now on.
+                let was = Hw.r64(k + KY_UID)
+                let paid = Hw.r64(k + KY_PAID)
+                Hw.w64(k + KY_PAID, 0)
+                Hw.w64(k + KY_UID, uid)
+                let ok = try { if paid != 0 { key_pay(k, paid)? }; true } catch { e => {
+                    Hw.w64(k + KY_UID, was)
+                    Hw.w64(k + KY_PAID, paid)
+                    fail e
+                } }
+                if ok && paid != 0 {
+                    let u = key_user(was)?
+                    Hw.w64(u + KU_BYTES, past(Hw.r64(u + KU_BYTES), paid))
+                    Hw.w64(u + KU_KEYS, past(Hw.r64(u + KU_KEYS), 1))
+                }
+            }
+            if gid != 0xffff_ffff { Hw.w64(k + KY_GID, gid) }
+            0
+        }
+        5 => {
+            if b & 0xffff_ffff & (KEY_ALL ^ NONE) != 0 { fail EINVAL }
+            let k = key_meant(a, true, false, KEY_SETATTR, mut own)?
+            if my_uid() != 0 && Hw.r64(k + KY_UID) != file_uid() { fail EACCES }
+            Hw.w64(k + KY_RIGHTS, b & 0xffff_ffff)
+            0
+        }
+        6 => key_describe(key_meant(a, false, false, KEY_VIEW, mut own)?, b, c)?,
+        7 => {
+            keyring_clear(keyring_meant(a, true, KEY_WRITE)?)
+            0
+        }
+        8 => {
+            let ring = keyring_meant(b, true, KEY_WRITE)?
+            keyring_add(ring, key_meant(a, true, false, KEY_LINK, mut own)?)?
+            0
+        }
+        9 => {
+            let ring = keyring_meant(b, false, KEY_WRITE)?
+            let i = keyring_has(ring, key_meant(a, false, true, 0, mut own)?)
+            if i == NONE { fail ENOENT }
+            key_drop(keyring_take(ring, i))
+            0
+        }
+        10 => {
+            let from = key_meant(a, false, false, KEY_SEARCH, mut own)?
+            if Hw.r64(from + KY_KIND) != KEY_RING { fail ENOTDIR }
+            let to = if d & 0xffff_ffff != 0 { keyring_meant(d, true, KEY_WRITE)? } else { 0 }
+            let s = Sought { key: 0, kind, name, why: ENOKEY, passes: false }
+            let k = keyring_search(from, own, mut s, 1)
+            if k == 0 { fail s.why }
+            if to != 0 {
+                if !key_may(k, own, KEY_LINK) { fail EACCES }
+                keyring_add(to, k)?
+            }
+            Hw.r64(k + KY_NUMBER)
+        }
+        11 => {
+            let k = key_meant(a, false, false, 0, mut own)?
+            // Who possesses it needs no right to read it.
+            if !key_may(k, own, KEY_READ) && !own { fail EACCES }
+            key_read(k, b, c)?
+        }
+        // To fill in a key that a program was asked for. Nobody ever is.
+        12 | 13 | 19 | 20 => fail EPERM,
+        // Where a key goes that is made because it was asked for: none is, so the usual place stays.
+        14 => {
+            let to = a & 0xffff_ffff
+            if to != 0xffff_ffff && to > 7 || to == 6 { fail EINVAL }
+            let was = Hw.r64(this_process() + R_KEYS_TO)
+            if to != 0xffff_ffff { Hw.w64(this_process() + R_KEYS_TO, to) }
+            was
+        }
+        15 => {
+            let k = key_meant(a, true, false, KEY_SETATTR, mut own)?
+            Hw.w64(k + KY_END, if b & 0xffff_ffff == 0 { 0 } else { nanos() + (b & 0xffff_ffff) * 1_000_000_000 })
+            0
+        }
+        16 => if a & 0xffff_ffff == 0 { 0 } else { fail if a & 0x8000_0000 != 0 { EINVAL } else { ENOKEY } },
+        // Its label for security modules, of which there are none: an empty text.
+        17 => {
+            let _ = key_meant(a, false, false, KEY_VIEW, mut own)?
+            if b != 0 && c != 0 { zero_out(b, 1)? }
+            1
+        }
+        21 => {
+            let k = key_meant(a, false, false, KEY_SEARCH, mut own)?
+            Hw.w64(k + KY_STATE, Hw.r64(k + KY_STATE) | KEY_GONE)
+            key_hold(k)
+            for row in 0..KEY_ROWS {
+                let ring = Hw.r64(global(V_KEYS) + row * 8)
+                while ring != 0 {
+                    if Hw.r64(ring + KY_KIND) == KEY_RING {
+                        let i = keyring_has(ring, k)
+                        if i != NONE { key_drop(keyring_take(ring, i)) }
+                    }
+                    ring = Hw.r64(ring + KY_NEXT)
+                }
+            }
+            key_drop(k)
+            0
+        }
+        30 => {
+            if d & 0xffff_fffe != 0 { fail EINVAL }
+            let k = key_meant(a, true, false, KEY_LINK, mut own)?
+            let from = keyring_meant(b, false, KEY_WRITE)?
+            let to = keyring_meant(c, true, KEY_WRITE)?
+            if from == to { return 0 }
+            let i = keyring_has(from, k)
+            if i == NONE { fail ENOENT }
+            let there = keyring_named(to, Hw.r64(k + KY_KIND), key_name(k))
+            if d & 1 != 0 && there != NONE && Hw.r64(keyring_at(to, there)) != k { fail EEXIST }
+            keyring_add(to, k)?
+            key_drop(keyring_take(from, i))
+            0
+        }
+        _ => fail ENOTSUP,
+    }
+}
+
+/// `keyctl_join_session_keyring`: a new ring for the process, or the one of that name if it may be searched.
+fn session_join(name: Bytes) -> u64 needs { Hw } fails { Errno } {
+    if name.at == 0 { return Hw.r64(session_new()? + KY_NUMBER) }
+    if name.len == 0 { fail EINVAL }
+    if Hw.r8(name.at) == '.' { fail EPERM }
+    for row in 0..KEY_ROWS {
+        let k = Hw.r64(global(V_KEYS) + row * 8)
+        while k != 0 {
+            if Hw.r64(k + KY_KIND) == KEY_RING && Hw.r64(k + KY_STATE) & (KEY_REVOKED | KEY_GONE | KEY_OF_USER) == 0 && Hw.r64(k + KY_NAME_LEN) == name.len && text_same(k + KY_NAME, name.at, name.len) && key_may(k, false, KEY_SEARCH) {
+                if k != Hw.r64(this_process() + R_KEYS) {
+                    key_hold(k)
+                    session_set(k)
+                }
+                return Hw.r64(k + KY_NUMBER)
+            }
+            k = Hw.r64(k + KY_NEXT)
+        }
+    }
+    let k = key_new(KEY_RING, name, my_uid(), my_gid(), 0x3f13_0000, true)?
+    session_set(k)
+    Hw.r64(k + KY_NUMBER)
+}
+
+/// `kind;user;group;rights;name`, with a zero at the end. Returns how long that is, and copies it if there is room.
+fn key_describe(k: u64, to: u64, room: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = frame_try()
+    if f == 0 { fail ENOMEM }
+    let at = DIRECT + f
+    let n: u64 = 0
+    let kind: str = match Hw.r64(k + KY_KIND) { KEY_RING => "keyring;", KEY_USER => "user;", _ => "logon;" }
+    for i in 0..kind.len() { Hw.w8(at + i, kind.byte(i)) }
+    n = kind.len()
+    for id in [Hw.r64(k + KY_UID), Hw.r64(k + KY_GID)] {
+        // Nobody is shown as the user or the group that Linux keeps for that.
+        let d = number_text(at + 2048, if id == 0xffff_ffff { 65534 } else { id })
+        Hw.copy(at + n, d.at, d.len)
+        n += d.len
+        Hw.w8(at + n, ';')
+        n += 1
+    }
+    for i in 0..8 {
+        let h = (Hw.r64(k + KY_RIGHTS) >> (28 - i * 4)) & 15
+        Hw.w8(at + n + i, if h < 10 { h.to_u8() + 48 } else { h.to_u8() + 87 })
+    }
+    Hw.w8(at + n + 8, ';')
+    n += 9
+    let len = n + Hw.r64(k + KY_NAME_LEN) + 1
+    let r: Result<u64, Errno> = try {
+        if to != 0 && room >= len {
+            copy_out(to, at, n)?
+            copy_out(to + n, k + KY_NAME, len - n)?
+        }
+        len
+    }
+    frame_free(f)
+    unpack(r)?
+}
+
+/// Returns how long the contents are, and copies them if there is room. Those of a ring are the numbers of its keys.
+fn key_read(k: u64, to: u64, room: u64) -> u64 needs { Hw } fails { Errno } {
+    let kind = Hw.r64(k + KY_KIND)
+    if kind == KEY_LOGON { fail ENOTSUP }
+    let n = Hw.r64(k + KY_LEN)
+    if kind == KEY_RING {
+        if room % 4 != 0 { fail EINVAL }
+        if to != 0 && room >= n * 4 { for i in 0..n { put_user32(to + i * 4, Hw.r64(Hw.r64(keyring_at(k, i)) + KY_NUMBER).to_u32())? } }
+        return n * 4
+    }
+    if to != 0 && room >= n { for i in 0..blocks_for(n, PAGE) { copy_out(to + i * PAGE, Hw.r64(k + KY_DATA + i * 8), smaller(PAGE, n - i * PAGE))? } }
+    n
+}

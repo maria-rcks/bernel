@@ -72,3 +72,7 @@ pub const ENOTCONN: Errno = Errno { code: 107 }
 pub const ETOOMANYREFS: Errno = Errno { code: 109 }
 pub const ECONNREFUSED: Errno = Errno { code: 111 }
 pub const ESTALE: Errno = Errno { code: 116 }
+pub const EDQUOT: Errno = Errno { code: 122 }
+pub const ENOKEY: Errno = Errno { code: 126 }
+pub const EKEYEXPIRED: Errno = Errno { code: 127 }
+pub const EKEYREVOKED: Errno = Errno { code: 128 }

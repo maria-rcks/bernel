@@ -316,6 +316,7 @@ pub fn io_start() needs { Hw } {
     inet_start()
     locks_start()
     notify_start()
+    keys_ready()
     links_start()
     tcp_start()
     looks_start()
@@ -347,6 +348,7 @@ pub fn io_start() needs { Hw } {
 pub fn io_settle() needs { Hw } {
     swap_settle()
     flying_look()
+    keys_settle()
     netcards_settle()
     tcp_settle()
     neighbors_settle()

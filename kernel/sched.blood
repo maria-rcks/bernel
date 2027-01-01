@@ -16,6 +16,8 @@ const T_SLACK_USUAL: u64 = 536
 pub const T_TIME: u64 = 544
 /// The priority of its reads and writes, as a program set it, or 0. Nothing goes by it: see [[io_priority_set]].
 const T_IO_PRIORITY: u64 = 624
+/// The ring of keys of a thread alone, see io/keys.blood.
+pub const T_KEYS: u64 = 640
 /// The signals it waits for in `rt_sigtimedwait`.
 pub const T_SIGWAIT: u64 = 552
 

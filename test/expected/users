@@ -291,4 +291,153 @@ then: Uid:	0	0	0	2147483647 Gid:	0	0	0	0 asks as 2147483647 0
 4294967294
 rubbish above: 4294967294 
 5
+no ring of its own: -1 Required key not available
+nor the process: -1 Required key not available
+two rings of a user: 1 
+user: 32 'keyring;0;65534;1f3f0000;_uid.0'
+its sessions: 36 'keyring;0;65534;1f3f0000;_uid_ses.0'
+the session without its own: 36 'keyring;0;65534;1f3f0000;_uid_ses.0'
+number 0: -1 Invalid argument
+a group: -1 Invalid argument
+asked for: -1 Required key not available
+below all: -1 Invalid argument
+no such key: -1 Required key not available
+a session: 0 
+is it: 1 
+it: 26 'keyring;0;0;3f030000;_ses'
+holds: 0 
+an odd room: -1 Invalid argument
+another: 1 
+add: 0 
+one: 22 'user;0;0;3f010000;one'
+one: 6 'secret'
+the same again: 1 
+one: 5 'other'
+too little room: 5 
+untouched 0
+only how long: 5 
+a bad place: -1 Bad address
+described into little: 22 
+untouched 0
+no kind: -1 Invalid argument
+unknown kind: -1 No such device
+hidden kind: -1 Operation not permitted
+no name: -1 Invalid argument
+nothing in it: -1 Invalid argument
+too much: -1 Invalid argument
+as much as goes: 0 
+a ring with data: -1 Invalid argument
+a hidden ring: -1 Operation not permitted
+a bad address: -1 Bad address
+into a key: -1 Not a directory
+into nothing: -1 Required key not available
+a login without whose: -1 Invalid argument
+a login: 0 
+login: 25 'logon;0;0;3d010000;my:me'
+login: -1 Not supported
+a ring: 0 
+ring: 26 'keyring;0;0;3f010000;deep'
+in it: 0 
+found by name: 1 
+asked for: 1 
+not there: -1 Required key not available
+not there: -1 Required key not available
+of another kind: -1 Required key not available
+in a key: -1 Not a directory
+numbers: 4 
+right 1
+link: 0 
+again: 0 
+unlink: 0 
+not in it: -1 No such file or directory
+still: 1 '2'
+in circles: -1 Resource deadlock would occur
+in circles: -1 Resource deadlock would occur
+into a key: -1 Not a directory
+move: 0 
+moved: 1 
+move what isn't there: -1 No such file or directory
+strange move: -1 Invalid argument
+move over: -1 File exists
+move over: 0 
+update: 0 
+two: 3 'new'
+update a ring: -1 Not supported
+too much: -1 Invalid argument
+rights: 0 
+two: 22 'user;0;0;3f3f3f3f;two'
+strange rights: -1 Invalid argument
+owner: 0 
+two: 22 'user;7;8;3f3f3f3f;two'
+nobody: 0 
+label: 1 
+''
+default place: 0 
+was: 3 
+no such place: -1 Invalid argument
+for the group: -1 Invalid argument
+fill in: -1 Operation not permitted
+take over: 0 
+take over: -1 Required key not available
+nothing known: -1 Not supported
+a time: 0 
+two: 3 'new'
+over: -1 Key has expired
+over: -1 Key has expired
+asked for: -1 Required key not available
+longer: -1 Key has expired
+back: -1 Key has expired
+found by: -1 Key has expired
+a time: 0 
+none: 0 
+three: 1 '3'
+revoke: 0 
+revoked: -1 Key has been revoked
+revoked: -1 Key has been revoked
+revoke again: -1 Key has been revoked
+asked for: -1 Key has been revoked
+found by: -1 Key has been revoked
+made again: 0 
+another: 1 
+it: 1 '4'
+no longer valid: 0 
+one: -1 Required key not available
+clear a key: -1 Required key not available
+clear: 0 
+empty: 0 
+the process's ring: 0 
+is: 26 'keyring;0;0;3f010000;_pid'
+a thread's ring: 0 
+is: 26 'keyring;0;0;3f010000;_tid'
+in it: 0 
+found: 0 
+the process's: 0 
+not this thread's: -1 Required key not available
+the thread's key: -1 Required key not available
+the process's key: 0 
+the same session: 1 
+not the process's: -1 Required key not available
+another session: 0 
+not there: -1 Required key not available
+but root's: -1 Permission denied
+no rights: -1 Permission denied
+changed by root: -1 Permission denied
+a session with a name: 0 
+it: 28 'keyring;0;0;3f130000;shared'
+joined by name: 0 
+a hidden one: -1 Operation not permitted
+a user in root's session: 1 'v'
+into it: 1 
+alone: 0 
+root's: 23 'user;0;0;3f010101;open'
+root's: -1 Permission denied
+ended by a user: -1 Permission denied
+its own: 38 'keyring;1000;65534;1f3f0000;_uid.1000'
+its sessions: 42 'keyring;1000;65534;1f3f0000;_uid_ses.1000'
+mine: 0 
+given away: -1 Permission denied
+to its group: -1 Permission denied
+many: -1 Quota exceeded
+enough 1
+a lot: -1 Quota exceeded
 done
