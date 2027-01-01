@@ -325,13 +325,13 @@ pub fn io_work() needs { Hw } {
 }
 
 // ---- a bad line, to test with: `net=rough` loses, doubles and delays packets on purpose, `net=hostile` also sends an
-// altered copy of each
+// altered copy of each. `net=hole` swallows what is longer than 1280 bytes, as a way does where nobody says that it is narrow
 
 pub const V_NET_ROUGH: u64 = V_IO + 672
 /// One packet that has to wait until others passed it.
 const V_NET_HELD: u64 = V_IO + 680
 
-pub fn packets_start() needs { Hw } { if has_word("net=rough") { set_global(V_NET_ROUGH, 1) } else { if has_word("net=hostile") { set_global(V_NET_ROUGH, 2) } } }
+pub fn packets_start() needs { Hw } { if has_word("net=rough") { set_global(V_NET_ROUGH, 1) } else { if has_word("net=hostile") { set_global(V_NET_ROUGH, 2) } else { if has_word("net=hole") { set_global(V_NET_ROUGH, 3) } } } }
 
 /// True when the packet was dealt with here.
 fn rough(p: u64) -> bool needs { Hw } {
@@ -340,6 +340,14 @@ fn rough(p: u64) -> bool needs { Hw } {
         // What goes to another machine is ours. There, what comes back is damaged, see [[frame_in]].
         if addr_ours(addr_at(p + P_TO)) { hostile(p) }
         return false
+    }
+    if global(V_NET_ROUGH) == 3 {
+        let len = Hw.r64(p + P_LEN)
+        let cut = Hw.r64(p + P_CUT)
+        // A card cuts it, and each piece is as long as that.
+        if addr_ours(addr_at(p + P_TO)) || (if cut != 0 { smaller(len, cut) } else { len }) <= 1240 { return false }
+        packet_free(p)
+        return true
     }
     if r % 100 < 4 {
         packet_free(p)

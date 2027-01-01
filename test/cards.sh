@@ -24,6 +24,7 @@ wait
 [ -r out/vmlinuz ] || { echo "FAIL programs: no out/vmlinuz"; exit 1; }
 CARD=e1000e sh test/wire.sh narrow || touch "$d/failed"
 sh test/wire.sh forged || touch "$d/failed"
+sh test/wire.sh hole || touch "$d/failed"
 # A card that stops sending after a while is started anew, and nothing but time is lost.
 for c in e1000e igb rtl8139; do CARD=$c sh test/wire.sh card=stuck || touch "$d/failed"; done
 for c in e1000e igb rtl8139; do for t in "wire.sh" "dhcp.sh" "wire.sh pulled"; do CARD=$c sh test/$t || touch "$d/failed"; done; done

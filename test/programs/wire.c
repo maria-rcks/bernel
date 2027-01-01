@@ -141,7 +141,7 @@ static void pulled(void) {
     double t = now(); while (!runs() && now() - t < 10) usleep(10000);
     int s = -1; while (s < 0 && now() - t < 60) s = joins(7001); if (s < 0) { puts("WRONG: nobody there"); return; }
     puts("a stream begins"); int is = -1, x, done = 0; t = now();
-    pid_t p = fork(); if (!p) { int w = 0; unsigned h[2] = {300000, 5}; for (int i = 0; now() - t < 6 && !w; i++) { int c = i ? joins(7001) : s; w = c < 0 || write(c, h, 8) != 8 || both(c, h[0], 5, 6, i); close(c); } _exit(w); }
+    pid_t p = fork(); if (!p) { int w = 0; unsigned h[2] = {30000000, 5}; /* long enough to be under way when the cable goes */ for (int i = 0; now() - t < 6 && !w; i++, h[0] = 300000) { int c = i ? joins(7001) : s; w = c < 0 || write(c, h, 8) != 8 || both(c, h[0], 5, 6, i); close(c); } _exit(w); }
     while (now() - t < 60 && !done) { int r = runs(); if (r != is) puts(r ? "cable in" : "cable out"); is = r; done = waitpid(p, &x, WNOHANG) == p; usleep(20000); }
     printf("a stream over that, wrong: %d\n", done ? WEXITSTATUS(x) : 99); s = joins(7009), read(s, buf, 1), close(s);
 }

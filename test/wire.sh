@@ -5,8 +5,9 @@
 #        CARD=e1000e test/wire.sh: bernel has that card of QEMU's
 #        MTU=1280 test/wire.sh: the longest packet, as in a tunnel. Whatever it is, no frame on the cable may be longer
 #        test/wire.sh narrow: a router at the other end passes on no packet over 1280 bytes, and says so
+#        test/wire.sh hole: the way from bernel swallows packets over 1280 bytes, and nobody says so
 #        test/wire.sh forged: somebody claims that packets were too long for the way, and bernel believes only so much of it
-#        test/wire.sh pulled: the cable is pulled out of bernel's card for two seconds
+#        test/wire.sh pulled: the cable is pulled out of bernel's card for two seconds, and segments are as long after that as before
 #        test/wire.sh hostile: bernel damages every frame it gets, and Linux at the other end keeps it busy
 cd "$(dirname "$0")/.."
 export ARCHIVE=out/programs.cpio CPUS=${CPUS:-2} MEM=512M
@@ -71,6 +72,13 @@ print("said" if said else "never", "enough" if later > 200 else later, long)' "$
   if [ "$r" = "said enough 0" ] && [ "$(grep -ac 'wrong: 0' "$dir/a")" = 4 ] && grep -qa 'all ok' "$dir/a"; then echo "ok   wire: a router passes on only 1280 bytes, ${CARD:-virtio-net-pci}"; exit 0; fi
   echo "FAIL wire: a router passes on only 1280 bytes, ${CARD:-virtio-net-pci}: $r"; grep -av '  0x' "$dir/a" | tail -12; exit 1
 fi
+if [ "$1" = hole ]; then
+  port=$((p + 3)); more=net=hole; dump=$dir/h.pcap
+  boot Linux listen serve 10.9.0.1 10.9.0.2 1 > "$dir/s" & serves "$dir/s"; boot bernel connect ask 10.9.0.2 10.9.0.1 2 > "$dir/a"; pkill -f "127.0.0.1:$port"; wait
+  # Short streams fit into the sender's own buffer, so whether they arrived only the other end knows.
+  if [ "$(grep -ac 'wrong: 0' "$dir/a")" = 4 ] && grep -qa 'all ok' "$dir/a" && grep -qa '^served' "$dir/s" && ! grep -qa WRONG "$dir/s"; then echo "ok   wire: a way that swallows long packets, ${CARD:-virtio-net-pci}"; exit 0; fi
+  echo "FAIL wire: a way that swallows long packets, ${CARD:-virtio-net-pci}"; grep -av '  0x' "$dir/a" | tail -12; grep -a WRONG "$dir/s"; exit 1
+fi
 if [ "$1" = forged ]; then
   port=$((p + 3)); more=
   boot Linux listen forger 10.9.0.1 10.9.0.2 1 > "$dir/s" & serves "$dir/s"; boot bernel connect forged 10.9.0.2 10.9.0.1 2 > "$dir/a"; pkill -f "127.0.0.1:$port"; wait
@@ -87,15 +95,22 @@ W
   echo "FAIL wire: a forged word about the way, ${CARD:-virtio-net-pci}"; cat "$dir/d"; grep -av '  0x' "$dir/a" | tail -8; exit 1
 fi
 if [ "$1" = pulled ]; then
-  port=$((p + 3)); more=; mkfifo "$dir/keys.in" "$dir/keys.out"
+  port=$((p + 3)); more=; dump=$dir/p.pcap; mkfifo "$dir/keys.in" "$dir/keys.out"
   boot Linux listen serve 10.9.0.1 10.9.0.2 1 > "$dir/s" & serves "$dir/s"
   keys="-monitor pipe:$dir/keys"; boot bernel connect pulled 10.9.0.2 10.9.0.1 2 > "$dir/a" & cat "$dir/keys.out" > /dev/null & exec 5> "$dir/keys.in"
   # In the middle of a stream, which goes on when the cable is back.
-  for _ in $(seq 600); do grep -qa 'a stream begins' "$dir/a" && break; sleep 0.1; done; sleep 0.3
+  for _ in $(seq 600); do grep -qa 'a stream begins' "$dir/a" && break; sleep 0.1; done; sleep 0.1
   echo 'set_link net off' >&5; sleep 2; echo 'set_link net on' >&5; exec 5>&-; wait
   grep -a '^cable' "$dir/a" | tr '\n' ' ' > "$dir/o"
-  if [ "$(cat "$dir/o")" = "cable in cable out cable in " ] && grep -qa 'a stream over that, wrong: 0' "$dir/a" && grep -qa 'all ok' "$dir/a" && ! grep -qa 'panic\|not given back' "$dir/a"; then echo "ok   wire: a cable pulled out and put back, ${CARD:-virtio-net-pci}"; exit 0; fi
-  echo "FAIL wire: a cable pulled out and put back, ${CARD:-virtio-net-pci}"; grep -av '  0x' "$dir/a" | tail -12; exit 1
+  # Of the last 300 frames of TCP from bernel that carry much, most are whole ones.
+  whole=$(python3 -I -c 'import struct, sys
+d = open(sys.argv[1], "rb").read(); at = 24; sizes = []
+while at + 16 <= len(d):
+    kept, size = struct.unpack_from("<II", d, at + 8); f = d[at + 16:at + 16 + kept]; at += 16 + kept
+    if len(f) > 36 and f[11] == 2 and f[12:14] == b"\x08\0" and f[23] == 6 and size > 1200: sizes.append(size)
+print("whole" if sum(s > 1294 for s in sizes[-300:]) > 200 else "short", sum(s == 1294 for s in sizes))' "$dump.connect")
+  if [ "$(cat "$dir/o")" = "cable in cable out cable in " ] && grep -qa 'a stream over that, wrong: 0' "$dir/a" && grep -qa 'all ok' "$dir/a" && ! grep -qa 'panic\|not given back' "$dir/a" && [ "${whole% *}" = whole ]; then echo "ok   wire: a cable pulled out and put back, ${CARD:-virtio-net-pci}"; exit 0; fi
+  echo "FAIL wire: a cable pulled out and put back, ${CARD:-virtio-net-pci}: $whole"; grep -av '  0x' "$dir/a" | tail -12; exit 1
 fi
 one Linux bernel $p & a=$!; one bernel Linux $((p + 1)) & b=$!; one bernel bernel $((p + 2)) & c=$!
 for j in $a $b $c; do wait $j || bad=1; done

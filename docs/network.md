@@ -32,7 +32,7 @@ A program that reads and a card that delivers meet at two numbers, "written up t
 
 ## TCP
 
-Written from the RFCs: 9293 (TCP), 7323 (timestamps, large windows), 2018 and 6675 (selective acknowledgment), 8985 (finding losses by time), 9438 (CUBIC), 5681, 6298 (retransmission timer), 5961 and 6528 (against forged packets and guessed numbers), 4987 (floods of half-open connections, with cookies).
+Written from the RFCs: 9293 (TCP), 7323 (timestamps, large windows), 2018 and 6675 (selective acknowledgment), 8985 (finding losses by time), 9438 (CUBIC), 5681, 6298 (retransmission timer), 5961 and 6528 (against forged packets and guessed numbers), 4987 (floods of half-open connections, with cookies), 2923 and 4821 (ways that lose long packets without a word).
 
 - One wheel holds the timers of all connections: 256 slots of 4 ms, each with a lock, and one thread that sleeps until the end of the next slot that holds something. A connection that only waits for its keepalive wakes it about once a second. Most timers are moved long before they fire, so moving one further away is only a store, and an active connection touches the wheel about every 40 ms.
 - Windows grow with what the program reads, up to a share of memory. When memory is short, windows shrink and nothing is dropped that was confirmed.

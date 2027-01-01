@@ -119,6 +119,10 @@ const TC_ANSWERED: u64 = 1216
 const TC_FILLS: u64 = 1224
 /// Our windows are told in steps of 256 bytes, so 65,535 of them reach further than any room.
 const OWN_SHIFT: u64 = 8
+/// While segments are shorter than they could be because longer ones got no answer: how long they were, or 0. And how it stands with
+/// a trial of that length: 0 before a shorter one got through, 1 when it may be sent, else where it ends.
+const TC_WIDE: u64 = 1232
+const TC_WIDE_TRIED: u64 = 1240
 pub const TC_SIZE: u64 = 1280
 
 /// In [[TC_OPTIONS]]: small pieces go at once; wait for whole segments; no program has it any more; it is in the table;
@@ -622,6 +626,55 @@ fn tcp_look(t: u64) needs { Hw } {
     if state(t) != ST_CLOSED { look_next(t) }
 }
 
+/// A way can swallow long packets without a word (RFC 2923). After so many silences in a row segments fit into 1280 bytes, which every
+/// way for IPv6 takes, and after some more into what every way takes.
+const SILENT_NARROW: u64 = 3
+const SILENT_NARROWER: u64 = 5
+const WAY_USUAL: u64 = 1280
+
+/// Nobody answers: perhaps the segments are too long for the way. Or it is down, and then a trial shows that later.
+fn tcp_narrow(t: u64, tries: u64) needs { Hw } {
+    let to = addr_at(t + I_THERE)
+    if is_loop(to) || tries < SILENT_NARROW { return }
+    let four = is_four(to)
+    let way = if tries >= SILENT_NARROWER && four { NARROW_LEAST } else { WAY_USUAL }
+    let short = way - (if four { 40 } else { 60 })
+    let mss = Hw.r64(t + TC_MSS)
+    // What is under way wasn't long then.
+    if mss <= short || Hw.r64(t + TC_NEXT_OUT) - Hw.r64(t + TC_FIRST_OPEN) <= short { return }
+    if Hw.r64(t + TC_WIDE) == 0 { Hw.w64(t + TC_WIDE, mss) }
+    Hw.w64(t + TC_WIDE_TRIED, 0)
+    tcp_fits(t, short)
+}
+
+/// Shorter segments get through. Was it their length? One of the old length tells. True when it was sent.
+fn tcp_wide(t: u64, at: u64, n: u64) -> bool needs { Hw } {
+    let wide = Hw.r64(t + TC_WIDE)
+    if wide == 0 || Hw.r64(t + TC_WIDE_TRIED) != 1 || n < wide || Hw.r64(t + TC_FIRST_OPEN) < Hw.r64(t + TC_RECOVER) { return false }
+    let short = Hw.r64(t + TC_MSS)
+    let longest = Hw.r64(t + TC_LONGEST)
+    Hw.w64(t + TC_MSS, wide)
+    Hw.w64(t + TC_LONGEST, wide)
+    let sent = tcp_send_at(t, at, wide, ACK)
+    Hw.w64(t + TC_MSS, short)
+    Hw.w64(t + TC_LONGEST, longest)
+    // A chunk may end before. Then it was no trial, and the next one is.
+    let end = Hw.r64(t + TC_NEXT_OUT)
+    if sent && end > at + short { Hw.w64(t + TC_WIDE_TRIED, end) }
+    sent
+}
+
+/// Everything up to `ack` arrived.
+fn tcp_wide_heard(t: u64, ack: u64) needs { Hw } {
+    let tried = Hw.r64(t + TC_WIDE_TRIED)
+    if tried == 0 { Hw.w64(t + TC_WIDE_TRIED, 1) }
+    if tried <= 1 || ack < tried { return }
+    // It was the way that was down.
+    tcp_fits(t, smaller(Hw.r64(t + TC_WIDE), tcp_mss_of(t)))
+    Hw.w64(t + TC_WIDE, 0)
+    Hw.w64(t + TC_WIDE_TRIED, 0)
+}
+
 /// Nothing came for too long: everything under way counts as lost.
 fn tcp_timer(t: u64, now: u64) needs { Hw } {
     let s = state(t)
@@ -661,6 +714,7 @@ fn tcp_timer(t: u64, now: u64) needs { Hw } {
     if now_most < Hw.r64(t + TC_MSS) {
         tcp_fits(t, now_most)
     }
+    tcp_narrow(t, tries)
     if tries == 1 { Hw.w64(t + TC_SLOW_FROM, larger(tcp_underway(t) / 2, 2 * Hw.r64(t + TC_MSS))) }
     Hw.w64(t + TC_UNDERWAY_MOST, Hw.r64(t + TC_MSS))
     // What the other side said it has beyond a hole it may have thrown away since.
@@ -824,6 +878,7 @@ fn tcp_out(t: u64, push: bool) needs { Hw } {
         let underway = tcp_underway(t)
         let most = Hw.r64(t + TC_UNDERWAY_MOST)
         if underway != 0 && underway + smaller(n, mss) > most { return }
+        if Hw.r64(t + TC_WIDE) != 0 && tcp_wide(t, at, n) { continue }
         // Several segments go to the card at once, but no more than may be under way.
         if n > mss { n = smaller(n, larger((larger(most, underway) - underway) / mss, 1) * mss) }
         if n < mss {
@@ -896,6 +951,12 @@ fn tcp_send_at(t: u64, at: u64, n: u64, flags: u64) -> bool needs { Hw } {
         Hw.w64(t + TC_TIMED_AT, 0)
         Hw.w64(t + TC_AGAIN, after)
         Hw.w64(t + TC_RESENT, Hw.r64(t + TC_RESENT) + 1)
+        // The trial was lost, so it stays with the short ones.
+        let tried = Hw.r64(t + TC_WIDE_TRIED)
+        if tried > 1 && at < tried && after + Hw.r64(t + TC_WIDE) > tried {
+            Hw.w64(t + TC_WIDE, 0)
+            Hw.w64(t + TC_WIDE_TRIED, 0)
+        }
     }
     if Hw.r64(t + TC_AGAIN_AT) == 0 { time_set(t, TC_AGAIN_AT, now + tcp_patience(t)) }
     packet_send(p)
@@ -1308,6 +1369,7 @@ fn tcp_confirmed(t: u64, p: u64, ack: u64, len: u64) needs { Hw } {
         Hw.w64(t + TC_FIRST_OPEN, ack)
         Hw.w64(t + TC_TRIES, 0)
         Hw.w64(t + TC_SAME, 0)
+        if Hw.r64(t + TC_WIDE) != 0 { tcp_wide_heard(t, ack) }
         if Hw.r64(t + TC_SACKED) != 0 { tcp_sacked_trim(t, ack) }
         tcp_let_go(t, ack)
         let most = Hw.r64(t + TC_UNDERWAY_MOST)
