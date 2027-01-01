@@ -323,6 +323,7 @@ pub fn fs_node_free(n: u64) needs { Hw } {
     match kind_of(n) {
         FS_PROC => cg_node_free(n),
         FS_MEMORY => limit_give(Hw.r64(n + N_FS), LIMIT_NODES),
+        FS_EXT4 => room_let_go(n),
         _ => {}
     }
 }

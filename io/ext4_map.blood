@@ -470,6 +470,7 @@ pub fn map_new(n: u64) needs { Hw } {
 pub fn ext4_cut(n: u64, size: u64) needs { Hw } fails { Errno } {
     let fs = x4(n)
     let from = (size + PAGE - 1) / PAGE
+    room_let_go(n)
     // A file that is being cut in several steps is in the list of orphans, so a power cut doesn't leave it half cut.
     let more = true
     let first = true
@@ -636,6 +637,32 @@ pub fn ext4_unpromise(n: u64, count: u64) needs { Hw } {
     ext4_promised(n, 0 - count)
 }
 
+/// The data of `count` blocks of a file couldn't be written, and the disk may have them back. But the file keeps their room until it is
+/// cut or gone. Otherwise somebody who fills a disk with a bad block would find room again after each failure, and never hear that
+/// the disk is full.
+fn room_hold(n: u64, count: u64) needs { Hw } {
+    room_use(x4(n), count)
+    let _ = Hw.add64(n + E4_HELD, count)
+}
+
+/// Give all of that back.
+pub fn room_let_go(n: u64) needs { Hw } {
+    let held = Hw.swap64(n + E4_HELD, 0)
+    if held != 0 { room_give(x4(n), held) }
+}
+
+/// Take one of them for a page that is written once more.
+@overflow(wrap)
+fn room_held(n: u64) -> bool needs { Hw } {
+    let held = Hw.vr64(n + E4_HELD)
+    while held != 0 {
+        let was = Hw.cas64(n + E4_HELD, held, held - 1)
+        if was == held { return true }
+        held = was
+    }
+    false
+}
+
 /// How long after a wait for room that brought none the disk is just full, in ns.
 const NO_WAIT: u64 = 100_000_000
 
@@ -644,6 +671,10 @@ pub fn ext4_place(n: u64, index: u64) -> bool needs { Hw } fails { Errno } {
     let fs = x4(n)
     if Hw.r64(n + E4_FLAGS) & EXTENTS_FLAG == 0 { fail EROFS }
     if index * PAGE < Hw.r64(n + E4_SIZE) && map_look(n, index)?.what != HOLE { return false }
+    if Hw.vr64(n + E4_HELD) != 0 && index * PAGE < Hw.vr64(n + N_SIZE) && room_held(n) {
+        ext4_promised(n, 1)
+        return true
+    }
     if ext4_promise(n) {
         // Begin to write back while there is still some, so that hardly anybody has to wait.
         if Hw.vr64(fs + X4_ROOM) < Hw.vr64(fs + X4_TREES) { writer_urge() }
@@ -828,6 +859,7 @@ fn news_add(n: u64, news: u64, made: u64, written: bool) -> bool needs { Hw } {
                 if word >> 32 == HOLE {
                     space_release(fs, block, count)
                     ext4_promised(n, 0 - count)
+                    if !written { room_hold(n, count) }
                 }
                 ok = false
                 continue

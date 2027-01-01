@@ -472,6 +472,8 @@ pub const E4_PROMISED: u64 = N_OWN + 208
 /// Set only when the inode is known to have no extended attributes.
 /// They cannot change while the node is live.
 pub const E4_NO_XATTRS: u64 = N_OWN + 216
+/// Blocks that couldn't be written. They are free again, but the file keeps their room, see [[room_hold]].
+pub const E4_HELD: u64 = N_OWN + 224
 
 pub const EXTENTS_FLAG: u64 = 0x8_0000
 pub const INDEX_FLAG: u64 = 0x1000
