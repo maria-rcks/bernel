@@ -139,7 +139,8 @@ pub fn groups_open(fs: u64) needs { Hw } fails { Errno } {
         free += n
         give_way()
     }
-    // Some stay back for the extent trees of what was promised: how many blocks those take shows only when it is written.
+    // Some stay back for extent trees: how many blocks those take shows only when what was promised is written, and
+    // [[trees_for]] doesn't count every case.
     // With fewer than that left the room starts below zero.
     Hw.w64(fs + X4_ROOM, free)
     room_use(fs, smaller(Hw.r64(fs + X4_BLOCKS) / 50, 4096))

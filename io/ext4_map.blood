@@ -588,8 +588,46 @@ fn map_look(n: u64, index: u64) -> Run needs { Hw } fails { Errno } {
     r
 }
 
-/// `count` pages more have a promise, or fewer.
-fn ext4_promised(n: u64, count: u64) needs { Hw } { let _ = Hw.add64(n + E4_PROMISED, count) }
+/// How many blocks are held for the tree of a file with so many promised pages. In the worst case each page lies alone: then
+/// a file needs a block once it has more than four, and another one for every half-full part. What a tree needs beyond that
+/// comes from what always stays back.
+fn trees_for(pages: u64) -> u64 { if pages == 0 { 0 } else { 1 + pages / 170 } }
+
+/// `count` pages more have a promise, or fewer. What is held for the file's tree follows from their number alone, so it is
+/// right whoever comes first.
+@overflow(wrap)
+fn ext4_promised(n: u64, count: u64) needs { Hw } {
+    let fs = x4(n)
+    let was = Hw.add64(n + E4_PROMISED, count)
+    let more = trees_for(was + count) - trees_for(was)
+    if more != 0 {
+        let _ = Hw.add64(fs + X4_TREES, more)
+        room_use(fs, more)
+    }
+}
+
+/// Promise one page of a file its block. False when there is no room.
+fn ext4_promise(n: u64) -> bool needs { Hw } {
+    ext4_promised(n, 1)
+    let ok = room_take(x4(n))
+    if !ok { ext4_promised(n, NONE) }
+    ok
+}
+
+/// Get back what may be had: once what was freed a moment ago is safe, and once files have their blocks, so that nothing
+/// is held for their trees. False when there is nothing of either. Also when a file lost something on the way: its blocks are
+/// free now, but who goes on writing into those would never hear that the disk is full. Not inside a change, and not by
+/// who holds a page of a file: see [[ext4_place]].
+pub fn room_gather(fs: u64) -> bool needs { Hw } fails { Errno } {
+    if Hw.vr64(fs + X4_TREES) != 0 {
+        let lost = Hw.vr64(fs + FS_LOST)
+        ext4_sync(fs, nanos())?
+        return Hw.vr64(fs + FS_LOST) == lost
+    }
+    if !frees_wait(fs) { return false }
+    journal_save_all(fs)?
+    true
+}
 
 /// Promises that nobody needs any more.
 @overflow(wrap)
@@ -598,23 +636,38 @@ pub fn ext4_unpromise(n: u64, count: u64) needs { Hw } {
     ext4_promised(n, 0 - count)
 }
 
+/// How long after a wait for room that brought none the disk is just full, in ns.
+const NO_WAIT: u64 = 100_000_000
+
 /// Promise a block for page `index`, unless it has one.
 pub fn ext4_place(n: u64, index: u64) -> bool needs { Hw } fails { Errno } {
     let fs = x4(n)
     if Hw.r64(n + E4_FLAGS) & EXTENTS_FLAG == 0 { fail EROFS }
     if index * PAGE < Hw.r64(n + E4_SIZE) && map_look(n, index)?.what != HOLE { return false }
-    if room_take(fs) {
-        ext4_promised(n, 1)
+    if ext4_promise(n) {
+        // Begin to write back while there is still some, so that hardly anybody has to wait.
+        if Hw.vr64(fs + X4_ROOM) < Hw.vr64(fs + X4_TREES) { writer_urge() }
         return true
     }
-    // Something freed a moment ago can be had once that is safe.
-    if frees_wait(fs) {
-        journal_save_all(fs)?
-        if room_take(fs) {
-            ext4_promised(n, 1)
-            return true
-        }
+    // Files that are written back give back what is held for their trees. But the caller may hold a page, of this file or, in a
+    // fault, of any other. Who cuts that file waits for the page and keeps others from writing the file back. So this only asks
+    // for a round of writing and waits for a while. The second round from now on has surely begun after this.
+    let lost = Hw.vr64(fs + FS_LOST)
+    let rounds = Hw.vr64(fs + X4_ROUNDS)
+    let waits = nanos() >= Hw.vr64(fs + X4_NO_WAIT)
+    for _ in 0..500 {
+        if !waits || Hw.vr64(fs + X4_TREES) == 0 || Hw.vr64(fs + X4_ROUNDS) >= rounds + 2 || Hw.vr64(fs + FS_LOST) != lost { break }
+        writer_urge()
+        sleep_prepare()
+        sleep_until(nanos() + 1_000_000)
+        if Hw.vr64(fs + FS_LOST) == lost && ext4_promise(n) { return true }
     }
+    if Hw.vr64(fs + FS_LOST) == lost && frees_wait(fs) {
+        journal_save_all(fs)?
+        if ext4_promise(n) { return true }
+    }
+    // Who goes on trying on a full disk would otherwise keep everybody busy with writing and waiting.
+    if waits { Hw.vw64(fs + X4_NO_WAIT, nanos() + NO_WAIT) }
     fail ENOSPC
 }
 

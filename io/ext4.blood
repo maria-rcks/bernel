@@ -53,6 +53,12 @@ pub const X4_ENDING: u64 = FS_OWN + 320
 /// How many write something back or wait for the journal now, and set when nobody may begin with that any more.
 const X4_SYNCS: u64 = FS_OWN + 328
 const X4_STOPPED: u64 = FS_OWN + 336
+/// How many blocks are held for the extent trees of files with promised pages, see [[trees_for]].
+pub const X4_TREES: u64 = FS_OWN + 344
+/// How often all files that waited were written back.
+const X4_ROUNDS: u64 = FS_OWN + 352
+/// Until when nobody waits for room again, because the last wait brought none.
+const X4_NO_WAIT: u64 = FS_OWN + 360
 
 const COMPAT_JOURNAL: u64 = 4
 pub const COMPAT_INDEX: u64 = 0x20
@@ -854,6 +860,7 @@ fn all_sync4(fs: u64, before: u64) needs { Hw } fails { Errno } {
     mutex_unlock(fs + X4_WRITER)
     if journal_broken(fs) { fail EIO }
     journal_save_all(fs)?
+    let _ = Hw.add64(fs + X4_ROUNDS, 1)
     disk_flush(Hw.r64(fs + X4_DISK))?
 }
 

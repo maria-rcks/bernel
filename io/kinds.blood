@@ -224,6 +224,12 @@ pub fn kind_page_written(f: u64, index: u64) needs { Hw } fails { Errno } {
     let n = file_node(f)
     let p = page_ready(n, index, 1, 0)?
     if p == 0 { fail ENXIO }
+    // Who cuts the file says so first and then waits for its pages. Without this look, one fault after the other could find the
+    // old page and keep that one waiting.
+    if index * PAGE >= Hw.vr64(n + N_SIZE) {
+        page_drop(p)
+        fail ENXIO
+    }
     let r: Result<u64, Errno> = try { page_place(n, index, p)?; 0 }
     if r is .Ok(_) {
         let _ = page_set(p, PAGE_SHARED)

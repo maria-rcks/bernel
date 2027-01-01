@@ -5,6 +5,7 @@
 //   disk check STEP SEED                 after a power cut: everything up to STEP is there, and no foreign bytes
 //   disk together SECONDS PAIRS SEED    one saves a file while another names it: what does the disk say after the next mount
 //   disk full SECONDS THREADS SEED        a disk that runs full from several sides: is what was written there after the next mount
+//   disk scraps BLOCKS                   files of so many blocks each, when what is free lies in single blocks
 //   disk digest                          one line per file, to compare two systems
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -353,6 +354,25 @@ static void full(double seconds, int threads, u64 seed) {
     if (refusals < 10) WRONG("it never ran full");
     printf("full: %ld made, %ld refused, wrong %d\n", all, refusals, bad);
 }
+// ---- files in scraps. The disk is filled with files of one block, and every second one goes again. Then each block of a new
+// file lies alone, and its list of blocks doesn't fit into the inode: those lists must not take what was promised to others.
+static void scraps(int blocks) {
+    struct filler t = {0, 0, 0, 0, calloc(KEPT + 1, sizeof(struct kept)), 0}; char a[300], b[4096]; int ones, d;
+    sprintf(a, "%s/full", base); MUST(mkdir(a, 0755)); sprintf(a, "%s/full/0", base); MUST(mkdir(a, 0755));
+    for (int most = 1; most; most = most == 1 ? blocks : 0) {
+        for (ones = t.n; t.n < KEPT; ) {
+            struct kept *k = &t.k[t.n]; if (t.n % 500 == 0) { sprintf(a, "%s/full/0/%d", base, t.n / 500); if (access(a, F_OK) && mkdir(a, 0755)) break; }
+            full_name(a, 0, t.n); if ((d = open(a, O_CREAT | O_EXCL | O_WRONLY, 0644)) < 0) break;
+            k->kind = k->step = 1; while (k->blocks < most && (full_block(b, 0, t.n, k->blocks), write(d, b, 4096) == 4096)) k->blocks++;
+            close(d), t.n++; if (k->blocks < most) break;
+        }
+        if (errno != ENOSPC) WRONG("no file more: %s", strerror(errno));
+        if (most == 1 && blocks) { sync(); for (int i = 0; i < t.n; i += 2) full_away(&t, i); sync(); }
+    }
+    d = open(base, O_RDONLY); if (syncfs(d)) WRONG("syncfs: %s", strerror(errno));
+    close(d); MUST(umount("/w")); MUST(mount("/dev/vda", "/w", "ext4", 0, 0)); full_check(&t);
+    printf("scraps: %d files of one block, then %d of %d, wrong %d\n", ones, t.n - ones, blocks, bad); empties(&t);
+}
 static void digest(const char *p, int top) {
     struct stat s; MUST(lstat(p, &s));
     u64 h = 14695981039346656037u; static char b[65536]; long r = 0;
@@ -374,6 +394,7 @@ int main(int argc, char **argv) {
     if (!strcmp(what, "crash")) { crash(x, y); tcdrain(1); if (own) sleep(1); return 0; }
     if (!strcmp(what, "check")) check(x, y);
     if (!strcmp(what, "full")) full(x, y ? y : 4, z);
+    if (!strcmp(what, "scraps")) scraps(x);
     if (!strcmp(what, "together")) together(x, y ? y : 4, z);
     if (!strcmp(what, "stress")) {
         for (u64 i = 0; i < y; i++) if (!fork()) stress_one(x, i, z);

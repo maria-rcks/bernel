@@ -650,13 +650,8 @@ fn links_less(dir: u64) needs { Hw } {
 /// Whether another subdirectory can be counted.
 fn links_fit(dir: u64) -> bool needs { Hw } { Hw.r64(dir + N_LINKS) < LINKS_MOST_4 - 1 || Hw.r64(x4(dir) + X4_WRITABLE) & WRITE_LINKS != 0 }
 
-/// Whether it is worth trying again after `e`: something freed a moment ago can be had once that is safe. Not inside a
-/// change.
-fn room_came(fs: u64, e: Errno) -> bool needs { Hw } fails { Errno } {
-    if e.code != ENOSPC.code || !frees_wait(fs) { return false }
-    journal_save_all(fs)?
-    true
-}
+/// Whether it is worth trying again after `e`. Not inside a change.
+fn room_came(fs: u64, e: Errno) -> bool needs { Hw } fails { Errno } { e.code == ENOSPC.code && room_gather(fs)? }
 
 pub fn ext4_make(dir: u64, t: Bytes, mode: u64, device: u64, target: Bytes) -> u64 needs { Hw } fails { Errno } {
     try { make_once(dir, t, mode, device, target)? } catch { e => {

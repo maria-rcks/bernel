@@ -28,6 +28,7 @@ stress nvme-nearly-named "$nvme" read 35 'init=/disk write=test- -- stress 2 4 1
 wait
 # It runs full from several sides, and what was written stays.
 SIZE=100M CACHE=unsafe CPUS=8 stress nvme-full "$nvme" write 33 'init=/disk write=test-1 -- full 6 8 1' &
+SIZE=60M CACHE=unsafe CPUS=2 stress sata-scraps "$sata" write 33 'init=/disk write=test-1 -- scraps 5' &
 SIZE=60M CACHE=unsafe CPUS=2 stress sata-full "$sata" write 33 'init=/disk write=test-1 -- full 6 3 2' &
 # One thread saves a file while another names it, and both write its inode.
 CACHE=unsafe CPUS=4 stress nvme-together "$nvme" write 33 'init=/disk write=test-1 -- together 10 2 1' &
