@@ -17,6 +17,7 @@ stress() {
   [ $? = "$4" ] || fine=1
   after=$(md5sum < "$img"); e2fsck -fn "$img" > /dev/null 2>&1 || fine=1
   if [ "$3" = read ]; then [ "$before" = "$after" ] && grep -qa 'only read' "$log" || fine=1; else grep -qa 'done, wrong 0' "$log" || fine=1; fi
+  [ -z "${SAYS:-}" ] || grep -qa "$SAYS" "$log" || fine=1
   say $fine "$1" "$log"; rm -f "$img"
 }
 all='init=/disk write=test-1 -- stress 8 16 1'
@@ -41,6 +42,9 @@ CPUS=8 stress nvme-few-queues "$nvme,max_ioqpairs=2,mdts=3" write 33 "$all" &
 stress sata-32-bits "$sata" write 33 "sata=32 $all" &
 # As a firmware may leave them: the disks asleep, and the bridge in front of one closed.
 stress nvme-asleep "-device pcie-root-port,id=bridge,chassis=1 $nvme,bus=bridge" write 33 "pci=asleep $few" &
+# A disk that forgets a command while many others run: it is started anew, and nothing gets lost.
+SAYS='was started anew' stress nvme-forgets "$nvme" write 33 'forgets=300 init=/disk write=test-1 -- stress 26 4 1' &
+SAYS='was started anew' stress sata-forgets "$sata" write 33 'forgets=300 init=/disk write=test-1 -- stress 36 4 1' &
 CPUS=1 stress nvme-one-processor "$nvme" write 33 "$all" &
 CPUS=4 stress nvme-apart "$nvme" write 33 "defend=all $all" &
 wait
@@ -62,8 +66,9 @@ chmod +x "$d/r/t.sh"; (cd "$d/r" && find . -mindepth 1 | sed 's/^..//' | cpio --
 # name, drive, device, script, text that must appear
 bad() {
   local log=$d/$1.txt fine=0
-  ARCHIVE=$d/bad QEMU_MORE="$2 $3" CPUS=2 MEM=${MEM:-512M} timeout 57 tools/run.sh init=/t.sh write=test-1 ${MORE:-} -- "$4" > "$log" 2>&1 < /dev/null || true
+  ARCHIVE=$d/bad QEMU_MORE="$2 $3" CPUS=2 MEM=${MEM:-512M} timeout ${LIMIT:-57} tools/run.sh init=/t.sh write=test-1 ${MORE:-} -- "$4" > "$log" 2>&1 < /dev/null || true
   grep -qa 'script done' "$log" && ! grep -qa panic "$log" && grep -qaE "$5" "$log" || fine=1
+  [ -z "${SAYS:-}" ] || grep -qa "$SAYS" "$log" || fine=1
   say $fine "$1" "$log"
 }
 fails() { # event, image, sector
@@ -93,6 +98,9 @@ bad sata-slow "$(takes 1500000000)" "$sata" one 'an answer' &
 # A controller that only knows 32 bits of an address, in a machine with more memory than that.
 MEM=5G MORE=sata=32 bad sata-32-bits-5G "$(takes 0)" "$sata" one "can't reach memory past 4 GiB" &
 MEM=5G bad sata-5G "$(takes 0)" "$sata" one 'an answer' &
+# It forgets the same command twice. Then only that one fails, and the disk goes on.
+SAYS='twice and has failed' LIMIT=90 MORE='forgets=20 forgets=twice' bad nvme-forgets-twice "$(takes 0)" "$nvme" read '^0' &
+SAYS='twice and has failed' LIMIT=120 MORE='forgets=20 forgets=twice' bad sata-forgets-twice "$(takes 0)" "$sata" read '^0' &
 # It gives up after 20 seconds. QEMU holds the processor until its own time is over, so that can't be much later.
 bad nvme-silent "$(takes 26000000000)" "$nvme" one 'is switched off' &
 wait

@@ -121,6 +121,8 @@ const R_PIECES: u64 = 48
 const R_BATCH: u64 = 56
 /// Where the last piece ends in memory, to make one of two that touch.
 const R_END: u64 = 64
+/// How often the disk left it without an answer. For `metal/`.
+pub const R_TRIES: u64 = 72
 pub const R_PAGES: u64 = 128
 const R_TABLE: u64 = 640
 /// Frames per request, and so its longest: 256 KiB.

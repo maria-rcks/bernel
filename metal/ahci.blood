@@ -25,7 +25,14 @@ const AP_BROKEN: u64 = 40
 const AP_ERROR: u64 = 48
 const AP_FAILED: u64 = 56
 const AP_WRITES: u64 = 64
-const AP_WAITING: u64 = 96
+/// Whether it ever answered a request, how many in a row it left without an answer also the second time, and when it last moved.
+const AP_LIVED: u64 = 72
+const AP_SILENT: u64 = 80
+const AP_MOVED: u64 = 88
+/// For `forgets=`, see [[answer_forgotten]]: what is left to count, and the number whose answer counts as not given, plus 1.
+const AP_FORGETS: u64 = 104
+const AP_FORGOTTEN: u64 = 112
+const AP_WAITING: u64 = 320
 const AP_TABLES: u64 = 128
 const AP_REQUESTS: u64 = 192
 const AP_SENT: u64 = 256
@@ -120,12 +127,12 @@ fn port_stop(r: u64) -> bool needs { Hw } {
     register_until(r + PORT_COMMAND, 0x4000, 0, 600)
 }
 
-/// Let a stopped port go on, after a reset of the disk's end when it is still busy.
-fn port_go(r: u64) -> bool needs { Hw } {
+/// Let a stopped port go on, after a reset of the disk's end with `anew` or when it is still busy.
+fn port_go(r: u64, anew: bool) -> bool needs { Hw } {
     Hw.vw32(r + PORT_ERRORS, 0xffff_ffff)
     Hw.vw32(r + PORT_IS, 0xffff_ffff)
     Hw.vw32(r + PORT_COMMAND, Hw.vr32(r + PORT_COMMAND) | 0x16)
-    if Hw.vr32(r + PORT_TASK) & 0x88 != 0 {
+    if anew || Hw.vr32(r + PORT_TASK) & 0x88 != 0 {
         Hw.vw32(r + PORT_LINK_CONTROL, (Hw.vr32(r + PORT_LINK_CONTROL) & 0xffff_fff0) | 1)
         usb_sleep(2)
         Hw.vw32(r + PORT_LINK_CONTROL, Hw.vr32(r + PORT_LINK_CONTROL) & 0xffff_fff0)
@@ -145,6 +152,7 @@ fn ahci_port(c: u64, p: u64, depth: u64) needs { Hw } fails { Errno } {
     let lists = metal_frame()?
     Hw.w64(q + AP_REGISTERS, r)
     Hw.w64(q + AP_LISTS, lists)
+    Hw.w64(q + AP_FORGETS, option_number("forgets=", 0))
     for i in 0..AHCI_DEPTH / 2 {
         let two = metal_frame()?
         Hw.w64(q + AP_TABLES + i * 16, two)
@@ -157,7 +165,7 @@ fn ahci_port(c: u64, p: u64, depth: u64) needs { Hw } fails { Errno } {
     Hw.vw32(r + 8, (lists + 1024 - DIRECT & 0xffff_ffff).to_u32())
     Hw.vw32(r + 12, (lists - DIRECT >> 32).to_u32())
     Hw.fence()
-    if !port_go(r) { fail ETIMEDOUT }
+    if !port_go(r, false) { fail ETIMEDOUT }
     // Only plain disks: not a drive for discs, nor a box with several disks.
     if Hw.vr32(r + 0x24) != 0x101 {
         let _ = port_stop(r)
@@ -261,6 +269,8 @@ fn ahci_put(q: u64, r: u64, kind: u64) -> bool needs { Hw } {
     }
     Hw.w64(q + AP_REQUESTS + i * 8, r)
     Hw.w64(q + AP_SENT + i * 8, nanos())
+    // A port that did nothing begins to now.
+    if Hw.r64(q + AP_MOVED) == 0 { Hw.w64(q + AP_MOVED, nanos()) }
     Hw.w64(q + AP_USED, Hw.r64(q + AP_USED) | (1 << i))
     Hw.fence()
     // While an error is being cleared up, the thread sends this one together with the rest.
@@ -296,19 +306,31 @@ fn port_done(q: u64) needs { Hw } {
     if Hw.r64(q + AP_ERROR) == 0 && Hw.r64(q + AP_BROKEN) == 0 {
         let left = Hw.vr32(r + PORT_ISSUED).to_u64()
         for i in 0..AHCI_DEPTH {
-            if ahci_has(q, i) && (left >> i) & 1 == 0 {
+            if ahci_has(q, i) && (left >> i) & 1 == 0 && Hw.r64(q + AP_FORGOTTEN) != i + 1 {
+                if answer_forgotten(q + AP_FORGETS, Hw.r64(q + AP_REQUESTS + i * 8)) { Hw.w64(q + AP_FORGOTTEN, i + 1); continue }
                 done[n] = Hw.r64(q + AP_REQUESTS + i * 8)
                 n += 1
                 ahci_free(q, i)
             }
         }
-        if n != 0 { Hw.w64(q + AP_FAILED, 0) }
+        if n != 0 {
+            Hw.w64(q + AP_FAILED, 0)
+            Hw.w64(q + AP_LIVED, 1)
+            Hw.w64(q + AP_SILENT, 0)
+            Hw.w64(q + AP_MOVED, if ahci_idle(q) { 0 } else { nanos() })
+        }
     }
     unlock(q + AP_LOCK, flags)
     for i in 0..n { request_finished(done[i], true) }
     if n != 0 { wake(q + AP_WAITING, OUT, EVERYONE) }
     // The thread clears up.
     if Hw.vr64(q + AP_ERROR) != 0 { usb_interrupt() }
+}
+
+/// Whether the port has nothing to do.
+fn ahci_idle(q: u64) -> bool needs { Hw } {
+    for i in 0..AHCI_DEPTH { if ahci_has(q, i) { return false } }
+    true
 }
 
 fn ahci_free(q: u64, i: u64) needs { Hw } {
@@ -329,7 +351,7 @@ pub fn ahci_look(slow: bool) needs { Hw } {
                     let sent = Hw.vr64(q + AP_SENT + i * 8)
                     if ahci_has(q, i) && nanos() > sent + 1_000_000_000 {
                         port_done(q)
-                        if ahci_has(q, i) && Hw.vr64(q + AP_SENT + i * 8) == sent && nanos() > sent + 30_000_000_000 { late = true }
+                        if ahci_has(q, i) && Hw.vr64(q + AP_SENT + i * 8) == sent && nanos() > larger(sent, Hw.vr64(q + AP_MOVED)) + 30_000_000_000 { late = true }
                     }
                 }
                 if late { Hw.vw64(q + AP_ERROR, 2) }
@@ -340,39 +362,62 @@ pub fn ahci_look(slow: bool) needs { Hw } {
     }
 }
 
-/// Something failed: stop the port, say so to the command it was at, and send the others again (6.2.2).
+/// How many requests in a row may stay without an answer, each also the second time, before a disk is given up.
+const AHCI_SILENT_MOST: u64 = 3
+
+/// Something failed: stop the port, say so to the command it was at, and send the others again (6.2.2). When it was silence,
+/// that command gets a second try as well, after a reset of the disk. Then it has failed, and only it.
 fn port_repair(q: u64) needs { Hw } {
     let r = Hw.r64(q + AP_REGISTERS)
-    // The one it was at.
+    // The one it was at. Commands are worked off one by one, so the others have only waited.
     let at = (Hw.vr32(r + PORT_COMMAND) >> 8).to_u64() & 31
     let silent = Hw.vr64(q + AP_ERROR) == 2
     let stopped = port_stop(r)
     let tries = Hw.r64(q + AP_FAILED) + 1
-    Hw.w64(q + AP_FAILED, tries)
-    let good = stopped && tries < 16 && port_go(r)
-    if good && silent {
-        // The reset in between ended what it was still at. That was its last chance: each more would cost 30 seconds.
+    if !silent { Hw.w64(q + AP_FAILED, tries) }
+    // One that never answered anything isn't worth the time.
+    let hope = !silent || (Hw.r64(q + AP_LIVED) != 0 && Hw.r64(q + AP_SILENT) < AHCI_SILENT_MOST)
+    // The reset in between ends what the disk was still at.
+    let good = stopped && tries < 16 && port_go(r, silent)
+    if good && !hope {
         stopped = port_stop(r)
         good = false
     }
     let bad: [u64; 8] = [0; 8]
     let bads: u64 = 0
     let flags = lock_irq(q + AP_LOCK)
+    if silent {
+        let forgotten = Hw.r64(q + AP_FORGOTTEN)
+        if forgotten != 0 { at = forgotten - 1 }
+        Hw.w64(q + AP_FORGOTTEN, 0)
+        // Without a word about which it was at, it was the oldest.
+        if at >= AHCI_DEPTH || !ahci_has(q, at) { for i in 0..AHCI_DEPTH { if ahci_has(q, i) && (at >= AHCI_DEPTH || !ahci_has(q, at) || Hw.r64(q + AP_SENT + i * 8) < Hw.r64(q + AP_SENT + at * 8)) { at = i } } }
+    }
+    let fails = true
+    if silent && good && at < AHCI_DEPTH && ahci_has(q, at) {
+        let request = Hw.r64(q + AP_REQUESTS + at * 8)
+        let n = Hw.r64(request + R_TRIES) + 1
+        Hw.w64(request + R_TRIES, n)
+        fails = n >= 2
+        if fails { Hw.w64(q + AP_SILENT, Hw.r64(q + AP_SILENT) + 1) }
+    }
     if !good { Hw.w64(q + AP_BROKEN, 1) }
     let again: u64 = 0
     for i in 0..AHCI_DEPTH {
         if !ahci_has(q, i) { continue }
         let request = Hw.r64(q + AP_REQUESTS + i * 8)
         // Some of the others may have finished, and some never began. All go again: doing the same twice does no harm.
-        if good && i != at { again = again | (1 << i); Hw.w64(q + AP_SENT + i * 8, nanos()) } else {
+        if good && (i != at || !fails) { again = again | (1 << i); Hw.w64(q + AP_SENT + i * 8, nanos()) } else {
             // Without the port stopped its memory isn't ours, and nobody may use it again.
             if stopped { bad[bads] = request; bads += 1; ahci_free(q, i) }
         }
     }
+    Hw.w64(q + AP_MOVED, if again == 0 { 0 } else { nanos() })
     Hw.w64(q + AP_ERROR, 0)
     if good && again != 0 { Hw.fence(); Hw.vw32(r + PORT_ISSUED, again.to_u32()) }
     unlock(q + AP_LOCK, flags)
-    if !good { log("a SATA disk stopped working and is switched off") }
+    if !good { log("a SATA disk stopped working and is switched off") } else { if silent { log("a SATA disk stopped answering and was started anew") } }
+    if silent && good && bads != 0 { log("  one command stayed without an answer twice and has failed") }
     for i in 0..bads { request_finished(bad[i], false) }
     wake(q + AP_WAITING, OUT, EVERYONE)
 }

@@ -40,6 +40,14 @@ pub fn metal_send(disk: u64, r: u64) needs { Hw } fails { Errno } {
     if Hw.r64(disk + K_DRIVER) == DRIVER_NVME { nvme_send(disk, r)? } else { ahci_send(disk, r)? }
 }
 
+/// Whether an answer to request `r` counts as not given, to test with: `forgets=300` does that with the 300th of each disk, as
+/// if the disk had forgotten the command, and with `forgets=twice` besides also with the next one to the same request. `at`
+/// counts down to it.
+fn answer_forgotten(at: u64, r: u64) -> bool needs { Hw } {
+    if Hw.vr64(at) == 0 { return Hw.r64(r + R_TRIES) == 1 && has_word("forgets=twice") }
+    Hw.add64(at, NONE) == 1
+}
+
 /// A disk is done with a request. Says so with interrupts off, as an interrupt would.
 fn request_finished(r: u64, ok: bool) needs { Hw } {
     let flags = Hw.irq_save()
