@@ -658,8 +658,7 @@ fn tcp_timer(t: u64, now: u64) needs { Hw } {
     // The way may take less than when the connection began. Then nothing longer gets through.
     let now_most = tcp_mss_of(t)
     if now_most < Hw.r64(t + TC_MSS) {
-        Hw.w64(t + TC_MSS, now_most)
-        Hw.w64(t + TC_LONGEST, now_most)
+        tcp_fits(t, now_most)
     }
     if tries == 1 { Hw.w64(t + TC_SLOW_FROM, larger(tcp_underway(t) / 2, 2 * Hw.r64(t + TC_MSS))) }
     Hw.w64(t + TC_UNDERWAY_MOST, Hw.r64(t + TC_MSS))
@@ -1045,6 +1044,49 @@ fn tcp_begin(t: u64, here: Peer, there: Peer) needs { Hw } {
     Hw.w64(t + TC_SAME, 0)
 }
 
+/// How long segments may be.
+fn tcp_fits(t: u64, mss: u64) needs { Hw } {
+    Hw.w64(t + TC_MSS, mss)
+    // As many whole ones as fit into what a card cuts.
+    let to = addr_at(t + I_THERE)
+    Hw.w64(t + TC_LONGEST, if !is_loop(to) && addr_cuts(to) { larger((MSS_LOOP - 100) / mss, 1) * mss } else { mss })
+}
+
+/// A router says that a packet of a connection was too long: the one that began at `at`.
+pub fn tcp_too_big(here: Peer, there: Peer, at: u64, most: u64) needs { Hw } {
+    let e = entry_look(here, there)
+    if e == 0 || Hw.r64(e + EN_OLD) != 0 { return }
+    let t = Hw.r64(e + EN_WHOSE)
+    let p = packet_new(there, here, TOO_BIG)
+    if p == 0 { return }
+    Hw.w64(p + P_SEQ, at)
+    Hw.w64(p + P_MSS, most)
+    if tcp_enter_with(t, p) {
+        tcp_segment(t, p)
+        tcp_leave(t)
+    }
+}
+
+/// The same, with the connection held. Only what is under way can have been too long, and nobody far away knows what that is
+/// (RFC 5927). All of it goes again, in pieces that fit.
+fn tcp_smaller(t: u64, p: u64) needs { Hw } {
+    let s = state(t)
+    if s < ST_OPEN || s == ST_CLOSED { return }
+    let open = Hw.r64(t + TC_FIRST_OPEN)
+    let next = Hw.r64(t + TC_NEXT_OUT)
+    let at = near(Hw.r64(p + P_SEQ), open)
+    if at < open || at >= next { return }
+    way_narrow(addr_at(t + I_THERE), Hw.r64(p + P_MSS))
+    let mss = tcp_mss_of(t)
+    if mss >= Hw.r64(t + TC_MSS) { return }
+    tcp_fits(t, mss)
+    Hw.w64(t + TC_TIMED_AT, 0)
+    Hw.w64(t + TC_AGAIN, open)
+    Hw.w64(t + TC_AGAIN_END, next)
+    Hw.w64(t + TC_RECOVER, next)
+    tcp_out(t, false)
+}
+
 /// What the other side's first packet says.
 fn tcp_hears(t: u64, p: u64) needs { Hw } {
     let next = (1 << 32) + Hw.r64(p + P_SEQ) + 1
@@ -1054,15 +1096,12 @@ fn tcp_hears(t: u64, p: u64) needs { Hw } {
     Hw.w64(t + TC_CONFIRMED, next)
     let its = Hw.r64(p + P_MSS)
     let mss = smaller(if its == 0 { MSS_LEAST } else { larger(its, 64) }, tcp_mss_of(t))
-    Hw.w64(t + TC_MSS, mss)
     Hw.w64(t + TC_UNDERWAY_MOST, 10 * mss)
     let shift = Hw.r64(p + P_SHIFT)
     Hw.w64(t + TC_SHIFT, if shift == NONE { 0 } else { smaller(shift, 14) })
     if shift == NONE { Hw.w64(t + TC_OWN_SHIFT, NONE) }
     if Hw.r64(p + P_SACKS_KNOWN) == 0 { Hw.w64(t + TC_RANGES, 0) }
-    // As many whole segments as fit into what a card cuts.
-    let to = addr_at(t + I_THERE)
-    Hw.w64(t + TC_LONGEST, if !is_loop(to) && addr_cuts(to) { larger((MSS_LOOP - 100) / mss, 1) * mss } else { mss })
+    tcp_fits(t, mss)
     Hw.w64(t + TC_EDGE, Hw.r64(t + TC_FIRST_OPEN) + 1 + Hw.r64(p + P_WINDOW))
     Hw.w64(t + TC_HEARD, nanos())
 }
@@ -1071,6 +1110,11 @@ fn tcp_hears(t: u64, p: u64) needs { Hw } {
 fn tcp_segment(t: u64, p: u64) needs { Hw } {
     let s = state(t)
     let flags = Hw.r64(p + P_FLAGS)
+    if flags & TOO_BIG != 0 {
+        tcp_smaller(t, p)
+        packet_free(p)
+        return
+    }
     if s == ST_ASKED {
         tcp_answered(t, p, flags)
         packet_free(p)

@@ -4,6 +4,7 @@
 # Usage: test/wire.sh [bernel's extra options, like net=rough]
 #        CARD=e1000e test/wire.sh: bernel has that card of QEMU's
 #        MTU=1280 test/wire.sh: the longest packet, as in a tunnel. Whatever it is, no frame on the cable may be longer
+#        test/wire.sh narrow: a router at the other end passes on no packet over 1280 bytes, and says so
 #        test/wire.sh pulled: the cable is pulled out of bernel's card for two seconds
 #        test/wire.sh hostile: bernel damages every frame it gets, and Linux at the other end keeps it busy
 cd "$(dirname "$0")/.."
@@ -54,6 +55,20 @@ if [ "$1" = hostile ]; then
   pkill -f "127.0.0.1:$port"; wait
   if grep -qa 'still here' "$dir/a" && grep -qa 'all ok' "$dir/a"; then echo "ok   wire: damaged frames"; exit 0; fi
   echo "FAIL wire: damaged frames"; grep -a -A14 'panic\|not given back' "$dir/a" | head -30; tail -3 "$dir/a"; exit 1
+fi
+if [ "$1" = narrow ]; then
+  port=$((p + 3)); more=; dump=$dir/n.pcap
+  boot Linux listen narrow 10.9.0.1 10.9.0.2 1 > "$dir/s" & serves "$dir/s"; boot bernel connect ask 10.9.0.2 10.9.0.1 2 > "$dir/a"; pkill -f "127.0.0.1:$port"; wait
+  # Frames of TCP that bernel sent more than half a second after the first word of the router, and how many were longer.
+  r=$(python3 -I -c 'import struct, sys
+d = open(sys.argv[1], "rb").read(); at = 24; said = None; later = long = 0
+while at + 16 <= len(d):
+    s, u, kept, size = struct.unpack_from("<IIII", d, at); f = d[at + 16:at + 16 + kept]; at += 16 + kept; t = s + u / 1e6
+    if len(f) > 36 and f[12:14] == b"\x08\0" and f[23] == 1 and f[34:36] == b"\x03\x04" and said is None: said = t
+    if said and t > said + .5 and f[11] == 2 and f[12:14] == b"\x08\0" and f[23] == 6: later += 1; long += size > 1294
+print("said" if said else "never", "enough" if later > 200 else later, long)' "$dump.connect")
+  if [ "$r" = "said enough 0" ] && [ "$(grep -ac 'wrong: 0' "$dir/a")" = 4 ] && grep -qa 'all ok' "$dir/a"; then echo "ok   wire: a router passes on only 1280 bytes, ${CARD:-virtio-net-pci}"; exit 0; fi
+  echo "FAIL wire: a router passes on only 1280 bytes, ${CARD:-virtio-net-pci}: $r"; grep -av '  0x' "$dir/a" | tail -12; exit 1
 fi
 if [ "$1" = pulled ]; then
   port=$((p + 3)); more=; mkfifo "$dir/keys.in" "$dir/keys.out"

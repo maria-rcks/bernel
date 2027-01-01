@@ -53,6 +53,8 @@ const LINKS_NEIGHBORS: u64 = 4096 - 88
 const LINKS_NEIGHBOR_LOCK: u64 = 4096 - 112
 /// The first packet socket and a lock, see `io/tap.blood`.
 pub const LINKS_TAPS: u64 = 4096 - 144
+/// The frame of ways that are narrower than their link, see [[way_narrow]].
+const LINKS_NARROW: u64 = 4096 - 184
 /// The same for raw sockets, see `io/raw.blood`.
 pub const LINKS_RAWS: u64 = 4096 - 176
 const LINKS_ONLY: u64 = 15
@@ -65,6 +67,7 @@ pub fn links_start() needs { Hw } {
     let at = DIRECT + frame()
     Hw.w64(at + LINKS_ADDRESSES, DIRECT + frame())
     Hw.w64(at + LINKS_ROUTES, DIRECT + frame())
+    Hw.w64(at + LINKS_NARROW, DIRECT + frame())
     let neighbors = frames_run(16)
     if neighbors == 0 { panic("no memory for the table of neighbors") }
     Hw.zero(DIRECT + neighbors, 16 * PAGE)
@@ -308,7 +311,45 @@ pub fn addr_from(to: Addr) -> Addr needs { Hw } fails { Errno } {
 /// The longest packet, with its IP header, on the way to an address.
 pub fn addr_mtu(to: Addr) -> u64 needs { Hw } {
     if addr_ours(to) { return 65536 }
-    try { Hw.r64(way_to(to)?.link + LK_MTU) } catch { Errno { .. } => 1500 }
+    smaller(try { Hw.r64(way_to(to)?.link + LK_MTU) } catch { Errno { .. } => 1500 }, narrow_limit(to))
+}
+
+// ---- ways that are narrower further on than where they begin, as a router told us (RFC 1191). 64 places of 64 bytes, found
+// by the address: it, the longest packet, and until when that counts. Readers take no lock
+
+const NARROWS: u64 = 64
+/// Then it is tried again whether more gets through.
+const NARROW_FOR: u64 = 600_000_000_000
+/// Nobody needs to pass on less than this, and whoever claims so wants us to send many tiny packets.
+const NARROW_LEAST: u64 = 552
+
+fn narrow_at(to: Addr) -> u64 needs { Hw } { Hw.r64(global(V_LINKS) + LINKS_NARROW) + mix(global(V_SECRET) ^ to.hi ^ to.lo) % NARROWS * 64 }
+
+/// The longest packet that got through to an address, or [[NONE]] when nobody complained.
+fn narrow_limit(to: Addr) -> u64 needs { Hw } {
+    let e = narrow_at(to)
+    let until = Hw.load_acq64(e + 24)
+    if until == 0 || !addr_same(addr_at(e), to) { return NONE }
+    let most = Hw.vr64(e + 16)
+    // Was it still about that address?
+    Hw.fence()
+    if Hw.vr64(e + 24) != until || until < nanos() { NONE } else { most }
+}
+
+/// A router on the way to `to` passes on no packet longer than `most`, or doesn't say how long it may be, with 0.
+pub fn way_narrow(to: Addr, most: u64) needs { Hw } {
+    let now = addr_mtu(to)
+    // Old routers only say that it was too long: then the next usual length below.
+    let limit = larger(if most != 0 { most } else { if now > 1492 { 1492 } else { if now > 1280 { 1280 } else { NARROW_LEAST } } }, NARROW_LEAST)
+    if limit >= now { return }
+    let e = narrow_at(to)
+    let flags = lock(neighbors_lock())
+    Hw.vw64(e + 24, 0)
+    Hw.fence()
+    addr_put(e, to)
+    Hw.w64(e + 16, limit)
+    Hw.store_rel64(e + 24, nanos() + NARROW_FOR)
+    unlock(neighbors_lock(), flags)
 }
 
 /// Whether the way to an address has a card that cuts long packets itself.

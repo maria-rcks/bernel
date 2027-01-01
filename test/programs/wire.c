@@ -1,5 +1,5 @@
 // Two machines on one cable: each end is bernel or Linux, and either may serve. test/wire.sh runs it.
-//   wire serve|ask|bother|pulled OWN-ADDRESS OTHER-ADDRESS [seconds of bulk, in tenths [longest packet]]
+//   wire serve|ask|bother|pulled|narrow OWN-ADDRESS OTHER-ADDRESS [seconds of bulk, in tenths [longest packet]]
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -8,6 +8,7 @@
 #include <net/route.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <netpacket/packet.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -95,6 +96,14 @@ static void ask(double seconds) {
     // Until the other end has seen it: a machine that stops at once takes its last packets with it.
     s = joins(7009), read(s, buf, 1), close(s), puts("wire done"), fflush(stdout), sleep(3);
 }
+// Serve as well, but behind a router that passes on no packet over 1280 bytes: each longer one that comes is answered with a
+// router's word about it. The bytes arrive all the same, so what counts is how long the ones after that are.
+static unsigned sum(const unsigned char *b, int n) { unsigned s = 0; for (int i = 0; i < n; i += 2) s += b[i] << 8 | b[i + 1]; while (s >> 16) s = (s & 0xffff) + (s >> 16); return ~s & 0xffff; }
+static void narrow(void) {
+    if (fork()) return serve();
+    int in = socket(AF_PACKET, SOCK_DGRAM, htons(0x0800)), out = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP); struct sockaddr_in to = at(other, 0); unsigned char p[2048], m[36]; if (in < 0 || out < 0) say("WRONG: router", -1);
+    for (;;) { struct sockaddr_ll l; socklen_t k = sizeof l; long n = recvfrom(in, p, sizeof p, 0, (void *)&l, &k); if (n <= 1280 || l.sll_pkttype == PACKET_OUTGOING || p[9] != 6) continue; memset(m, 0, 8), m[0] = 3, m[1] = 4, m[6] = 1280 >> 8, m[7] = 1280 & 255, memcpy(m + 8, p, 28); unsigned s = sum(m, 36); m[2] = s >> 8, m[3] = s; sendto(out, m, 36, 0, (void *)&to, sizeof to); }
+}
 // The cable is pulled out and put back in the middle of a stream: the card says so, and the stream goes on.
 static int runs(void) { int s = socket(AF_INET, SOCK_DGRAM, 0); struct ifreq r = {0}; strcpy(r.ifr_name, "eth0"), ioctl(s, SIOCGIFFLAGS, &r), close(s); return !!(r.ifr_flags & IFF_RUNNING); }
 static void pulled(void) {
@@ -108,6 +117,6 @@ static void pulled(void) {
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0); if (argc < 4) return 2; own = argv[2], other = argv[3]; if (argc > 5) longest = atoi(argv[5]);
     if (strcmp(own, "-")) up("lo", 0), up("eth0", own);
-    if (!strcmp(argv[1], "serve")) serve(); else if (!strcmp(argv[1], "bother")) bother(); else if (!strcmp(argv[1], "pulled")) pulled(); else ask(argc > 4 ? atoi(argv[4]) / 10.0 : 0);
+    if (!strcmp(argv[1], "serve")) serve(); else if (!strcmp(argv[1], "narrow")) narrow(); else if (!strcmp(argv[1], "bother")) bother(); else if (!strcmp(argv[1], "pulled")) pulled(); else ask(argc > 4 ? atoi(argv[4]) / 10.0 : 0);
     tcdrain(1); return 0;
 }

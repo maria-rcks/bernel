@@ -181,6 +181,8 @@ pub const SYN: u64 = 2
 pub const RST: u64 = 4
 pub const PSH: u64 = 8
 pub const ACK: u64 = 16
+/// No packet but news about one: a router says that the one at P_SEQ was too long, and P_MSS is the longest it passes on.
+pub const TOO_BIG: u64 = 1 << 16
 
 /// A packet between two sides. 0 when there is no memory: then it is as good as lost, which every sender can stand.
 pub fn packet_new(from: Peer, to: Peer, flags: u64) -> u64 needs { Hw } {

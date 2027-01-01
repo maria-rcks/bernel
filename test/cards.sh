@@ -22,5 +22,6 @@ for c in e1000e igb rtl8139; do ACCEL=tcg one $c-emulated 1 "$(card a $c)" & don
 CPUS=1 one one-processor 1 "$(card a e1000e)" &
 wait
 [ -r out/vmlinuz ] || { echo "FAIL programs: no out/vmlinuz"; exit 1; }
+CARD=e1000e sh test/wire.sh narrow || touch "$d/failed"
 for c in e1000e igb rtl8139; do for t in "wire.sh" "dhcp.sh" "wire.sh pulled"; do CARD=$c sh test/$t || touch "$d/failed"; done; done
 [ ! -e "$d/failed" ]

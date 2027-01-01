@@ -659,6 +659,23 @@ fn icmp_in(c: u64, r: Rest) -> bool needs { Hw } {
             return true
         }
     }
+    // 3 and 4: a router had to cut it and must not. Anyone can claim that, so whoever sent it looks whether it is about something
+    // that is under way.
+    if kind == 3 && Hw.r8(r.at + 1) == 4 && r.row >= 8 + 20 + 8 {
+        let ip = r.at + 8
+        let head = (Hw.r8(ip).to_u64() & 0xf) * 4
+        if head < 20 || 8 + head + 8 > r.row || !addr_same(addr4(le32(ip + 12)), r.to) { return false }
+        let up = ip + head
+        let here = Peer { addr: r.to, port: turn16(le16(up)), given: true }
+        let there = Peer { addr: addr4(le32(ip + 16)), port: turn16(le16(up + 2)), given: true }
+        let most = turn16(le16(r.at + 6))
+        match Hw.r8(ip + 9).to_u64() {
+            IPPROTO_TCP => tcp_too_big(here, there, be32(up + 4), most),
+            IPPROTO_UDP => udp_too_big(here, there, most),
+            _ => return false,
+        }
+        return true
+    }
     false
 }
 
