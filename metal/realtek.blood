@@ -99,10 +99,30 @@ fn rt_start(dev: u64) needs { Hw } fails { Errno } {
         log_end(flags)
         fail ENOTSUP
     }
+    Hw.w64(c + CD_PLACE, dev)
+    Hw.w64(c + CD_REVISION, v)
     Hw.w64(c + CD_POLL, if r.old { 0xd9 } else { RT_POLL })
     // The old one goes around after 64, whatever its entries say.
     let size: u64 = if r.old { 64 } else { CARD_ENTRIES }
     Hw.w64(c + CD_SIZE, size)
+    rt_quiet(c)?
+    let address: u64 = 0
+    for i in 0..6 { address = address | (rt_r8(c, RT_ADDRESS + i) << (i * 8)) }
+    if address == 0 || address & 1 == 1 { fail ENODEV }
+    Hw.w64(c + CD_ADDRESS, address)
+
+    for a in [CD_IN, CD_OUT, CD_IN_FRAMES, CD_OUT_FRAMES] { Hw.w64(c + a, metal_frame()?) }
+    for i in 0..size { Hw.w64(Hw.r64(c + CD_IN_FRAMES) + i * 8, metal_frame()? - DIRECT) }
+    rt_on(c)?
+    let heard = try { message_plain(dev, c, IS_CARD)?; true } catch { Errno { .. } => false }
+    if heard { Hw.w64(c + CD_CALLS, 1) } else { note("a network card without message interrupts") }
+    card_listens(c)
+    card_enter(c, dev, "Realtek ")
+}
+
+/// Reset it. Nothing of memory is touched after that.
+fn rt_quiet(c: u64) needs { Hw } fails { Errno } {
+    let r = rt_revision(Hw.r64(c + CD_REVISION))
     // Let nothing more in, and reset. Its address stays.
     rt_w16(c, RT_MASK, 0)
     card_w(c, RT_IN_CONTROL, card_r(c, RT_IN_CONTROL) & 0xffff_fff0)
@@ -111,13 +131,12 @@ fn rt_start(dev: u64) needs { Hw } fails { Errno } {
     rt_w8(c, RT_COMMAND, 0x10)
     let end = nanos() + 100_000_000
     while rt_r8(c, RT_COMMAND) & 0x10 != 0 { if nanos() > end { fail ETIMEDOUT } else { usb_sleep(1) } }
-    let address: u64 = 0
-    for i in 0..6 { address = address | (rt_r8(c, RT_ADDRESS + i) << (i * 8)) }
-    if address == 0 || address & 1 == 1 { fail ENODEV }
-    Hw.w64(c + CD_ADDRESS, address)
+}
 
-    for a in [CD_IN, CD_OUT, CD_IN_FRAMES, CD_OUT_FRAMES] { Hw.w64(c + a, metal_frame()?) }
-    for i in 0..size { rt_give(c, i, metal_frame()? - DIRECT) }
+/// Bring it up after a reset, with the frames to fill that lie in its list.
+fn rt_on(c: u64) needs { Hw } fails { Errno } {
+    let r = rt_revision(Hw.r64(c + CD_REVISION))
+    for i in 0..Hw.r64(c + CD_SIZE) { rt_give(c, i, Hw.r64(Hw.r64(c + CD_IN_FRAMES) + i * 8)) }
     Hw.fence()
 
     rt_w8(c, RT_LOCK, 0xc0)
@@ -151,10 +170,7 @@ fn rt_start(dev: u64) needs { Hw } fails { Errno } {
         rt_phy(c, 0, 0x1200)
     }
     rt_w16(c, RT_WHY, 0xffff)
-    let heard = try { message_plain(dev, c, IS_CARD)?; true } catch { Errno { .. } => false }
-    // Packets in and out, errors, no room, and the cable.
-    if heard { rt_w16(c, RT_MASK, 0x3f); Hw.w64(c + CD_CALLS, 1) } else { note("a network card without message interrupts") }
-    card_enter(c, dev, "Realtek ")
+    if rt_r8(c, RT_COMMAND) == 0xff { fail EIO }
 }
 
 /// Give entry `i` of the ring for packets that come a frame to fill.
@@ -206,7 +222,7 @@ fn rt_go_on(c: u64, why: u64) needs { Hw } {
     // The last one is still the card's.
     let size = Hw.r64(c + CD_SIZE)
     let last = Hw.r64(c + CD_OUT) + (Hw.vr64(c + CD_OUT_AT) + size - 1) % size * 16
-    if Hw.load_acq32(last) >> 31 == 1 { rt_w8(c, RT_POLL, 0x40) }
+    if Hw.load_acq32(last) >> 31 == 1 && Hw.r64(c + CD_TOLD) == 0 { rt_w8(c, RT_POLL, 0x40) }
 }
 
 fn rt_link(c: u64) -> u64 needs { Hw } {

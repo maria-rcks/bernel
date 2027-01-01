@@ -28,6 +28,12 @@ const CD_SORT: u64 = 168
 const CD_SIZE: u64 = 184
 /// Whether its interrupts arrive. Without, whoever waits has to look by himself.
 const CD_CALLS: u64 = 192
+/// Its place on PCI, what Realtek calls it, and whether it is being started anew: then it is asked for nothing.
+const CD_PLACE: u64 = 200
+const CD_REVISION: u64 = 208
+const CD_ANEW: u64 = 216
+/// For `card=stuck`, to test with: how many packets it is still told of.
+const CD_TOLD: u64 = 224
 /// Two frames with the address behind each entry, 8 bytes each: those to fill, and those to send.
 const CD_IN_FRAMES: u64 = 152
 const CD_OUT_FRAMES: u64 = 160
@@ -135,6 +141,29 @@ fn card_start(dev: u64, sort: u64) needs { Hw } fails { Errno } {
     Hw.w64(c + CD_NEW, if new { 1 } else { 0 })
     Hw.w64(c + CD_SORT, sort)
     Hw.w64(c + CD_SIZE, CARD_ENTRIES)
+    Hw.w64(c + CD_PLACE, dev)
+    for a in [CD_IN, CD_OUT, CD_IN_FRAMES, CD_OUT_FRAMES] { Hw.w64(c + a, metal_frame()?) }
+    for i in 0..CARD_FILLED { Hw.w64(Hw.r64(c + CD_IN_FRAMES) + i * 8, metal_frame()? - DIRECT) }
+    card_on(c)?
+    let heard = try { message_plain(dev, c, IS_CARD)?; true } catch { Errno { .. } => false }
+    if heard { Hw.w64(c + CD_CALLS, 1) } else { log("a network card without message interrupts") }
+    card_listens(c)
+    card_enter(c, dev, "Intel ")
+}
+
+/// Let it call, if it can.
+fn card_listens(c: u64) needs { Hw } {
+    if Hw.r64(c + CD_CALLS) == 0 { return }
+    if is_realtek(c) { rt_w16(c, RT_MASK, 0x3f) } else { card_w(c, if Hw.r64(c + CD_NEW) == 1 { 0x1508 } else { 0xd0 }, 0x95) }
+}
+
+/// Reset the card and bring it up, with the frames to fill that lie in its list from the first place on.
+fn card_on(c: u64) needs { Hw } fails { Errno } {
+    let dev = Hw.r64(c + CD_PLACE)
+    let sort = Hw.r64(c + CD_SORT)
+    let new = Hw.r64(c + CD_NEW) == 1
+    let chipset = sort >= CARD_82579
+    let at = Hw.r64(c + CD_REGISTERS)
     // Quiet, no more reading or writing of memory, and then a reset. The firmware may have used it to start from.
     card_quiet(c)
     card_w(c, CR_IN_CONTROL, 0)
@@ -174,11 +203,7 @@ fn card_start(dev: u64, sort: u64) needs { Hw } fails { Errno } {
     for i in 0..128 { card_w(c, CR_MANY + i * 4, 0) }
     if new { for i in 0..128 { card_w(c, 0xa000 + i * 4, 0) } }
 
-    Hw.w64(c + CD_IN, metal_frame()?)
-    Hw.w64(c + CD_OUT, metal_frame()?)
-    Hw.w64(c + CD_IN_FRAMES, metal_frame()?)
-    Hw.w64(c + CD_OUT_FRAMES, metal_frame()?)
-    for i in 0..CARD_FILLED { card_give(c, i, metal_frame()? - DIRECT) }
+    for i in 0..CARD_FILLED { card_give(c, i, Hw.r64(Hw.r64(c + CD_IN_FRAMES) + i * 8)) }
     card_ring(c, CR_IN, Hw.r64(c + CD_IN))
     card_ring(c, CR_OUT, Hw.r64(c + CD_OUT))
     if new { card_w(c, CR_IN + 0xc, 0x0200_0002) }
@@ -209,16 +234,13 @@ fn card_start(dev: u64, sort: u64) needs { Hw } fails { Errno } {
         },
         _ => {},
     }
-
-    let heard = try { message_plain(dev, c, IS_CARD)?; true } catch { Errno { .. } => false }
-    if heard { card_w(c, if new { 0x1508 } else { 0xd0 }, 0x95); Hw.w64(c + CD_CALLS, 1) } else { log("a network card without message interrupts") }
-    card_enter(c, dev, "Intel ")
 }
 
 /// A card that works joins the list, and programs get a link for it, `eth0` and on. That is down until one switches it on, and
 /// nothing is sent or taken in before.
 fn card_enter(c: u64, dev: u64, maker: str) needs { Hw } {
     if link_new(LINK_METAL, c, Hw.r64(c + CD_ADDRESS), 1500) == 0 { log("more network cards than there are links: this one stays without") }
+    if has_word("card=stuck") { Hw.w64(c + CD_TOLD, 200) }
     Hw.w64(c + CD_NUMBER, metal(M_CARD_COUNT))
     Hw.w64(c + CD_NEXT, metal(M_CARDS))
     set_metal(M_CARDS, c)
@@ -271,6 +293,7 @@ pub fn card_address(c: u64) -> u64 needs { Hw } { Hw.r64(c + CD_ADDRESS) }
 
 /// Millions of bits a second the cable carries, or 0 when nothing is plugged in.
 pub fn card_link(c: u64) -> u64 needs { Hw } {
+    if Hw.vr64(c + CD_ANEW) != 0 { return 0 }
     if is_realtek(c) { return rt_link(c) }
     let s = card_r(c, CR_STATUS)
     if s == 0xffff_ffff || s & 2 == 0 { return 0 }
@@ -297,6 +320,10 @@ pub fn card_interrupt(c: u64) needs { Hw } {
 /// found damaged are dropped here.
 pub fn card_take(c: u64) -> (u64, u64) needs { Hw } {
     let flags = lock_irq(c + CD_LOCK)
+    if Hw.r64(c + CD_ANEW) != 0 {
+        unlock(c + CD_LOCK, flags)
+        return (0, 0)
+    }
     if is_realtek(c) {
         let (f, n) = rt_take(c)
         unlock(c + CD_LOCK, flags)
@@ -361,7 +388,7 @@ pub fn card_send(c: u64, pa: u64, len: u64) -> bool needs { Hw } {
     card_reap(c)
     let i = Hw.r64(c + CD_OUT_AT)
     let next = (i + 1) % Hw.r64(c + CD_SIZE)
-    let room = next != Hw.r64(c + CD_OUT_DONE)
+    let room = next != Hw.r64(c + CD_OUT_DONE) && Hw.r64(c + CD_ANEW) == 0
     if room {
         Hw.w64(Hw.r64(c + CD_OUT_FRAMES) + i * 8, pa)
         Hw.w64(c + CD_OUT_AT, next)
@@ -369,22 +396,77 @@ pub fn card_send(c: u64, pa: u64, len: u64) -> bool needs { Hw } {
         if is_realtek(c) {
             rt_put(c, i, pa, len)
             Hw.fence()
-            rt_w8(c, Hw.r64(c + CD_POLL), 0x40)
+            if card_tells(c) { rt_w8(c, Hw.r64(c + CD_POLL), 0x40) }
         } else {
             let e = Hw.r64(c + CD_OUT) + i * 16
             Hw.vw64(e, pa)
             // The end of the packet, add a checksum, and say when it is gone.
             if Hw.r64(c + CD_NEW) == 1 { Hw.vw64(e + 8, len | 0x2b30_0000 | (len << 46)) } else { Hw.vw64(e + 8, len | (0xb << 24)) }
             Hw.fence()
-            card_w(c, CR_OUT + 0x18, next)
+            if card_tells(c) { card_w(c, CR_OUT + 0x18, next) }
         }
     }
     unlock(c + CD_LOCK, flags)
     room
 }
 
+/// Whether the card is told of this packet. Only `card=stuck` keeps one from that, until it is started anew.
+fn card_tells(c: u64) -> bool needs { Hw } {
+    let left = Hw.r64(c + CD_TOLD)
+    if left == 0 { return true }
+    if left > 1 { Hw.w64(c + CD_TOLD, left - 1) }
+    left > 1
+}
+
+/// What it was given to send so far, and how much of that is gone: a card that is stuck doesn't get on. Both go around.
+pub fn card_gone(c: u64) -> u64 needs { Hw } { Hw.vr64(c + CD_OUT_DONE) }
+
+/// A card stopped sending: reset it and begin anew. What was on its way out is lost, and so is what came in just now. Only its
+/// own thread does this.
+pub fn card_anew(c: u64) needs { Hw } {
+    let flags = lock_irq(c + CD_LOCK)
+    Hw.w64(c + CD_ANEW, 1)
+    unlock(c + CD_LOCK, flags)
+    let ok = try { if is_realtek(c) { rt_quiet(c)? } else { card_halt(c)? }; true } catch { Errno { .. } => false }
+    // Until it is quiet it may still read and write those frames. Then it stays as it is, and the cable as if it were out.
+    if !ok { log("a network card stopped sending and can't be reset"); return }
+    let size = Hw.r64(c + CD_SIZE)
+    let sent = Hw.r64(c + CD_OUT_FRAMES)
+    let i = Hw.r64(c + CD_OUT_DONE)
+    while i != Hw.r64(c + CD_OUT_AT) {
+        frame_free(Hw.r64(sent + i * 8))
+        i = (i + 1) % size
+    }
+    // The frames to fill, from the first place on again. The ring to send from is free to put them in order.
+    let fills = Hw.r64(c + CD_IN_FRAMES)
+    let aside = Hw.r64(c + CD_OUT)
+    let count = if is_realtek(c) { size } else { CARD_FILLED }
+    for k in 0..count { Hw.w64(aside + k * 8, Hw.r64(fills + (Hw.r64(c + CD_IN_AT) + k) % size * 8)) }
+    Hw.copy(fills, aside, count * 8)
+    Hw.zero(Hw.r64(c + CD_IN), PAGE)
+    Hw.zero(Hw.r64(c + CD_OUT), PAGE)
+    for a in [CD_IN_AT, CD_OUT_AT, CD_OUT_DONE, CD_TOLD] { Hw.w64(c + a, 0) }
+    let on = try { if is_realtek(c) { rt_on(c)? } else { card_on(c)? }; true } catch { Errno { .. } => false }
+    log(if on { "a network card stopped sending and was started anew" } else { "a network card stopped sending and doesn't start again" })
+    if !on { return }
+    flags = lock_irq(c + CD_LOCK)
+    Hw.w64(c + CD_ANEW, 0)
+    unlock(c + CD_LOCK, flags)
+    card_listens(c)
+}
+
+/// Stop an Intel card from using memory.
+fn card_halt(c: u64) needs { Hw } fails { Errno } {
+    card_quiet(c)
+    card_w(c, CR_IN_CONTROL, 0)
+    card_w(c, CR_OUT_CONTROL, 8)
+    card_w(c, CR_CONTROL, card_r(c, CR_CONTROL) | 4)
+    if !register_until(Hw.r64(c + CD_REGISTERS) + CR_STATUS, 0x8_0000, 0, 100) { fail ETIMEDOUT }
+}
+
 /// Free the frames of packets that are gone.
 fn card_reap(c: u64) needs { Hw } {
+    if Hw.r64(c + CD_ANEW) != 0 { return }
     let i = Hw.r64(c + CD_OUT_DONE)
     while i != Hw.r64(c + CD_OUT_AT) {
         let e = Hw.r64(c + CD_OUT) + i * 16

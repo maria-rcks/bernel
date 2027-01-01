@@ -193,6 +193,8 @@ pub fn netcard_run(l: u64) needs { Hw } {
     let _ = Hw.add64(Hw.at_k_vars() + V_THREADS, NONE)
     let c = Hw.r64(l + LK_CARD)
     let was_up = false
+    let last: u64 = 0
+    let since = nanos()
     while true {
         let up = link_is_up(l)
         // What came while the link was down is old by now.
@@ -205,7 +207,13 @@ pub fn netcard_run(l: u64) needs { Hw } {
             continue
         }
         link_cable(l)
-        let _ = card_sends(c)
+        // A card that has something to send, with a cable in, and doesn't get on for five seconds is stuck.
+        let now = nanos()
+        let gone = card_gone(c)
+        if !card_sends(c) || card_gone(c) != gone || gone != last || !link_runs(l) {
+            last = card_gone(c)
+            since = now
+        } else { if now > since + 5_000_000_000 { card_anew(c); since = nanos() } }
         wait_add(card_queue(c), thread_waiter(), IN, this_thread())
         sleep_prepare()
         // A call may get lost, and some cards have none.
