@@ -318,7 +318,9 @@ pub fn swap_take(want: u64) -> (u64, u64) needs { Hw } {
     if want == 0 { return (0, 0) }
     while true {
         let (first, count) = swap_take_free(want)
-        if count != 0 || swap_kept_give(SWAP_RUN) == 0 { return (first, count) }
+        if count != 0 { return (first, count) }
+        // With no copies left, another processor may just have freed the slots of the last ones.
+        if swap_kept_give(SWAP_RUN) == 0 { return swap_take_free(want) }
     }
     (0, 0)
 }
