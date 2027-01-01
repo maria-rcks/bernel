@@ -1059,6 +1059,16 @@ fn attributes_free(n: u64) needs { Hw } fails { Errno } {
     let fs = x4(n)
     let block = Hw.r64(n + E4_ATTRIBUTES)
     if block == 0 { return }
+    // One at a time, with the lock of the list they are all on: two that go at once would both take one off the same count.
+    mutex_lock(fs + X4_ORPHANS)
+    let r: Result<u64, Errno> = try { attributes_leave(fs, block)?; 0 }
+    mutex_unlock(fs + X4_ORPHANS)
+    let _ = unpack(r)?
+    Hw.w64(n + E4_ATTRIBUTES, 0)
+}
+
+/// One file less has the attributes in `block`, which goes with the last.
+fn attributes_leave(fs: u64, block: u64) needs { Hw } fails { Errno } {
     let p = record_of(fs, block, HOLDS_ATTRIBUTES)?
     let b = page_data(p)
     let r: Result<u64, Errno> = try {
@@ -1075,5 +1085,4 @@ fn attributes_free(n: u64) needs { Hw } fails { Errno } {
     }
     page_drop(p)
     let _ = unpack(r)?
-    Hw.w64(n + E4_ATTRIBUTES, 0)
 }
