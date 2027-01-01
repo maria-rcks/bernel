@@ -6,7 +6,7 @@ Not tried on a real machine yet. Everything here was checked in QEMU with OVMF o
 
 | Command | What it does |
 |---|---|
-| `test/pc.py` | starts the stick on 37 virtual PCs: types on them, also the moment the prompt appears and while the stick is set up, holds a key, pulls a keyboard out with keys down, looks at the signs on the screen, plugs keyboards and hubs in and out, restarts and switches off, and checks that the stick writes nothing but its report |
+| `test/pc.py` | starts the stick on 38 virtual PCs: types on them, also the moment the prompt appears and while the stick is set up, holds a key, pulls a keyboard out with keys down, looks at the signs on the screen, plugs keyboards and hubs in and out, restarts and switches off, and checks that the stick writes nothing but its report |
 | `test/disks.sh` | NVMe and SATA under the ext4 stress test, a disk that runs full from several sides, files that are saved and named at the same moment, disks that fail, answer late or never, and that a disk nobody named isn't written |
 | `test/cards.sh` | each network card QEMU has: 2000 questions through its driver, and then programs on two machines that talk over it, get an address by DHCP, and go on after the cable was pulled out |
 | `test/apart.py` | what a program's page tables show of the kernel, seen from outside, and NMIs between the two tables |
@@ -95,7 +95,7 @@ Keys typed at once were lost in every one of the starts with a keyboard before, 
 
 ## The machine
 
-- **Clock.** The TSC is measured against ACPI's timer, which every PC has, and without one against the old timer chip. Where the processor states its own rate and both agree, that is used. Firmware that starts the processors' clocks at different times is corrected.
+- **Clock.** The TSC is measured against ACPI's timer, which every PC has, and without one against the old timer chip, until two tries agree. Both say how much time really passed, so a pause meanwhile does no harm. Where the processor states its own rate and both agree, that is used. Firmware that starts the processors' clocks at different times is corrected.
 - **Restart and off.** ACPI's reset register, then the chipset's, then the keyboard controller's. Off needs two numbers from the firmware's own program, which is searched for them and not run.
 - **What was printed is kept** in 64 KiB of memory at a fixed place, past the caches. After a restart without a power cut the boot program finds it, and the kernel says how the last run ended, and after a panic also why.
 - **Errors of the hardware** stop the kernel with the processor's own report, instead of switching the machine off.

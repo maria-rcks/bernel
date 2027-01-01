@@ -113,21 +113,62 @@ pub fn apic_stop_others() needs { Hw } {
 
 pub fn apic_timer_now() -> u64 needs { Hw } { apic_read(R_CURRENT) }
 
+/// So many steps of the old timer chip, at 1.193182 MHz, are 10 ms.
+const CHIP_STEPS: u64 = 11932
+
+/// What is left on the chip's third counter, the TSC and this processor's own timer at one moment: the closest of a few looks, as
+/// in [[acpi_look]].
+fn chip_look() -> (u64, u64, u64) needs { Hw } {
+    let least = NEVER
+    let left: u64 = 0
+    let tsc: u64 = 0
+    let own: u64 = 0
+    for _ in 0..8 {
+        let before = Hw.rdtsc()
+        // It keeps the number of this moment until that is read.
+        Hw.out8(0x43, 0x80)
+        let mine = apic_read(R_CURRENT)
+        let took = Hw.rdtsc() - before
+        let low = Hw.in8(0x42).to_u64()
+        let n = low | (Hw.in8(0x42).to_u64() << 8)
+        if took < least {
+            least = took
+            left = n
+            tsc = before
+            own = mine
+        }
+    }
+    (left, tsc, own)
+}
+
 /// Wait 10 ms on a clock whose rate is always known: ACPI's timer, or without one the old timer chip.
-/// Returns how far the TSC and the APIC timer moved.
+/// Returns how far the TSC and the APIC timer move in that time.
 fn measure() -> (u64, u64) needs { Hw } {
-    let (t, a) = acpi_measure()
-    if t != 0 { return (t, a) }
+    // `clock=chip` plays a machine without the first, to test with.
+    if !has_word("clock=chip") {
+        let (t, a) = acpi_measure()
+        if t != 0 { return (t, a) }
+    }
     Hw.out8(0x61, (Hw.in8(0x61) & 0xfd) | 1)
     Hw.out8(0x43, 0xb0)
-    Hw.out8(0x42, 0x9c)
-    let t = Hw.rdtsc()
-    Hw.out8(0x42, 0x2e)
-    let a = apic_read(R_CURRENT)
+    Hw.out8(0x42, (CHIP_STEPS & 0xff).to_u8())
+    Hw.out8(0x42, (CHIP_STEPS >> 8).to_u8())
+    // It begins with its next step, a microsecond later. Until then it may still show the count from before.
+    let _ = chip_look()
+    let (from, t0, a0) = chip_look()
     // A machine without the chip never answers.
-    while Hw.in8(0x61) & 0x20 == 0 { if Hw.rdtsc() - t > 1_000_000_000 { return (0, 0) } }
-    let b = apic_read(R_CURRENT)
-    (Hw.rdtsc() - t, a - b)
+    while Hw.in8(0x61) & 0x20 == 0 {
+        if Hw.rdtsc() - t0 <= 1_000_000_000 { continue }
+        // Or a pause came between the two looks.
+        if Hw.in8(0x61) & 0x20 == 0 { return (0, 0) }
+        break
+    }
+    let (to, t1, a1) = chip_look()
+    // It goes on counting below zero, so after a pause it says how much more than 10 ms have passed. After 55 ms it is around once.
+    // Then this comes out too long, and another try is better.
+    let passed = (from + 0x1_0000 - to) & 0xffff
+    if passed == 0 { return (t1 - t0, a0 - a1) }
+    ((t1 - t0) * CHIP_STEPS / passed, (a0 - a1) * CHIP_STEPS / passed)
 }
 
 /// Whether this is a virtual machine of KVM: "KVMK" in the second register of the hypervisor's name.
@@ -149,7 +190,11 @@ fn clock_told() -> u64 needs { Hw } {
     if shift >= 128 { khz << (256 - shift) } else { khz >> shift }
 }
 
-/// Find the rate of the TSC and of the APIC timer. The shortest of three tries lost the least time to the host.
+/// How often the clock is measured at most.
+const TRIES_MOST: u64 = 12
+
+/// Find the rate of the TSC and of the APIC timer. A pause can make a try too long, and at the wrong moment too short. No two go wrong
+/// alike, so what two of them say is right, and mostly the first two do. If none agree, the shortest lost the least time.
 pub fn clock_measure() needs { Hw } {
     let told = clock_told()
     // The APIC timer's own rate only matters without a TSC deadline.
@@ -162,10 +207,21 @@ pub fn clock_measure() needs { Hw } {
     apic_write(R_INITIAL, 0xffff_ffff)
     let tsc: u64 = 0xffff_ffff_ffff_ffff
     let apic: u64 = 0
-    for _ in 0..3 {
+    let before: [u64; 12] = [0; 12]
+    let agree = false
+    for i in 0..TRIES_MOST {
         let (t, a) = measure()
-        if t < tsc { tsc = t; apic = a }
+        if t == 0 {
+            // Nothing was measured, which says nothing about the rate. Twice at first, and there is no clock.
+            if i == 1 && before[0] == 0 { break }
+            continue
+        }
+        for j in 0..i { if before[j] != 0 && t <= before[j] + before[j] / 1000 && before[j] <= t + t / 1000 { agree = true } }
+        if agree || t < tsc { tsc = t; apic = a }
+        if agree { break }
+        before[i] = t
     }
+    if tsc == 0xffff_ffff_ffff_ffff { tsc = 0 }
     apic_write(R_INITIAL, 0)
     clock_set_rate(if told != 0 { told } else { clock_better(tsc / 10) })
     set_global(V_APIC_PER_TICK, apic * 100 / HZ)

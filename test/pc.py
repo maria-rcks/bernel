@@ -243,7 +243,9 @@ def odd():
              one('iommu', ['-device', 'intel-iommu']))
     together(one('no-huge-pages', CPU_FLAGS=',-pdpe1gb', MEM='9G'), one('two-controllers', ['-device', 'nec-usb-xhci,id=two', '-device', 'usb-kbd,bus=two.0'], ['2 controllers, 2 keyboards']),
              one('small', MEM='256M', CPUS=1), one('old', ACCEL='tcg', CPUS=2, CPU_FLAGS=',-x2apic,-tsc-deadline,-pdpe1gb,-smap,-smep,-fsgsbase'))
-    together(one('32', CPUS=32, MEM='3G', has=['32 of 32']), one('4k', VIDEO='VGA,edid=on,xres=3840,yres=2160,vgamem_mb=64'), one('800x600', VIDEO='VGA,edid=on,xres=800,yres=600'))
+    together(one('32', CPUS=32, MEM='3G', has=['32 of 32']), one('4k', VIDEO='VGA,edid=on,xres=3840,yres=2160,vgamem_mb=64'), one('800x600', VIDEO='VGA,edid=on,xres=800,yres=600'),
+             # Without ACPI's timer, and no KVM that says how fast the clock is.
+             one('timer-chip', ACCEL='tcg', CPUS=2, IMAGE=stick('odd-chip', 'look clock=chip init=/bin/sh -- /script.sh a b')))
 
 
 def microcode():
