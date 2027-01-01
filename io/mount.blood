@@ -380,7 +380,8 @@ pub fn place_top(p: Place) -> Place needs { Hw } {
 pub fn everyone_gave_way() needs { Hw } {
     let from = nanos() + 1_000_000
     for i in 0..global(V_CPUS) {
-        while Hw.vr64(cpu_at(i) + C_GAVE_WAY) <= from {
+        // One that hasn't joined has seen nothing, and can't find any more what is gone when it does.
+        while (i == 0 || cpu_serves(i)) && Hw.vr64(cpu_at(i) + C_GAVE_WAY) <= from {
             sleep_prepare()
             sleep_until(nanos() + 2_000_000)
         }

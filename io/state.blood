@@ -172,7 +172,8 @@ pub fn retire(kind: u64, at: u64) needs { Hw } {
 
 fn retired_free(list: u64) needs { Hw } {
     let quiet: u64 = NEVER
-    for i in 0..global(V_CPUS) { quiet = smaller(quiet, Hw.vr64(cpu_at(i) + C_GAVE_WAY)) }
+    // Those that haven't joined have seen nothing yet.
+    for i in 0..global(V_CPUS) { if i == 0 || cpu_serves(i) { quiet = smaller(quiet, Hw.vr64(cpu_at(i) + C_GAVE_WAY)) } }
     while true {
         let at = Hw.r64(list)
         if at == 0 { return }
