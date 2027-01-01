@@ -102,6 +102,8 @@ fn cg_has(g: u64, what: u64) -> bool needs { Hw } {
 pub fn cg_start() needs { Hw } fails { Errno } {
     let fs = fs_new(FS_PROC)?
     let root = cg_node(fs, group_top(), E_G_FOLDER)?
+    // Only who has a right over files makes a group at the top.
+    Hw.vw64(root + N_MODE, 0x4000 | 0x16d)
     Hw.w64(fs + FS_ROOT, name_new(0, Bytes { at: fs, len: 0 }, root)?)
     set_global(V_GROUP_FILES, fs)
 }
