@@ -18,6 +18,8 @@ const RT_COMMAND: u64 = 0x37
 const RT_POLL: u64 = 0x38
 const RT_MASK: u64 = 0x3c
 const RT_WHY: u64 = 0x3e
+/// In there: a packet was sent, or the card found no more to send.
+const RT_SENT: u64 = 0x84
 const RT_OUT_CONTROL: u64 = 0x40
 const RT_IN_CONTROL: u64 = 0x44
 const RT_LOCK: u64 = 0x50
@@ -195,6 +197,16 @@ fn rt_put(c: u64, i: u64, pa: u64, len: u64) needs { Hw } {
     Hw.vw64(e + 8, pa)
     Hw.vw32(e + 4, 0)
     Hw.store_rel32(e, (RT_OWN | RT_WHOLE | larger(len, 60) | (if i + 1 == Hw.r64(c + CD_SIZE) { RT_END } else { 0 })).to_u32())
+}
+
+/// Some of these cards take no notice when they are told of a packet while they still send another. So each time something was
+/// sent they are told again, if more is waiting. The oldest one doesn't need it.
+fn rt_go_on(c: u64, why: u64) needs { Hw } {
+    if why & RT_SENT == 0 || Hw.r64(c + CD_POLL) != RT_POLL { return }
+    // The last one is still the card's.
+    let size = Hw.r64(c + CD_SIZE)
+    let last = Hw.r64(c + CD_OUT) + (Hw.vr64(c + CD_OUT_AT) + size - 1) % size * 16
+    if Hw.load_acq32(last) >> 31 == 1 { rt_w8(c, RT_POLL, 0x40) }
 }
 
 fn rt_link(c: u64) -> u64 needs { Hw } {

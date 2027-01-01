@@ -153,7 +153,7 @@ Opened while writing:
 | NVMe | *NVM Express Base Specification* 2.0c; FreeBSD's `sys/dev/nvme/nvme.h` (BSD-2-Clause, Intel) for numbers, and its `nvme_ctrlr.c` and `nvme_qpair.c` (the same) for what it does when a disk stops answering |
 | SATA | the register names and numbers in FreeBSD's `sys/dev/ahci/ahci.h` (BSD-2-Clause, Alexander Motin and Søren Schmidt); its `ahci.c` (the same) for controllers that know 32 bits of an address, and for commands that time out |
 | Intel's network cards | FreeBSD's `sys/dev/e1000` and `sys/dev/igc` (BSD-3-Clause, Intel; `if_em.c`, `if_igc.c` and `igc_txrx.c` BSD-2-Clause): headers, resets, rings, link and corrections. No code was taken over, but the order of steps and the numbers are theirs |
-| Realtek's | *RTL8111B/RTL8168B Registers Datasheet* 1.0; FreeBSD's `sys/dev/re/if_re.c` (BSD-4-Clause, Bill Paul) and `sys/dev/rl/if_rlreg.h` (BSD), for the revisions after B |
+| Realtek's | *RTL8111B/RTL8168B Registers Datasheet* 1.0; FreeBSD's `sys/dev/re/if_re.c` (BSD-4-Clause, Bill Paul) and `sys/dev/rl/if_rlreg.h` (BSD), for the revisions after B, and for cards that have to be told again to send |
 | PCI | FreeBSD's `sys/dev/pci/pci.c`, `pci_pci.c` and `pcireg.h` (BSD-2-Clause), for how long a device takes to wake and what it forgets |
 | Chipsets | Intel's *7 Series / C216 Chipset Family PCH Datasheet* 326776-003, 17.1.33 to 17.1.36, and the *Mobile 4th Generation Core I/O Datasheet*, 13.1.33 to 13.1.36 |
 | Devices and memory | Intel's *Virtualization Technology for Directed I/O* 2.2 (D51397-006), 8.3, 10.4.4, 10.4.5 and 10.4.16 |

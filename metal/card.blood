@@ -283,7 +283,9 @@ pub fn card_queue(c: u64) -> u64 { c + CD_WAITING }
 pub fn card_interrupt(c: u64) needs { Hw } {
     if is_realtek(c) {
         // Here writing it back does.
-        rt_w16(c, RT_WHY, Hw.vr16(Hw.r64(c + CD_REGISTERS) + RT_WHY).to_u64())
+        let why = Hw.vr16(Hw.r64(c + CD_REGISTERS) + RT_WHY).to_u64()
+        rt_w16(c, RT_WHY, why)
+        rt_go_on(c, why)
     } else {
         // Reading says that it was seen.
         let _ = card_r(c, if Hw.r64(c + CD_NEW) == 1 { 0x1500 } else { 0xc0 })
