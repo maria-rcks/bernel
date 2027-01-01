@@ -59,6 +59,10 @@ small: stack 1048576
 1
 too small: stack 262144
 ended by 11
+room beside a big stack: 1 
+1
+still: 1 
+as much as the limit: 0 
 2 children, then Resource temporarily unavailable
 told: 1, after a second: 1
 ended by 9

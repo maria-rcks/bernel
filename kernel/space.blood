@@ -1790,6 +1790,24 @@ pub fn space_brk_from(space: u64) -> u64 needs { Hw } { Hw.vr64(space + S_BRK_ST
 
 pub fn space_brk_to(space: u64) -> u64 needs { Hw } { Hw.vr64(space + S_BRK) }
 
+/// What a stack has at least.
+const STACK_FIRST: u64 = 0x2_1000
+
+/// The bytes an area counts for. The stack has all its room from the start, but counts as far down as it was used, as if it grew.
+fn area_counts(space: u64, x: u64) -> u64 needs { Hw } {
+    let from = area_from(x)
+    let to = area_to(x)
+    if to != STACK_END || to - from <= STACK_FIRST { return to - from }
+    let end = to - STACK_FIRST
+    let at = next_touched(space, from, end)
+    while at < end {
+        let slot = page_slot(space, at, false)
+        if slot != 0 && Hw.vr64(slot) != 0 { break }
+        at = next_touched(space, at + PAGE, end)
+    }
+    to - at
+}
+
 /// Bytes of all its areas, and of those that are private and writable. The caller has it alone.
 pub fn space_sums(space: u64) -> (u64, u64) needs { Hw } {
     let all: u64 = 0
@@ -1797,8 +1815,9 @@ pub fn space_sums(space: u64) -> (u64, u64) needs { Hw } {
     let x = Hw.r64(space + S_FIRST)
     while x != 0 {
         let a = area_read(x)
-        all += a.to - a.from
-        if a.shared == 0 && a.prot & PROT_WRITE != 0 { own += a.to - a.from }
+        let n = area_counts(space, x)
+        all += n
+        if a.shared == 0 && a.prot & PROT_WRITE != 0 { own += n }
         x = area_next(x)
     }
     (all, own)
@@ -1818,7 +1837,7 @@ pub fn space_size(space: u64) -> u64 needs { Hw } {
     let n: u64 = 0
     let x = Hw.r64(space + S_FIRST)
     while x != 0 {
-        n += area_to(x) - area_from(x)
+        n += area_counts(space, x)
         x = area_next(x)
     }
     space_unlock(space)

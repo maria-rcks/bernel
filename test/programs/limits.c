@@ -39,6 +39,7 @@ static void many(void) { // More descriptors than fit into one page of them.
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
     if (argc > 1 && !strcmp(argv[1], "after")) { printf("after exec %d %d %d %d\n", fcntl(1999, F_GETFD), fcntl(2000, F_GETFD), fcntl(4000, F_GETFD), fcntl(1048575, F_GETFD)); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "room")) { char *a = mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); say("room beside a big stack", a != MAP_FAILED), printf("%d\n", deep(100) > 0), say("still", mmap(0, 1 << 20, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != MAP_FAILED), say("as much as the limit", mmap(0, 20 << 20, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != MAP_FAILED); return 0; }
     if (argc > 1) { struct rlimit l; getrlimit(RLIMIT_STACK, &l), printf("%s: stack %ld\n", argv[1], (long)l.rlim_cur); if (argc > 2) printf("%d\n", deep(100) > 0); return 0; }
     struct rlimit l; char b[4096] = {0};
     getrlimit(RLIMIT_STACK, &l), printf("stack %ld %ld\n", (long)l.rlim_cur, (long)l.rlim_max), getrlimit(RLIMIT_CORE, &l), printf("core %ld\n", (long)l.rlim_cur), say("no such limit", getrlimit(16, &l));
@@ -56,6 +57,8 @@ int main(int argc, char **argv) {
     IN(set(RLIMIT_AS, 64 << 20, 64 << 20); say("fits", mmap(0, 16 << 20, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != MAP_FAILED), printf("too much %d %s\n", mmap(0, 64 << 20, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED, strerror(errno)));
     // Stack: a new program gets the size that is set.
     IN(set(RLIMIT_STACK, 1 << 20, RLIM_INFINITY), execl("/limits", "limits", "small", "deep", NULL)); IN(set(RLIMIT_STACK, 256 << 10, RLIM_INFINITY), execl("/limits", "limits", "too small", "deep", NULL));
+    // The address space counts what of the stack is in use.
+    IN(set(RLIMIT_STACK, 256 << 20, RLIM_INFINITY), set(RLIMIT_AS, 20 << 20, 20 << 20), execl("/limits", "limits", "room", NULL));
     // Processes of a user.
     IN(setuid(77), set(RLIMIT_NPROC, 3, 3); int a = 0; while (a < 9 && (p = fork()) >= 0) { if (!p) { pause(); _exit(0); } a++; } printf("%d children, then %s\n", a, strerror(errno)), signal(SIGTERM, SIG_IGN), kill(-1, SIGTERM); while (wait(0) > 0) {});
     // Processor time: told at the soft limit, ended at the hard one.
