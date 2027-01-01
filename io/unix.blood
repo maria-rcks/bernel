@@ -844,12 +844,17 @@ fn room_made(s: u64) needs { Hw } {
 /// The first message was read to its end. The caller holds [[U_TAKING]], so it still is the first.
 pub fn message_unhang(s: u64, m: u64) needs { Hw } {
     let flags = lock(s + U_QUEUE)
+    first_out(s, m)
+    unlock(s + U_QUEUE, flags)
+}
+
+/// The same with the queue locked.
+fn first_out(s: u64, m: u64) needs { Hw } {
     let next = Hw.r64(m + MS_NEXT)
     Hw.store_rel64(s + U_FIRST, next)
     if next == 0 { Hw.w64(s + U_LAST, 0) }
     Hw.w64(s + U_BYTES, Hw.r64(s + U_BYTES) - (Hw.r64(m + MS_LEN) - Hw.r64(m + MS_READ)))
     Hw.w64(s + U_MESSAGES, Hw.r64(s + U_MESSAGES) - 1)
-    unlock(s + U_QUEUE, flags)
 }
 
 /// Copy bytes `off..off + n` of a message to the program.
@@ -903,11 +908,12 @@ fn stream_take(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
             let flags = lock(s + U_QUEUE)
             Hw.w64(m + MS_READ, read + n)
             Hw.w64(s + U_BYTES, Hw.r64(s + U_BYTES) - n)
-            // More may have been joined to it since.
+            // More may have been joined to it since. It must leave under the same lock, or [[stream_join]] could still add
+            // bytes to it, which would go with it.
             let over = Hw.r64(m + MS_LEN) == read + n
+            if over { first_out(s, m) }
             unlock(s + U_QUEUE, flags)
             if over {
-                message_unhang(s, m)
                 message_free(m)
                 m = Hw.load_acq64(s + U_FIRST)
             }
