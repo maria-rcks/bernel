@@ -76,6 +76,20 @@ pub fn frames_count() -> u64 needs { Hw } {
     n + ahead_frames() + global(V_TABLE_FRAMES) + global(V_OBJECT_FRAMES) + io_frames()
 }
 
+/// The same while others may be at it: a run that is being touched ahead moves from one count to another under the lock, and
+/// would be counted twice. What a processor moves between its own lists isn't under it, so the number counts when it comes twice.
+pub fn frames_count_sure() -> u64 needs { Hw } {
+    let n: u64 = 0
+    for _ in 0..1000 {
+        let flags = lock(Hw.at_k_vars() + V_FRAME_LOCK)
+        let now = frames_count()
+        unlock(Hw.at_k_vars() + V_FRAME_LOCK, flags)
+        if now == n { break }
+        n = now
+    }
+    n
+}
+
 /// `len` bytes of never used memory, aligned to `align`. Physical address, not zeroed; 0 when there is none.
 /// The caller holds the frame lock or is alone.
 fn frontier_take(len: u64, align: u64) -> u64 needs { Hw } {

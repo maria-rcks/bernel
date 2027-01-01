@@ -1310,7 +1310,7 @@ pub fn programs_run() -> bool needs { Hw } {
     let done = Hw.at_k_vars() + V_PROGRAMS_DONE
     // A processor that joins meanwhile takes memory for itself, and would look like a leak. Tests wait for all.
     let settled = Hw.load_acq64(Hw.at_k_vars() + V_SERVING) == global(V_CPUS)
-    set_global(V_FRAMES_BEFORE, frames_count())
+    set_global(V_FRAMES_BEFORE, frames_count_sure())
     let started: u64 = 0
     while Hw.load_acq64(done) < total {
         while started < total && started - Hw.load_acq64(done) < at_once {
