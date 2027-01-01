@@ -23,6 +23,24 @@ Switch Secure Boot off in the machine's setup, plug the stick and a keyboard int
 
 **It writes to no disk of the machine.** Disks are only read. On the stick itself it writes to one file, which `tools/stick.sh` made for it: the kernel looks for a stick whose `report.txt` has the number the boot program read, and refuses to write any sector outside that file. Serial numbers of the machine are not read; those of its disks are in the report.
 
+### The open points, in about ten minutes
+
+QEMU can't show these. It takes a PC with a network cable in, a stick and a keyboard. Nothing is written to its disks.
+
+1. **The stick as above.** Note down or take a photo of:
+   - each disk of the PC with a speed behind it. One that is missing may have been asleep or behind a closed bridge. `a device was asleep and is awake now` in the report says that one was
+   - each network card with the speed of its cable, and more than 0 packets heard
+   - whether typing works at the end, also after the keyboard was moved to another port
+2. **The same stick with a shell.** Make it with `ARCHIVE=out/programs.cpio OPTIONS='init=/bin/busybox -- setsid -c /bin/busybox sh' tools/stick.sh`, write it as above and start from it. This one does send into the network. Type:
+   - `busybox ip link set eth0 up`, wait five seconds, `busybox ip link show eth0`: it says `LOWER_UP`
+   - `busybox udhcpc -i eth0 -n -q -s /bin/true`: it says `lease of`, an address, `obtained`, and which server gave it
+   - `busybox ip addr add ADDRESS/24 dev eth0` with that address, then `busybox ping -c 20 SERVER`: 20 answers, none missing
+   - pull the cable out and look again with `busybox ip link show eth0`: `LOWER_UP` is gone. Put it back, and after five seconds it is there and `ping` works
+   - `busybox ping -s 1400 -c 200 -i 0.01 SERVER`: with a Realtek card this is where packets that wait to be sent would show, as answers that come late or not at all
+3. **Send** the photos, `bernel/report.txt` from the stick, and what the PC is.
+
+What ten minutes can't show: a disk that hangs or has bad sectors, and SATA or USB controllers that only know 32 bits of an address. Who has such a PC can do step 1 on it, and the first lines on the screen say what became of them.
+
 If it doesn't get that far:
 
 | What the screen shows | What it means |
@@ -130,6 +148,7 @@ An update of the processor's microcode is applied before the kernel asks what th
 ## What only real machines do
 
 - **USB ports on the wrong controller.** Intel's chipsets of 2012 to 2014 give their ports to an older controller first. Each port that may be moved is moved, and no other bit is touched. Read twice against the data sheets of the 7 and the mobile 8 series, never run.
+- **USB controllers of 32 bits.** One that only knows 32 bits of an address would write where somebody else's bytes are when a machine has memory past 4 GiB. Everything for USB comes from memory below that then, kept for it at the start, so its keyboards work. `usb=32` treats every controller as one of those.
 - **Devices asleep, and bridges closed.** Firmware may leave a device in its deep sleep, and may take away a bridge's right to pass on what devices behind it read and write. Then a disk or a card answers a little or not at all. Every bridge on the way is opened, and each device that has a driver is woken. Tried in QEMU with `pci=asleep`, which makes it so first. QEMU doesn't mind when a bridge may not pass on reads and writes of memory by devices, so that half only shows on a real machine.
 - **Memory closed to devices.** Some firmware leaves the protection of memory from devices, and the redirection of their interrupts, switched on. Tried with a kernel that switches both on by itself first: without the way out, disk and network are dead, with it both work. A third mechanism, protected ranges, is in the code as the specification has it, but QEMU doesn't have it.
 
@@ -148,7 +167,6 @@ No source of Linux or other copyleft code was opened.
 Opened while writing:
 
 | For | What |
-- **USB controllers of 32 bits.** One that only knows 32 bits of an address would write where somebody else's bytes are when a machine has memory past 4 GiB. Everything for USB comes from memory below that then, kept for it at the start, so its keyboards work. `usb=32` treats every controller as one of those.
 |---|---|
 | USB controllers | Intel's *eXtensible Host Controller Interface for USB*, revision 1.2; FreeBSD's `sys/dev/usb/controller/xhcireg.h` and the defines of `xhci.h` (BSD-2-Clause, Hans Petter Selasky), for the numbers of bits. No code was taken |
 | NVMe | *NVM Express Base Specification* 2.0c; FreeBSD's `sys/dev/nvme/nvme.h` (BSD-2-Clause, Intel) for numbers, and its `nvme_ctrlr.c` and `nvme_qpair.c` (the same) for what it does when a disk stops answering |
