@@ -85,6 +85,11 @@ one crowded-processes 4 2G 33 'programs finished: 60' 'init=/process runs=60 at-
 one crowded-threads 6 2G 33 'programs finished: 30' 'init=/threads-glibc runs=30 at-once=6' &
 wait
 one unix-crowded 16 4G 33 'programs finished: 48' 'init=/unix runs=48 at-once=12'
+# Small writes of counted bytes, and threads that close, replace and use the same descriptors: on few processors and on many.
+one unix-bytes 2 1G 33 'missing 0, wrong 0' 'init=/unix -- bytes 5 8' &
+one unix-bytes-16 16 2G 33 'missing 0, wrong 0' 'init=/unix -- bytes 5 16'
+wait
+for n in 2 16; do one shared-descriptors-$n $n 2G 33 'share done' 'init=/threads -- share 8 1 24'; done
 one inet-crowded 16 4G 33 'programs finished: 1$' 'init=/inet -- streams' &
 one inet-rough 4 2G 33 'short ones, wrong: 0' 'init=/inet net=rough -- rough' &
 one inet-hostile 6 2G 33 'still here' 'init=/inet net=hostile -- hostile' &

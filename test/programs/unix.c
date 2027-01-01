@@ -3,8 +3,13 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +17,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -57,7 +63,74 @@ static void creds(const char *what, int s) { struct ucred u; socklen_t n = sizeo
 static int opt(int s, int o) { int v = -1; socklen_t n = 4; if (getsockopt(s, SOL_SOCKET, o, &v, &n)) return -1; return v; }
 static int got; static void on(int s) { got = s; }
 static unsigned char pat(unsigned long i, int who) { return (i * 7 + i / 251 + who * 13); }
-int main(void) {
+// ---- what goes wrong only when two are at it at the same moment
+
+// Small writes of counted bytes, and a reader that takes odd sizes. No byte may be lost, doubled or out of order.
+struct stream { int fd[2]; double until; unsigned long sent, got, wrong; unsigned seed; };
+static double clock_(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static unsigned char nth(unsigned long n) { return n * 0x9e3779b97f4a7c15ul >> 56; }
+static void *bytes_out(void *x) {
+    struct stream *t = x; unsigned char b[64]; unsigned seed = t->seed;
+    while (clock_() < t->until) for (int k = 0; k < 200; k++) { int n = 1 + rand_r(&seed) % 40; for (int i = 0; i < n; i++) b[i] = nth(t->sent + i); for (int at = 0, r; at < n; at += r) { if ((r = write(t->fd[0], b + at, n - at)) < 0) { t->wrong++; return 0; } t->sent += r; } }
+    shutdown(t->fd[0], SHUT_WR); return 0;
+}
+static void *bytes_in(void *x) {
+    struct stream *t = x; unsigned char b[80]; unsigned seed = t->seed * 7 + 1; long r;
+    while ((r = read(t->fd[1], b, 1 + rand_r(&seed) % 61)) > 0) for (long i = 0; i < r; i++) if (b[i] != nth(t->got++)) t->wrong++;
+    return 0;
+}
+static int bytes(double seconds, int pairs, int tell) {
+    struct stream *t = calloc(pairs, sizeof *t); pthread_t w[64], d[64]; unsigned long sent = 0, got = 0, wrong = 0;
+    for (int i = 0; i < pairs; i++) socketpair(AF_UNIX, SOCK_STREAM, 0, t[i].fd), t[i].until = clock_() + seconds, t[i].seed = i + 1, pthread_create(&w[i], 0, bytes_out, &t[i]), pthread_create(&d[i], 0, bytes_in, &t[i]);
+    for (int i = 0; i < pairs; i++) pthread_join(w[i], 0), pthread_join(d[i], 0), sent += t[i].sent, got += t[i].got, wrong += t[i].wrong;
+    if (tell) printf("bytes sent %lu, missing %ld, wrong %lu\n", sent, (long)(sent - got), wrong);
+    free(t); return sent != got || wrong;
+}
+// A reader that comes in the moment a message arrives closes what came with it, and that waits. It must have left the queue
+// of the socket for good then, or the next reader there is never woken.
+static int first[2], second[2]; static atomic_int got_it;
+static void *reader(void *x) { char c; if (read(first[1], &c, 1) == 1 && !x) (void)!read(second[1], &c, 1); else got_it = 1; return 0; }
+static void two_readers(void) {
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}; socklen_t n = sizeof a; int l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0), o; static char big[1 << 16]; pthread_t t, u;
+    bind(l, (void *)&a, n), listen(l, 1), getsockname(l, (void *)&a, &n), connect(c, (void *)&a, n), o = accept(l, 0, 0); while (send(c, big, sizeof big, 0) > 0) ;
+    struct linger wait = {1, 1}; setsockopt(c, SOL_SOCKET, SO_LINGER, &wait, sizeof wait); socketpair(AF_UNIX, SOCK_STREAM, 0, first), socketpair(AF_UNIX, SOCK_STREAM, 0, second);
+    pthread_create(&t, 0, reader, 0); usleep(10000); pass(first[0], "1", 1, &c, 1, 0), close(c); usleep(1500000);
+    pthread_create(&u, 0, reader, &u); usleep(100000); (void)!write(first[0], "2", 1); for (int i = 0; i < 1000 && !got_it; i++) usleep(1000);
+    printf("the next reader is woken: %d\n", got_it); (void)!write(second[0], "3", 1); pthread_join(t, 0); if (got_it) pthread_join(u, 0); close(l), close(o), close(first[0]), close(first[1]), close(second[0]), close(second[1]);
+}
+// Two datagram sockets of a pair, one full: who waits for room there hears of it, with `poll` and in `send`.
+static int grams[2];
+static void *empties(void *x) { char b[100]; usleep(50000); while (recv(grams[1], b, 100, MSG_DONTWAIT) > 0) ; return x; }
+static void room_again(void) {
+    for (int way = 0; way < 2; way++) {
+        pthread_t t; int n = 0; socketpair(AF_UNIX, SOCK_DGRAM, 0, grams); while (send(grams[0], "x", 1, MSG_DONTWAIT) == 1) n++;
+        struct pollfd q = {grams[0], POLLOUT, 0}; int before = poll(&q, 1, 0); pthread_create(&t, 0, empties, 0); struct timeval two = {2, 0}; setsockopt(grams[0], SOL_SOCKET, SO_SNDTIMEO, &two, sizeof two);
+        double began = clock_(); long then = way ? send(grams[0], "y", 1, 0) : (long)poll(&q, 1, 2000); // At the end of its time `poll` would find room in any case.
+        printf("a full pair: ready %d, %s %ld, at once %d\n", before, way ? "sends then" : "ready then", then, clock_() - began < 1); pthread_join(t, 0), close(grams[0]), close(grams[1]);
+    }
+}
+// Calls that fail after they made descriptors, while another thread closes those.
+static atomic_int enough; static int lowest;
+static void *closes(void *x) { while (!enough) for (int i = 0; i < 3; i++) close(lowest + i); return x; }
+static void taken_back(void) {
+    pthread_t t; int p[2], odd = 0; lowest = dup(1), close(lowest); pthread_create(&t, 0, closes, 0);
+    for (double end = clock_() + 0.5; clock_() < end;) for (int i = 0; i < 100; i++) { if (pipe((int *)8) != -1 || errno != EFAULT) odd++; if (socketpair(AF_UNIX, SOCK_STREAM, 0, (int *)8) != -1 || errno != EFAULT) odd++; if (i % 10 == 0 && (syscall(SYS_clone, 0x1000 | SIGCHLD, 0, 8, 0, 0) != -1 || errno != EFAULT)) odd++; }
+    enough = 1, pthread_join(t, 0); p[0] = dup(1); printf("taken back: odd answers %d, the lowest is free again %d\n", odd, p[0] == lowest); close(p[0]);
+}
+static int cross[2];
+static void *crosses(void *x) { long me = (long)x, odd = 0; for (int i = 0; i < 3000; i++) if (joins(cross[me], me ? "@left" : "@right") != -1 || errno != ECONNREFUSED) odd++; return (void *)odd; }
+static void to_itself(void) { int s = socket(AF_UNIX, SOCK_STREAM, 0); binds(s, "@self"), say("connects to itself", joins(s, "@self")), close(s); cross[0] = socket(AF_UNIX, SOCK_STREAM, 0), cross[1] = socket(AF_UNIX, SOCK_STREAM, 0), binds(cross[0], "@left"), binds(cross[1], "@right"); pthread_t t[2]; void *odd[2]; for (long i = 0; i < 2; i++) pthread_create(&t[i], 0, crosses, (void *)i); pthread_join(t[0], odd), pthread_join(t[1], odd + 1); printf("two to each other: odd answers %ld\n", (long)odd[0] + (long)odd[1]); close(cross[0]), close(cross[1]); }
+// Sockets that pass no descriptors take them and let go of them.
+static void nowhere(const char *what, int s) { int p[2]; (void)!pipe(p); long r = pass(s, "x", 1, &p[1], 1, 0); close(p[1]); struct pollfd q = {p[0], POLLIN, 0}; poll(&q, 1, 100); (void)r, printf("descriptors over %s: let go of %d\n", what, !!(q.revents & POLLHUP)); close(p[0]); }
+static void go_nowhere(void) {
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}; socklen_t n = sizeof a; int l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM, 0), u = socket(AF_INET, SOCK_DGRAM, 0), k = socket(AF_NETLINK, SOCK_RAW, 0);
+    bind(l, (void *)&a, n), listen(l, 1), getsockname(l, (void *)&a, &n), connect(c, (void *)&a, n), nowhere("tcp", c); a.sin_port = 0, bind(u, (void *)&a, n), getsockname(u, (void *)&a, &n), connect(u, (void *)&a, n), nowhere("udp", u), nowhere("netlink", k); close(l), close(c), close(u), close(k);
+}
+// Each in a process of its own, which may hang.
+static void within(const char *what, void (*f)(void)) { fflush(stdout); pid_t k = fork(); if (!k) { f(), fflush(stdout), _exit(0); } for (int i = 0, st; i < 1000; i++) { if (waitpid(k, &st, WNOHANG) == k) return; usleep(10000); } printf("%s: hangs\n", what); kill(k, SIGKILL); }
+int main(int argc, char **argv) {
+    // `unix bytes SECONDS PAIRS`: only that.
+    if (argc > 2 && !strcmp(argv[1], "bytes")) return bytes(atof(argv[2]), argc > 3 ? atoi(argv[3]) : 4, 1);
     setvbuf(stdout, 0, _IOLBF, 0); signal(SIGPIPE, on);
     ownlen = sprintf(own, "-%d", getpid()); char home[30]; sprintf(home, "/unix%s", own); mkdir(home, 0755), chdir(home);
     int p[2], q[2], s, c, a, fds[300]; char big[70000];
@@ -111,6 +184,10 @@ int main(void) {
     s = socket(AF_UNIX, SOCK_STREAM, 0), unlink("srv"), binds(s, "srv"), listen(s, 4); for (int w = 0; w < 6; w++) if (!fork()) { int wrong = 0; for (int i = 0; i < 300; i++) { int k = socket(AF_UNIX, SOCK_STREAM, 0); if (joins(k, "srv")) { wrong++; close(k); continue; } int m = w * 1000 + i, o = 0; write(k, &m, 4); if (recv(k, &o, 4, MSG_WAITALL) != 4 || o != m + 1) wrong++; close(k); } _exit(!!wrong); }
     for (int w = 0; w < 3; w++) if (!fork()) { for (;;) { int k = accept(s, 0, 0), m; if (k < 0) _exit(1); if (recv(k, &m, 4, MSG_WAITALL) == 4) { if (m == -1) _exit(0); m++; write(k, &m, 4); } close(k); } }
     bad = 0; for (int i = 0; i < 6; i++) if (wait(&x) > 0 && x) bad++; for (int w = 0; w < 3; w++) { int k = socket(AF_UNIX, SOCK_STREAM, 0), m = -1; joins(k, "srv"), write(k, &m, 4), read(k, &m, 1), close(k); } while (wait(&x) > 0) if (x) bad++; say("a busy server, wrong", bad);
+    printf("counted bytes, wrong: %d\n", bytes(1, 4, 0));
+    // Linux begins without its own network.
+    struct ifreq lo = {.ifr_name = "lo"}; s = socket(AF_INET, SOCK_DGRAM, 0); ioctl(s, SIOCGIFFLAGS, &lo), lo.ifr_flags |= IFF_UP, ioctl(s, SIOCSIFFLAGS, &lo), close(s);
+    within("two readers", two_readers), within("taken back", taken_back), within("to itself", to_itself), within("nowhere", go_nowhere), within("room again", room_again);
     tcdrain(1);
     return 0;
 }

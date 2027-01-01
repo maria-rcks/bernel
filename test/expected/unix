@@ -178,3 +178,13 @@ nested and gone: 0
 its name is free: 0 
 many at once, wrong: 0 
 a busy server, wrong: 0 
+counted bytes, wrong: 0
+the next reader is woken: 1
+taken back: odd answers 0, the lowest is free again 1
+connects to itself: -1 Connection refused
+two to each other: odd answers 0
+descriptors over tcp: let go of 1
+descriptors over udp: let go of 1
+descriptors over netlink: let go of 1
+a full pair: ready 0, ready then 1, at once 1
+a full pair: ready 0, sends then 1, at once 1
