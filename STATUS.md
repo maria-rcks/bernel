@@ -63,7 +63,8 @@
 ## Not there yet
 
 - nothing in `/sys` but the place for control groups, no IPv6 over a card: [docs/network.md](docs/network.md) has the plan
-- of files: `fallocate` and extended attributes
+- of files: `fallocate`
+- extended attributes, of any kind and on any file system: every call refuses them with `EOPNOTSUPP`, and only `flistxattr` says "none" for a file without any. **`cp -a` and `tar` lose them.** Those on a disk from Linux stay as they are, but nobody sees them here, so a program whose rights are kept that way (`security.capability`) runs without them
 - timers on processor time, real-time signals that queue, real-time policies and namespaces
 
 ## Checked
@@ -104,6 +105,15 @@ Not checked: real hardware, other loaders (Firecracker, Cloud Hypervisor), more 
 **Power cuts.** QEMU logs every write and flush of a run whose steps each end in `fsync` or `syncfs`, while another process keeps the journal busy and, in every other run, one more calls `sync` all the time. For every write, `test/crash.py` builds the disk that a cut there would leave, and with `--torn` also ones where only some of the writes since the last flush arrived. `e2fsck` must have nothing to repair beyond replaying the journal and finishing deleted files, and Linux must read every synced byte. 4,892 cuts from five runs, 1,052 of them recovered by bernel itself: nothing lost, nothing damaged. The test is known to notice mistakes: it fails when a flush is left out, when `fsync` returns early, when `syncfs` doesn't wait for a file somebody else is writing, when a file gets its blocks before their data, when freed blocks are used too soon, and when the journal forgets what was freed.
 
 **Damaged disks.** `test/fuzzdisk.sh` breaks disk images and lets programs work on them, in two ways: a few bytes to whole blocks at random, or with `AIM=1` one field of one structure, set to a value chosen to hurt and with every checksum made right again. In 3 million random disks it found six bugs, four crashes and two endless loops. The aimed kind found a seventh within 150 disks. All are fixed. Since then every number ext4 reads from a disk is checked where it is used, a block of records belongs to one owner, and no file gets the file system's own blocks; of 107,000 disks after that, most of them aimed, none failed. The sixth random one came up later on the kernel from before those checks, and had nothing to do with them. For 420 aimed disks `e2fsck` was asked before and after bernel used them. What it found afterwards followed from the damage that was there: a map that calls used blocks free still makes two files share them, which nobody can see without reading every file.
+
+**Hours.** Two kinds of long run come before a push to the kernel, and both must be without a failure:
+
+- *An hour of short guests*, each started anew, with 1 to 16 processors and 256 MiB to 2 GiB. They take turns: a minute of programs that fight for memory and swap, with every byte checked, then 40 seconds of races over names in `/proc`, control groups, folders and ended processes. This finds what goes wrong early and in a certain size. With the races in it since 89bbe31.
+- *One guest that stays up*, for 20 minutes before a push and for 50 when a kernel goes into an image. Each round runs the same programs, compares their output with the first round's, and adds the races. This finds what only time shows: memory that isn't given back, clocks that drift, work that slows down. With the races in it since 89bbe31. On a8d2db6 the kernel's own memory stopped at 37 MB in round 27 and stayed there to round 44, the last.
+
+Not done yet: an unbroken hour in one guest on a machine that isn't rented by the hour.
+
+**Two in one place.** Where two programs can meet in a folder, each pair meets once and is then left alone, because the next change would repair what the meeting broke. Then what was made is counted against what is there, by listing and by name, before and after a new mount, and only then comes `e2fsck`. Any one of these alone misses faults: a folder with a wrong checksum still lists everything until the disk is mounted again.
 
 **Many at once.** 27 processes on three machines did 115,600 steps on ext4 with every byte checked. `e2fsck` found nothing, and Linux read the same files.
 

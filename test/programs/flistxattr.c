@@ -1,4 +1,5 @@
-// Run by test/xattrs.sh with a disposable ext4 image.
+// Extended attributes don't work yet. This checks that flistxattr says so: an empty list for a file that has none, a refusal for
+// every other, and nothing on the disk touched. Run by test/flistxattr.sh with a disposable ext4 image.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>

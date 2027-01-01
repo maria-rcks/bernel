@@ -1,11 +1,12 @@
 #!/bin/sh
+# What flistxattr answers while extended attributes don't work: nothing for a file without any, a refusal for one that has some.
 # Build out/bernel with tools/build.sh first. Only the guest mounts the image.
 set -eu
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export LC_ALL=C ARCHIVE="$work/initrd" DISK="$work/disk" MEM=128M CPUS=1
-musl-gcc -O2 -static test/programs/xattrs.c -o "$work/probe"
+musl-gcc -O2 -static test/programs/flistxattr.c -o "$work/probe"
 (cd "$work"; echo probe | cpio --quiet -o -H newc) > "$ARCHIVE"
 truncate -s 64M "$DISK"
 mke2fs -q -t ext4 -b 4096 -I 256 "$DISK"
@@ -36,4 +37,4 @@ if [ "$rc" != 33 ] || ! grep -q 'flistxattr checks passed' "$work/log" || grep -
 fi
 check_values
 e2fsck -fn "$DISK"
-echo 'ok   flistxattr'
+echo 'ok   flistxattr without attributes'
