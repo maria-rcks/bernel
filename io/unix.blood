@@ -446,7 +446,9 @@ pub fn unix_connect(mut a: Ask) -> u64 needs { Hw } fails { Errno } {
             _ => fail EINVAL,
         }
         if Hw.r64(s + U_NAME_LEN) == 0 && Hw.vr64(s + S_OPTIONS) & OPTION_PASSCRED != 0 { unix_bind_any(s)? }
-        // A listening one never connects, so these two locks have one order.
+        // A listening one never connects, so these two locks have one order. Another may be this very socket, or one that
+        // connects here at the same time.
+        if Hw.vr64(l + U_STATE) != LISTENS { fail ECONNREFUSED }
         mutex_lock(l + U_MUTEX)
         let state = Hw.r64(l + U_STATE)
         let full = Hw.r64(l + U_MESSAGES) > Hw.r64(l + U_WAITING_MOST)
