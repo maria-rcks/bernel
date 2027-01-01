@@ -40,27 +40,52 @@ fn port_of(t: Bytes, long: u64, short: u64) -> u16 needs { Hw } {
     if at < 0x1_0000 { at.to_u16() } else { 0 }
 }
 
+/// So many steps of ACPI's timer are 10 ms.
+const ACPI_STEPS: u64 = 35795
+
+/// ACPI's timer, the TSC and this processor's own timer at one moment. Something may come in between, a pause of the host or the
+/// firmware's own business, so this is the closest of a few looks.
+fn acpi_look(port: u16) -> (u64, u64, u64) needs { Hw } {
+    let least = NEVER
+    let at: u64 = 0
+    let tsc: u64 = 0
+    let own: u64 = 0
+    for _ in 0..8 {
+        let before = Hw.rdtsc()
+        let steps = (Hw.in32(port) & 0xff_ffff).to_u64()
+        let mine = apic_timer_now()
+        let took = Hw.rdtsc() - before
+        if took < least {
+            least = took
+            at = steps
+            tsc = before
+            own = mine
+        }
+    }
+    (at, tsc, own)
+}
+
 /// Let 10 ms pass on the timer every PC with ACPI has, at 3.579545 MHz. Returns how far the TSC and this processor's own
-/// timer moved, or zeros when it doesn't run.
+/// timer move in that time, or zeros when it doesn't run.
 pub fn acpi_measure() -> (u64, u64) needs { Hw } {
     let t = fadt()
     let port = port_of(t, FA_TIMER_LONG, FA_TIMER)
     if port == 0 { return (0, 0) }
+    // One that doesn't change within a million cycles stands still.
     let first = Hw.in32(port) & 0xff_ffff
     let begun = Hw.rdtsc()
-    // Start at the moment it changes. One that doesn't within a million cycles stands still.
-    let from = first
-    while from == first {
-        if Hw.rdtsc() - begun > 1_000_000 { return (0, 0) }
-        from = Hw.in32(port) & 0xff_ffff
-    }
-    let t0 = Hw.rdtsc()
-    let a0 = apic_timer_now()
+    while Hw.in32(port) & 0xff_ffff == first { if Hw.rdtsc() - begun > 1_000_000 { return (0, 0) } }
+    let (from, t0, a0) = acpi_look(port)
     // 24 bits of it are there everywhere, and it may wrap around once.
-    while ((Hw.in32(port) & 0xff_ffff) + 0x100_0000 - from) & 0xff_ffff < 35795 {
+    while ((Hw.in32(port) & 0xff_ffff).to_u64() + 0x100_0000 - from) & 0xff_ffff < ACPI_STEPS {
         if Hw.rdtsc() - t0 > 1_000_000_000 { return (0, 0) }
     }
-    (Hw.rdtsc() - t0, a0 - apic_timer_now())
+    let (to, t1, a1) = acpi_look(port)
+    // A pause makes it longer than 10 ms, and by how much the timer says.
+    let passed = (to + 0x100_0000 - from) & 0xff_ffff
+    // Less than was waited for means that it went around meanwhile, in a pause of seconds.
+    if passed < ACPI_STEPS { return (0, 0) }
+    ((t1 - t0) * ACPI_STEPS / passed, (a0 - a1) * ACPI_STEPS / passed)
 }
 
 /// Start the machine again, by every way there is, the best first. Doesn't return.
