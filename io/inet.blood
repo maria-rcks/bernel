@@ -349,6 +349,18 @@ pub const IPPROTO_UDP: u64 = 17
 
 pub fn inet_keep(s: u64) needs { Hw } { let _ = Hw.add64(s + I_COUNT, 1) }
 
+/// Take a reference unless the last one is gone. For who found the socket without a lock: it may have been closed since, and
+/// one that is let go of a second time would be freed twice.
+pub fn inet_try_keep(s: u64) -> bool needs { Hw } {
+    let n = Hw.vr64(s + I_COUNT)
+    while n != 0 {
+        let was = Hw.cas64(s + I_COUNT, n, n + 1)
+        if was == n { return true }
+        n = was
+    }
+    false
+}
+
 pub fn inet_drop(s: u64) needs { Hw } {
     if Hw.add64(s + I_COUNT, NONE) != 1 { return }
     socket_unlist(s)

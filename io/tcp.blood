@@ -488,7 +488,7 @@ fn look_later(t: u64, time: u64) needs { Hw } {
     if was != 0 {
         // Taken out by the thread at this moment: it comes back here by itself.
         if !look_leave(t) { return }
-    } else { inet_keep(t) }
+    } else { if !inet_try_keep(t) { return } }
     let now = nanos()
     let far = now + (SLOTS - 2) * SLOT
     let when = if time > far { far } else { larger(time, now + SLOT) }
@@ -957,8 +957,13 @@ fn tcp_asked(l: u64, p: u64) -> bool needs { Hw } {
     if flags & ACK != 0 || flags & SYN == 0 { return false }
     // Full: say nothing, they will ask again.
     if Hw.vr64(l + U_MESSAGES) > Hw.r64(l + TC_WAIT_MOST) || Hw.vr64(l + TC_HALF) > larger(Hw.r64(l + TC_WAIT_MOST), 1024) { return true }
+    // It was found without a lock. Is it closed just now, then nobody listens there any more.
+    if !inet_try_keep(l) { return false }
     let t = try { tcp_new()? } catch { Errno { .. } => 0 }
-    if t == 0 { return true }
+    if t == 0 {
+        inet_drop(l)
+        return true
+    }
     let here = packet_to(p)
     let there = packet_from(p)
     socket_begin(t, Hw.r64(l + S_FAMILY), SOCK_STREAM, IPPROTO_TCP)
@@ -982,7 +987,6 @@ fn tcp_asked(l: u64, p: u64) -> bool needs { Hw } {
     Hw.w64(t + TC_STATE, ST_ANSWERED)
     Hw.w64(t + TC_LOCK, 1)
     tcp_hears(t, p)
-    inet_keep(l)
     Hw.w64(t + TC_PARENT, l)
     let old: u64 = 0
     if !entry_add(t + TC_ENTRY, t, here, there, 0, mut old) {
