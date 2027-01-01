@@ -8,7 +8,7 @@ Not tried on a real machine yet. Everything here was checked in QEMU with OVMF o
 |---|---|
 | `test/pc.py` | starts the stick on 34 virtual PCs: types on them, also the moment the prompt appears and while the stick is set up, holds a key, pulls a keyboard out with keys down, looks at the signs on the screen, plugs keyboards and hubs in and out, restarts and switches off, and checks that the stick writes nothing but its report |
 | `test/disks.sh` | NVMe and SATA under the ext4 stress test, a disk that runs full from several sides, files that are saved and named at the same moment, disks that fail, answer late or never, and that a disk nobody named isn't written |
-| `test/cards.sh` | 2000 questions through each network card QEMU has |
+| `test/cards.sh` | 2000 questions through the driver of each network card QEMU has. It asks the driver itself, not through programs |
 | `test/apart.py` | what a program's page tables show of the kernel, seen from outside, and NMIs between the two tables |
 
 ## Trying a machine
@@ -99,7 +99,7 @@ Not used yet: disks with sectors of other sizes than 512 bytes or, on NVMe, 4 Ki
 | Intel's 82576, I210, I211, I350, I225, I226 | the same | the 82576 in QEMU |
 | Realtek's RTL8168 and RTL8111, revisions B to H | Realtek's data sheet for revision B; for the later ones, which have none, FreeBSD's driver | the RTL8139C+ in QEMU, an older card with the same rings |
 
-Programs can use them like a virtio card. That is tried in QEMU only. `test/cards.sh` asks QEMU's network 2000 questions through each and checks the answers. The stick only listens for three seconds and **sends nothing**, so it can be tried in any network.
+**Programs can't use them yet.** The drivers start, send and receive, but no network link is made of these cards, so a program on a real machine only sees `lo`. Only virtio cards become `eth0`. `test/cards.sh` asks QEMU's network 2000 questions through each driver and checks the answers. The stick only listens for three seconds and **sends nothing**, so it can be tried in any network.
 
 Not there: Realtek's RTL8125 and its relatives, because the maker publishes no data sheet and QEMU has none; Intel's chipsets of 2023 and later; the small programs some Realtek cards want for their cable side; and waking a card that the firmware put to deep sleep, which can happen to an I218 or I219 without a cable.
 
