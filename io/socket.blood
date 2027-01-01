@@ -596,9 +596,9 @@ fn send_message(f: u64, at: u64, flags: u64) -> u64 needs { Hw } fails { Errno }
     let who = SenderIs { pid: 0, uid: 0, gid: 0, given: false }
     let control = get_user64(at + 32)?
     if control != 0 { extras_in(control, get_user64(at + 40)?, mut files, mut who)? }
-    // On success the message has them.
+    // On success the message has them. Only Unix sockets pass them on, others take no notice, as on Linux.
     let r: Result<u64, Errno> = try { send_named(f, v, flags, name, name_len, files, mut who)? }
-    if r is .Err(_) && files != 0 { rights_drop(files) }
+    if files != 0 && (r is .Err(_) || !is_unix(file_data(f))) { rights_drop(files) }
     unpack(r)?
 }
 
