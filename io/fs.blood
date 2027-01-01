@@ -316,6 +316,23 @@ fn fs_clear(n: u64, from: u64, to: u64, stay: bool) needs { Hw } fails { Errno }
     let _ = unpack(r)?
 }
 
+/// What [[node_seek]] asks: up to where, from page `at` on and no further than `to`, all is data, or all is hole. `data` says which.
+fn fs_piece(n: u64, at: u64, to: u64, mut data: bool) -> u64 needs { Hw } fails { Errno } {
+    let end = to
+    if kind_of(n) == FS_EXT4 {
+        let r = ext4_piece(n, at)?
+        end = smaller(to, at + r.count)
+        // What was written before is data, whatever the cache has.
+        if r.what == WRITTEN {
+            data = true
+            return end
+        }
+    }
+    let first = page_with_bytes(n, at, end)
+    data = first == at
+    if data { at + 1 } else { first }
+}
+
 /// Whether there is nothing at page `index` but zeros that nobody wrote.
 fn fs_is_empty(n: u64, index: u64) -> bool needs { Hw } fails { Errno } {
     let p = page_find(n, index)

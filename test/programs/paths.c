@@ -68,6 +68,13 @@ static void room(int disk) {
     say("a hole that cuts", fallocate(f, 2, 0, 1)), say("no such thing", fallocate(f, 64, 0, 1)), say("two at once", fallocate(f, 19, 0, 1)), say("of no length", fallocate(f, 0, 0, 0)), say("from below", fallocate(f, 0, -1, 9)), say("too far", fallocate(f, 0, 0x7ffffffffffffff0, 99)), close(f), f = open("room", O_RDONLY), say("open to read", fallocate(f, 0, 0, 1)), close(f), say("none", fallocate(99, 0, 0, 1));
     f = open(".", O_RDONLY), say("a directory", fallocate(f, 0, 0, 1)), close(f), pipe(q), say("a pipe", fallocate(q[1], 0, 0, 1)), close(q[0]), close(q[1]), f = open("/dev/null", O_RDWR), say("a device", fallocate(f, 0, 0, 1)), close(f), unlink("room");
 }
+// Where the data of a file is, and where nothing is.
+static void holes_of(const char *what, int f) { printf("%s:", what); long at = 0, d = 0; while ((d = lseek(f, at, SEEK_DATA)) >= 0) printf(" %ld-%ld", d, at = lseek(f, d, SEEK_HOLE)); puts(errno == ENXIO ? "" : strerror(errno)); }
+static void holes(void) {
+    int f = open("holes", O_CREAT | O_RDWR, 0644); for (int i = 0; i < (int)sizeof big; i++) big[i] = 'x';
+    say("data in nothing", lseek(f, 0, SEEK_DATA)), say("hole in nothing", lseek(f, 0, SEEK_HOLE)), ftruncate(f, 16 << 20), say("data in a hole", lseek(f, 0, SEEK_DATA)), say("hole in a hole", lseek(f, 0, SEEK_HOLE)), pwrite(f, "x", 1, (16 << 20) - 1), say("data, for a byte at the end", lseek(f, 0, SEEK_DATA)), say("hole", lseek(f, 0, SEEK_HOLE)), say("data from the last page", lseek(f, 16773120, SEEK_DATA)), say("hole from there", lseek(f, 16773121, SEEK_HOLE)), say("at the end", lseek(f, 16 << 20, SEEK_DATA)), say("hole at the end", lseek(f, 16 << 20, SEEK_HOLE)), say("from below", lseek(f, -1, SEEK_DATA));
+    pwrite(f, big, 20000, 1 << 20), pwrite(f, big, 100, 3 << 20), holes_of("pieces", f), fsync(f), holes_of("on the disk", f), fallocate(f, 3, (1 << 20) + 4096, 8192), holes_of("with a hole", f), fallocate(f, 0, 5 << 20, 1 << 20), holes_of("with room", f), pwrite(f, big, 10, (5 << 20) + 50000), holes_of("written in it", f), fsync(f), holes_of("on the disk", f), ftruncate(f, (5 << 20) + 50005), holes_of("cut", f), ftruncate(f, 20 << 20), holes_of("grown", f), say("data stands", lseek(f, (1 << 20) + 100, SEEK_DATA)), say("the place is there", lseek(f, 0, SEEK_CUR)), close(f), unlink("holes");
+}
 // The same questions to every character device.
 static void device(const char *name) {
     printf("== %s\n", name); struct stat s; static char b[8192]; long r; int f = open(name, O_RDWR | O_NONBLOCK | O_NOCTTY); if (f < 0) { say("open", f); return; }
@@ -132,7 +139,7 @@ int main(int argc, char **argv) {
     say("into itself", rename("a", "a/b/c")), mkdir("a/sub", 0755), say("really into itself", rename("a", "a/sub/x"));
     mkdir("e", 0755), say("over an empty directory", rename("a/sub", "e")), show("a"), say("over a full one", rename("e", "b"));
     say("move a directory", rename("b", "e/b")), show("e"), show("."), get("e/b/f2"), say("no replace", syscall(SYS_renameat2, AT_FDCWD, "s", AT_FDCWD, "d", 1));
-    room(argc > 1);
+    room(argc > 1), holes();
     int ends[2]; pipe(ends), say("advice about a pipe", posix_fadvise(ends[0], 0, 0, 4)), say("about nothing", posix_fadvise(99, 0, 0, 4)), close(ends[0]), close(ends[1]), ends[0] = open("e/b/f2", O_RDONLY), say("about a file", posix_fadvise(ends[0], 0, 0, 4)), say("none there is", posix_fadvise(ends[0], 0, 0, 6)), say("less than nothing", posix_fadvise(ends[0], 0, -1, 4)), close(ends[0]);
     // two names that change places
     #define SWAP(a, b, how) syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, how)

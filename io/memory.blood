@@ -313,6 +313,7 @@ fn memory_reserve(n: u64, from: u64, to: u64) needs { Hw } fails { Errno } {
         }
         let r: Result<u64, Errno> = try {
             page_wait(p, PAGE_LOCKED)
+            if page_flags_now(p) & PAGE_PLACED == 0 { let _ = page_set(p, PAGE_ASKED) }
             page_place(n, i, p)?
             // Somebody who read it meanwhile was faster: then once more with theirs.
             if fresh && !page_insert(n, i, p)? { fail EAGAIN }

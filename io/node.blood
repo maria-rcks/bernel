@@ -732,3 +732,32 @@ pub fn node_room(n: u64, mode: u64, at: u64, end: u64) needs { Hw } fails { Errn
         node_changed(n)
     }
 }
+
+/// Where the next data of a file begins at or after byte `at`, or with `hole` the next hole. The end of a file is a hole. Room that was
+/// asked for and never written to is a hole, too, until somebody writes there.
+///
+/// Nobody writes meanwhile, and nothing is written back: between the two a page's bytes are on their way, no longer newer than the
+/// disk and not yet in the file's tree, and whoever copies the file would leave them out.
+pub fn node_seek(n: u64, at: u64, hole: bool) -> u64 needs { Hw } fails { Errno } {
+    let disk = kind_of(n) == FS_EXT4
+    mutex_lock(n + N_LOCK)
+    if disk { mutex_lock(n + N_WRITING) }
+    let r: Result<u64, Errno> = try {
+        let size = Hw.r64(n + N_SIZE)
+        if at >= size { fail ENXIO }
+        let end = (size + PAGE - 1) / PAGE
+        let i = at / PAGE
+        let found = false
+        while i < end && !found {
+            let data = false
+            let next = fs_piece(n, i, end, mut data)?
+            if data != hole { found = true } else { i = next }
+            give_way()
+        }
+        if !found && !hole { fail ENXIO }
+        smaller(size, larger(at, i * PAGE))
+    }
+    if disk { mutex_unlock(n + N_WRITING) }
+    mutex_unlock(n + N_LOCK)
+    unpack(r)?
+}

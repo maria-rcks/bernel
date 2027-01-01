@@ -43,7 +43,7 @@
 - about 230 system calls
 - `sendfile` and `copy_file_range`, without a copy when a file goes to a TCP connection
 - ext4 on virtio disks, read and written, with its journal: what `mke2fs` makes today, 4 KiB blocks only. Either system can recover the other's disk
-- `fallocate` on ext4 and `tmpfs`: room ahead, also past the end, and holes; on ext4 zeros that keep their room, too
+- `fallocate` on ext4 and `tmpfs`: room ahead, also past the end, and holes; on ext4 zeros that keep their room, too. `lseek` finds data and holes, so `tar -S` and `cp` keep a sparse file sparse
 - a page cache for all files, `tmpfs`, `/dev` with the simple devices, hard and symbolic links, and paths walked without a lock
 - partitions, from a GPT or an MBR with its chain of logical ones, as `/dev/vda1` and on; `BLKRRPART` reads a changed table
 - a root on a disk or a partition (`root=/dev/vda1` or `root=PARTUUID=...`, writable with `rw`), `chroot`, `pivot_root`, bind mounts, moving, remounting and lazy unmounting, as Linux 7 does them

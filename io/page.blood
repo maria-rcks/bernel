@@ -42,6 +42,8 @@ pub const PAGE_AHEAD: u64 = 128
 pub const PAGE_CHECKED: u64 = 512
 /// A program may write to it through a mapping, without telling.
 pub const PAGE_SHARED: u64 = 1024
+/// In memory, one that was asked for ahead and that nobody has written to yet.
+pub const PAGE_ASKED: u64 = 2048
 const PAGE_DEAD: u64 = 0x8000_0000_0000_0000
 /// From this bit of the flags on: for a block of a file system's records, what it holds and for whom, see [[record_of]].
 pub const PAGE_OWNER: u64 = 24
@@ -536,6 +538,25 @@ pub fn pages_cut(n: u64, from: u64) needs { Hw } {
     }
 }
 
+/// The first page from number `from` on, below `to`, that has bytes the disk doesn't know yet, or `to`. Of a file in memory the first that
+/// was written to.
+pub fn page_with_bytes(n: u64, from: u64, to: u64) -> u64 needs { Hw } {
+    let memory = node_flags(n) & NODE_IN_MEMORY != 0
+    let at = from
+    while at < to {
+        let flags = lock(n + N_TREE_LOCK)
+        let index = tree_next(n, at, !memory)
+        let p = if index == NONE { 0 } else { tree_get(n, index) }
+        let state: u64 = if p == 0 { 0 } else { page_flags_now(p) }
+        unlock(n + N_TREE_LOCK, flags)
+        if index == NONE || index >= to { return to }
+        if if memory { state & (PAGE_PLACED | PAGE_ASKED) == PAGE_PLACED } else { state & PAGE_DIRTY != 0 } { return index }
+        at = index + 1
+        give_way()
+    }
+    to
+}
+
 /// Drop pages `from..to` from the middle of a file, and take them from every program that maps them. What is behind them has
 /// changed already, so whoever asks for one again gets the new. Waits for those in use.
 pub fn pages_cut_between(n: u64, from: u64, to: u64) needs { Hw } {
@@ -582,7 +603,10 @@ pub fn page_again(p: u64) needs { Hw } { let _ = Hw.add64(p + PG_COUNT, 1) }
 
 /// The program or the file system changed the page's bytes, which are all in place. The caller holds a reference.
 pub fn page_dirty(p: u64) needs { Hw } {
-    if Hw.r64(Hw.r64(p + PG_NODE) + N_FLAGS) & NODE_IN_MEMORY != 0 { return }
+    if Hw.r64(Hw.r64(p + PG_NODE) + N_FLAGS) & NODE_IN_MEMORY != 0 {
+        page_written(p)
+        return
+    }
     // Always the atomic step: its barrier keeps the new bytes before this look, so writing back either takes them or
     // sees the flag again.
     if page_set(p, PAGE_DIRTY) & PAGE_DIRTY != 0 { return }
@@ -590,10 +614,17 @@ pub fn page_dirty(p: u64) needs { Hw } {
     tally(TALLY_DIRTY, 1)
 }
 
+/// A page in memory has bytes of somebody now.
+@inline
+fn page_written(p: u64) needs { Hw } { if page_flags_now(p) & PAGE_ASKED != 0 { let _ = Hw.and64(p + PG_FLAGS, PAGE_ASKED ^ NONE) } }
+
 /// The first half of [[page_dirty]], for a row of pages. Returns 1 when the page wasn't dirty before, else 0; the sum
 /// goes to [[pages_dirtied]].
 pub fn page_dirty_later(p: u64) -> u64 needs { Hw } {
-    if Hw.r64(Hw.r64(p + PG_NODE) + N_FLAGS) & NODE_IN_MEMORY != 0 { return 0 }
+    if Hw.r64(Hw.r64(p + PG_NODE) + N_FLAGS) & NODE_IN_MEMORY != 0 {
+        page_written(p)
+        return 0
+    }
     if page_set(p, PAGE_DIRTY) & PAGE_DIRTY != 0 { 0 } else { 1 }
 }
 

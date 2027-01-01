@@ -104,6 +104,27 @@ none: -1 Bad file descriptor
 a directory: -1 Bad file descriptor
 a pipe: -1 Invalid seek
 a device: -1 No such device
+data in nothing: -1 No such device or address
+hole in nothing: -1 No such device or address
+data in a hole: -1 No such device or address
+hole in a hole: 0 
+data, for a byte at the end: 16773120 
+hole: 0 
+data from the last page: 16773120 
+hole from there: 16777216 
+at the end: -1 No such device or address
+hole at the end: -1 No such device or address
+from below: -1 No such device or address
+pieces: 1048576-1069056 3145728-3149824 16773120-16777216
+on the disk: 1048576-1069056 3145728-3149824 16773120-16777216
+with a hole: 1048576-1052672 1060864-1069056 3145728-3149824 16773120-16777216
+with room: 1048576-1052672 1060864-1069056 3145728-3149824 16773120-16777216
+written in it: 1048576-1052672 1060864-1069056 3145728-3149824 5292032-5296128 16773120-16777216
+on the disk: 1048576-1052672 1060864-1069056 3145728-3149824 5292032-5296128 16773120-16777216
+cut: 1048576-1052672 1060864-1069056 3145728-3149824 5292032-5292885
+grown: 1048576-1052672 1060864-1069056 3145728-3149824 5292032-5296128
+data stands: 1048676 
+the place is there: 1048676 
 advice about a pipe: 29 
 about nothing: 9 
 about a file: 0 

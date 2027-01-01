@@ -861,6 +861,9 @@ pub fn ext4_clear(n: u64, from: u64, to: u64, stay: bool) needs { Hw } fails { E
     }
 }
 
+/// What the disk has at page `index`, and how far that goes. The caller holds `N_WRITING`.
+pub fn ext4_piece(n: u64, index: u64) -> Run needs { Hw } fails { Errno } { map_find(n, index)? }
+
 /// Whether page `index` reads as zeros because nothing was ever written there.
 pub fn ext4_is_empty(n: u64, index: u64) -> bool needs { Hw } fails { Errno } { map_look(n, index)?.what != WRITTEN }
 
