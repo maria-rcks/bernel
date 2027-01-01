@@ -364,20 +364,24 @@ pub fn name_forget_all(nm: u64) needs { Hw } {
     if Hw.vr64(nm + NM_FLAGS) & (NAME_GONE | NAME_ENDED) == 0 { name_leave(nm) }
 }
 
+/// The same for what is below it. Each folder is locked, since a name is among the kids of its folder a moment before it is in its
+/// chain, and whoever makes one holds that lock. It is gone by then, so nobody makes another. The caller may hold folders above.
 fn kids_end(nm: u64) needs { Hw } {
     let dir = Hw.r64(nm + NM_NODE)
-    if dir != 0 && node_kind(dir) == S_IFDIR {
-        while true {
-            let flags = lock(dir + N_KIDS_LOCK)
-            let kid = Hw.r64(dir + N_KIDS)
-            while kid != 0 && (Hw.vr64(kid + NM_FLAGS) & (NAME_GONE | NAME_ENDED) != 0 || !name_try_keep(kid)) { kid = Hw.r64(kid + NM_KID_NEXT) }
-            unlock(dir + N_KIDS_LOCK, flags)
-            if kid == 0 { break }
-            kids_end(kid)
-            name_unfind(kid, NAME_ENDED)
-            name_drop(kid)
-        }
+    if dir == 0 || node_kind(dir) != S_IFDIR { return }
+    mutex_lock(dir + N_LOCK)
+    let _ = node_set(dir, NODE_GONE)
+    while true {
+        let flags = lock(dir + N_KIDS_LOCK)
+        let kid = Hw.r64(dir + N_KIDS)
+        while kid != 0 && (Hw.vr64(kid + NM_FLAGS) & (NAME_GONE | NAME_ENDED) != 0 || !name_try_keep(kid)) { kid = Hw.r64(kid + NM_KID_NEXT) }
+        unlock(dir + N_KIDS_LOCK, flags)
+        if kid == 0 { break }
+        kids_end(kid)
+        name_unfind(kid, NAME_ENDED)
+        name_drop(kid)
     }
+    mutex_unlock(dir + N_LOCK)
 }
 
 /// The name `t` in directory `parent`, looked up on the disk if it isn't cached. With a reference; its node is 0 when
@@ -397,7 +401,7 @@ pub fn name_look(parent: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
             if Hw.vr64(nm + NM_FLAGS) & NAME_LIVE == 0 || proc_name_good(nm) { return nm }
             // It stands for something that is over. Out with it, and with the names below it.
             name_leave(nm)
-            if Hw.r64(nm + NM_NODE) != 0 { kids_forget(nm) }
+            kids_end(nm)
             name_drop(nm)
             break
         }
