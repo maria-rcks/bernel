@@ -229,6 +229,24 @@ pub fn disk_interrupt(g: u64) needs { Hw } {
     if any { ring_room(g) }
 }
 
+/// Once a second: answers that came without their interrupt.
+pub fn disks_look() needs { Hw } {
+    for n in 0..Hw.load_acq64(Hw.at_k_vars() + V_DISKS) {
+        let disk = disk_at(n)
+        if Hw.r64(disk + K_WHOLE) != 0 || Hw.r64(disk + K_DRIVER) != 0 { continue }
+        for i in 0..Hw.r64(disk + K_RINGS) {
+            let g = Hw.r64(disk + K_RING_TABLE + i * 8)
+            let to = if i < global(V_CPUS) && cpu_serves(i) { i } else { 0 }
+            let lost = false
+            if !ring_look(g, Hw.vr64(cpu_at(to) + C_TICKS), mut lost) { continue }
+            let flags = Hw.irq_save()
+            disk_interrupt(g)
+            Hw.irq_restore(flags)
+            if lost { log_num("a disk's answer came without its interrupt, ring ", i, "") }
+        }
+    }
+}
+
 /// Make everything the disk has finished writing safe from a power cut.
 pub fn disk_flush(disk: u64) needs { Hw } fails { Errno } {
     if Hw.r64(disk + K_CAN_FLUSH) == 0 { return }
