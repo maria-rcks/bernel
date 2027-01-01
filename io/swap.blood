@@ -391,6 +391,9 @@ pub fn swap_drop(slot: u64) -> bool needs { Hw } {
 /// The most pages moved at once, 1 MiB: a program waits for each trip to the disk. The list of their entries is as large as
 /// a request, and comes from [[swap_list]].
 pub const SWAP_RUN: u64 = 256
+/// And in how many pieces they may lie on the disk. Slots that were taken back from copies are seldom next to each other, and
+/// whoever needs memory shouldn't wait for each.
+pub const SWAP_PIECES: u64 = 16
 /// How many are read when nothing says that the program goes on in this direction. Pages lie in order on the disk now, so
 /// more would nearly always be found, and push out others for nothing.
 pub const SWAP_FEW: u64 = 8
@@ -399,24 +402,26 @@ pub const SWAP_FEW: u64 = 8
 pub fn swap_list() -> u64 needs { Hw } { object_new(K_REQUEST) ?? 0 }
 pub fn swap_list_free(list: u64) needs { Hw } { object_free(K_REQUEST, list) }
 
-/// Move `count` pages between slots from `first` on and the frames in the entries at `list`.
+/// Move `count` pages between the slots that the entries at `entry` name, and the frames in those at `list`.
 ///
 /// The frames aren't mapped during I/O. A failed read must never expose incomplete or stale data.
 /// Keep adjacent blocks together up to the device's segment limit.
-pub fn swap_move(first: u64, list: u64, count: u64, write: bool) -> bool needs { Hw } {
+pub fn swap_move(entry: u64, list: u64, count: u64, write: bool) -> bool needs { Hw } {
     let b = batch_new() ?? 0
     if b == 0 { return false }
     let i: u64 = 0
     while i < count {
-        let r = request_new(global(V_SWAP_DISK), write, first + i, b) ?? 0
+        let first = Hw.r64(entry + i * 8) / PAGE
+        let begun = i
+        let r = request_new(global(V_SWAP_DISK), write, first, b) ?? 0
         if r == 0 {
             let _ = batch_wait(b)
             return false
         }
-        while i < count {
+        while i < count && Hw.r64(entry + i * 8) / PAGE == first + i - begun {
             let frame = Hw.r64(list + i * 8) & PTE_ADDR
             if !request_add(r, frame, 0) { break }
-            if write { put32(swap_word(V_SWAP_SUMS, first + i), crc(CRC_START, DIRECT + frame, PAGE)) }
+            if write { put32(swap_word(V_SWAP_SUMS, first + i - begun), crc(CRC_START, DIRECT + frame, PAGE)) }
             i += 1
         }
         request_send(r)
@@ -424,7 +429,7 @@ pub fn swap_move(first: u64, list: u64, count: u64, write: bool) -> bool needs {
     if !batch_wait(b) { return false }
     if !write {
         for j in 0..count {
-            if crc(CRC_START, DIRECT + (Hw.r64(list + j * 8) & PTE_ADDR), PAGE) != le32(swap_word(V_SWAP_SUMS, first + j)) { return false }
+            if crc(CRC_START, DIRECT + (Hw.r64(list + j * 8) & PTE_ADDR), PAGE) != le32(swap_word(V_SWAP_SUMS, Hw.r64(entry + j * 8) / PAGE)) { return false }
         }
     }
     let _ = Hw.add64(Hw.at_k_vars() + (if write { V_SWAP_OUT } else { V_SWAP_IN }), count)

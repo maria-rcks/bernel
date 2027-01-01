@@ -585,18 +585,24 @@ fn page_out(space: u64, at: u64, entry: u64, stop: u64, avoid: u64, stay: u64, u
         Hw.w64(list + n * 8, e)
         n += 1
     }
-    let (first, count) = swap_take(n)
+    let count: u64 = 0
+    for _ in 0..SWAP_PIECES {
+        let (first, more) = swap_take(n - count)
+        if more == 0 { break }
+        for i in 0..more { Hw.store_rel64(entry + (count + i) * 8, (first + i) * PAGE | PTE_SWAP) }
+        count += more
+    }
     if count == 0 {
         swap_list_free(list)
         return 0
     }
     let next = at + count * PAGE
     if update_hand { Hw.w64(space + S_HAND, next) }
-    for i in 0..count { Hw.store_rel64(entry + i * 8, (first + i) * PAGE | PTE_SWAP) }
     // Even a processor with a cached writable translation must stop before the device reads these frames.
     forget_pages(space, at, count)
-    if !swap_move(first, list, count, true) {
+    if !swap_move(entry, list, count, true) {
         for i in 0..count {
+            let slot = Hw.r64(entry + i * 8) / PAGE
             Hw.store_rel64(entry + i * 8, Hw.r64(list + i * 8))
             let _ = swap_drop(slot)
         }
@@ -826,11 +832,11 @@ fn page_in(space: u64, at: u64, write: bool, exec: bool) -> Fault needs { Hw } {
     let own = if back != 0 { taken } else { 0 }
     Hw.w64(list + own * 8, frame)
     let first = e / PAGE - own
-    if !swap_move(first, list, count, false) {
+    if !swap_move(entry - own * 8, list, count, false) {
         for i in 0..count { if i != own { frame_free(Hw.r64(list + i * 8)) } }
         Hw.w64(list, frame)
         // An error in a neighbour mustn't make the requested page unreadable.
-        if count == 1 || !swap_move(e / PAGE, list, 1, false) {
+        if count == 1 || !swap_move(entry, list, 1, false) {
             frame_free(frame)
             swap_list_free(list)
             return .NoPage
