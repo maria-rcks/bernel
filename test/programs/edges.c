@@ -318,20 +318,21 @@ static void jobs(void) {
 }
 static char *const none[] = {0};
 static void *starts(void *a) { if (a) pthread_barrier_wait(a); execl("/edges", "edges", "numbers", (char *)0); return 0; }
-// Orphans of what came before end here too, so it waits for its own.
+// Orphans of what came before end here too, so each case waits for its own child.
+static pid_t own;
 static void script(const char *line) { int f = open("/e/script", O_CREAT | O_WRONLY | O_TRUNC, 0755); write(f, line, strlen(line)), close(f); fflush(stdout); pid_t p = fork(); if (!p) { execl("/e/script", "script", "more", (char *)0); printf("%s\n", strerror(errno)), exit(0); } if (waitpid(p, 0, 0) != p) perror("its own child"); }
 static void programs(void) {
     int st; fflush(stdout);
-    if (!fork()) { say("words from nowhere", execve("/edges", (char **)-1, none)), exit(0); } wait(0);
-    if (!fork()) { pthread_t t; pthread_create(&t, 0, starts, 0); pause(); } wait(0);
+    if (!(own = fork())) { say("words from nowhere", execve("/edges", (char **)-1, none)), exit(0); } waitpid(own, 0, 0);
+    if (!(own = fork())) { pthread_t t; pthread_create(&t, 0, starts, 0); pause(); } waitpid(own, 0, 0);
     int ended = 0; for (int i = 0; i < 40; i++) { int p = fork(); if (!p) { dup2(open("/dev/null", O_WRONLY), 1); pthread_barrier_t b; pthread_barrier_init(&b, 0, 3); pthread_t t; pthread_create(&t, 0, starts, &b), pthread_create(&t, 0, starts, &b), pthread_barrier_wait(&b); for (;;) pause(); } for (int k = 0; k < 2000; k++) { if (waitpid(p, &st, WNOHANG) == p) { ended += WIFEXITED(st) && WEXITSTATUS(st) == 0, p = 0; break; } usleep(1000); } if (p) kill(p, 9); }
     printf("two threads start a program at once: %d of 40 fine\n", ended);
     script("#!/edges\targs\n"), script("#!/edges args  \n"), script("#! \t/edges  a b \t\n");
     // Many words and little room for a stack.
     static char big[4][30001]; char *v[8] = {"edges", "quiet"}; for (int i = 0; i < 4; i++) memset(big[i], 'x', 30000), v[2 + i] = big[i];
-    if (!fork()) { struct rlimit l = {256 << 10, 256 << 10}; setrlimit(RLIMIT_STACK, &l), execve("/edges", v, none), say("120 KB of words", -1), exit(0); } wait(&st); printf("120 KB of words, little stack: %s %d\n", WIFEXITED(st) ? "ended" : "killed", WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st));
+    if (!(own = fork())) { struct rlimit l = {256 << 10, 256 << 10}; setrlimit(RLIMIT_STACK, &l), execve("/edges", v, none), say("120 KB of words", -1), exit(0); } waitpid(own, &st, 0); printf("120 KB of words, little stack: %s %d\n", WIFEXITED(st) ? "ended" : "killed", WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st));
     char *w[12] = {"edges", "quiet"}; for (int i = 0; i < 8; i++) w[2 + i] = big[i % 4];
-    if (!fork()) { struct rlimit l = {256 << 10, 256 << 10}; setrlimit(RLIMIT_STACK, &l), say("240 KB", execve("/edges", w, none)), exit(0); } wait(0);
+    if (!(own = fork())) { struct rlimit l = {256 << 10, 256 << 10}; setrlimit(RLIMIT_STACK, &l), say("240 KB", execve("/edges", w, none)), exit(0); } waitpid(own, 0, 0);
 }
 
 // ---- sockets
@@ -349,7 +350,7 @@ static void sockets(void) {
     modules();
     int l, c, a, one = 1; char b[200]; struct sockaddr_in n = {0}; socklen_t len = sizeof n; ioctl(socket(AF_INET, SOCK_DGRAM, 0), 0x8914, &(struct { char name[16]; short flags, rest[11]; }){"lo", 1});
     pair(7201, &l, &c, 0), usleep(20000), breaks(c), usleep(20000), a = accept(l, (void *)&n, &len), printf("a connection broken off before accept: %s, from %s\n", a >= 0 ? "handed out" : strerror(errno), inet_ntoa(n.sin_addr)), say("reading it", recv(a, b, 9, 0)), close(a), close(l);
-    a = pair(7202, &l, &c, 1), send(a, "hello", 5, 0); if (!fork()) { usleep(50000), breaks(a), exit(0); } close(a), say("all of 100 bytes, and then it breaks", recv(c, b, 100, MSG_WAITALL)), say("the next read says why", recv(c, b, 100, 0)), wait(0), close(c), close(l);
+    a = pair(7202, &l, &c, 1), send(a, "hello", 5, 0); if (!(own = fork())) { usleep(50000), breaks(a), exit(0); } close(a), say("all of 100 bytes, and then it breaks", recv(c, b, 100, MSG_WAITALL)), say("the next read says why", recv(c, b, 100, 0)), waitpid(own, 0, 0), close(c), close(l);
     a = pair(7203, &l, &c, 1), patience(a, 2000); double t = now(); send(c, "x", 1, MSG_MORE); long r = recv(a, b, 9, 0); t = now() - t; printf("more to come, but nothing does: %ld byte, %s\n", r, t > 0.15 && t < 0.6 ? "after a moment" : "at another time"); if (t <= 0.15 || t >= 0.6) printf("  %.3f\n", t);
     setsockopt(c, IPPROTO_TCP, TCP_CORK, &one, 4), t = now(), send(c, "yz", 2, 0), r = recv(a, b, 9, 0), t = now() - t, printf("corked: %ld bytes, %s\n", r, t > 0.15 && t < 0.6 ? "after a moment" : "at another time"), close(a), close(c), close(l);
     struct sockaddr_in u = at("127.0.0.1", 7204); a = socket(AF_INET, SOCK_DGRAM, 0), bind(a, (void *)&u, sizeof u), sendto(a, "four", 4, 0, (void *)&u, sizeof u), patience(a, 300); struct iovec v = {b, 200}; struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1};
