@@ -674,6 +674,9 @@ fn rename_locked(a: Spot, b: Spot, x: u64, y: u64, flags: u64) needs { Hw } fail
         if directory && !over_directory { fail ENOTDIR }
         if !directory && over_directory { fail EISDIR }
     }
+    // A directory that goes to another one is written to: its `..` changes.
+    let moves = directory && da != db
+    if moves && !may(n, MAY_WRITE) { fail EACCES }
     if node_flags(db) & NODE_GONE != 0 { fail ENOENT }
     if name_is_mounted(x) || name_is_mounted(y) { fail EBUSY }
     // Two names of one file: nothing happens.
@@ -681,7 +684,6 @@ fn rename_locked(a: Spot, b: Spot, x: u64, y: u64, flags: u64) needs { Hw } fail
     // New contents must be on the disk before the name says so, or a power cut leaves an empty file.
     if old != 0 && !directory { fs_write_back(n, 0, NONE, true) }
     // Its `..` is in the same block as names that somebody may be making in it. Neither of the two is above the other.
-    let moves = directory && da != db
     if moves { mutex_lock(n + N_LOCK) }
     if old != 0 { mutex_lock(old + N_LOCK) }
     let r: Result<u64, Errno> = try {
