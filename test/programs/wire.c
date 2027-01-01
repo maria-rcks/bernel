@@ -1,5 +1,5 @@
 // Two machines on one cable: each end is bernel or Linux, and either may serve. test/wire.sh runs it.
-//   wire serve|ask|bother|pulled|narrow OWN-ADDRESS OTHER-ADDRESS [seconds of bulk, in tenths [longest packet]]
+//   wire serve|ask|bother|pulled|narrow|forger|forged OWN-ADDRESS OTHER-ADDRESS [seconds of bulk, in tenths [longest packet]]
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -104,6 +104,37 @@ static void narrow(void) {
     int in = socket(AF_PACKET, SOCK_DGRAM, htons(0x0800)), out = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP); struct sockaddr_in to = at(other, 0); unsigned char p[2048], m[36]; if (in < 0 || out < 0) say("WRONG: router", -1);
     for (;;) { struct sockaddr_ll l; socklen_t k = sizeof l; long n = recvfrom(in, p, sizeof p, 0, (void *)&l, &k); if (n <= 1280 || l.sll_pkttype == PACKET_OUTGOING || p[9] != 6) continue; memset(m, 0, 8), m[0] = 3, m[1] = 4, m[6] = 1280 >> 8, m[7] = 1280 & 255, memcpy(m + 8, p, 28); unsigned s = sum(m, 36); m[2] = s >> 8, m[3] = s; sendto(out, m, 36, 0, (void *)&to, sizeof to); }
 }
+// Serve as well, and on port 7010 lie on request: four numbers say about which protocol and ports, and how long a packet may be. Then
+// a router's word goes out about a packet that nobody complained of.
+static void forger(void) {
+    if (fork()) return serve();
+    int in = socket(AF_INET, SOCK_DGRAM, 0), out = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP); struct sockaddr_in a = at("0.0.0.0", 7010), from, to = at(other, 0), me = at(own, 0); if (out < 0 || bind(in, (void *)&a, sizeof a)) say("WRONG: forger", -1);
+    for (;;) {
+        unsigned short w[4]; socklen_t n = sizeof from; if (recvfrom(in, w, 8, 0, (void *)&from, &n) != 8) continue;
+        unsigned char m[36] = {3, 4, 0, 0, 0, 0, w[3] >> 8, w[3], 0x45, 0, 5, 220, 0, 0, 0x40, 0, 64, w[0]}; memcpy(m + 20, &to.sin_addr, 4), memcpy(m + 24, &me.sin_addr, 4);
+        m[28] = w[1] >> 8, m[29] = w[1], m[30] = w[2] >> 8, m[31] = w[2], memcpy(m + 32, "\x12\x34\x56\x78", 4); unsigned s = sum(m, 36); m[2] = s >> 8, m[3] = s;
+        sendto(out, m, 36, 0, (void *)&to, sizeof to), sendto(in, "said", 4, 0, (void *)&from, n);
+    }
+}
+// The other end of that: how long a datagram may be, before and after each lie.
+static int ours(int s) { struct sockaddr_in a; socklen_t n = sizeof a; getsockname(s, (void *)&a, &n); return ntohs(a.sin_port); }
+static int fits(int s) { for (int n = 1472; n; n--) if (send(s, buf, n, 0) == n) return n; return 0; }
+static void lies(int s, int protocol, int from, int port, int most, const char *what) {
+    int c = socket(AF_INET, SOCK_DGRAM, 0), heard = 0; struct sockaddr_in a = at(other, 7010); struct timeval tv = {1, 0}; setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); unsigned short w[4] = {protocol, from, port, most};
+    for (int i = 0; i < 30 && !heard; i++) sendto(c, w, 8, 0, (void *)&a, sizeof a), heard = recv(c, buf, 99, 0) == 4;
+    close(c), usleep(200000), printf("%s: %d%s\n", what, fits(s), heard ? "" : ", and nobody lied");
+}
+static void forged(void) {
+    int s = socket(AF_INET, SOCK_DGRAM, 0), t = -1; struct sockaddr_in a = at(other, 7000); double since = now(); while (t < 0 && now() - since < 60) t = joins(7002); if (t < 0) { puts("WRONG: nobody there"); return; }
+    connect(s, (void *)&a, sizeof a), printf("at first: %d\n", fits(s));
+    lies(s, IPPROTO_UDP, 9, 7000, 552, "about a port that isn't ours");
+    lies(s, IPPROTO_TCP, ours(t), 7002, 552, "about a stream, at a guessed position");
+    lies(s, IPPROTO_UDP, ours(s), 7000, 552, "about our datagrams");
+    lies(s, IPPROTO_UDP, ours(s), 7000, 0, "once more, without a length");
+    struct timeval tv = {1, 0}; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); while (recv(s, buf, sizeof buf, 0) > 0) ;
+    int n = 0; for (int i = 0; i < 5 && n != 1200; i++) send(s, buf, 1200, 0), n = recv(s, buf, sizeof buf, 0); printf("1200 bytes come back: %d\n", n);
+    close(t), s = joins(7009), read(s, buf, 1), close(s);
+}
 // The cable is pulled out and put back in the middle of a stream: the card says so, and the stream goes on.
 static int runs(void) { int s = socket(AF_INET, SOCK_DGRAM, 0); struct ifreq r = {0}; strcpy(r.ifr_name, "eth0"), ioctl(s, SIOCGIFFLAGS, &r), close(s); return !!(r.ifr_flags & IFF_RUNNING); }
 static void pulled(void) {
@@ -117,6 +148,6 @@ static void pulled(void) {
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0); if (argc < 4) return 2; own = argv[2], other = argv[3]; if (argc > 5) longest = atoi(argv[5]);
     if (strcmp(own, "-")) up("lo", 0), up("eth0", own);
-    if (!strcmp(argv[1], "serve")) serve(); else if (!strcmp(argv[1], "narrow")) narrow(); else if (!strcmp(argv[1], "bother")) bother(); else if (!strcmp(argv[1], "pulled")) pulled(); else ask(argc > 4 ? atoi(argv[4]) / 10.0 : 0);
+    if (!strcmp(argv[1], "serve")) serve(); else if (!strcmp(argv[1], "narrow")) narrow(); else if (!strcmp(argv[1], "forger")) forger(); else if (!strcmp(argv[1], "forged")) forged(); else if (!strcmp(argv[1], "bother")) bother(); else if (!strcmp(argv[1], "pulled")) pulled(); else ask(argc > 4 ? atoi(argv[4]) / 10.0 : 0);
     tcdrain(1); return 0;
 }

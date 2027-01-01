@@ -5,6 +5,7 @@
 #        CARD=e1000e test/wire.sh: bernel has that card of QEMU's
 #        MTU=1280 test/wire.sh: the longest packet, as in a tunnel. Whatever it is, no frame on the cable may be longer
 #        test/wire.sh narrow: a router at the other end passes on no packet over 1280 bytes, and says so
+#        test/wire.sh forged: somebody claims that packets were too long for the way, and bernel believes only so much of it
 #        test/wire.sh pulled: the cable is pulled out of bernel's card for two seconds
 #        test/wire.sh hostile: bernel damages every frame it gets, and Linux at the other end keeps it busy
 cd "$(dirname "$0")/.."
@@ -69,6 +70,21 @@ while at + 16 <= len(d):
 print("said" if said else "never", "enough" if later > 200 else later, long)' "$dump.connect")
   if [ "$r" = "said enough 0" ] && [ "$(grep -ac 'wrong: 0' "$dir/a")" = 4 ] && grep -qa 'all ok' "$dir/a"; then echo "ok   wire: a router passes on only 1280 bytes, ${CARD:-virtio-net-pci}"; exit 0; fi
   echo "FAIL wire: a router passes on only 1280 bytes, ${CARD:-virtio-net-pci}: $r"; grep -av '  0x' "$dir/a" | tail -12; exit 1
+fi
+if [ "$1" = forged ]; then
+  port=$((p + 3)); more=
+  boot Linux listen forger 10.9.0.1 10.9.0.2 1 > "$dir/s" & serves "$dir/s"; boot bernel connect forged 10.9.0.2 10.9.0.1 2 > "$dir/a"; pkill -f "127.0.0.1:$port"; wait
+  grep -aE '^(at first|about|once more|1200 bytes)' "$dir/a" > "$dir/o"
+  cat > "$dir/w" <<W
+at first: 1472
+about a port that isn't ours: 1472
+about a stream, at a guessed position: 1472
+about our datagrams: 1252
+once more, without a length: 1252
+1200 bytes come back: 1200
+W
+  if diff "$dir/o" "$dir/w" > "$dir/d" && grep -qa 'all ok' "$dir/a"; then echo "ok   wire: a forged word about the way, ${CARD:-virtio-net-pci}"; exit 0; fi
+  echo "FAIL wire: a forged word about the way, ${CARD:-virtio-net-pci}"; cat "$dir/d"; grep -av '  0x' "$dir/a" | tail -8; exit 1
 fi
 if [ "$1" = pulled ]; then
   port=$((p + 3)); more=; mkfifo "$dir/keys.in" "$dir/keys.out"
