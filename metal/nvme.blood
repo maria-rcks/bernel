@@ -34,6 +34,8 @@ const NC_SETS: u64 = 112
 /// For `forgets=`, see [[answer_forgotten]]: after so many answers one is taken for not given.
 const NC_FORGETS: u64 = 120
 const NC_NAME: u64 = 128
+/// Set when it broke down once more while it was starting anew.
+const NC_BROKE_AGAIN: u64 = 168
 const NC_QUEUE_TABLE: u64 = 1024
 const NVME_QUEUES_MAX: u64 = 128
 
@@ -326,6 +328,12 @@ pub fn nvme_interrupt(q: u64) needs { Hw } {
     Hw.irq_restore(flags)
 }
 
+/// An answer shows that the disk broke down. While it starts anew it already answers what was sent once more. Then the rest of that
+/// still goes to it, so nothing fails that only waited, but no answer counts any more, and [[nvme_again]] has it start once more.
+fn nvme_broke(c: u64) needs { Hw } {
+    if Hw.cas64(c + NC_BROKEN, 0, NVME_STUCK_NOW) == NVME_STARTS { Hw.vw64(c + NC_BROKE_AGAIN, 1) }
+}
+
 /// One finished request, or 0.
 fn nvme_take(q: u64, mut ok: bool) -> u64 needs { Hw } {
     let flags = lock_irq(q + NQ_LOCK)
@@ -334,12 +342,12 @@ fn nvme_take(q: u64, mut ok: bool) -> u64 needs { Hw } {
     let last = Hw.load_acq32(e + 12).to_u64()
     let r: u64 = 0
     let c = Hw.r64(q + NQ_CONTROLLER)
-    if (last >> 16) & 1 == Hw.r64(q + NQ_ROUND) && nvme_open(c) {
+    if (last >> 16) & 1 == Hw.r64(q + NQ_ROUND) && nvme_open(c) && Hw.vr64(c + NC_BROKE_AGAIN) == 0 {
         let id = last & 0xffff
         if id < NVME_DEPTH && (Hw.r64(q + NQ_USED) >> id) & 1 == 1 {
             r = Hw.r64(q + NQ_REQUESTS + id * 8)
             if r != 1 && answer_forgotten(c + NC_FORGETS, r) {
-                if Hw.r64(r + R_BREAKER) != 0 { Hw.vw64(c + NC_BROKEN, NVME_STUCK_NOW) }
+                if Hw.r64(r + R_BREAKER) != 0 { nvme_broke(c) }
                 r = 0
             }
             ok = last >> 17 & 0x7ff == 0
@@ -352,7 +360,7 @@ fn nvme_take(q: u64, mut ok: bool) -> u64 needs { Hw } {
             if r != 0 { Hw.w64(q + NQ_USED, Hw.r64(q + NQ_USED) & ((1 << id) ^ NONE)) }
         } else {
             // An answer to something nobody asked. What else it writes to memory can't be trusted either.
-            Hw.vw64(c + NC_BROKEN, NVME_STUCK_NOW)
+            nvme_broke(c)
         }
         if head + 1 == Hw.r64(q + NQ_SIZE) {
             Hw.w64(q + NQ_HEAD, 0)
@@ -436,6 +444,7 @@ fn nvme_again(c: u64) needs { Hw } {
         unlock(q + NQ_LOCK, flags)
     }
     nvme_empty(Hw.r64(c + NC_ADMIN))
+    Hw.vw64(c + NC_BROKE_AGAIN, 0)
     let fine = Hw.r64(c + NC_LIVED) != 0 && Hw.r64(c + NC_SILENT) < SILENT_MOST && (try { nvme_anew(c)?; true } catch { Errno { .. } => false })
     if fine { log("an NVMe disk stopped answering and was started anew") } else {
         // Off again, if it got half way.
@@ -466,7 +475,11 @@ fn nvme_again(c: u64) needs { Hw } {
         request_finished(r, false)
     }
     if fine {
-        Hw.vw64(c + NC_BROKEN, 0)
+        // An interrupt here could find one just after the look.
+        let flags = Hw.irq_save()
+        Hw.vw64(c + NC_BROKEN, if Hw.vr64(c + NC_BROKE_AGAIN) != 0 { NVME_STUCK_NOW } else { 0 })
+        Hw.vw64(c + NC_BROKE_AGAIN, 0)
+        Hw.irq_restore(flags)
         // What was answered before that was left where it is.
         for k in 0..Hw.r64(c + NC_QUEUES) { nvme_interrupt(Hw.r64(c + NC_QUEUE_TABLE + k * 8)) }
     }
