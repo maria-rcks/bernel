@@ -318,7 +318,8 @@ static void jobs(void) {
 }
 static char *const none[] = {0};
 static void *starts(void *a) { if (a) pthread_barrier_wait(a); execl("/edges", "edges", "numbers", (char *)0); return 0; }
-static void script(const char *line) { int f = open("/e/script", O_CREAT | O_WRONLY | O_TRUNC, 0755); write(f, line, strlen(line)), close(f); fflush(stdout); if (!fork()) { execl("/e/script", "script", "more", (char *)0); printf("%s\n", strerror(errno)), exit(0); } wait(0); }
+// Orphans of what came before end here too, so it waits for its own.
+static void script(const char *line) { int f = open("/e/script", O_CREAT | O_WRONLY | O_TRUNC, 0755); write(f, line, strlen(line)), close(f); fflush(stdout); pid_t p = fork(); if (!p) { execl("/e/script", "script", "more", (char *)0); printf("%s\n", strerror(errno)), exit(0); } if (waitpid(p, 0, 0) != p) perror("its own child"); }
 static void programs(void) {
     int st; fflush(stdout);
     if (!fork()) { say("words from nowhere", execve("/edges", (char **)-1, none)), exit(0); } wait(0);
